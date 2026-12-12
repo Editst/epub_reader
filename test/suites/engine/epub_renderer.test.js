@@ -32,4 +32,24 @@ test.describe('EpubRenderer 沙箱与样式静态/结构契约', () => {
     assert.ok(src.includes('caretRangeFromPoint'));
     assert.ok(src.includes('comparePoint'));
   });
+
+  test.it('滚动模式跳转重置 currentSpineIndex 与 scrollTop 并转发 fragment；图片查看器显式覆盖 dialog 默认尺寸以全屏居中', () => {
+    const rendererSrc = fs.readFileSync(path.resolve('src/engine/epub-renderer.js'), 'utf8');
+    assert.ok(rendererSrc.includes('function _applyChapterTarget('));
+    assert.ok(rendererSrc.includes('_ensureScrolledWindow(s, offset, fragment, searchSpec)'));
+    assert.ok(rendererSrc.includes('currentSpineIndex = centerSpine'));
+    assert.ok(rendererSrc.includes('stage.scrollTop = 0'));
+    assert.ok(rendererSrc.includes('unresolved display target:'));
+
+    const cssSrc = fs.readFileSync(path.resolve('src/reader/reader.css'), 'utf8');
+    const blockMatch = cssSrc.match(/\.image-viewer-overlay\s*\{[\s\S]*?\}/);
+    assert.ok(blockMatch, 'reader.css 应包含 .image-viewer-overlay 规则');
+    const block = blockMatch[0];
+    assert.ok(block.includes('width: 100vw'));
+    assert.ok(block.includes('height: 100vh'));
+    assert.ok(block.includes('max-width: none'));
+    assert.ok(block.includes('max-height: none'));
+    assert.ok(block.includes('border: none'));
+    assert.ok(cssSrc.includes('.image-viewer-overlay::backdrop'));
+  });
 });

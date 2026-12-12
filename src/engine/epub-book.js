@@ -28,6 +28,16 @@
     return map[ext] || 'application/octet-stream';
   }
 
+  function _tryDecodeUriComponent(str) {
+    if (!str || !String(str).includes('%')) return str;
+    try {
+      return decodeURIComponent(str);
+    } catch (err) {
+      console.warn('[EpubBook] decodeURIComponent failed:', str, err);
+      return str;
+    }
+  }
+
   function _resolveZipPath(baseZipPath, rawHref) {
     if (!rawHref) return { zipPath: '', fragment: '' };
     const str = String(rawHref).trim();
@@ -326,10 +336,57 @@
         }
       }
 
+      function _matchExistingZipPath(candidate) {
+        if (!candidate) return '';
+        const decoded = _tryDecodeUriComponent(candidate);
+        for (const cand of decoded !== candidate ? [candidate, decoded] : [candidate]) {
+          if (spineIndexByZipPath.has(cand) || manifestByZipPath.has(cand) || zip.has(cand)) {
+            return cand;
+          }
+        }
+        return '';
+      }
+
       function resolveHref(baseZipPath, rawHref) {
-        const { zipPath, fragment } = _resolveZipPath(baseZipPath || opfPath, rawHref);
-        const spineIndex = spineIndexByZipPath.has(zipPath) ? spineIndexByZipPath.get(zipPath) : -1;
-        return { zipPath, fragment, spineIndex };
+        const str = String(rawHref || '').trim();
+        const hashIdx = str.indexOf('#');
+        const pathPart = (hashIdx >= 0 ? str.slice(0, hashIdx) : str).split('?')[0];
+
+        const rel = _resolveZipPath(baseZipPath || opfPath, rawHref);
+        const relHit = _matchExistingZipPath(rel.zipPath);
+        if (relHit) {
+          return {
+            zipPath: relHit,
+            fragment: rel.fragment,
+            spineIndex: spineIndexByZipPath.has(relHit) ? spineIndexByZipPath.get(relHit) : -1
+          };
+        }
+
+        if (pathPart) {
+          const direct = EpubZip.normalizePath(pathPart.startsWith('/') ? pathPart.slice(1) : pathPart);
+          const directHit = _matchExistingZipPath(direct);
+          if (directHit) {
+            return {
+              zipPath: directHit,
+              fragment: rel.fragment,
+              spineIndex: spineIndexByZipPath.has(directHit) ? spineIndexByZipPath.get(directHit) : -1
+            };
+          }
+
+          if (opfPath) {
+            const opfRel = _resolveZipPath(opfPath, rawHref);
+            const opfHit = _matchExistingZipPath(opfRel.zipPath);
+            if (opfHit) {
+              return {
+                zipPath: opfHit,
+                fragment: rel.fragment,
+                spineIndex: spineIndexByZipPath.has(opfHit) ? spineIndexByZipPath.get(opfHit) : -1
+              };
+            }
+          }
+        }
+
+        return { zipPath: rel.zipPath, fragment: rel.fragment, spineIndex: -1 };
       }
 
       // TOC 解析（EPUB3 NAV 优先，回退 EPUB2 NCX）

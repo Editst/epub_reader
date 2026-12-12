@@ -26,8 +26,15 @@
   - 统一 `navigateTo` / `displayPercentage` / `next` / `prev` 为 `navLock + navQueue` 串行护栏（关闭技术债 `M12`），`onRelocated` 与 500 ms 尾沿防抖 + 仅在 `flushPositionSave`/`flushSessionBundle` 落盘消除滚动/翻页热路径写放大（关闭技术债 `M3`）；
   - `annotations.js` 原样保留 24 条脚注识别启发式与 `<template>` 属性级清洗，Method 4 改在原始 HTML 上预筛章节后再单章解析；`highlights.js` 对接 `CSS.highlights` 6 桶染色与双锚定命中。
 
+### fix
+- **多级目录 EPUB 跳转与滚动模式定位 (`epub-book.js`, `epub-renderer.js`)**：
+  - `EpubBook.resolveHref` 支持当前章节相对路径 → ZIP 根路径 → OPF 相对路径逐级回退并兼容 URI 编码解析，修复目录 `href` 已归一化为 ZIP 根路径时（如《九故事》）再次拼接章节目录导致跳回封面的问题；
+  - `EpubRenderer` 抽取共享 `_applyChapterTarget` 统一分页与滚动模式下的碎片锚点、搜索命中及偏移定位，修正滚动模式切章未重置 `currentSpineIndex` 与 `scrollTop` 的问题，并在目标路径未解析时中止回退。
+- **图片查看器全屏居中对齐 (`reader.css`)**：
+  - `.image-viewer-overlay` 显式覆盖原生 `<dialog>` 默认 `fit-content` 尺寸、上下限与边框（`width: 100vw; height: 100vh; max-width: none; max-height: none; margin: 0; border: none;`），并设 `::backdrop` 透明、`.image-viewer-container` 高度 `100%`，修复看图弹窗偏居左上角的问题。
+
 ### test
-- 迁移并重写引擎契约、存储行为、v2.6.8 迁移、阅读器三层与功能模块单元测试，同步新增 Chrome CDP 真实扩展性能基准与 `v2.6.8 -> 3.0.0` 升级 E2E 校验。
+- 迁移并重写引擎契约、存储行为、v2.6.8 迁移、阅读器三层与功能模块单元测试（含《九故事》全目录跳转与 `<dialog>` 样式回归用例），同步新增 Chrome CDP 真实扩展性能基准与 `v2.6.8 -> 3.0.0` 升级 E2E 校验。
 
 ---
 

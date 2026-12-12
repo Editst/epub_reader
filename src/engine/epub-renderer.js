@@ -424,6 +424,44 @@
         return { sectionEl, combinedCss };
       }
 
+      function _applyChapterTarget(s, sectionEl, textIndex, targetOffset = 0, targetFragment = '', searchSpec = null) {
+        if (searchSpec) {
+          const found = EpubAnchor.findNthOccurrence(textIndex, searchSpec.query, searchSpec.occurrenceIndex || 0);
+          if (found) {
+            searchHighlightSpec = { s, o: found.o, e: found.e };
+            _scrollToOffsetInChapter(s, found.o);
+          }
+          return;
+        }
+        if (targetFragment) {
+          let decodedFrag = targetFragment;
+          try {
+            if (targetFragment.includes('%')) decodedFrag = decodeURIComponent(targetFragment);
+          } catch (err) {
+            console.warn('[EpubRenderer] decodeURIComponent fragment failed:', targetFragment, err);
+          }
+          let fragEl = sectionEl.querySelector(`[id="${CSS.escape(targetFragment)}"]`) ||
+            doc.getElementById(targetFragment);
+          if (!fragEl && decodedFrag !== targetFragment) {
+            fragEl = sectionEl.querySelector(`[id="${CSS.escape(decodedFrag)}"]`) ||
+              doc.getElementById(decodedFrag);
+          }
+          if (fragEl) {
+            const range = doc.createRange();
+            range.selectNodeContents(fragEl);
+            const off = EpubAnchor.rangeToOffset(textIndex, range);
+            if (off) _scrollToOffsetInChapter(s, off.o);
+            else if (layout === 'scrolled' && typeof fragEl.scrollIntoView === 'function') {
+              fragEl.scrollIntoView({ block: 'start' });
+            }
+          }
+          return;
+        }
+        if (targetOffset > 0) {
+          _scrollToOffsetInChapter(s, targetOffset);
+        }
+      }
+
       async function _renderSingleChapter(s, targetOffset = 0, targetFragment = '', searchSpec = null) {
         if (!book || s < 0 || s >= book.spine.length) return;
         currentSpineIndex = s;
@@ -444,24 +482,7 @@
           _recalcPagination();
         }
 
-        if (searchSpec) {
-          const found = EpubAnchor.findNthOccurrence(textIndex, searchSpec.query, searchSpec.occurrenceIndex || 0);
-          if (found) {
-            searchHighlightSpec = { s, o: found.o, e: found.e };
-            _scrollToOffsetInChapter(s, found.o);
-          }
-        } else if (targetFragment) {
-          const fragEl = sectionEl.querySelector(`[id="${CSS.escape(targetFragment)}"]`) ||
-            doc.getElementById(targetFragment);
-          if (fragEl) {
-            const range = doc.createRange();
-            range.selectNodeContents(fragEl);
-            const off = EpubAnchor.rangeToOffset(textIndex, range);
-            if (off) _scrollToOffsetInChapter(s, off.o);
-          }
-        } else if (targetOffset > 0) {
-          _scrollToOffsetInChapter(s, targetOffset);
-        }
+        _applyChapterTarget(s, sectionEl, textIndex, targetOffset, targetFragment, searchSpec);
 
         _reapplyHighlights();
         emit('chapter-rendered', { spineIndex: s, doc, sectionEl, window: win });
@@ -483,17 +504,22 @@
 
       const scrolledCssMap = new Map();
 
-      async function _ensureScrolledWindow(centerSpine, targetOffset = 0) {
+      async function _ensureScrolledWindow(centerSpine, targetOffset = 0, targetFragment = '', searchSpec = null) {
+        if (!book || centerSpine < 0 || centerSpine >= book.spine.length) return;
+        currentSpineIndex = centerSpine;
         chapterIndices.clear();
         scrolledCssMap.clear();
         const { sectionEl, combinedCss } = await _buildChapterSection(centerSpine);
         if (destroyed) return;
         scrolledCssMap.set(centerSpine, combinedCss);
-        chapterIndices.set(centerSpine, { sectionEl, textIndex: EpubAnchor.buildTextIndex(sectionEl) });
+        const textIndex = EpubAnchor.buildTextIndex(sectionEl);
+        chapterIndices.set(centerSpine, { sectionEl, textIndex });
         _rebuildScrolledAuthorSheet(scrolledCssMap);
         stage.replaceChildren(sectionEl);
+        stage.scrollTop = 0;
+        stage.scrollLeft = 0;
         _refreshBaseAndUserSheets();
-        if (targetOffset > 0) _scrollToOffsetInChapter(centerSpine, targetOffset);
+        _applyChapterTarget(centerSpine, sectionEl, textIndex, targetOffset, targetFragment, searchSpec);
         _reapplyHighlights();
         emit('chapter-rendered', { spineIndex: centerSpine, doc, sectionEl, window: win });
         _emitRelocated();
@@ -715,7 +741,7 @@
           if (Number.isInteger(target.spineIndex)) s = target.spineIndex;
           if (Number.isFinite(target.offset)) offset = target.offset;
           if (target.searchQuery) searchSpec = { query: target.searchQuery, occurrenceIndex: target.occurrenceIndex || 0 };
-        } else if (typeof target === 'string') {
+        } else if (typeof target === 'string' && target.trim()) {
           const parsed = EpubAnchor.parse(target);
           if (parsed) {
             s = parsed.s;
@@ -723,14 +749,18 @@
           } else {
             const baseZip = book.spine[currentSpineIndex]?.zipPath || book.opfPath;
             const resolved = book.resolveHref(baseZip, target);
-            if (resolved.spineIndex >= 0) s = resolved.spineIndex;
+            if (resolved.spineIndex < 0) {
+              console.warn('[EpubRenderer] unresolved display target:', target);
+              return;
+            }
+            s = resolved.spineIndex;
             fragment = resolved.fragment;
           }
         }
 
         s = Math.max(0, Math.min(book.spine.length - 1, s));
         if (layout === 'scrolled') {
-          await _ensureScrolledWindow(s, offset);
+          await _ensureScrolledWindow(s, offset, fragment, searchSpec);
         } else {
           await _renderSingleChapter(s, offset, fragment, searchSpec);
         }

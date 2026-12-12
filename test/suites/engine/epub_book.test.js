@@ -172,4 +172,48 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
       global.URL = origURL;
     }
   });
+
+  test.it('resolveHref 支持以 zip 根路径、章节相对路径及 OPF 相对路径正确解析目录跳转（九故事）', async () => {
+    const origDOMParser = global.DOMParser;
+    global.DOMParser = MiniDOMParser;
+    try {
+      const epubPath = path.resolve('九故事 - J.D.塞林格.epub');
+      if (!fs.existsSync(epubPath)) return;
+      const buf = fs.readFileSync(epubPath);
+      const book = await EpubBook.open(new Uint8Array(buf));
+      const coverZipPath = book.spine[0].zipPath;
+
+      assert.ok(book.toc.length >= 11);
+      for (const item of book.toc) {
+        const res = book.resolveHref(coverZipPath, item.href);
+        assert.ok(res.spineIndex >= 0, `目录项 "${item.label}" (${item.href}) 应命中有效 spineIndex`);
+      }
+
+      const banana = book.toc.find((it) => it.label.includes('逮香蕉鱼的最佳日子'));
+      assert.ok(banana);
+      assert.deepEqual(book.resolveHref(coverZipPath, banana.href), {
+        zipPath: 'OEBPS/Text/chapter01.xhtml',
+        fragment: '',
+        spineIndex: 4
+      });
+
+      const relJump = book.resolveHref(coverZipPath, 'chapter02.xhtml#p1');
+      assert.deepEqual(relJump, {
+        zipPath: 'OEBPS/Text/chapter02.xhtml',
+        fragment: 'p1',
+        spineIndex: 5
+      });
+
+      const opfRelJump = book.resolveHref(coverZipPath, 'Text/chapter02.xhtml');
+      assert.deepEqual(opfRelJump, {
+        zipPath: 'OEBPS/Text/chapter02.xhtml',
+        fragment: '',
+        spineIndex: 5
+      });
+
+      book.destroy();
+    } finally {
+      global.DOMParser = origDOMParser;
+    }
+  });
 });
