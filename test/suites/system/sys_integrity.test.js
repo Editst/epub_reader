@@ -50,8 +50,8 @@ test.describe('项目工程完整性检查', () => {
 
   test.it('本地工具单例使用 IIFE 并显式导出到 window', () => {
     const modules = [
-      ['src/utils/db-gateway.js', 'DbGateway'],
       ['src/utils/utils.js', 'Utils'],
+      ['src/utils/legacy-migration.js', 'LegacyMigration'],
       ['src/utils/storage.js', 'EpubStorage']
     ];
 
@@ -81,20 +81,20 @@ test.describe('项目工程完整性检查', () => {
   test.it('全入口 HTML 本地脚本使用裸路径并保持依赖加载顺序', () => {
     const expectations = {
       'src/popup/popup.html': [
-        '../utils/db-gateway.js',
         '../utils/utils.js',
+        '../utils/legacy-migration.js',
         '../utils/storage.js',
         'popup.js',
       ],
       'src/home/home.html': [
-        '../utils/db-gateway.js',
         '../utils/utils.js',
+        '../utils/legacy-migration.js',
         '../utils/storage.js',
         'home.js',
       ],
       'src/reader/reader.html': [
-        '../utils/db-gateway.js',
         '../utils/utils.js',
+        '../utils/legacy-migration.js',
         '../utils/storage.js',
         'image-viewer.js',
         'annotations.js',

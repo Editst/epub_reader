@@ -3304,6 +3304,7 @@ test.describe('ReaderRuntime', () => {
     });
 
     try {
+      await EpubStorage.addRecentBook({ id: 'book-delayed-retry', title: 'Delayed' });
       await runtime.loadFileByBookId('book-delayed-retry');
       assert.equal(attempts, 3, '应重试至第3次成功读取文件');
       assert.equal(state.currentBookId, 'book-delayed-retry');
@@ -3342,6 +3343,7 @@ test.describe('ReaderRuntime', () => {
     });
 
     try {
+      await EpubStorage.addRecentBook({ id: 'book-nonexistent', title: 'Missing File' });
       await runtime.loadFileByBookId('book-nonexistent');
       assert.equal(attempts, 6, '应执行 1 次初始读取 + 5 次重试后停止');
       assert.ok(errorShown !== null, '重试耗尽后应调用 showLoadError 提示用户');
@@ -3381,6 +3383,7 @@ test.describe('ReaderRuntime', () => {
     });
 
     try {
+      await EpubStorage.addRecentBook({ id: 'book-interrupted', title: 'Interrupted' });
       const loadPromise = runtime.loadFileByBookId('book-interrupted');
       // 在第 1 次尝试返回 null 后立即触发 unmount
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -3587,7 +3590,8 @@ test.describe('ReaderRuntime', () => {
     });
 
     const bookId = 'book-deleted-tombstone';
-    await EpubStorage._set({ [`deletedBook_${bookId}`]: Date.now() });
+    await EpubStorage.addRecentBook({ id: bookId, title: 'To Delete' });
+    await EpubStorage.removeBook(bookId);
 
     let getFileCalls = 0;
     const origGetFile = EpubStorage.getFile;

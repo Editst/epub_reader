@@ -1,0 +1,109 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+test.describe('LegacyMigration v4 → v5 迁移器', () => {
+  test.beforeEach(() => {
+    if (global.resetAll) global.resetAll();
+  });
+
+  test.it('迁移前生成完整 JSON 备份，幂等重入，过滤墓碑孤儿，补齐未读新书 fileTs，并保留旧 chrome.storage.local 键', async () => {
+    const now = Date.now();
+    // 预置旧版 v4 IndexedDB 数据（仅 files/covers/locations）
+    const openReq = indexedDB.open('EpubReaderDB', 4);
+    const dbV4 = await new Promise((resolve, reject) => {
+      openReq.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        const files = db.createObjectStore('files', { keyPath: 'bookId' });
+        files.createIndex('by_filename', 'filename', { unique: false });
+        db.createObjectStore('covers', { keyPath: 'bookId' });
+        db.createObjectStore('locations', { keyPath: 'bookId' });
+      };
+      openReq.onsuccess = (e) => resolve(e.target.result);
+      openReq.onerror = (e) => reject(e.target.error);
+    });
+
+    const v4Tx = dbV4.transaction(['files', 'covers'], 'readwrite');
+    v4Tx.objectStore('files').put({ bookId: 'book-keep', filename: 'keep.epub', data: new Uint8Array([1, 2]), timestamp: now - 5000 });
+    v4Tx.objectStore('files').put({ bookId: 'book-unread', filename: 'unread.epub', data: new Uint8Array([3, 4]), timestamp: now });
+    v4Tx.objectStore('files').put({ bookId: 'book-deleted', filename: 'del.epub', data: new Uint8Array([5, 6]), timestamp: now - 10000 });
+    v4Tx.objectStore('covers').put({ bookId: 'book-keep', blob: { tag: 'cover-keep' } });
+    v4Tx.objectStore('covers').put({ bookId: 'book-deleted', blob: { tag: 'cover-del' } });
+    await new Promise((r) => { v4Tx.oncomplete = r; });
+
+    // 预置旧版 chrome.storage.local 数据
+    await new Promise((r) => chrome.storage.local.set({
+      preferences: { theme: 'sepia', fontSize: 20 },
+      recentBooks: [
+        { id: 'book-keep', title: '保留书籍', author: '作者A', filename: 'keep.epub', lastOpened: now - 2000 },
+        { id: 'book-deleted', title: '已删书籍', author: '作者B', filename: 'del.epub', lastOpened: now - 9000 }
+      ],
+      'bookMeta_book-keep': {
+        pos: { cfi: 'epubcfi(/6/4!/4/2:0)', percentage: 33.3, timestamp: now - 1000 },
+        time: 420,
+        speed: { sampledSeconds: 150, sampledProgress: 0.1, contentUnitCount: 8000, contentUnitVersion: 1 }
+      },
+      'highlights_book-keep': [
+        { cfi: 'epubcfi(/6/4!/4/2:2,/4/2:8)', text: '重点句子', color: '#ffeb3b', note: '笔记', timestamp: now - 500 }
+      ],
+      'bookmarks_book-keep': [
+        { cfi: 'epubcfi(/6/4!/4/2:0)', chapter: '第一章', progress: 33.3, timestamp: now - 600 }
+      ],
+      'highlights_book-deleted': [
+        { cfi: 'epubcfi(/6/2!/4/2:0)', text: '孤儿标注', color: '#a5d6a7', note: '', timestamp: 100 }
+      ],
+      'deletedBook_book-deleted': now - 100
+    }, r));
+
+    // 触发首次迁移（并发两次调用也应幂等）
+    const [r1, r2] = await Promise.all([
+      EpubStorage.connect().then(() => ({ ok: true })),
+      LegacyMigration.ensureMigrated(EpubStorage)
+    ]);
+    assert.ok(r1.ok);
+    assert.ok(r2);
+
+    // 再次调用应直接跳过
+    const r3 = await LegacyMigration.ensureMigrated(EpubStorage);
+    assert.equal(r3.skipped, true);
+
+    // 1. 验证迁移标记与 JSON 备份快照
+    assert.equal(await EpubStorage.getKv('migrated_v5'), true);
+    const backup = await EpubStorage.getKv('backup_v4_snapshot');
+    assert.equal(backup.schema, 'epub-reader-backup-v4');
+    assert.ok(LegacyMigration.getLastBackupJson().includes('保留书籍'));
+
+    // 2. 验证偏好
+    const prefs = await EpubStorage.getPreferences();
+    assert.equal(prefs.theme, 'sepia');
+    assert.equal(prefs.fontSize, 20);
+
+    // 3. 验证书籍与孤儿过滤 + 未读新书 fileTs
+    const shelf = await EpubStorage.getShelfSnapshot();
+    const ids = shelf.map((b) => b.id);
+    assert.ok(ids.includes('book-keep'));
+    assert.ok(ids.includes('book-unread'), 'files 中存在但不在 recentBooks 的未读新书应被保留');
+    assert.ok(!ids.includes('book-deleted'), '墓碑标记的书籍必须被过滤');
+
+    const unreadBook = shelf.find((b) => b.id === 'book-unread');
+    assert.equal(unreadBook.hasFile, true);
+    assert.equal(unreadBook.fileTs, now);
+
+    // 4. 验证高亮、书签、元数据及封面完整迁入
+    const keepMeta = await EpubStorage.getBookMeta('book-keep');
+    assert.equal(keepMeta.time, 420);
+    assert.equal(keepMeta.pos.cfi, 'epubcfi(/6/4!/4/2:0)');
+    assert.equal((await EpubStorage.getHighlights('book-keep')).length, 1);
+    assert.equal((await EpubStorage.getBookmarks('book-keep')).length, 1);
+    assert.deepEqual(await EpubStorage.getHighlights('book-deleted'), []);
+    assert.equal(await EpubStorage.getFile('book-deleted'), null);
+    assert.equal(await EpubStorage.getCover('book-deleted'), null);
+
+    // 5. 验证旧 chrome.storage.local 键保留未删
+    const rawChrome = await new Promise((r) => chrome.storage.local.get(null, r));
+    assert.ok(rawChrome.preferences, '旧 chrome.storage.local 键必须保留一版');
+    assert.ok(rawChrome.recentBooks, '旧 recentBooks 键必须保留一版');
+    assert.ok(rawChrome['highlights_book-keep'], '旧 highlights 键必须保留一版');
+  });
+});
