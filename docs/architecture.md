@@ -1,8 +1,8 @@
 # EPUB Reader — 模块与架构参考
 
-版本：v2.6.8
+版本：v3.0.0
 
-更新：2026-10-21
+更新：2026-12-12
 
 本文档包含项目系统架构、核心数据模型、模块接口契约与关键调度约束。
 
@@ -20,83 +20,85 @@ flowchart TB
         READER_SHELL["Reader 容器骨架<br/>(reader.html)"]
     end
 
-    subgraph READER_CORE["2. 阅读器四层架构 (Reader Architecture)"]
+    subgraph READER_CORE["2. 阅读器三层架构 (Reader Architecture)"]
         ORCHESTRATOR["主装配控制器<br/>(reader.js)"]
         
         subgraph READER_MODULES["分层核心模块"]
-            UI["ReaderUi (DOM & Controls)<br/>• 视图渲染与面板互斥<br/>• 滑块实时排版双轨时序<br/>• 视口 Resize 锚点保护"]
-            RUNTIME["ReaderRuntime (Engine Lifecycle)<br/>• Book / Rendition 生命周期<br/>• 翻页 / 跳转 / 布局切换<br/>• Locations / 正文计数后台生成"]
-            PERSISTENCE["ReaderPersistence (Strategy)<br/>• 位置 / 时长 / 速度写策略<br/>• 翻页脱敏与延迟采样<br/>• flushSessionBundle 聚合刷盘"]
-            STATE["ReaderState (Single Source of Truth)<br/>• 集中状态管理 (无 DOM 依赖)<br/>• 跨模块共享纯函数"]
+            UI["ReaderUi (DOM & Controls)<br/>• 视图渲染、原生 dialog 与面板互斥<br/>• 滑块实时排版双轨时序<br/>• 视口 Resize 锚点保护"]
+            RUNTIME["ReaderRuntime (State & Engine Lifecycle)<br/>• 状态容器、导航纯函数与统一 navLock<br/>• EpubBook / EpubRenderer 生命周期<br/>• 后台单遍字词数统计与延迟封面提取"]
+            PERSISTENCE["ReaderPersistence (Strategy)<br/>• 位置 / 时长 / 速度写策略<br/>• 500 ms 尾沿防抖与每 30 s 定期刷盘<br/>• flushSessionBundle 单事务聚合刷盘"]
         end
     end
 
     subgraph FEATURES["3. 功能子模块 (Feature Modules - Lifecycle Mounted)"]
         TOC_M["TOC<br/>目录导航"]
         BM_M["Bookmarks<br/>书签管理"]
-        HL_M["Highlights<br/>高亮与笔记"]
+        HL_M["Highlights<br/>CSS.highlights 与笔记"]
         SEARCH_M["Search<br/>帧预算全文搜索"]
         IMG_M["ImageViewer<br/>图片缩放查看器"]
         ANNO_M["Annotations<br/>内联注释 / 脚注拦截"]
     end
 
-    subgraph SANDBOX["4. 渲染沙箱 (Rendering Sandbox)"]
-        EPUB_LIB["epub.js (Book / Rendition)"]
-        IFRAME["EPUB Sandboxed iframe<br/>(隔离文档流 / Hooks 拦截注入)"]
+    subgraph ENGINE["4. 零依赖原生引擎与沙箱 (Native EPUB Engine)"]
+        EPUB_ZIP["EpubZip + EpubBook<br/>(Blob.slice / DecompressionStream / 资源管理)"]
+        EPUB_ANCHOR["EpubAnchor<br/>(DOM 权威文本偏移 p:s:o / r:s:o:e + W3C 自愈)"]
+        EPUB_REND["EpubRenderer & Sandboxed iframe<br/>(sandbox=allow-same-origin / CSS.highlights / @layer)"]
     end
 
-    subgraph FACADE["5. 存储门面与并发控制 (Storage & Concurrency Facade)"]
-        UTILS["Utils (utils.js)<br/>安全清洗 / 速度与 ETA 模型 / 格式化"]
-        STORAGE["EpubStorage (storage.js)<br/>• 统一持久化门面<br/>• Web Locks 跨标签页并发锁<br/>• 内存 Promise 读改写队列"]
-        DB_GATEWAY["DbGateway (db-gateway.js)<br/>IndexedDB v4 单例 / 游标浅扫描 / 故障自愈"]
+    subgraph FACADE["5. 存储门面与迁移动作 (Storage & Migration Facade)"]
+        UTILS["Utils (utils.js)<br/>安全清洗 / 速度与 ETA 模型 / 列表原语 / 格式化"]
+        MIGRATION["LegacyMigration (legacy-migration.js)<br/>v2.6.x JSON 备份 + IDB v5 与原生锚点一次性迁移"]
+        STORAGE["EpubStorage (storage.js)<br/>• 统一持久化门面 (单一 IndexedDB v5)<br/>• BroadcastChannel 跨标签同步<br/>• epoch 删后重导隔离"]
     end
 
     subgraph PHYSICAL_STORAGE["6. 物理存储介质 (Physical Storage Media)"]
-        CSL[("chrome.storage.local (10MB 配额)<br/>• preferences (全局偏好)<br/>• recentBooks (书架列表)<br/>• bookMeta_&lt;id&gt; (位置/时长/速度/书名作者)<br/>• highlights_&lt;id&gt; (高亮笔记)<br/>• bookmarks_&lt;id&gt; (书签)<br/>• deletedBook_&lt;id&gt; (删除墓碑)")]
-        IDB[("IndexedDB: EpubReaderDB (v4)<br/>• files (EPUB 二进制原文件)<br/>• covers (封面 Blob)<br/>• locations (CFI 位置索引 JSON)")]
+        IDB[("IndexedDB: EpubReaderDB (v5)<br/>• kv (preferences / 迁移标记与备份)<br/>• books (元数据 / pos / time / speed / epoch)<br/>• highlights (主键 [bookId, id])<br/>• bookmarks (主键 [bookId, id])<br/>• covers (封面 Blob)<br/>• files (EPUB 二进制原文件 Blob)")]
+        LOCAL_MIRROR[("轻量镜像与向后兼容层<br/>• localStorage (主题防闪屏 &lt;200B)<br/>• chrome.storage.local (保留 v2.6.x 旧键一版作回退安全网)")]
     end
 
     %% 连接关系
-    POPUP -->|读写偏好 / 最近列表| STORAGE
-    HOME -->|书架流式渲染 / 标注管理 / 导入| STORAGE
+    POPUP -->|读写偏好 / 卡片列表| STORAGE
+    HOME -->|单事务书架 / 标注分页 / 导入导出| STORAGE
     READER_SHELL --> ORCHESTRATOR
 
     ORCHESTRATOR --> UI
     ORCHESTRATOR --> RUNTIME
     ORCHESTRATOR --> PERSISTENCE
-    ORCHESTRATOR --> STATE
     ORCHESTRATOR --> FEATURES
 
     UI <-->|交互代理 / 状态更新| RUNTIME
     PERSISTENCE -->|DOM 更新委托| UI
-    RUNTIME -->|状态流转| STATE
-    RUNTIME --> EPUB_LIB
-    EPUB_LIB --> IFRAME
+    RUNTIME --> EPUB_ZIP
+    RUNTIME --> EPUB_ANCHOR
+    RUNTIME --> EPUB_REND
+    EPUB_ZIP --> EPUB_ANCHOR
 
-    FEATURES <-->|Hooks 注入 / 选区与点击拦截| IFRAME
+    FEATURES <-->|renderer 事件 / 选区与高亮| EPUB_REND
     FEATURES -->|数据读写| STORAGE
-    FEATURES -->|安全导航| STATE
+    FEATURES -->|安全导航| RUNTIME
 
     PERSISTENCE -->|原子写入 / 聚合刷盘| STORAGE
-    RUNTIME -->|文件读取 / Locations 存取| STORAGE
+    RUNTIME -->|文件读写 / 触发锚点迁移| STORAGE
+    RUNTIME -->|一次性旧锚点升级| MIGRATION
+    MIGRATION -->|事务迁移| STORAGE
     UI -->|偏好保存| STORAGE
 
     STORAGE --> UTILS
-    STORAGE -->|异步串行事务| CSL
-    STORAGE -->|大型数据存取| DB_GATEWAY
-    DB_GATEWAY -->|IDB 事务| IDB
+    STORAGE -->|IDB 多表串行事务| IDB
+    STORAGE -->|主题镜像| LOCAL_MIRROR
+    MIGRATION -->|只读旧数据生成备份| LOCAL_MIRROR
 ```
 
 ### 1.2 页面间通信与数据流向契约
 
 | 交互路径 | 通信方式 | 并发控制机制 | 异常降级策略 |
 |---|---|---|---|
-| **页面跳转路由** | URL 查询参数（`?bookId=<id>`、`?target=<cfi>`） | 无状态跳转 | 参数缺失或非法回退欢迎屏 |
-| **偏好设置同步** | `chrome.storage.local` + `storage.onChanged` | `_enqueueKeyWrite` 内存队列 + Web Lock 独占锁 | 读取失败使用内置默认配置 |
-| **最近书籍管理** | `EpubStorage.addRecentBook` / `removeRecentBook` | 针对 `recentBooks` Key 的排他 Web Lock | 单本损坏自动过滤并修复数组 |
-| **阅读进度与统计** | `flushSessionBundle` 聚合单事务原子写入 | 针对 `book:<bookId>` 的独占写锁 | 增量暂存，下次重试累加 |
-| **文件导入与存储** | File Blob 切片哈希 → IDB `files` 存储 + 注册 `recentBooks` 书架列表 | 针对 `book:<bookId>` 独占锁 + LRU 隔离执行 | 导入失败事务回滚并清理半写入状态 |
-| **删除广播与墓碑** | `deletedBook_<id>` 墓碑写入 + `subscribeBookDeletion` | 独占锁删除 7 项资源，全部 settled 释放守卫 | 标记保留至重新导入，屏蔽旧 Reader 迟到写 |
+| **页面跳转路由** | URL 查询参数（`?bookId=<id>`、`?target=<anchor\|legacyCfi>`） | 无状态跳转 | 参数缺失或非法回退欢迎屏 |
+| **偏好设置同步** | IDB v5 `kv.preferences` + `BroadcastChannel('epub-reader-sync')` + `visibilitychange` 校对 | IDB 单表事务串行隔离 | 读取失败使用内置默认配置 |
+| **最近书籍管理** | IDB v5 `books` + `getShelfSnapshot()` | IDB 事务串行隔离 + `epoch` 校验 | 单本损坏局部降级过滤 |
+| **阅读进度与统计** | `flushSessionBundle` 单事务原子写入 IDB `books` | `expectedEpoch` + `observedAt` 条件写 | 增量暂存，下次重试累加 |
+| **文件导入与存储** | File Blob 切片哈希 → IDB `files` + `books` 同事务提交 | `epoch` 保留未读新书 `fileTs` + LRU 隔离执行 | 导入失败事务回滚并清理半写入状态 |
+| **删除与防重写回流** | `removeBook` 单事务原子清空 6 表 + `BroadcastChannel` 广播 | 新导生成新 `epoch`，旧标签写入因 `epoch` 不匹配静默拦截 | `files` 仅受 LRU 淘汰，保留进度与标注 |
 
 ---
 
@@ -105,9 +107,10 @@ flowchart TB
 ### 2.1 偏好与基础元数据
 
 ```typescript
-/** 阅读器全局偏好设置 */
+/** 偏好设置 */
 interface Preferences {
   theme: 'light' | 'dark' | 'sepia' | 'green' | 'custom';
+  homeTheme: 'light' | 'dark' | 'sepia' | 'green' | null;
   fontSize: number;          // 取值范围 12 - 32，默认 18
   fontFamily: string;        // 字体族白名单，空字符串代表默认宋体/明体
   lineHeight: number;        // 取值范围 1.2 - 3.0，默认 1.8
@@ -119,46 +122,29 @@ interface Preferences {
   homeView: 'grid' | 'list'; // 书架视图形态，默认 'grid'
 }
 
-/** 书架列表条目 */
+/** 书架列表条目 (books store 记录投影) */
 interface RecentBook {
   id: string;                // 'book_<32位十六进制哈希>'
   title: string;             // 书籍名称
   author: string;            // 作者名称
   filename: string;          // 导入时的原始文件名
   lastOpened?: number;       // 最近打开时间戳 (Unix ms)
+  hasFile?: boolean;         // 是否仍存在本地 EPUB 二进制缓存
+  fileTs?: number;           // 文件写入/保活时间戳
+  epoch?: string;            // 生命周期隔离标识
 }
 ```
 
-### 2.2 阅读进度与锚点模型
+### 2.2 阅读进度与原生锚点模型
 
 ```typescript
-/** 分页恢复定位快照 (复合锚点辅助 locator) */
-interface PositionLocator {
-  strategy: 'epubjs-displayed-page-v1';
-  layout: 'paginated' | 'scrolled';
-  sourceCfi: string;         // 本次采样的基准起始 CFI
-  href: string;              // 所在章节文件相对路径
-  index: number | null;      // Spine 章节索引
-  page: number | null;       // 当前章节内的第几页 (1-based)
-  total: number | null;      // 当前章节内的总页数
-  restoreCfi?: string;       // 经可视区域螺旋采样计算得出的精准重放 CFI
-  prefsSignature: {
-    layout: string;
-    fontSize: number;
-    lineHeight: number;
-    fontFamily: string;
-    paragraphIndent: boolean;
-    spread: string;
-  };
-}
-
-/** 书籍位置数据 */
+/** 原生位置坐标与百分比数据 */
 interface BookPosition {
-  cfi: string;               // 权威主锚点 (location.start.cfi)
+  anchor: string;            // 权威原生坐标 ("p:s:o")
+  cfi: string;               // 兼容别名字段，与 anchor 同步或存迁移前遗留 CFI
   percentage: number | null; // 0.0 - 100.0 百分比
   timestamp: number;         // 写入完成时间戳 (Unix ms)
   observedAt?: number;       // 观察到该位置的时刻 (Unix ms，旧记录可缺省)
-  locator?: PositionLocator; // 可选的辅助恢复锚点 locator
 }
 ```
 
@@ -199,19 +185,32 @@ interface SessionBundle {
 ```typescript
 /** 划线高亮与用户笔记 */
 interface HighlightItem {
-  cfi: string;               // epub.js Range CFI 表达式
-  text: string;              // 选中的原始文本片段
+  id: string;                // "r:<s:number>:<o:number>:<e:number>"
+  bookId: string;            // 所属书籍 ID
+  s: number;                 // Spine 章节索引
+  o: number;                 // 渲染后 DOM 文本起始偏移
+  e: number;                 // 渲染后 DOM 文本结束偏移
+  text: string;              // 选中的文本片段
+  prefix?: string;           // W3C 前文引用片段 (<= 32 字)
+  suffix?: string;           // W3C 后文引用片段 (<= 32 字)
   color: string;             // HEX 颜色值或 'transparent' (纯笔记)
   note: string;              // 用户输入的笔记文本
   timestamp: number;         // 创建时间戳 (Unix ms)
+  cfi: string;               // 与 id 一致的标识或兼容回退字段
+  legacyCfi?: string;        // v2.6.x 迁移保留的只读旧 CFI (兼容 ?target=)
 }
 
 /** 章节书签条目 */
 interface BookmarkItem {
-  cfi: string;               // 书签所在位置的 CFI
+  id: string;                // "p:<s:number>:<o:number>"
+  bookId: string;            // 所属书籍 ID
+  s: number;                 // Spine 章节索引
+  o: number;                 // 渲染后 DOM 文本偏移
   chapter: string;           // 章节标题显示文本
   progress: number;          // 0.0 - 100.0 百分比
   timestamp: number;         // 创建时间戳 (Unix ms)
+  cfi: string;               // 与 id 一致的标识
+  legacyCfi?: string;        // v2.6.x 迁移保留的只读旧 CFI
 }
 
 /** IndexedDB 中的 EPUB 原始文件记录 */
@@ -242,25 +241,25 @@ interface IEpubStorage {
   getRecentBooks(): Promise<RecentBook[]>;
   removeRecentBook(bookId: string): Promise<void>;
 
-  // ── 书籍元数据 (BookMeta) ──
+  // ── 书籍元数据 (BookMeta, IDB books store) ──
   getBookMeta(bookId: string): Promise<BookMeta | null>;
   getBookMetaBatch(bookIds: string[]): Promise<Record<string, BookMeta | null>>;
-  saveBookMeta(bookId: string, meta: BookMeta): Promise<void>;
-  saveBookIdentity(bookId: string, identity: { title?: string; author?: string }): Promise<void>;
-  savePosition(bookId: string, cfi: string, percentage?: number | null, locator?: PositionLocator, observedAt?: number): Promise<void>;
+  saveBookMeta(bookId: string, meta: BookMeta, expectedEpoch?: string): Promise<void>;
+  saveBookIdentity(bookId: string, identity: { title?: string; author?: string }, expectedEpoch?: string): Promise<BookMeta | null>;
+  savePosition(bookId: string, cfi: string, percentage?: number | null, _unused?: any, observedAt?: number, expectedEpoch?: string): Promise<void>;
   getPosition(bookId: string): Promise<BookPosition | null>;
-  removePosition(bookId: string): Promise<void>;
+  removePosition(bookId: string, expectedEpoch?: string): Promise<void>;
   getReadingTime(bookId: string): Promise<number>;
-  saveReadingTime(bookId: string, seconds: number): Promise<void>;
-  addReadingTime(bookId: string, seconds: number): Promise<number | undefined>;
-  removeReadingTime(bookId: string): Promise<void>;
-  saveReadingSpeed(bookId: string, speedPatch: Partial<ReadingSpeed>): Promise<void>;
-  addReadingSpeedSample(bookId: string, sampledSeconds: number, sampledProgress: number): Promise<ReadingSpeed | undefined>;
+  saveReadingTime(bookId: string, seconds: number, expectedEpoch?: string): Promise<void>;
+  addReadingTime(bookId: string, seconds: number, expectedEpoch?: string): Promise<number | undefined>;
+  removeReadingTime(bookId: string, expectedEpoch?: string): Promise<void>;
+  saveReadingSpeed(bookId: string, speedPatch: Partial<ReadingSpeed>, expectedEpoch?: string): Promise<void>;
+  addReadingSpeedSample(bookId: string, sampledSeconds: number, sampledProgress: number, expectedEpoch?: string): Promise<ReadingSpeed | undefined>;
   getReadingSpeed(bookId: string): Promise<ReadingSpeed>;
-  flushSessionBundle(bookId: string, bundle?: SessionBundle): Promise<BookMeta | undefined>;
+  flushSessionBundle(bookId: string, bundle?: SessionBundle, expectedEpoch?: string): Promise<BookMeta | undefined>;
   removeBookMeta(bookId: string): Promise<void>;
 
-  // ── 标注与书签 ──
+  // ── 标注与书签 (IDB highlights / bookmarks stores) ──
   getHighlights(bookId: string): Promise<HighlightItem[]>;
   saveHighlights(bookId: string, highlights: HighlightItem[]): Promise<void>;
   updateHighlights(bookId: string, mutator: (items: HighlightItem[]) => HighlightItem[] | false | Promise<HighlightItem[] | false>): Promise<HighlightItem[] | undefined>;
@@ -271,23 +270,25 @@ interface IEpubStorage {
   updateBookmarks(bookId: string, mutator: (items: BookmarkItem[]) => BookmarkItem[] | false | Promise<BookmarkItem[] | false>): Promise<BookmarkItem[] | undefined>;
   removeBookmarks(bookId: string): Promise<void>;
 
-  // ── 封面与 Locations (IndexedDB) ──
+  // ── 封面与 KV (IndexedDB) ──
   saveCover(bookId: string, blob: Blob): Promise<void>;
   getCover(bookId: string): Promise<Blob | null>;
   removeCover(bookId: string): Promise<void>;
-  saveLocations(bookId: string, locationsJSON: string): Promise<void>;
-  getLocations(bookId: string): Promise<string | null>;
-  removeLocations(bookId: string): Promise<void>;
+  getKv(key: string): Promise<any>;
+  setKv(key: string, value: any): Promise<void>;
 
-  // ── 文件管理 (IndexedDB) ──
-  importBookFile(file: File): Promise<{ bookId: string; filename: string; fileData: File | ArrayBuffer }>;
+  // ── 文件管理与批量快照 (IndexedDB) ──
+  importBookFile(file: File): Promise<{ bookId: string; filename: string; fileData: File | ArrayBuffer; skipped?: boolean; epoch?: string }>;
+  importEpubFiles(files: File[] | FileList, options?: object): Promise<object>;
   storeFile(filename: string, data: Uint8Array | ArrayBuffer | Blob, bookId: string): Promise<void>;
   getFile(bookId: string): Promise<FileRecord | null>;
   hasFile(bookId: string): Promise<boolean>;
   removeFile(bookId: string): Promise<void>;
   enforceFileLRU(maxCount?: number): Promise<void>;
+  getShelfSnapshot(): Promise<RecentBook[]>;
+  exportBackupJson(): Promise<object>;
 
-  // ── 级联清理与监听 ──
+  // ── 级联清理与跨页同步 ──
   removeBook(bookId: string): Promise<void>;
   getAllBookIds(): Promise<string[]>;
   removeAllBooks(): Promise<void>;
@@ -296,20 +297,12 @@ interface IEpubStorage {
 }
 ```
 
-### 3.2 DbGateway (`src/utils/db-gateway.js`)
+### 3.2 零依赖原生引擎 (`src/engine/`)
 
-IndexedDB 单例操作封装。
-
-```typescript
-interface IDbGateway {
-  connect(): Promise<IDBDatabase>;
-  get(storeName: string, key: any): Promise<any | null>;
-  has(storeName: string, key: any): Promise<boolean>;
-  put(storeName: string, data: object): Promise<void>;
-  delete(storeName: string, key: any): Promise<void>;
-  getAllMeta(storeName: string, fields?: string[]): Promise<object[]>;
-}
-```
+- **`EpubZip` (`src/engine/epub-zip.js`)**：`EpubZip.open(blobOrBuf)` → `{ entries, has, readBytes, readText, readBlob, close }`；`Blob.slice` 仅读取 EOCD/CD 与按需条目，原生 `DecompressionStream('deflate-raw')` 解压，显式拒绝 ZIP64。
+- **`EpubAnchor` (`src/engine/epub-anchor.js`)**：基于渲染后 DOM `TreeWalker(SHOW_TEXT)` 的唯一权威文本索引；编码 `"p:s:o"` / `"r:s:o:e"`；支持 W3C `prefix`/`text`/`suffix` 自愈重定位与章内第 `n` 次搜索匹配。
+- **`EpubBook` (`src/engine/epub-book.js`)**：`EpubBook.open(source)` → EPUB2/3 OPF/NAV/NCX 解析、4 级封面提取、章节按需资源 Blob URL 改写与 `destroy()` 全量释放、`t=0` 字节权重进度估算、后台单遍无 DOM 字词统计。
+- **`EpubRenderer` (`src/engine/epub-renderer.js`)**：`EpubRenderer.create(containerEl)` → 单持久化 `sandbox="allow-same-origin"` `<iframe>`，支持 `@layer epub-author` 隔离、CSS Multi-Column 分页与 1–3 章滚动滑动窗口就地切换、6 桶 `CSS.highlights`、分级安全清洗与键盘/点击/选区事件桥接。
 
 ### 3.3 Utils (`src/utils/utils.js`)
 
@@ -346,29 +339,18 @@ Utils.releaseElementCoverUrl(element: HTMLElement | null, attrName?: string): vo
 
 ---
 
-## 4. 阅读器分层体系规范
+## 4. 阅读器三层体系规范
 
-### 4.1 ReaderState (`src/reader/reader-state.js`)
+### 4.1 ReaderRuntime & 共享纯函数 (`src/reader/reader-runtime.js`)
 
 ```typescript
-interface IReaderState {
+interface IReaderRuntime {
   createReaderState(): ReaderStateObject;
   resetReadingSession(state: ReaderStateObject): void;
   isTocHrefMatch(currentHref: string, itemHref: string): boolean;
   getTocItemLabel(item: object | null): string;
-  hasLocations(locations: object | null): boolean;
-  getLocationProgress(locations: object | null, cfi: string): number | null;
-  getCfiFromPercentage(locations: object | null, percentage: number): string | null;
   findTocItem(items: object[], href: string): object | null;
-  buildPrefsSignature(prefs: object): object;
-  safeNavigate(navigateFn: Function | null, rendition: object | null, target: string, logTag?: string): Promise<any>;
-}
-```
-
-### 4.2 ReaderRuntime (`src/reader/reader-runtime.js`)
-
-```typescript
-interface IReaderRuntime {
+  safeNavigate(navigateFn: Function | null, renderer: object | null, target: string, logTag?: string): Promise<any>;
   mount(): Promise<void>;
   unmount(): void;
   openBook(fileData: ArrayBuffer | Uint8Array | Blob, bookId: string, fileName: string, targetCfi?: string | null): Promise<void>;
@@ -387,30 +369,19 @@ interface IReaderRuntime {
 
 | 常量名 | 默认值 | 作用与调度策略 |
 |---|---|---|
-| `LOCATIONS_GENERATION_TIMEOUT_MS` | `1500ms` | `requestIdleCallback` 超时让步边界 |
-| `LARGE_EPUB_THRESHOLD_BYTES` | `3MB` | 大书划分阈值 |
-| `LOCATIONS_BREAK_LARGE` | `4800` | 大文件 locations 分片字符步长 |
-| `MEDIUM_EPUB_THRESHOLD_BYTES` | `1MB` | 中等书籍划分阈值 |
-| `LOCATIONS_BREAK_MEDIUM` | `3200` | 中等文件 locations 分片字符步长 |
-| `LOCATIONS_BREAK_SMALL` | `1600` | 小文件 locations 分片字符步长 |
-| `FONT_READY_TIMEOUT_MS` | `300ms` | `document.fonts.ready` 等待竞态超时 |
-| `GAP_SCROLLED_PX` / `GAP_PAGINATED_PX` | `48px` / `80px` | 滚动与分页模式下的列间距 |
-| `POST_DISPLAY_FOCUS_DELAY_MS` | `100ms` | 渲染完成后主窗口延迟聚焦时间 |
 | `POST_OPEN_FOCUS_DELAY_MS` | `300ms` | 书籍打开完成后延迟聚焦时间 |
 | `NAV_DEBOUNCE_MS` | `150ms` | 翻页防连击防抖释放时间 |
-| `RESTORE_DIRECT_REDISPLAY_MAX_ATTEMPTS` | `1` | 首次 display 后同 CFI 直接重放校正上限 |
-| `CONTENT_UNIT_COUNT_BATCH_SIZE` | `2` | 正文统计后台任务让步批次大小 (章节数) |
+| `FILE_LOAD_RETRY_ATTEMPTS` | `2` | 刚导入书籍打开时 IDB 写入未落盘的短暂重试次数 |
+| `CONTENT_UNIT_VERSION` | `1` | 正文统计口径版本号 |
 
----
-
-### 4.3 ReaderPersistence (`src/reader/reader-persistence.js`)
+### 4.2 ReaderPersistence (`src/reader/reader-persistence.js`)
 
 ```typescript
 interface IReaderPersistence {
   mount(): void;
   unmount(): void;
   onRelocated(location: object): void;
-  schedulePositionSave(bookId: string, cfi: string, percent?: number | null, locator?: PositionLocator, observedAt?: number): void;
+  schedulePositionSave(bookId: string, anchor: string, percent?: number | null, observedAt?: number): void;
   flushPositionSave(): Promise<void>;
   flushReadingTime(bookId?: string): Promise<void>;
   flushSpeedSession(newStartProgress?: number | null): Promise<void>;
@@ -424,21 +395,19 @@ interface IReaderPersistence {
 
 | 常量名 | 默认值 | 作用与调度策略 |
 |---|---|---|
-| `POSITION_EVENT_SETTLE_MS` | `300ms` | 最新位置事件保护窗时间 |
+| `POSITION_SAVE_DEBOUNCE_MS` | `500ms` | 真 500 ms 尾沿位置防抖写盘间隔 |
 | `SPEED_MIN_PROGRESS_DELTA` | `0.001` | 有效速度会话最小进度差值 (0.1%) |
 | `SPEED_MAX_PROGRESS_DELTA` | `0.30` | 有效速度会话最大进度差值 (30%) |
 | `SPEED_MIN_SESSION_SECONDS` | `30s` | 有效速度会话最短持续秒数 |
 | `JUMP_DETECTION_THRESHOLD` | `0.05` | 跳读判定阈值 (进度差 > 5% 判定为跳转) |
-| `JUMP_DETECTION_LOCATION_STEPS` | `1.5` | 稀疏 locations 下动态步长倍率 |
 | `READING_TIMER_INTERVAL_MS` | `1000ms` | 活跃阅读计时器滴答周期 |
 | `READING_TIME_FLUSH_INTERVAL_S` | `10s` | 阅读时长自动落盘周期 |
+| `PERIODIC_BUNDLE_FLUSH_MS` | `30000ms` | 周期性位置与阅读数据聚合刷盘周期 |
 | `READING_STATS_UPDATE_INTERVAL_S` | `60s` | 底部 ETA 与平均字速刷新周期 |
 
-位置写入可携带 `observedAt`（观察到该位置的时刻）；提供该字段时，`EpubStorage.savePosition` / `flushSessionBundle` 优先比较已存的 `bookMeta.pos.observedAt`，旧记录缺少该字段时才回退 `bookMeta.pos.timestamp`；若已存观察时刻更晚则跳过写入，避免旧标签页关闭时的陈旧位置覆盖新进度。同书队列仍保证读改写串行。
+位置写入携带 `observedAt`（观察到该位置的时刻）与 `bookEpoch`：`EpubStorage.savePosition` / `flushSessionBundle` 优先校验当前书 `epoch`，再比较已存 `pos.observedAt`（缺少时回退 `pos.timestamp`），防止旧标签页关闭或已删除重导标签页覆盖新进度。
 
----
-
-### 4.4 ReaderUi (`src/reader/reader-ui.js`)
+### 4.3 ReaderUi (`src/reader/reader-ui.js`)
 
 ```typescript
 interface IReaderUi {
@@ -446,6 +415,11 @@ interface IReaderUi {
   unmount(): void;
   cancelReflow(): void;
   bindRuntime(runtime: IReaderRuntime, persistence: IReaderPersistence): void;
+  getViewerContainer(): HTMLElement | null;
+  getActiveThemeColors(theme?: string): { bg: string; color: string };
+  handleKeyNav(e: KeyboardEvent): void;
+  hasAnyPanelOpen(): boolean;
+  closeAllPanels(): void;
   setReaderVisible(isVisible: boolean): void;
   clearReaderError(): void;
   setBookTitle(title: string): void;
@@ -456,12 +430,8 @@ interface IReaderUi {
   showLoading(show: boolean, message?: string): void;
   showLoadError(msg: string): void;
   updateProgress(percent: number): void;
-  setLocationIndexStatus(status: string, detail?: string): void;
   applyTheme(theme: string, save?: boolean): void;
-  applyThemeToRendition(theme: string): void;
   ensureFocus(): void;
-  setupRenditionKeyEvents(rend: object, persistence: object, runtime: object): void;
-  injectCustomStyleElement(contents: object): void;
   openExclusivePanel(panelElement: HTMLElement): void;
   closePanelWithOverlayCheck(panelElement: HTMLElement): void;
   syncPrefsToControls(): void;
@@ -478,7 +448,7 @@ interface IReaderUi {
 | `DEFAULT_LINE_HEIGHT` | `1.8` | 默认行距 |
 | `DEFAULT_THEME` | `'light'` | 默认主题 |
 
-重排上下文 `_beginReflow()` 持有唯一 `_reflowOwner`；`_releaseReflow()` 只在 `_reflowOwner === context` 时释放锁，旧回调不会清掉新重排的 `isResizing`。`cancelReflow()` 在布局切换、切书、rendition 销毁前递增代次并清空 owner。
+重排上下文 `_beginReflow()` 持有唯一 `_reflowOwner`；`_releaseReflow()` 只在 `_reflowOwner === context` 时释放锁，`cancelReflow()` 在布局切换、切书与容器销毁前主动递增代次并释放锁。
 
 ---
 
@@ -489,9 +459,10 @@ interface IReaderUi {
 ```typescript
 /** 模块生命周期注入上下文 */
 interface LifecycleContext {
-  book: any;                 // ePub.Book 实例
-  rendition: any;            // ePub.Rendition 实例
+  book: any;                 // EpubBook 实例
+  renderer: any;             // EpubRenderer 实例
   bookId?: string;           // 当前书籍标识
+  bookEpoch?: string;        // 当前书籍隔离代数
   navigate?: (target: string) => Promise<boolean>; // 统一安全导航函数
   panelController?: {        // 统一面板互斥控制器
     openExclusivePanel: (panelElement: HTMLElement) => void;
@@ -505,12 +476,12 @@ interface LifecycleContext {
 
 | 模块 | 公开方法签名 | 核心职责与设计约束 |
 |---|---|---|
-| **Highlights** (`highlights.js`) | `init(): void`<br/>`setBookDetails(bookId, rendition): Promise<void>`<br/>`closePanels(): void`<br/>`mount(context): Promise<void>`<br/>`unmount(): void` | • `_HIGHLIGHT_RENDER_BATCH_SIZE = 20` 分批异步挂载<br/>• 仅 `color === 'transparent'` 为纯笔记<br/>• 异步读写绑定 `isCurrentContext` 代次守卫 |
-| **Bookmarks** (`bookmarks.js`) | `init(): void`<br/>`setBook(bookId, rendition): void`<br/>`toggle(cfi, chapter, progress): Promise<void>`<br/>`isBookmarked(cfi, chapter, progress): Promise<boolean>`<br/>`loadBookmarks(): Promise<void>`<br/>`renderList(bookmarks): void`<br/>`togglePanel(): void`<br/>`closePanel(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • UI 状态委托 `panelController` 更新<br/>• 读改写采用 Copy-on-Write 机制<br/>• 精确 CFI 优先，同章节 + 进度 ±0.5% 容差兜底<br/>• 用户点击跳转直调注入的 `navigate(target)`（扁平化调用栈） |
-| **TOC** (`toc.js`) | `init(): void`<br/>`build(navigation, rendition): void`<br/>`setActive(href): void`<br/>`open(): void`<br/>`close(): void`<br/>`toggle(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • 递归解析 epub.js navigation，支持 3 级嵌套<br/>• 目录路径匹配忽略 fragment 并校验边界<br/>• 侧边栏互斥委托 `panelController`<br/>• 目录点击跳转直调注入的 `navigate(target)` |
-| **Search** (`search.js`) | `init(): void`<br/>`setBook(book, rendition): void`<br/>`doSearch(query): Promise<void>`<br/>`togglePanel(): void`<br/>`closePanel(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • `_SEARCH_MAX_RESULTS = 1000` 结果上限<br/>• `_SEARCH_TIME_BUDGET_MS = 16ms` 连续帧预算让步<br/>• 搜索词正则元字符安全转义<br/>• 搜索结果跳转直调注入的 `navigate(target)` |
-| **ImageViewer** (`image-viewer.js`) | `init(): void`<br/>`hookRendition(rendition): void`<br/>`open(src): void`<br/>`close(): void`<br/>`zoom(delta): void`<br/>`resetTransform(): void`<br/>`applyTransform(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • 拖拽平移时临时移除 transition 消除橡皮筋冲突<br/>• 缩放范围 `0.2x` ~ `8.0x`<br/>• 滚轮步进 `0.15`，按钮步进 `0.3`<br/>• 生命周期由 `moduleLifecycle` 单轨挂载驱动 |
-| **Annotations** (`annotations.js`) | `init(): void`<br/>`setBook(book): void`<br/>`hookRendition(rendition): void`<br/>`showFootnote(href, contents, cancelToken, context): Promise<boolean>`<br/>`isBackLink(link, ctx): boolean`<br/>`isFootnoteLink(link, ctx): boolean`<br/>`close(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • `_FOOTNOTE_SECTION_CACHE_LIMIT = 5` 跨章缓存<br/>• `_bookSpineCache` (WeakMap) 缓存全书 spine 索引与章节映射<br/>• `_readVerticalAlign` 增加内联样式短路消除强制同步布局 (Layout Thrashing)<br/>• 展示内容经 `<template>` DOM 清洗剥离危险标签与自定义属性 |
+| **Highlights** (`highlights.js`) | `init(): void`<br/>`setBookDetails(bookId, renderer, bookEpoch): Promise<void>`<br/>`closePanels(): void`<br/>`mount(context): Promise<void>`<br/>`unmount(): void` | • 对接 `CSS.highlights` 六桶渲染（1,000 条 < 10 ms）<br/>• 仅 `color === 'transparent'` 为纯笔记<br/>• 基于 `"r:s:o:e"` + W3C 引用文本自愈定位 |
+| **Bookmarks** (`bookmarks.js`) | `init(): void`<br/>`setBook(bookId, renderer): void`<br/>`toggle(anchor, chapter, progress, spineIndex, offset): Promise<void>`<br/>`isBookmarked(anchor, chapter, progress, spineIndex, offset): Promise<boolean>`<br/>`loadBookmarks(): Promise<void>`<br/>`renderList(bookmarks): void`<br/>`togglePanel(): void`<br/>`closePanel(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • UI 状态委托 `panelController` 更新<br/>• 读改写采用 Copy-on-Write 机制<br/>• 基于 `"p:s:o"` 精确锚点或章节 + ±0.5% 进度匹配<br/>• 用户点击跳转直调注入的 `navigate(target)` |
+| **TOC** (`toc.js`) | `init(): void`<br/>`build(tocItems, book): void`<br/>`setActive(href): void`<br/>`open(): void`<br/>`close(): void`<br/>`toggle(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • 递归构建原生 `book.toc`，支持 3 级嵌套<br/>• 目录路径匹配使用 `isTocHrefMatch` 校验边界<br/>• 侧边栏互斥委托 `panelController`<br/>• 目录点击跳转直调注入的 `navigate(target)` |
+| **Search** (`search.js`) | `init(): void`<br/>`setBook(book, renderer): void`<br/>`doSearch(query): Promise<void>`<br/>`togglePanel(): void`<br/>`closePanel(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • `_SEARCH_MAX_RESULTS = 1000` 结果上限<br/>• `_SEARCH_TIME_BUDGET_MS = 16ms` 连续帧预算让步<br/>• 走 `EpubBook` 纯文本快路径与章内第 `n` 次出现高亮<br/>• 搜索结果跳转直调注入的 `navigate(target)` |
+| **ImageViewer** (`image-viewer.js`) | `init(): void`<br/>`hookRenderer(renderer): void`<br/>`open(src): void`<br/>`close(): void`<br/>`zoom(delta): void`<br/>`resetTransform(): void`<br/>`applyTransform(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • 基于原生 `<dialog>` + `::backdrop` 展示<br/>• 缩放范围 `0.2x` ~ `8.0x`，滚轮 `0.15` / 按钮 `0.3`<br/>• 拖拽平移时临时禁用 CSS transition |
+| **Annotations** (`annotations.js`) | `init(): void`<br/>`setBook(book): void`<br/>`hookRenderer(renderer): void`<br/>`showFootnote(href, sourceSectionIndex, cancelToken, context): Promise<boolean>`<br/>`isBackLink(link, ctx): boolean`<br/>`isFootnoteLink(link, ctx): boolean`<br/>`close(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • `_FOOTNOTE_SECTION_CACHE_LIMIT = 5` LRU 缓存<br/>• 完整保留 24 条脚注判定启发式<br/>• Method 4 先对 raw HTML 字符串预筛唯一章节再解析<br/>• 弹窗正文经 `<template>` 逐属性严格清洗后落入 `<dialog>` |
 
 ---
 
@@ -519,14 +490,16 @@ interface LifecycleContext {
 ### 6.1 `reader.html` 脚本按序加载列表
 
 ```html
-<!-- 1. 第三方依赖库 -->
-<script src="../lib/jszip.min.js"></script>
-<script src="../lib/epub.min.js"></script>
-
-<!-- 2. 底层持久化与工具层 -->
-<script src="../utils/db-gateway.js"></script>
+<!-- 1. 底层工具、迁移动作与统一存储层 -->
 <script src="../utils/utils.js"></script>
+<script src="../utils/legacy-migration.js"></script>
 <script src="../utils/storage.js"></script>
+
+<!-- 2. 零依赖原生 EPUB 引擎 -->
+<script src="../engine/epub-zip.js"></script>
+<script src="../engine/epub-anchor.js"></script>
+<script src="../engine/epub-book.js"></script>
+<script src="../engine/epub-renderer.js"></script>
 
 <!-- 3. 功能子模块 -->
 <script src="image-viewer.js"></script>
@@ -536,8 +509,7 @@ interface LifecycleContext {
 <script src="bookmarks.js"></script>
 <script src="highlights.js"></script>
 
-<!-- 4. 阅读器分层体系与控制器 -->
-<script src="reader-state.js"></script>
+<!-- 4. 阅读器三层架构与装配控制器 -->
 <script src="reader-ui.js"></script>
 <script src="reader-persistence.js"></script>
 <script src="reader-runtime.js"></script>
@@ -546,5 +518,5 @@ interface LifecycleContext {
 
 ### 6.2 代码封装与加载契约
 - **严格 IIFE 封装**：所有模块统一遵循 `(function () { 'use strict'; ... window.ModuleName = ModuleName; })();` 封装，禁止向全局作用域泄漏未定义变量。
-- **依赖前置**：`reader.js` 必须位于脚本加载链最末端；`storage.js` 必须在 `db-gateway.js` 与 `utils.js` 之后加载；功能模块必须在四层架构装配前就绪。
+- **依赖前置**：`reader.js` 必须位于脚本加载链最末端；`storage.js` 必须在 `utils.js` 与 `legacy-migration.js` 之后加载；原生引擎 4 模块与功能模块必须在阅读器三层装配前就绪。
 - **无手动缓存串**：本地脚本禁止附加 `?v=` 等手动查询字符串，依赖 Chrome 开发者模式扩展 Reload 机制更新。

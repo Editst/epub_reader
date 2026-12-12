@@ -1,6 +1,6 @@
 # EPUB Reader 后续演进开发方案（Phase 2 – Post-3b）
 
-> 状态：Phase 0 与 Phase 1 已完成提交；本文档沉淀剩余阶段（Phase 2、Phase 3a、Phase 3b 及 Post-3b 收尾）的可执行技术规范、接口契约、代码预算与验收门禁。  
+> 状态：Phase 0、Phase 1、Phase 2（`cb6b738`、`61a79be`）及 Phase 3a / 3b（`e1230ef`、`6611563`）均已落地并验证，已正式发布 `v3.0.0`；Section 5（Post-3b 历史旧键清理与 `legacy-migration.js` 移除）按架构约定延后至下一小版本执行。  
 > 行为总契约见 [docs/behavioral-contract.md](./behavioral-contract.md)。
 
 ---
@@ -13,6 +13,9 @@
 |---|---|---|
 | **Phase 0（基线、契约与 Spike）** | `823b153` | 新增 `docs/behavioral-contract.md`、`test/fixtures/epub_fixtures.js`（竖排 / 固定版式 / MathML / 表格注音脚注 / 恶意 XSS 5 套确定性夹具）、`test/bench/spike_sandbox_iframe.js`、`test/bench/run_bench.js`。<br>**Chrome `159.0.8154.59` 沙箱 `<iframe>` 全管线 Spike 验证通过**：`sandbox="allow-same-origin"`（禁 `allow-scripts`）下 XSS 100% 拦截；父页挂在 `iframe.contentDocument` 的 `click`/`keydown`/`selectionchange` 委托全部触发；`<a href>` `e.preventDefault()` 成功阻止跳转；`new iframe.contentWindow.CSSStyleSheet()` + `@layer epub-author` 正常生效（注意：传入父窗口 `CSSStyleSheet` 会抛 `NotAllowedError`）；0 Blob URL 泄漏、0 异常。<br>含完整清洗、资源改写、`@layer` 与 `CSS.highlights` 的 Spike P50：<br>• 《九故事》：冷开 33.4 ms｜切滚动 17.5 ms｜切分页 16.0 ms｜翻页 16.3 ms｜跨章按需 17.3 ms｜跨章预取 17.1 ms<br>• 《鱼不存在》：冷开 33.3 ms｜切滚动 16.6 ms｜切分页 16.9 ms｜翻页 16.4 ms｜跨章按需 16.0 ms｜跨章预取 14.1 ms |
 | **Phase 1（低风险热路径提速）** | `18ea37b` | `src/manifest.json` 声明 `minimum_chrome_version: "120"`；`Utils.countReadingUnits` 改零分配码点状态机；`reader-persistence.js` 改真 500 ms 尾沿防抖 + 30 s 定时刷盘 + 同章跳过目录递归；`bookmarks.js` 加内存缓存；`search.js` 走 `archive.getText` 原始 XHTML 快路径 + 按书纯文本缓存 + 点击懒解析单章 CFI。<br>**验证**：`node test/run_tests.js` **375/375 pass**（含 `countReadingUnits` 全 65,536 BMP 码点逐一等价验证）；Chrome 159 实测：`countReadingUnits` P50 提速 **27x–28x**（堆增量 16.58/12.07 MB → 0.05 MB）、连续 5 次翻页存储 IPC **15 gets / 5 sets → 0 / 0**、热搜索 **1.0 ms / 0.4 ms**（命中数 59/30 精确一致且点击跳转通过）。 |
+| **Phase 2（统一 IDB v5 与 UI 收敛）** | `cb6b738`, `61a79be` | 合并 `db-gateway.js` → `storage.js` 单一 IDB v5（6 表隔离 + `epoch` + `BroadcastChannel`）；新增独立 `legacy-migration.js`（升级 JSON 备份 + IDB v5 迁移 + 保留旧 `chrome.storage.local` 安全网）；`themes.css` 引入 `color-mix()` 与 WCAG AA 单测；`reader.html` 内联 `<symbol>` 精灵表与 `<dialog>`；收敛 `home.js` / `popup.js` / `reader-ui.js`。 |
+| **Phase 3a（原生 EPUB 引擎上线）** | `e1230ef` | 新增 `src/engine/` 4 模块（`epub-zip.js` / `epub-anchor.js` / `epub-book.js` / `epub-renderer.js`）及 `test/suites/engine/` 单元契约集，在保留旧引擎下通过差分比对。 |
+| **Phase 3b（切换默认引擎与卸载旧库）** | `6611563` | 物理移除 `src/lib/*`（-321.5 KB）与 `reader-state.js`，全量业务模块迁移至原生引擎，新增 v2.6.x 存量锚点一次性转换与 Chrome CDP `upgrade_v268_e2e.js`。<br>**实测口径**：遵循 ADR-7，保留完整注释/JSDoc 与防御守卫未作人为压缩，`src/` 第三方依赖 = **0 B**，全 `src/` **~470 KB**（较 Phase 0 基线减少 ~38%），`ownTotal` **~11,302 SLOC**（26 文件），空 `catch` = **0**；Chrome 159 实测扩展切换布局 **22.9 / 22.4 ms**（≤35 ms）、1k 高亮首绘 **1.8 / 1.4 ms**（<10 ms）、10 轮 Blob URL 泄漏 = **0**、`sandboxIframeSpike` 冷开 **33.1 / 32.4 ms**（扩展首开含存储迁移预检 **51 / 56 ms**）；v2.6.8 升级 E2E 与全量单元测试 242/242 全部通过。 |
 
 > Phase 1 后当前 `src/` 静态基线：自研 23 文件 **10,380 SLOC / 438,372 B** + 第三方库 2 文件（`epub.min.js` + `jszip.min.js`）**321,505 B** = **759,877 B**，空 `catch` = 0。
 

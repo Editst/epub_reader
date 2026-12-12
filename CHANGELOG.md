@@ -4,6 +4,33 @@
 
 ---
 
+## [3.0.0] - 2026-12-12
+
+### feat
+- **零依赖原生 EPUB 引擎全量替换 (`src/engine/epub-zip.js`, `epub-anchor.js`, `epub-book.js`, `epub-renderer.js`)**：
+  - 移除第三方 `epub.min.js` 与 `jszip.min.js`（-321.5 KB），`src/` 下第三方体积归零；
+  - `EpubZip` 通过 `Blob.slice()` + Chrome 原生 `DecompressionStream('deflate-raw')` 按需流式解压，避免整书入堆；
+  - `EpubBook` 支持 EPUB 2/3 OPF/NAV/NCX 与 4 级封面提取、按章懒加载 Blob URL 并在 `destroy()` 按 value 全量释放、基于 Central Directory 字节权重 `t=0` 即时计算阅读进度并后台单遍统计全书正文字词数；兼容竖排 (`vertical-rl`)、固定版式 (`pre-paginated`) 与原生 MathML；
+  - `EpubRenderer` 基于单持久化 `sandbox="allow-same-origin"`（禁 `allow-scripts`）`<iframe>` 实现 `@layer epub-author` 隔离、CSS Multi-Column 分页与 1–3 章滚动滑动窗口就地切换、`CSS.highlights` 六桶高亮及搜索命中渲染、分级 HTML/SVG 清洗；
+  - `EpubAnchor` 以渲染后 DOM 权威文本偏移为核心坐标（`"p:s:o"` / `"r:s:o:e"`）并辅以 W3C `prefix`/`text`/`suffix` 自愈引用。
+- **统一 IndexedDB v5 存储与存量无缝升级 (`src/utils/storage.js`, `src/utils/legacy-migration.js`)**：
+  - 合并 `db-gateway.js`，收口至单一 `EpubReaderDB (v5)` 6 张冷热分离表（`kv`、`books`、`highlights`、`bookmarks`、`covers`、`files`），利用 IDB 多表事务天然串行替代常驻 Web Locks 与删除墓碑，引入按书 `epoch` 隔离删后重导并发写与 `BroadcastChannel` 跨页实时同步；
+  - 保留 `LegacyMigration` 独立一次性迁移器：升级自动生成 JSON 备份，先迁移 v2.6.x `chrome.storage.local` + IDB v4 数据至 IDB v5，再将存量高亮/笔记/书签与进度平滑转换为原生 `(s, o, e)` 坐标并保留 `legacyCfi` 与旧存储键作为回退安全网。
+- **UI、共享样式与性能收敛 (`themes.css`, `reader.html`, `home.js`, `popup.js`, `reader-ui.js`, `utils.js`)**：
+  - `themes.css` 采用 `color-mix()` 派生主题变量并通过 4 套预设主题 WCAG AA 对比度单测；收拢 `reader.css` 与 `home.css` 共用基础控件、空态与拖拽遮罩样式；`reader.html` 内联图标合并为 `<symbol>` SVG 精灵表，脚注与看图全屏弹窗迁移至原生 `<dialog>` + `::backdrop`；
+  - `home.js` 切换至单事务书架快照、可见卡片按需读取封面与标注管理分页懒加载；`utils.js` 新增共享列表渲染原语，并将 `countReadingUnits` 升级为零分配码点状态机。
+
+### refactor
+- **阅读器架构收敛为三层 (`reader-runtime.js`, `reader-persistence.js`, `reader-ui.js`, `annotations.js`, `highlights.js`, `bookmarks.js`, `toc.js`, `search.js`)**：
+  - 将原 `reader-state.js` 合并入 `reader-runtime.js`，清除 `epub.js` 时代的 `PositionLocator`、17 点螺旋探测、`locations` 生成状态机与多重排锁；
+  - 统一 `navigateTo` / `displayPercentage` / `next` / `prev` 为 `navLock + navQueue` 串行护栏（关闭技术债 `M12`），`onRelocated` 与 500 ms 尾沿防抖 + 仅在 `flushPositionSave`/`flushSessionBundle` 落盘消除滚动/翻页热路径写放大（关闭技术债 `M3`）；
+  - `annotations.js` 原样保留 24 条脚注识别启发式与 `<template>` 属性级清洗，Method 4 改在原始 HTML 上预筛章节后再单章解析；`highlights.js` 对接 `CSS.highlights` 6 桶染色与双锚定命中。
+
+### test
+- 迁移并重写引擎契约、存储行为、v2.6.8 迁移、阅读器三层与功能模块单元测试，同步新增 Chrome CDP 真实扩展性能基准与 `v2.6.8 -> 3.0.0` 升级 E2E 校验。
+
+---
+
 ## [2.6.8] - 2026-10-21
 
 ### fix
