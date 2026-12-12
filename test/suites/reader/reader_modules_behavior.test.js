@@ -1630,6 +1630,57 @@ test.describe('Reader 模块基础行为', () => {
     assert.deepEqual(chapters, ['新书章节']);
   });
 
+  test.it('Bookmarks 内存缓存命中避免翻页重复 IPC，且随 toggle/remove/setBook/reset 同步与失效', async () => {
+    const { document } = createMockDocument([
+      'bookmarks-panel', 'bookmarks-list', 'btn-bookmarks', 'btn-bookmarks-close',
+      'sidebar', 'sidebar-overlay'
+    ]);
+    let getBookmarksCalls = 0;
+    let saved = [{ cfi: 'epubcfi(/6/2)', chapter: '第一章', progress: 10, timestamp: 1 }];
+    const Bookmarks = loadIsolatedWindowExport('src/reader/bookmarks.js', 'Bookmarks', {
+      document,
+      EpubStorage: {
+        async getBookmarks() {
+          getBookmarksCalls++;
+          return saved.slice();
+        },
+        async updateBookmarks(_bookId, mutator) {
+          const next = await mutator(saved.slice());
+          if (next !== false) saved = next;
+          return saved;
+        }
+      }
+    });
+
+    Bookmarks.init();
+    Bookmarks.mount({ bookId: 'book-cache-1', rendition: { display() {} }, navigate() {} });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(getBookmarksCalls, 1, '首次加载应读取一次 storage');
+
+    assert.equal(await Bookmarks.isBookmarked('epubcfi(/6/2)', '第一章', 0.1), true);
+    assert.equal(await Bookmarks.isBookmarked('epubcfi(/6/4)', '第二章', 0.5), false);
+    assert.equal(getBookmarksCalls, 1, '重复 isBookmarked 不得再触发 getBookmarks IPC');
+
+    await Bookmarks.toggle('epubcfi(/6/4)', '第二章', 0.5);
+    assert.equal(await Bookmarks.isBookmarked('epubcfi(/6/4)', '第二章', 0.5), true);
+    assert.equal(getBookmarksCalls, 1, 'toggle 后缓存应同步更新，不触发读取 IPC');
+
+    const removeBtns = document.getElementById('bookmarks-list').querySelectorAll('.bookmark-item-remove');
+    await removeBtns[0].dispatch('click', { stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(await Bookmarks.isBookmarked('epubcfi(/6/2)', '第一章', 0.1), false);
+    assert.equal(getBookmarksCalls, 1, '移除按钮删除后缓存应同步更新');
+
+    Bookmarks.setBook('book-cache-2', { display() {} });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(getBookmarksCalls, 2, '切书后应清空缓存并重新加载');
+
+    Bookmarks.reset();
+    Bookmarks.bookId = 'book-cache-2';
+    await Bookmarks.isBookmarked('epubcfi(/6/2)', '第一章', 0.1);
+    assert.equal(getBookmarksCalls, 3, 'reset 后应使缓存失效');
+  });
+
   test.it('Bookmarks 切书后旧 toggle 不会保存到新书', async () => {
     const { document } = createMockDocument([
       'bookmarks-panel',
@@ -3711,6 +3762,91 @@ test.describe('Reader 模块基础行为', () => {
       restoredCfis.includes('epubcfi(/6/2[c1]!/4/2/1:0)'),
       '关闭面板时应调用 Highlights.reRenderCfi 恢复同位置的用户高亮'
     );
+  });
+
+  test.it('Search Archive 快路径零 DOM 解析搜索、缓存纯文本并在点击时懒解析单章 CFI', async () => {
+    const { document } = createMockDocument([
+      'search-panel', 'sidebar-overlay', 'search-input', 'btn-do-search',
+      'search-results-list', 'search-status', 'btn-search', 'btn-search-close',
+      'sidebar', 'bookmarks-panel'
+    ]);
+    const navigatedTargets = [];
+    const highlightCalls = [];
+    const mockRendition = {
+      annotations: {
+        highlight(cfi) { highlightCalls.push(cfi); },
+        remove() {}
+      }
+    };
+    const Search = loadIsolatedWindowExport('src/reader/search.js', 'Search', {
+      document,
+      window: { document, focus() {}, addEventListener() {} }
+    });
+    Search.init();
+    Search.mount({
+      rendition: mockRendition,
+      navigate: async (t) => navigatedTargets.push(t)
+    });
+
+    let archiveCalls = 0;
+    let loadCalls = 0;
+    let findCalls = 0;
+    const chapterHtml = [
+      '<html><head><title>C++ [1] 忽略标题</title></head><body><p>学习 <em>C++</em> [1] 语言 &amp; (foo)*? 语法。</p></body></html>',
+      '<html><body><p>第二章只有 (foo)*? 没有其它匹配。</p></body></html>'
+    ];
+    const mockBook = {
+      archive: {
+        async getText(url) {
+          archiveCalls++;
+          return url === '/OEBPS/ch1.xhtml' ? chapterHtml[0] : chapterHtml[1];
+        }
+      },
+      resolve(href) { return '/OEBPS/' + href; },
+      spine: {
+        length: 2,
+        get(i) {
+          return {
+            href: `ch${i + 1}.xhtml`,
+            url: `/OEBPS/ch${i + 1}.xhtml`,
+            async load() { loadCalls++; },
+            find(q) {
+              findCalls++;
+              return [{ cfi: `epubcfi(/6/${(i + 1) * 2}!/4/2:0)`, excerpt: q }];
+            },
+            unload() {}
+          };
+        }
+      }
+    };
+
+    Search.setBook(mockBook, mockRendition);
+    await Search.doSearch('C++ [1]');
+    assert.equal(archiveCalls, 2, '首次搜索应通过 archive.getText 读取各章原文');
+    assert.equal(loadCalls, 0, '快路径搜索期间不得调用 item.load()');
+    assert.equal(findCalls, 0, '快路径搜索期间不得调用 item.find()');
+
+    const items = document.getElementById('search-results-list').querySelectorAll('.search-result-item');
+    assert.equal(items.length, 1);
+
+    await Search.doSearch('(foo)*?');
+    assert.equal(archiveCalls, 2, '同书二次搜索应命中内存纯文本缓存，不重复解压');
+    const items2 = document.getElementById('search-results-list').querySelectorAll('.search-result-item');
+    assert.equal(items2.length, 2);
+
+    // 点击第二章的结果：只应懒解析第 2 章（loadCalls=1, findCalls=1）
+    items2[1].dispatch('click');
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(loadCalls, 1, '点击结果仅懒加载目标章');
+    assert.equal(findCalls, 1, '点击结果仅解析目标章 CFI');
+    assert.deepEqual(highlightCalls, ['epubcfi(/6/4!/4/2:0)']);
+    assert.deepEqual(navigatedTargets, ['epubcfi(/6/4!/4/2:0)']);
+
+    // setBook / reset 清空纯文本缓存
+    Search.setBook(mockBook, mockRendition);
+    await Search.doSearch('C++ [1]');
+    assert.equal(archiveCalls, 4, 'setBook 应清空纯文本缓存');
+    Search.reset();
   });
 
   test.it('TOC 和 Search 在 unmount 后重新 mount 仍能响应快捷键 (H4)', async () => {

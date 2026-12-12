@@ -13,9 +13,10 @@ const path = require('node:path');
 
 test.describe('Manifest 配置检查', () => {
 
-  test.it('manifest 版本升级到 2.6.8', () => {
+  test.it('manifest 版本升级到 2.6.8 且声明 minimum_chrome_version 为 120', () => {
     const manifest = JSON.parse(fs.readFileSync(path.join('src', 'manifest.json'), 'utf8'));
     assert.strictEqual(manifest.version, '2.6.8');
+    assert.strictEqual(manifest.minimum_chrome_version, '120');
   });
 
   test.it('C-7: manifest 暂保留 unsafe-inline (image-viewer 依赖)', () => {

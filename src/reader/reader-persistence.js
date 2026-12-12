@@ -2,12 +2,12 @@
  * reader-persistence.js — 位置/时间/速度写入策略
  *
  * 职责：
- *   - schedulePositionSave：立即写入位置，并保留 300ms 最新事件保护窗
- *   - flushPositionSave：立即写入（页面隐藏时）
+ *   - schedulePositionSave：500ms 尾沿防抖写入位置
+ *   - flushPositionSave：取消防抖定时器并立即写入
  *   - flushReadingTime：原子提交尚未落盘的阅读秒数
  *   - flushSpeedSession：结束 session，累加 cachedSpeed 写入 storage
  *   - onRelocated：relocated 事件主处理器（更新进度 / 章节 / 速度追踪）
- *   - startReadingTimer：1s 计时器，每 10s 增量写入时长，每 60s 刷新 ETA
+ *   - startReadingTimer：1s 计时器，每 30s 增量写入时长，每 60s 刷新 ETA
  *   - updateReadingStats：更新底部时长 + 历史平均字速 + ETA 展示
  *   - visibilitychange 监听：隐藏时 flush 全部，可见时重置 session 起点
  *
@@ -17,14 +17,14 @@
   'use strict';
 
   // ── 常量 ───────────────────────────────────────────────────────────────────
-  const POSITION_EVENT_SETTLE_MS       = 300;
+  const POSITION_SAVE_DEBOUNCE_MS      = 500;
   const SPEED_MIN_PROGRESS_DELTA       = 0.001;
   const SPEED_MAX_PROGRESS_DELTA       = 0.30;
   const SPEED_MIN_SESSION_SECONDS      = 30;
   const JUMP_DETECTION_THRESHOLD       = 0.05;
   const JUMP_DETECTION_LOCATION_STEPS  = 1.5;
   const READING_TIMER_INTERVAL_MS      = 1000;
-  const READING_TIME_FLUSH_INTERVAL_S  = 10;
+  const READING_TIME_FLUSH_INTERVAL_S  = 30;
   const READING_STATS_UPDATE_INTERVAL_S = 60;
   const START_CFI_NUDGE_CHARS          = 1;
   const NODE_TYPE_TEXT                 = 3;
@@ -45,10 +45,15 @@
   function createReaderPersistence({ state, ui }) {
     let _bookmarkStateSeq = 0;
     let _anchorCfiCache = { key: null, cfi: null };
+    let _pendingPositionSave = null;
+    let _lastTocBookId = '';
+    let _lastTocHref = '';
 
     function _clearAnchorCfiCache() {
       _anchorCfiCache.key = null;
       _anchorCfiCache.cfi = null;
+      _lastTocBookId = '';
+      _lastTocHref = '';
     }
 
     // ── Position ─────────────────────────────────────────────────────────────
@@ -146,11 +151,22 @@
     }
 
     function schedulePositionSave(bookId, cfi, percent, locator, observedAt) {
-      _savePositionSafely(bookId, cfi, percent, locator, observedAt);
       clearTimeout(state.posTimer);
+      _pendingPositionSave = { bookId, cfi, percent, locator, observedAt };
       state.posTimer = setTimeout(() => {
         state.posTimer = null;
-      }, POSITION_EVENT_SETTLE_MS);
+        const pending = _pendingPositionSave;
+        _pendingPositionSave = null;
+        if (!pending) return;
+        if (state.currentBookId && pending.bookId !== state.currentBookId) return;
+        _savePositionSafely(
+          pending.bookId,
+          pending.cfi,
+          pending.percent,
+          pending.locator,
+          pending.observedAt
+        );
+      }, POSITION_SAVE_DEBOUNCE_MS);
     }
 
     function _buildDisplayedPageLocator(location, restoreCfi) {
@@ -449,6 +465,7 @@
       const hasPendingPositionSave = !!state.posTimer;
       clearTimeout(state.posTimer);
       state.posTimer = null;
+      _pendingPositionSave = null;
       if (!hasPendingPositionSave) {
         _refreshStablePositionFromRendition();
       } else if (
@@ -611,9 +628,12 @@
       // 事件参数优先用于 UI；持久化快照稍后按 currentLocation/事件源二选一构建。
       const eventPosition = _buildPositionFromLocation(location);
 
-      // 章节标题 + TOC 高亮（使用事件参数，反映用户可见的最新位置）
+      // 章节标题 + TOC 高亮（同章连续翻页跳过冗余目录递归）
       const currentSection = location.start.href;
-      if (currentSection) {
+      const currentBookId = state.currentBookId || '';
+      if (currentSection && (currentSection !== _lastTocHref || currentBookId !== _lastTocBookId)) {
+        _lastTocBookId = currentBookId;
+        _lastTocHref = currentSection;
         const tocItem = ReaderState.findTocItem(
           state.book && state.book.navigation ? state.book.navigation.toc : [],
           currentSection
@@ -760,7 +780,7 @@
         if (!document.hidden && hasFocus && state.currentBookId && state.isBookLoaded) {
           state.activeReadingSeconds++;
           state.pendingReadingSeconds = _getPendingReadingSeconds() + 1;
-          // 每 10s 写入 storage
+          // 每 30s 写入 storage
           if (_getPendingReadingSeconds() >= READING_TIME_FLUSH_INTERVAL_S) {
             flushReadingTime();
           }

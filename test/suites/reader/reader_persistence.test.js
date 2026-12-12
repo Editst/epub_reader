@@ -97,19 +97,21 @@ test.describe('ReaderPersistence', () => {
     };
   }
 
-  test.it('schedulePositionSave 立即保存并刷新最新事件保护窗', async () => {
+  test.it('schedulePositionSave 500ms 尾沿防抖合并连续调用并仅保存最新位置', async () => {
     const state = {
       posTimer: null
     };
     const scheduled = new Map();
     let nextTimerId = 1;
+    let lastDelay = null;
     const saves = [];
     const originalSetTimeout = global.setTimeout;
     const originalClearTimeout = global.clearTimeout;
     const originalSavePosition = EpubStorage.savePosition;
 
-    global.setTimeout = (fn) => {
+    global.setTimeout = (fn, ms) => {
       const id = nextTimerId++;
+      lastDelay = ms;
       scheduled.set(id, fn);
       return id;
     };
@@ -120,27 +122,34 @@ test.describe('ReaderPersistence', () => {
       saves.push(args);
     };
 
-    const persistence = ReaderPersistence.createReaderPersistence({ state, ui: { updateChapterTitle() {}, updateBookmarkButtonState() {}, updateReadingStatsText() {} } });
-    persistence.schedulePositionSave('book-1', 'cfi-1', 10);
-    persistence.schedulePositionSave('book-1', 'cfi-2', 20);
+    try {
+      const persistence = ReaderPersistence.createReaderPersistence({ state, ui: { updateChapterTitle() {}, updateBookmarkButtonState() {}, updateReadingStatsText() {} } });
+      persistence.schedulePositionSave('book-1', 'cfi-1', 10);
+      persistence.schedulePositionSave('book-1', 'cfi-2', 20);
 
-    assert.equal(scheduled.size, 1);
-    scheduled.values().next().value();
-    await Promise.resolve();
+      assert.equal(saves.length, 0, '防抖窗口内不得立即写入 storage');
+      assert.equal(lastDelay, 500);
+      assert.equal(scheduled.size, 1);
 
-    global.setTimeout = originalSetTimeout;
-    global.clearTimeout = originalClearTimeout;
-    EpubStorage.savePosition = originalSavePosition;
+      scheduled.values().next().value();
+      await Promise.resolve();
+    } finally {
+      global.setTimeout = originalSetTimeout;
+      global.clearTimeout = originalClearTimeout;
+      EpubStorage.savePosition = originalSavePosition;
+    }
 
     assert.deepEqual(saves, [
-      ['book-1', 'cfi-1', 10],
       ['book-1', 'cfi-2', 20]
     ]);
   });
 
-  test.it('schedulePositionSave 会立即启动最新位置持久化', async () => {
+  test.it('schedulePositionSave 切书后忽略旧书的待执行防抖定时器，且 flushPositionSave 取消防抖', async () => {
     const state = {
-      posTimer: null
+      posTimer: null,
+      currentBookId: 'book-1',
+      currentStableCfi: 'cfi-latest',
+      lastPercent: 55
     };
     const scheduled = new Map();
     let nextTimerId = 1;
@@ -161,58 +170,28 @@ test.describe('ReaderPersistence', () => {
       saves.push(args);
     };
 
-    const persistence = ReaderPersistence.createReaderPersistence({ state, ui: { updateChapterTitle() {}, updateBookmarkButtonState() {}, updateReadingStatsText() {} } });
-    persistence.schedulePositionSave('book-live', 'epubcfi(/6/10)', 42.1);
-    await Promise.resolve();
+    try {
+      const persistence = ReaderPersistence.createReaderPersistence({ state, ui: { updateChapterTitle() {}, updateBookmarkButtonState() {}, updateReadingStatsText() {} } });
+      persistence.schedulePositionSave('book-1', 'cfi-stale', 10);
+      state.currentBookId = 'book-2';
+      const [staleId, staleFn] = scheduled.entries().next().value;
+      scheduled.delete(staleId);
+      staleFn();
+      await Promise.resolve();
+      assert.equal(saves.length, 0, '切书后旧 bookId 定时器应被忽略');
 
-    global.setTimeout = originalSetTimeout;
-    global.clearTimeout = originalClearTimeout;
-    EpubStorage.savePosition = originalSavePosition;
-
-    assert.deepEqual(saves, [['book-live', 'epubcfi(/6/10)', 42.1]]);
-  });
-
-  test.it('schedulePositionSave 连续翻页时也立即启动最新位置持久化', async () => {
-    const state = {
-      posTimer: null
-    };
-    const scheduled = new Map();
-    let nextTimerId = 1;
-    const saves = [];
-    const originalSetTimeout = global.setTimeout;
-    const originalClearTimeout = global.clearTimeout;
-    const originalSavePosition = EpubStorage.savePosition;
-
-    global.setTimeout = (fn) => {
-      const id = nextTimerId++;
-      scheduled.set(id, fn);
-      return id;
-    };
-    global.clearTimeout = (id) => {
-      scheduled.delete(id);
-    };
-    EpubStorage.savePosition = async (...args) => {
-      saves.push(args);
-    };
-
-    const persistence = ReaderPersistence.createReaderPersistence({
-      state,
-      ui: { updateChapterTitle() {}, updateBookmarkButtonState() {}, updateReadingStatsText() {} }
-    });
-    persistence.schedulePositionSave('book-live', 'epubcfi(/6/10)', 61.3);
-    await Promise.resolve();
-    persistence.schedulePositionSave('book-live', 'epubcfi(/6/20)', 65.3);
-    await Promise.resolve();
-
-    global.setTimeout = originalSetTimeout;
-    global.clearTimeout = originalClearTimeout;
-    EpubStorage.savePosition = originalSavePosition;
-
-    assert.deepEqual(saves, [
-      ['book-live', 'epubcfi(/6/10)', 61.3],
-      ['book-live', 'epubcfi(/6/20)', 65.3]
-    ]);
-    assert.equal(scheduled.size, 1);
+      persistence.schedulePositionSave('book-2', 'cfi-debounced', 50);
+      assert.equal(scheduled.size, 1);
+      state.currentStableCfi = 'cfi-flushed';
+      state.lastPercent = 60;
+      await persistence.flushPositionSave();
+      assert.equal(scheduled.size, 0, 'flushPositionSave 应清除待执行防抖定时器');
+      assert.deepEqual(saves, [['book-2', 'cfi-flushed', 60]]);
+    } finally {
+      global.setTimeout = originalSetTimeout;
+      global.clearTimeout = originalClearTimeout;
+      EpubStorage.savePosition = originalSavePosition;
+    }
   });
 
   test.it('schedulePositionSave 位置保存失败只记录告警，不留下 rejected promise', async () => {
@@ -225,12 +204,13 @@ test.describe('ReaderPersistence', () => {
     const originalSetTimeout = global.setTimeout;
     const originalClearTimeout = global.clearTimeout;
     const warnings = [];
+    let scheduledFn = null;
 
     EpubStorage.savePosition = async () => {
       throw new Error('position failed');
     };
     console.warn = (...args) => warnings.push(args);
-    global.setTimeout = () => 1;
+    global.setTimeout = (fn) => { scheduledFn = fn; return 1; };
     global.clearTimeout = () => {};
 
     try {
@@ -239,6 +219,7 @@ test.describe('ReaderPersistence', () => {
         ui: { updateChapterTitle() {}, updateBookmarkButtonState() {}, updateReadingStatsText() {} }
       });
       persistence.schedulePositionSave('book-fail-position', 'epubcfi(/6/2)', 12.3);
+      scheduledFn();
       await state.lastPositionSave;
     } finally {
       EpubStorage.savePosition = originalSavePosition;
@@ -325,6 +306,7 @@ test.describe('ReaderPersistence', () => {
 
     persistence.onRelocated({ start: { cfi: 'epubcfi(/6/2)', href: 'chapter1.xhtml' } });
     await Promise.resolve();
+    clearTimeout(state.posTimer);
 
     assert.deepEqual(updates, [23]);
     assert.equal(state.currentStableCfi, 'epubcfi(/6/2)');
@@ -337,7 +319,10 @@ test.describe('ReaderPersistence', () => {
     global.TOC = { setActive() {} };
     global.Bookmarks = { async isBookmarked() { return false; } };
     const originalSavePosition = EpubStorage.savePosition;
+    const originalSetTimeout = global.setTimeout;
+    let scheduledFn = null;
     let saved = null;
+    global.setTimeout = (fn) => { scheduledFn = fn; return 1; };
     EpubStorage.savePosition = async (...args) => { saved = args; };
     const location = { start: { cfi: 'epubcfi(/6/4)', href: 'chapter.xhtml' } };
     const state = {
@@ -372,9 +357,12 @@ test.describe('ReaderPersistence', () => {
 
     try {
       persistence.onRelocated(location);
+      assert.equal(saved, null, '防抖期间不应立即写入');
+      scheduledFn();
       await state.lastPositionSave;
     } finally {
       clearTimeout(state.posTimer);
+      global.setTimeout = originalSetTimeout;
       EpubStorage.savePosition = originalSavePosition;
     }
 
@@ -423,6 +411,7 @@ test.describe('ReaderPersistence', () => {
 
     progress = 0.8;
     persistence.onRelocated(state.rendition.currentLocation());
+    clearTimeout(state.posTimer);
     assert.notEqual(state.sessionStart, originalSessionStart);
     assert.equal(state.sessionStart.progress, 0.8, '大幅跳转后应从新进度续期');
   });
@@ -463,6 +452,7 @@ test.describe('ReaderPersistence', () => {
     });
 
     persistence.onRelocated(state.rendition.currentLocation());
+    clearTimeout(state.posTimer);
 
     assert.equal(state.sessionStart, originalSessionStart);
     assert.equal(state.lastProgress, 1 / 11);
@@ -540,6 +530,7 @@ test.describe('ReaderPersistence', () => {
     persistence.onRelocated({ start: { cfi: 'epubcfi(/6/2)', href: 'chapter.xhtml' } });
     currentCfi = 'epubcfi(/6/4)';
     persistence.onRelocated({ start: { cfi: 'epubcfi(/6/4)', href: 'chapter.xhtml' } });
+    clearTimeout(state.posTimer);
     await Promise.resolve();
 
     resolveOldBookmark(true);
@@ -555,6 +546,9 @@ test.describe('ReaderPersistence', () => {
 
     const positionCalls = [];
     const originalSavePosition = EpubStorage.savePosition;
+    const originalSetTimeout = global.setTimeout;
+    let scheduledFn = null;
+    global.setTimeout = (fn) => { scheduledFn = fn; return 1; };
     EpubStorage.savePosition = async (...args) => {
       positionCalls.push(args);
     };
@@ -612,6 +606,8 @@ test.describe('ReaderPersistence', () => {
         displayed: { page: 5, total: 12 }
       }
     });
+    assert.equal(positionCalls.length, 0, '防抖期内 onRelocated 不应立即写入');
+    scheduledFn();
     await Promise.resolve();
 
     assert.equal(state.currentStableCfi, 'epubcfi(/6/8!/4/2)');
@@ -631,6 +627,7 @@ test.describe('ReaderPersistence', () => {
     ]);
 
     await persistence.flushPositionSave();
+    global.setTimeout = originalSetTimeout;
     EpubStorage.savePosition = originalSavePosition;
 
     assert.equal(state.currentStableLocator.restoreCfi, 'epubcfi(/6/8!/4/10)');
@@ -643,6 +640,9 @@ test.describe('ReaderPersistence', () => {
 
     const positionCalls = [];
     const originalSavePosition = EpubStorage.savePosition;
+    const originalSetTimeout = global.setTimeout;
+    let scheduledFn = null;
+    global.setTimeout = (fn) => { scheduledFn = fn; return 1; };
     EpubStorage.savePosition = async (...args) => {
       positionCalls.push(args);
     };
@@ -691,12 +691,14 @@ test.describe('ReaderPersistence', () => {
     });
 
     persistence.onRelocated(state.rendition.currentLocation());
+    scheduledFn();
     await Promise.resolve();
 
     assert.equal(state.currentStableLocator.sourceCfi, 'epubcfi(/6/22!/4/180/1:0)');
     assert.equal(state.currentStableLocator.restoreCfi, undefined);
 
     await persistence.flushPositionSave();
+    global.setTimeout = originalSetTimeout;
     EpubStorage.savePosition = originalSavePosition;
 
     assert.equal(state.currentStableLocator.sourceCfi, 'epubcfi(/6/22!/4/180/1:0)');
@@ -897,7 +899,10 @@ test.describe('ReaderPersistence', () => {
       }
     };
     const originalSavePosition = EpubStorage.savePosition;
+    const originalSetTimeout = global.setTimeout;
+    let scheduledFn = null;
     const saves = [];
+    global.setTimeout = (fn) => { scheduledFn = fn; return 1; };
     EpubStorage.savePosition = async (...args) => { saves.push(args); };
 
     const persistence = ReaderPersistence.createReaderPersistence({
@@ -906,8 +911,10 @@ test.describe('ReaderPersistence', () => {
     });
 
     persistence.onRelocated(state.rendition.currentLocation());
+    scheduledFn();
     await Promise.resolve();
 
+    global.setTimeout = originalSetTimeout;
     EpubStorage.savePosition = originalSavePosition;
 
     assert.equal(state.currentStableCfi, 'epubcfi(/6/8!/4/2)');
@@ -1052,6 +1059,9 @@ test.describe('ReaderPersistence', () => {
 
     const positionCalls = [];
     const originalSavePosition = EpubStorage.savePosition;
+    const originalSetTimeout = global.setTimeout;
+    let scheduledFn = null;
+    global.setTimeout = (fn) => { scheduledFn = fn; return 1; };
     EpubStorage.savePosition = async (...args) => { positionCalls.push(args); };
 
     const state = {
@@ -1080,8 +1090,10 @@ test.describe('ReaderPersistence', () => {
       start: { index: 4, cfi: 'epubcfi(/6/12!/4/2)', href: 'chapter.xhtml' },
       end: { index: 4, cfi: 'epubcfi(/6/12!/4/80)', href: 'chapter.xhtml' }
     });
+    scheduledFn();
     await Promise.resolve();
 
+    global.setTimeout = originalSetTimeout;
     EpubStorage.savePosition = originalSavePosition;
 
     assert.equal(state.currentStableCfi, 'epubcfi(/6/12!/4/2)');
@@ -1385,6 +1397,9 @@ test.describe('ReaderPersistence', () => {
 
     const positionCalls = [];
     const originalSavePosition = EpubStorage.savePosition;
+    const originalSetTimeout = global.setTimeout;
+    let scheduledFn = null;
+    global.setTimeout = (fn) => { scheduledFn = fn; return 1; };
     EpubStorage.savePosition = async (...args) => { positionCalls.push(args); };
 
     const state = {
@@ -1432,8 +1447,10 @@ test.describe('ReaderPersistence', () => {
         displayed: { page: 4, total: 12 }
       }
     });
+    scheduledFn();
     await Promise.resolve();
 
+    global.setTimeout = originalSetTimeout;
     EpubStorage.savePosition = originalSavePosition;
 
     // 应使用 relocated 事件 CFI，而非 currentLocation() 的旧 CFI
@@ -1452,6 +1469,9 @@ test.describe('ReaderPersistence', () => {
 
     const positionCalls = [];
     const originalSavePosition = EpubStorage.savePosition;
+    const originalSetTimeout = global.setTimeout;
+    let scheduledFn = null;
+    global.setTimeout = (fn) => { scheduledFn = fn; return 1; };
     EpubStorage.savePosition = async (...args) => { positionCalls.push(args); };
 
     const state = {
@@ -1506,18 +1526,18 @@ test.describe('ReaderPersistence', () => {
     });
     await Promise.resolve();
 
-    EpubStorage.savePosition = originalSavePosition;
-
     assert.equal(state.currentStableCfi, 'epubcfi(/6/10!/4/2)');
     assert.equal(state.currentStableLocator.href, 'ch2.xhtml');
     assert.equal(state.currentStableLocator.index, 2);
     assert.equal(state.currentStableLocator.page, 6);
     assert.equal(state.currentStableLocator.restoreCfi, undefined);
-    assert.equal(positionCalls[0][1], 'epubcfi(/6/10!/4/2)');
-    assert.equal(positionCalls[0][3].href, 'ch2.xhtml');
+    assert.equal(positionCalls.length, 0, '500ms 防抖期内不应立即落盘');
 
     await persistence.flushPositionSave();
+    global.setTimeout = originalSetTimeout;
     EpubStorage.savePosition = originalSavePosition;
+    assert.equal(positionCalls[0][1], 'epubcfi(/6/10!/4/2)');
+    assert.equal(positionCalls[0][3].href, 'ch2.xhtml');
     assert.equal(state.currentStableLocator.restoreCfi, 'epubcfi(/6/10!/4/12)');
   });
 
@@ -1528,6 +1548,9 @@ test.describe('ReaderPersistence', () => {
 
     const positionCalls = [];
     const originalSavePosition = EpubStorage.savePosition;
+    const originalSetTimeout = global.setTimeout;
+    let scheduledFn = null;
+    global.setTimeout = (fn) => { scheduledFn = fn; return 1; };
     EpubStorage.savePosition = async (...args) => { positionCalls.push(args); };
 
     const oldLocator = {
@@ -1589,6 +1612,7 @@ test.describe('ReaderPersistence', () => {
     });
 
     persistence.onRelocated(state.rendition.currentLocation());
+    scheduledFn();
     await Promise.resolve();
 
     assert.equal(state.currentStableCfi, 'epubcfi(/6/10!/4/2)');
@@ -1598,6 +1622,7 @@ test.describe('ReaderPersistence', () => {
     assert.equal(state.currentStableLocator.restoreCfi, undefined);
 
     await persistence.flushPositionSave();
+    global.setTimeout = originalSetTimeout;
     EpubStorage.savePosition = originalSavePosition;
 
     assert.equal(state.currentStableLocator.restoreCfi, 'epubcfi(/6/10!/4/12)');
@@ -1827,6 +1852,7 @@ test.describe('ReaderPersistence', () => {
     });
 
     persistence.onRelocated({ start: { cfi: 'epubcfi(/6/2)', href: 'ch1.xhtml' } });
+    clearTimeout(state.posTimer);
     await Promise.resolve();
 
     // 章节标题应通过 ui.updateChapterTitle 更新，而非直接操作 DOM
@@ -1874,6 +1900,7 @@ test.describe('ReaderPersistence', () => {
     });
 
     persistence.onRelocated({ start: { cfi: 'epubcfi(/6/2)', href: 'ch.xhtml' } });
+    clearTimeout(state.posTimer);
     await Promise.resolve();
 
     // 书签状态应通过 ui.updateBookmarkButtonState 更新
@@ -1961,6 +1988,7 @@ test.describe('ReaderPersistence', () => {
     persistence.onRelocated({
       start: { index: 1, cfi: 'epubcfi(/6/4!/4/2)', href: 'ch1.xhtml', displayed: { page: 2, total: 5 } }
     });
+    clearTimeout(state.posTimer);
     await Promise.resolve();
 
     assert.equal(caretCallCount, 0, 'onRelocated 不应在翻页热路径上触发 caretRangeFromPoint');
@@ -2058,6 +2086,7 @@ test.describe('ReaderPersistence', () => {
     persistence.onRelocated({
       start: { index: 1, cfi: 'epubcfi(/6/4!/4/2)', href: 'ch1.xhtml', displayed: { page: 2, total: 5 } }
     });
+    clearTimeout(state.posTimer);
     await Promise.resolve();
 
     assert.equal(state.currentStableCfi, 'epubcfi(/6/4!/4/2)', '应优先采用 eventPosition.cfi 而非 currentLocation 读出的旧 CFI');
@@ -2238,6 +2267,7 @@ test.describe('ReaderPersistence', () => {
     });
 
     persistence.onRelocated({ start: { cfi: 'cfi-start', href: 'chapter1.xhtml' } });
+    clearTimeout(state.posTimer);
 
     assert.ok(state.sessionStart, 'sessionStart 应被惰性建立');
     assert.equal(state.sessionStart.progress, 0.35);
@@ -2276,7 +2306,65 @@ test.describe('ReaderPersistence', () => {
     });
 
     persistence.onRelocated({ start: { cfi: 'cfi-start', href: 'ch1.xhtml' } });
+    clearTimeout(state.posTimer);
     assert.strictEqual(updateProgressCalled, false, '拖拽进度条过程中不应调用 ui.updateProgress');
+  });
+
+  test.it('onRelocated 同章连续翻页跳过冗余目录更新，切章或切书后恢复更新', () => {
+    const titleCalls = [];
+    const tocActiveCalls = [];
+    global.TOC = { setActive(href) { tocActiveCalls.push(href); } };
+    global.Bookmarks = { async isBookmarked() { return false; } };
+
+    const state = {
+      isResizing: false,
+      isRestoringPosition: false,
+      currentBookId: 'book-toc-skip-1',
+      currentStableCfi: null,
+      lastPercent: null,
+      lastProgress: 0,
+      sessionStart: null,
+      isBookLoaded: true,
+      prefs: { layout: 'paginated' },
+      book: {
+        locations: { length: () => 10, percentageFromCfi: () => 0.2 },
+        navigation: {
+          toc: [
+            { href: 'ch1.xhtml', label: '第一章' },
+            { href: 'ch2.xhtml', label: '第二章' }
+          ]
+        }
+      },
+      rendition: { currentLocation() { return null; } }
+    };
+
+    const persistence = ReaderPersistence.createReaderPersistence({
+      state,
+      ui: {
+        updateProgress() {},
+        updateChapterTitle(title) { titleCalls.push(title); },
+        updateBookmarkButtonState() {},
+        updateReadingStatsText() {}
+      }
+    });
+
+    try {
+      persistence.onRelocated({ start: { cfi: 'epubcfi(/6/2!/4/2)', href: 'ch1.xhtml' } });
+      persistence.onRelocated({ start: { cfi: 'epubcfi(/6/2!/4/8)', href: 'ch1.xhtml' } });
+      assert.deepEqual(titleCalls, ['第一章']);
+      assert.deepEqual(tocActiveCalls, ['ch1.xhtml']);
+
+      persistence.onRelocated({ start: { cfi: 'epubcfi(/6/4!/4/2)', href: 'ch2.xhtml' } });
+      assert.deepEqual(titleCalls, ['第一章', '第二章']);
+      assert.deepEqual(tocActiveCalls, ['ch1.xhtml', 'ch2.xhtml']);
+
+      state.currentBookId = 'book-toc-skip-2';
+      persistence.onRelocated({ start: { cfi: 'epubcfi(/6/4!/4/2)', href: 'ch2.xhtml' } });
+      assert.deepEqual(titleCalls, ['第一章', '第二章', '第二章']);
+      assert.deepEqual(tocActiveCalls, ['ch1.xhtml', 'ch2.xhtml', 'ch2.xhtml']);
+    } finally {
+      clearTimeout(state.posTimer);
+    }
   });
 });
 

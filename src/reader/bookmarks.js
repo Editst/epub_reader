@@ -14,6 +14,8 @@
   listEl: null,
   _boundDocument: null,
   _loadSeq: 0,
+  _cachedBookId: '',
+  _cachedBookmarks: null,
 
   init() {
     this.panel = document.getElementById('bookmarks-panel');
@@ -41,6 +43,8 @@
   setBook(bookId, rendition) {
     this.bookId = bookId;
     this.rendition = rendition;
+    this._cachedBookId = '';
+    this._cachedBookmarks = null;
     this._loadBookmarksSafely();
   },
 
@@ -81,7 +85,11 @@
         return current;
       });
       if (bookId !== this.bookId) return;
-      if (Array.isArray(bookmarks)) this.renderList(bookmarks);
+      if (Array.isArray(bookmarks)) {
+        this._cachedBookId = bookId;
+        this._cachedBookmarks = bookmarks.slice();
+        this.renderList(bookmarks);
+      }
     } catch (err) {
       console.warn('[Bookmarks] toggle bookmark failed:', err);
     }
@@ -91,8 +99,13 @@
     const bookId = this.bookId;
     const progressPercent = Number.isFinite(progress) ? Math.round(progress * 1000) / 10 : null;
     try {
+      if (this._cachedBookmarks !== null && this._cachedBookId === bookId) {
+        return this._findBookmarkIndex(this._cachedBookmarks, cfi, chapterName, progressPercent) >= 0;
+      }
       const bookmarks = await EpubStorage.getBookmarks(bookId);
       if (bookId !== this.bookId || !Array.isArray(bookmarks)) return false;
+      this._cachedBookId = bookId;
+      this._cachedBookmarks = bookmarks.slice();
       return this._findBookmarkIndex(bookmarks, cfi, chapterName, progressPercent) >= 0;
     } catch (err) {
       console.warn('[Bookmarks] isBookmarked error:', bookId, cfi, err);
@@ -105,6 +118,13 @@
     const loadSeq = ++this._loadSeq;
     const bookmarks = await EpubStorage.getBookmarks(bookId);
     if (loadSeq !== this._loadSeq || bookId !== this.bookId) return;
+    if (Array.isArray(bookmarks)) {
+      this._cachedBookId = bookId;
+      this._cachedBookmarks = bookmarks.slice();
+    } else {
+      this._cachedBookId = '';
+      this._cachedBookmarks = null;
+    }
     this.renderList(bookmarks);
   },
 
@@ -173,7 +193,11 @@
               : false
           );
           if (bookId !== this.bookId) return;
-          if (Array.isArray(bms)) this.renderList(bms);
+          if (Array.isArray(bms)) {
+            this._cachedBookId = bookId;
+            this._cachedBookmarks = bms.slice();
+            this.renderList(bms);
+          }
           if (this.rendition && typeof this.rendition.currentLocation === 'function') {
             const loc = this.rendition.currentLocation();
             if (loc && loc.start && bm.cfi === loc.start.cfi) {
@@ -224,6 +248,8 @@
   reset() {
     this.closePanel();
     this._loadSeq++;
+    this._cachedBookId = '';
+    this._cachedBookmarks = null;
     this.bookId = '';
     this.rendition = null;
     this.navigate = null;

@@ -170,6 +170,62 @@ test.describe('Utils 业务逻辑 (速度模型与 ETA)', () => {
     assert.equal(Utils.countReadingUnits('   Hello,   world!   '), 2);
   });
 
+  test.it('countReadingUnits: 与 Unicode 正则参考模型在混合文本、撇号、代理对与全 BMP 码点上 100% 一致', () => {
+    const cjkRe = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+    const cjkTest = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+    const wordRe = /[\p{L}\p{N}\p{M}]+(?:['’][\p{L}\p{N}\p{M}]+)*/gu;
+    function refCount(value) {
+      if (!value) return 0;
+      const cjkMatches = value.match(cjkRe);
+      const cjkCount = cjkMatches ? cjkMatches.length : 0;
+      if (cjkCount === 0) {
+        const words = value.match(wordRe);
+        return words ? words.length : 0;
+      }
+      let wordCount = 0;
+      for (const m of value.matchAll(wordRe)) {
+        if (!cjkTest.test(m[0])) wordCount++;
+        else {
+          const sub = m[0].replace(cjkRe, ' ').match(wordRe);
+          if (sub) wordCount += sub.length;
+        }
+      }
+      return cjkCount + wordCount;
+    }
+
+    const samples = [
+      '',
+      "a'b",
+      "don't",
+      "don’t",
+      "a''b",
+      "'hello'",
+      "中文's",
+      "don't中文",
+      "a'中文'b",
+      "cafe\u0301’s",
+      '𠮷野家 𠀀𠀁 test',
+      '々〇ー〜・「」『』【】—…',
+      'Привет мир 123 Καλημέρα العالم',
+      '日本語のテスト：かな・カナ・漢字・한글！',
+      '1984年12月31日，Chapter 10: A.B.C.'
+    ];
+    for (const s of samples) {
+      assert.equal(Utils.countReadingUnits(s), refCount(s), `Mismatch on sample: ${s}`);
+    }
+
+    // Full BMP parity sweep (grouped into chunks for fast exhaustive check)
+    let chunk = '';
+    for (let cp = 0; cp <= 0xFFFF; cp++) {
+      if (cp >= 0xD800 && cp <= 0xDFFF) continue;
+      chunk += String.fromCodePoint(cp) + ' ';
+      if (chunk.length >= 4096 || cp === 0xFFFF) {
+        assert.equal(Utils.countReadingUnits(chunk), refCount(chunk), `BMP mismatch ending at U+${cp.toString(16)}`);
+        chunk = '';
+      }
+    }
+  });
+
   test.it('computeSessionWeight: 连续阅读权重高于跳读', () => {
     const continuous = Utils.computeSessionWeight(0.04, 180);
     const skipping = Utils.computeSessionWeight(0.25, 50);

@@ -167,9 +167,9 @@ test.describe('Progress Restore — isRestoringPosition 保护', () => {
 
   /**
    * 验证 isRestoringPosition = false（正常阅读）时，
-   * onRelocated 正常触发 schedulePositionSave。
+   * onRelocated 调度 500ms 尾沿防抖保存位置。
    */
-  test.it('isRestoringPosition 为 false 时 onRelocated 正常保存位置', () => {
+  test.it('isRestoringPosition 为 false 时 onRelocated 防抖保存位置', () => {
     const { document } = createMockDocument(['chapter-title']);
     global.document = document;
 
@@ -189,7 +189,9 @@ test.describe('Progress Restore — isRestoringPosition 保护', () => {
     const origSavePosition = EpubStorage.savePosition;
     EpubStorage.savePosition = async () => { savePositionCalls++; };
     const origSetTimeout = global.setTimeout;
-    global.setTimeout = (fn) => { return 999; };
+    let scheduledFn = null;
+    let scheduledMs = null;
+    global.setTimeout = (fn, ms) => { scheduledFn = fn; scheduledMs = ms; return 999; };
 
     const mockUi = { updateProgress() {}, updateChapterTitle() {}, updateBookmarkButtonState() {}, updateReadingStatsText() {} };
     const persistence = ReaderPersistence.createReaderPersistence({ state, ui: mockUi });
@@ -198,10 +200,15 @@ test.describe('Progress Restore — isRestoringPosition 保护', () => {
       start: { cfi: 'epubcfi(/6/10)', href: 'chapter5.xhtml' }
     });
 
+    assert.equal(savePositionCalls, 0, '防抖窗口内不应立即调用 savePosition');
+    assert.equal(scheduledMs, 500, '应使用 500ms 尾沿防抖');
+    assert.equal(typeof scheduledFn, 'function');
+    scheduledFn();
+
     EpubStorage.savePosition = origSavePosition;
     global.setTimeout = origSetTimeout;
 
-    assert.equal(savePositionCalls, 1, '正常阅读时应调用 savePosition');
+    assert.equal(savePositionCalls, 1, '防抖定时器触发后应调用 savePosition');
     assert.equal(state.currentStableCfi, 'epubcfi(/6/10)');
     assert.equal(state.lastPercent, 50.0);
   });

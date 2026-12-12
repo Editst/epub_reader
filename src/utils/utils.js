@@ -9,9 +9,43 @@
 const READING_SPEED_MIN_SAMPLED_PROGRESS = 0.01;
 const READING_SPEED_MIN_SAMPLED_SECONDS = 120;
 const READING_CONTENT_UNIT_VERSION = 1;
-const CJK_READING_UNIT_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
 const CJK_CHAR_TEST_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
-const NON_CJK_READING_WORD_PATTERN = /[\p{L}\p{N}\p{M}]+(?:['’][\p{L}\p{N}\p{M}]+)*/gu;
+const NON_CJK_WORD_CHAR_PATTERN = /[\p{L}\p{N}\p{M}]/u;
+
+function _classifyReadingCodePoint(cp) {
+  // 0 = other, 1 = CJK char, 2 = non-CJK word char, 3 = apostrophe (' or ’)
+  if (cp < 0x80) {
+    if ((cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)) return 2;
+    if (cp === 0x27) return 3;
+    return 0;
+  }
+  if (
+    (cp >= 0x4E00 && cp <= 0x9FFF) ||
+    (cp >= 0x3400 && cp <= 0x4DBF) ||
+    (cp >= 0x3041 && cp <= 0x3096) ||
+    (cp >= 0x30A1 && cp <= 0x30FA) ||
+    (cp >= 0xAC00 && cp <= 0xD7A3)
+  ) {
+    return 1;
+  }
+  if (cp === 0x2019) return 3;
+  if (
+    (cp >= 0x2000 && cp <= 0x206F) ||
+    (cp >= 0x3000 && cp <= 0x3004) ||
+    (cp >= 0x3008 && cp <= 0x3020) ||
+    cp === 0x3030 ||
+    (cp >= 0xFF01 && cp <= 0xFF0F) ||
+    (cp >= 0xFF1A && cp <= 0xFF20) ||
+    (cp >= 0xFF3B && cp <= 0xFF40) ||
+    (cp >= 0xFF5B && cp <= 0xFF65)
+  ) {
+    return 0;
+  }
+  const ch = String.fromCodePoint(cp);
+  if (CJK_CHAR_TEST_PATTERN.test(ch)) return 1;
+  if (NON_CJK_WORD_CHAR_PATTERN.test(ch)) return 2;
+  return 0;
+}
 
 const Utils = {
 
@@ -166,25 +200,36 @@ const Utils = {
    */
   countReadingUnits(text) {
     const value = String(text ?? '');
-    if (!value) return 0;
-    const cjkMatches = value.match(CJK_READING_UNIT_PATTERN);
-    const cjkCount = cjkMatches ? cjkMatches.length : 0;
-    if (cjkCount === 0) {
-      const words = value.match(NON_CJK_READING_WORD_PATTERN);
-      return words ? words.length : 0;
-    }
+    const len = value.length;
+    if (!len) return 0;
 
-    let wordCount = 0;
-    for (const match of value.matchAll(NON_CJK_READING_WORD_PATTERN)) {
-      const token = match[0];
-      if (!CJK_CHAR_TEST_PATTERN.test(token)) {
-        wordCount++;
+    let count = 0;
+    let inWord = false;
+    for (let i = 0; i < len;) {
+      const cp = value.codePointAt(i);
+      const step = cp > 0xFFFF ? 2 : 1;
+      const cls = _classifyReadingCodePoint(cp);
+      if (cls === 1) {
+        count++;
+        inWord = false;
+      } else if (cls === 2) {
+        if (!inWord) {
+          count++;
+          inWord = true;
+        }
+      } else if (cls === 3) {
+        if (inWord && i + step < len) {
+          const nextCp = value.codePointAt(i + step);
+          inWord = _classifyReadingCodePoint(nextCp) === 2;
+        } else {
+          inWord = false;
+        }
       } else {
-        const subWords = token.replace(CJK_READING_UNIT_PATTERN, ' ').match(NON_CJK_READING_WORD_PATTERN);
-        if (subWords) wordCount += subWords.length;
+        inWord = false;
       }
+      i += step;
     }
-    return cjkCount + wordCount;
+    return count;
   },
 
   /**
