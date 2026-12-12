@@ -712,9 +712,247 @@
       });
     }
 
+    function _isNativeEngineMode() {
+      if (typeof window === 'undefined' || !window.location) return false;
+      const params = new URLSearchParams(window.location.search || '');
+      return params.get('engine') === 'native' &&
+        typeof window.EpubBook !== 'undefined' &&
+        typeof window.EpubRenderer !== 'undefined';
+    }
+
+    async function _initializeNativeBook(fileData, bookId, fileName, targetCfi, openStartedAt, openLifecycleSeq) {
+      if (typeof ui.setReaderVisible === 'function') ui.setReaderVisible(true);
+      if (typeof ui.setReaderDimmed === 'function') ui.setReaderDimmed(true);
+      if (typeof ui.clearReaderError === 'function') ui.clearReaderError();
+
+      state.currentBookId = bookId;
+      state.currentFileName = fileName || '';
+      state.isBookLoaded = false;
+      state.isLayoutStable = false;
+      state.navLock = false;
+      appliedLayout = null;
+
+      const [prefs, meta] = await Promise.all([
+        _attemptStorage('load preferences', () => EpubStorage.getPreferences(), null),
+        _attemptStorage('load book metadata', () => EpubStorage.getBookMeta(bookId), null)
+      ]);
+      _assertOpenActive(openLifecycleSeq);
+      state.prefs = { ...state.prefs, ...(prefs || {}) };
+      ui.syncPrefsToControls();
+      state.activeReadingSeconds = (meta && meta.time) ? meta.time : 0;
+      state.pendingReadingSeconds = 0;
+      state.lastReadingTimeSave = null;
+      state.cachedSpeed = (meta && meta.speed)
+        ? meta.speed
+        : { sampledSeconds: 0, sampledProgress: 0, contentUnitCount: null, contentUnitVersion: 0 };
+      persistence.startReadingTimer();
+
+      const nativeBook = await EpubBook.open(normalizeBookData(fileData));
+      _assertOpenActive(openLifecycleSeq);
+
+      const viewerEl = document.getElementById('epub-viewer');
+      const renderer = EpubRenderer.create(viewerEl);
+      const openedLayout = state.prefs.layout || 'paginated';
+      await renderer.loadBook(nativeBook, {
+        layout: openedLayout,
+        spread: state.prefs.spread || 'auto',
+        typography: {
+          fontSize: state.prefs.fontSize || 18,
+          lineHeight: state.prefs.lineHeight || 1.8,
+          fontFamily: state.prefs.fontFamily || '',
+          paragraphIndent: state.prefs.paragraphIndent !== false
+        }
+      });
+
+      const contentHooks = [];
+      const eventHandlers = { relocated: new Set(), displayed: new Set(), selected: new Set() };
+      const toEpubJsLocation = (loc) => {
+        if (!loc) return null;
+        return {
+          atStart: loc.spineIndex === 0 && loc.page <= 1,
+          start: {
+            cfi: loc.anchor,
+            href: loc.href,
+            index: loc.spineIndex,
+            percentage: (loc.percentage || 0) / 100,
+            displayed: { page: loc.page, total: loc.total }
+          }
+        };
+      };
+
+      const spineAdapter = {
+        length: nativeBook.spine.length,
+        get(idxOrHref) {
+          let s = Number.isInteger(idxOrHref) ? idxOrHref : -1;
+          if (s < 0 && typeof idxOrHref === 'string') {
+            s = nativeBook.resolveHref('', idxOrHref).spineIndex;
+          }
+          if (s < 0 || s >= nativeBook.spine.length) return null;
+          const item = nativeBook.spine[s];
+          return {
+            index: s,
+            href: item.zipPath,
+            url: item.zipPath,
+            async load() {
+              const html = await nativeBook.getSectionRawHtml(s);
+              const parsed = new DOMParser().parseFromString(html, 'application/xhtml+xml');
+              return parsed.querySelector('parsererror')
+                ? new DOMParser().parseFromString(html, 'text/html')
+                : parsed;
+            },
+            unload() {}
+          };
+        }
+      };
+
+      const bookAdapter = {
+        __nativeBook: nativeBook,
+        ready: Promise.resolve(),
+        spine: spineAdapter,
+        navigation: { toc: nativeBook.toc },
+        archive: { getText: async (zipPath) => nativeBook.getSectionRawHtml(nativeBook.resolveHref('', zipPath).spineIndex) },
+        resolve: (href) => nativeBook.resolveHref('', href).zipPath,
+        loaded: {
+          metadata: Promise.resolve({ title: nativeBook.metadata.title, creator: nativeBook.metadata.author }),
+          navigation: Promise.resolve({ toc: nativeBook.toc })
+        },
+        locations: {
+          length: () => Math.max(1, nativeBook.spine.length * 10),
+          percentageFromCfi: (anchor) => {
+            const p = EpubAnchor.parse(anchor);
+            return p ? nativeBook.progressFromAnchor(p.s, p.o) : 0;
+          },
+          cfiFromPercentage: (pct) => {
+            const res = nativeBook.anchorFromProgress(pct);
+            return EpubAnchor.encodePoint(res.s, 0);
+          }
+        },
+        destroy: () => nativeBook.destroy()
+      };
+
+      const getContentsList = () => {
+        const d = renderer.iframe.contentDocument;
+        const w = renderer.iframe.contentWindow;
+        const loc = renderer.getCurrentLocation();
+        if (!d) return [];
+        return [{
+          document: d,
+          window: w,
+          sectionIndex: loc ? loc.spineIndex : 0,
+          section: { href: loc ? loc.href : '', index: loc ? loc.spineIndex : 0 }
+        }];
+      };
+
+      const renditionAdapter = {
+        __isNativeAdapter: true,
+        __renderer: renderer,
+        hooks: {
+          content: {
+            register(fn) {
+              if (typeof fn === 'function') contentHooks.push(fn);
+            }
+          }
+        },
+        themes: {
+          default() {},
+          override(prop, val) {
+            if (prop === 'background') renderer.setThemeVars({ bg: val });
+            if (prop === 'color') renderer.setThemeVars({ color: val });
+          }
+        },
+        display: (t) => renderer.display(t),
+        next: () => renderer.next(),
+        prev: () => renderer.prev(),
+        resize: () => renderer.resize(),
+        spread: (sp) => renderer.setSpread(sp),
+        currentLocation: () => toEpubJsLocation(renderer.getCurrentLocation()),
+        getContents: getContentsList,
+        on(ev, fn) { if (eventHandlers[ev]) eventHandlers[ev].add(fn); },
+        off(ev, fn) { if (eventHandlers[ev]) eventHandlers[ev].delete(fn); },
+        destroy: () => renderer.destroy()
+      };
+
+      renderer.on('chapter-rendered', () => {
+        const contentsList = getContentsList();
+        if (contentsList.length) {
+          for (const fn of contentHooks) {
+            try { fn(contentsList[0]); } catch (err) { console.warn('[NativeAdapter] content hook failed:', err); }
+          }
+        }
+        for (const fn of eventHandlers.displayed) fn();
+      });
+      renderer.on('relocated', (loc) => {
+        const mapped = toEpubJsLocation(loc);
+        for (const fn of eventHandlers.relocated) fn(mapped);
+      });
+      renderer.on('link-click', ({ href }) => {
+        if (href) navigateTo(href);
+      });
+
+      state.book = bookAdapter;
+      state.rendition = renditionAdapter;
+      window.__NATIVE_ENGINE__ = { book: nativeBook, renderer, adapter: bookAdapter };
+
+      _hookRenditionEvents(renditionAdapter, state.prefs.theme);
+
+      // Cover fire-and-forget
+      (async () => {
+        try {
+          if (await EpubStorage.getCover(bookId)) return;
+          const blob = await nativeBook.getCoverBlob();
+          if (blob) await EpubStorage.saveCover(bookId, blob);
+        } catch (err) {
+          console.warn('[Runtime] native cover extraction failed:', err);
+        }
+      })();
+
+      ui.setBookTitle(nativeBook.metadata.title || state.currentFileName);
+      _attemptStorage('store book identity', () => EpubStorage.saveBookIdentity(bookId, {
+        title: nativeBook.metadata.title || '',
+        author: nativeBook.metadata.author || ''
+      }), undefined);
+
+      state.isRestoringPosition = true;
+      state.isLayoutStable = false;
+      try {
+        const savedPos = meta && meta.pos ? meta.pos : null;
+        const target = targetCfi || savedPos?.anchor || savedPos?.cfi || null;
+        await renderer.display(target);
+      } finally {
+        state.isRestoringPosition = false;
+        state.isLayoutStable = true;
+      }
+
+      console.info('[Runtime] open_to_first_render(ms):', Date.now() - openStartedAt);
+      _mountFeatureModules();
+      const contentsAfterMount = getContentsList();
+      if (contentsAfterMount.length) {
+        for (const fn of contentHooks) {
+          try { fn(contentsAfterMount[0]); } catch (err) { console.warn('[NativeAdapter] post-mount hook failed:', err); }
+        }
+      }
+
+      ui.showLoading(false);
+      if (typeof ui.setReaderDimmed === 'function') ui.setReaderDimmed(false);
+      state.isBookLoaded = true;
+      appliedLayout = openedLayout;
+      state.locationsStatus = 'ready';
+
+      nativeBook.ensureMetricsAndCorpus().then((res) => {
+        if (res && state.book === bookAdapter) {
+          EpubStorage.saveReadingSpeed(bookId, { contentUnitCount: res.totalUnits, contentUnitVersion: CONTENT_UNIT_VERSION }).catch((err) => {
+            console.warn('[Runtime] saveReadingSpeed failed:', err);
+          });
+        }
+      }).catch((err) => console.warn('[Runtime] ensureMetricsAndCorpus failed:', err));
+    }
+
     async function _initializeBook(
       fileData, bookId, fileName, targetCfi, openStartedAt, openLifecycleSeq
     ) {
+      if (_isNativeEngineMode()) {
+        return _initializeNativeBook(fileData, bookId, fileName, targetCfi, openStartedAt, openLifecycleSeq);
+      }
       if (typeof ui.setReaderVisible === 'function') ui.setReaderVisible(true);
       if (typeof ui.setReaderDimmed === 'function') ui.setReaderDimmed(true);
       if (typeof ui.clearReaderError === 'function') ui.clearReaderError();
@@ -1163,6 +1401,15 @@
       if (!state.book || !state.isBookLoaded) {
         state.prefs.layout = layout;
         ui.syncPrefsToControls();
+        _saveLayoutPreferenceSafely(layout);
+        return true;
+      }
+
+      if (state.rendition?.__isNativeAdapter && state.rendition.__renderer) {
+        state.prefs.layout = layout;
+        ui.syncPrefsToControls();
+        await state.rendition.__renderer.setLayout(layout);
+        appliedLayout = layout;
         _saveLayoutPreferenceSafely(layout);
         return true;
       }
