@@ -4,28 +4,13 @@
  *
  * ── Architecture ──────────────────────────────────────────────────────────────
  *
- *  Per section load (hookRendition → hooks.content callback):
- *    Phase 0  _buildDocContext()  Scan document ONCE; cache into WeakSets.
+ *  Per chapter render (renderer 'chapter-rendered' → _hookChapter):
+ *    Phase 0  _buildDocContext()  Scan chapter container ONCE; cache into WeakSets.
  *    Phase 1  isBackLink()        Is this link a "return to text" anchor?
  *    Phase 2  isFootnoteLink()    Is this link a forward footnote reference?
- *    Stamp    removeAttribute / onclick=null / data-footnote-href / CSS class
- *    Guard    doc-level capture handler → showFootnote() on click
- *    Cleanup  contents 'destroy' → cancel token + remove listener
- *
- * ── Key design decisions ──────────────────────────────────────────────────────
- *
- *  epub.js onclick conflict
- *    epub.js hooks.content runs BEFORE ours (registered in Rendition constructor).
- *    It sets link.onclick = function(){ rendition.display(href) } for every a[href].
- *    onclick is an IDL attribute, not an addEventListener listener — it cannot be
- *    stopped by stopImmediatePropagation(). We null it explicitly after stamping.
- *
- *  Why only contents 'destroy' for cleanup, NOT rendition 'relocated'
- *    epub.js fires 'relocated' on every page turn within a chapter AND on initial
- *    layout completion — not only on chapter transitions. Binding cancelToken to
- *    'relocated' caused it to die the moment the section finished rendering,
- *    making all subsequent clicks silently no-op.
- *    'destroy' fires exactly once, when the iframe is torn down.
+ *    Stamp    removeAttribute('href') / data-footnote-href / CSS class
+ *    Trigger  renderer 'link-click' → showFootnote() on footnote click
+ *    Guard    _contextSeq + cancelToken abort in-flight async lookups on book switch
  *
  *  isBackLink / isFootnoteLink symmetry for numeric markers
  *    Calibre-generated books have no epub:type markup, so pre-indexed footnote
@@ -91,7 +76,6 @@ const _BLOCK_TAGS = new Set([
   'p', 'div', 'li', 'aside', 'section', 'blockquote',
   'dd', 'dt', 'figure', 'figcaption', 'article'
 ]);
-const _PAGINATION_SETTLE_MS = 100;
 const _TOC_MIN_ITEMS = 3;
 const _TOC_LINK_TEXT_MIN_LENGTH = 10;
 const _TOC_LONG_LINK_RATIO = 0.6;
@@ -111,8 +95,7 @@ const _POPUP_BLOCKED_TAGS = new Set([
   'svg', 'math', 'canvas', 'marquee'
 ]);
 
-const _hookedRenditions = new WeakSet();
-const _hookedContentDocuments = new WeakSet();
+const _hookedSections = new WeakSet();
 
 function _hasSup(link) {
   if (!link) return false;
@@ -218,6 +201,7 @@ function _isCrossDocumentTargetBeforeSource(ctx, sectionHref) {
 
 function _readContentsSectionIndex(contents) {
   return _asSpineIndex(
+    contents?.spineIndex ??
     contents?.sectionIndex ??
     contents?.section?.index ??
     contents?.index
@@ -226,6 +210,8 @@ function _readContentsSectionIndex(contents) {
 
 function _readContentsSectionHref(contents) {
   return _normalizeSectionHref(
+    contents?.zipPath ??
+    contents?.section?.zipPath ??
     contents?.section?.href ??
     contents?.href ??
     contents?.location?.href ??
@@ -246,11 +232,11 @@ function _indexSpineContext(ctx, book, contents) {
     const byHref = new Map();
     const byFilename = new Map();
     const hrefByIndex = new Map();
-    const length = Number(spine?.length);
-    if (spine && typeof spine.get === 'function' && Number.isFinite(length) && length > 0) {
+    const length = Array.isArray(spine) ? spine.length : Number(spine?.length);
+    if (spine && Number.isFinite(length) && length > 0) {
       for (let i = 0; i < length; i++) {
-        const section = spine.get(i);
-        const href = _normalizeSectionHref(section?.href);
+        const section = typeof spine.get === 'function' ? spine.get(i) : spine[i];
+        const href = _normalizeSectionHref(section?.zipPath || section?.href);
         if (!href) continue;
 
         const index = _asSpineIndex(section?.index);
@@ -459,28 +445,44 @@ function _sanitizePopupHtml(html) {
   return template.innerHTML;
 }
 
-// ── Click handler factory ─────────────────────────────────────────────────────
-// One function instance per section load, shared across all footnote links.
-// Links are identified by their data attribute — zero false positives.
-function _makeDocCaptureHandler(mod, contents, cancelToken, context) {
-  return function _epubFnCaptureHandler(e) {
-    if (cancelToken.cancelled) return;
-    if (!mod._isCurrentContext(context)) return;
+function _parseSectionHtml(rawHtml) {
+  if (!rawHtml) return null;
+  if (typeof rawHtml === 'object' && typeof rawHtml.querySelector === 'function') return rawHtml;
+  if (typeof DOMParser === 'undefined') return null;
+  try {
+    return new DOMParser().parseFromString(String(rawHtml), 'text/html');
+  } catch (err) {
+    console.warn('[Annotations] _parseSectionHtml failed:', err);
+    return null;
+  }
+}
 
-    // e.target may be <sup> or other child inside the <a> — walk up
-    const link = e.target.closest('a');
-    if (!link) return;
+function _getSpineItemCount(book) {
+  const spine = book?.spine;
+  if (!spine) return 0;
+  return Array.isArray(spine) ? spine.length : (Number(spine.length) || 0);
+}
 
-    const href = link.getAttribute(_FN_DATA_ATTR);
-    if (!href) return;
+function _getSpineItemAt(book, index) {
+  const spine = book?.spine;
+  if (!spine || index < 0) return null;
+  return typeof spine.get === 'function' ? spine.get(index) : (spine[index] || null);
+}
 
-    // Fully intercept — no epub.js handler or browser default will fire
-    e.preventDefault();
-    e.stopPropagation();
-    e.stopImmediatePropagation();
-
-    mod.showFootnote(href, contents, cancelToken, context);
-  };
+function _findSpineItemByPath(book, targetPath) {
+  const norm = _normalizeSectionHref(targetPath);
+  if (!norm) return null;
+  const count = _getSpineItemCount(book);
+  for (let i = 0; i < count; i++) {
+    const item = _getSpineItemAt(book, i);
+    if (!item) continue;
+    const itemZip = _normalizeSectionHref(item.zipPath);
+    const itemHref = _normalizeSectionHref(item.href);
+    if ((itemZip && itemZip === norm) || (itemHref && itemHref === norm)) {
+      return { item, index: _asSpineIndex(item.index) >= 0 ? item.index : i };
+    }
+  }
+  return null;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -491,11 +493,13 @@ const Annotations = {
   body     : null,
   titleEl  : null,
   book     : null,
-  rendition: null,
+  renderer : null,
   _boundDocument: null,
   _contextSeq: 0,
   _sectionDocCache: new Map(),
   _targetIdIndex: new Map(),
+  _rendererOffs: [],
+  _chapterCancelTokens: new WeakMap(),
 
   // ── Initialisation ──────────────────────────────────────────────────────────
 
@@ -530,16 +534,49 @@ const Annotations = {
 
   mount(context) {
     if (!context) return;
+    this._clearRendererListeners();
     this.navigate = typeof context.navigate === 'function' ? context.navigate : null;
     this._bindGlobalEvents();
     this.setBook(context.book);
-    this.hookRendition(context.rendition);
+    this.renderer = context.renderer || null;
+
+    if (this.renderer && typeof this.renderer.on === 'function') {
+      const mountCtx = this._currentContext();
+      this._rendererOffs.push(
+        this.renderer.on('chapter-rendered', (payload) => {
+          this._hookChapter(payload, mountCtx);
+        }),
+        this.renderer.on('link-click', ({ element }) => {
+          const fnHref = element?.getAttribute?.(_FN_DATA_ATTR);
+          if (!fnHref || !this._isCurrentContext(mountCtx)) return;
+          const chapterEl = element.closest?.('.epub-chapter');
+          const spineIndex = _asSpineIndex(chapterEl?.dataset?.spineIndex);
+          const spineItem = _getSpineItemAt(this.book, spineIndex);
+          const doc = element.ownerDocument;
+          const sectionKey = chapterEl || doc;
+          const cancelToken = (sectionKey && this._chapterCancelTokens.get(sectionKey)) || { cancelled: false };
+          this.showFootnote(
+            fnHref,
+            {
+              doc,
+              document: doc,
+              sectionEl: chapterEl || null,
+              spineIndex,
+              zipPath: spineItem?.zipPath || spineItem?.href || ''
+            },
+            cancelToken,
+            mountCtx
+          );
+        })
+      );
+    }
   },
 
   unmount() {
     this._contextSeq++;
+    this._clearRendererListeners();
     this.book = null;
-    this.rendition = null;
+    this.renderer = null;
     this.navigate = null;
     this.close();
     this._clearSectionCache();
@@ -547,6 +584,17 @@ const Annotations = {
     if (this._onKeyDown) {
       document.removeEventListener('keydown', this._onKeyDown);
       this._isKeyDownBound = false;
+    }
+  },
+
+  _clearRendererListeners() {
+    while (this._rendererOffs.length > 0) {
+      const off = this._rendererOffs.pop();
+      try {
+        if (typeof off === 'function') off();
+      } catch (err) {
+        console.warn('[Annotations] renderer off failed:', err);
+      }
     }
   },
 
@@ -564,7 +612,7 @@ const Annotations = {
     return {
       seq: this._contextSeq,
       book: this.book,
-      rendition: this.rendition
+      renderer: this.renderer
     };
   },
 
@@ -572,7 +620,7 @@ const Annotations = {
     return !!context &&
       context.seq === this._contextSeq &&
       context.book === this.book &&
-      context.rendition === this.rendition;
+      context.renderer === this.renderer;
   },
 
   _bindGlobalEvents() {
@@ -603,33 +651,33 @@ const Annotations = {
     }
   },
 
-  async _loadSectionDocument(section, activeLoad, cacheKey, cancelToken, context) {
-    const key = cacheKey || section?.href || '';
+  async _loadSectionDocument(activeBook, spineItem, cacheKey, cancelToken, context) {
+    const key = cacheKey || spineItem?.zipPath || spineItem?.href || '';
     const cached = this._getCachedSectionDocument(key);
-    if (cached) return { loaded: cached, shouldUnload: false };
+    if (cached) return cached;
 
-    const loaded = await section.load(activeLoad);
-    if (cancelToken?.cancelled || !this._isCurrentContext(context)) {
-      try { section.unload(); } catch (err) {
-        console.warn('[Annotations] section.unload error:', err);
-      }
-      return null;
-    }
+    if (!activeBook || typeof activeBook.getSectionRawHtml !== 'function') return null;
+    const rawHtml = await activeBook.getSectionRawHtml(spineItem.index);
+    if (cancelToken?.cancelled || !this._isCurrentContext(context)) return null;
+    const loaded = _parseSectionHtml(rawHtml);
+    if (!loaded) return null;
     this._rememberSectionDocument(key, loaded);
-    return { loaded, shouldUnload: true };
+    return loaded;
   },
 
   // ── Phase 0: Document context (one scan per section) ───────────────────────
 
   /**
-   * Scan the iframe document once and cache costly results.
+   * Scan the chapter container once and cache costly results.
    * Subsequent per-link checks use O(1) WeakSet lookups instead of DOM queries.
    *
-   * @param  {Document} doc
-   * @param  {Contents} contents
+   * @param  {Document|Element} doc
+   * @param  {object}           contents
    * @returns {DocContext}
    */
   _buildDocContext(doc, contents, book = this.book) {
+    const root = doc?.body || doc;
+    const queryRoot = typeof doc?.querySelectorAll === 'function' ? doc : root;
     const ctx = {
       doc,
       isGlobalTocDoc       : false,   // whole spine item is a nav/TOC file
@@ -644,20 +692,20 @@ const Annotations = {
       spineIndexesByFilename: new Map(),
     };
 
-    if (!doc?.body) return ctx;
     _indexSpineContext(ctx, book, contents);
+    if (!queryRoot || typeof queryRoot.querySelectorAll !== 'function') return ctx;
 
     ctx.isGlobalTocDoc =
-      !!doc.querySelector('nav[epub\\:type~="toc"], nav[epub\\:type~="landmarks"]') ||
-      _RE.navCls.test(doc.body.id)        ||
-      _RE.navCls.test(doc.body.className);
+      !!queryRoot.querySelector?.('nav[epub\\:type~="toc"], nav[epub\\:type~="landmarks"]') ||
+      _RE.navCls.test(root?.id || '') ||
+      _RE.navCls.test(root?.className || '');
 
     if (ctx.isGlobalTocDoc) return ctx;
 
-    ctx.hasNavBlocks = !!doc.querySelector('nav');
+    ctx.hasNavBlocks = !!queryRoot.querySelector?.('nav');
 
     // Index links inside TOC-like lists so per-link checks are O(1)
-    doc.querySelectorAll('ol, ul').forEach((list) => {
+    queryRoot.querySelectorAll('ol, ul').forEach((list) => {
       if (!this._isTocList(list)) return;
       const anchors = list.querySelectorAll('a');
       for (let i = 0; i < anchors.length; i++) {
@@ -670,7 +718,7 @@ const Annotations = {
     // Only present in well-formed EPUB3 books; Calibre books won't populate this.
     // The structural heuristics in isBackLink/isFootnoteLink cover the Calibre case.
     try {
-      const fnSections = doc.querySelectorAll(
+      const fnSections = queryRoot.querySelectorAll(
         '[epub\\:type~="footnotes"], [epub\\:type~="endnotes"], ' +
         '.footnotes, .endnotes, aside[epub\\:type~="footnote"], ' +
         'body[name="notes"], body[name="comments"], ' +
@@ -853,24 +901,18 @@ const Annotations = {
       let sectionHref = '';
       let displayHref = href;
       const parsedHref = _parseHref(href);
+      const curZip = _readContentsSectionHref(contents) ||
+        _normalizeSectionHref(context.renderer?.getCurrentLocation?.()?.href || '');
 
       if (!parsedHref.sectionHref && parsedHref.fragmentId) {
         // Same-document fragment
         targetId = parsedHref.fragmentId;
-        const target = this._findTarget(contents.document, targetId);
+        const searchRoot = contents?.sectionEl || contents?.document || contents?.doc;
+        const target = this._findTarget(searchRoot, targetId);
         if (!this._isCurrentContext(context)) return false;
         if (target) {
-          try { displayHref = contents.cfiFromNode(target); }
-          catch (cfiErr) {
-            try {
-              const startHref = context.rendition?.currentLocation?.()?.start?.href;
-              const cur = startHref ? _parseHref(startHref).sectionHref : '';
-              displayHref = cur ? `${cur}#${targetId}` : '';
-            } catch (hrefErr) {
-              console.warn('[Annotations] Fallback href resolution failed:', hrefErr);
-            }
-          }
-          this._displayContent(this._extractContent(target), displayHref || href, context);
+          displayHref = curZip ? `${curZip}#${targetId}` : `#${targetId}`;
+          this._displayContent(this._extractContent(target), displayHref, context);
           return true;
         }
         return false;
@@ -881,7 +923,7 @@ const Annotations = {
 
       if (cancelToken?.cancelled) return false;
 
-      const result = await this._loadFromBook(sectionHref, targetId, cancelToken, context);
+      const result = await this._loadFromBook(sectionHref, targetId, cancelToken, context, curZip);
       if (cancelToken?.cancelled) return false;
       if (!this._isCurrentContext(context)) return false;
 
@@ -893,11 +935,10 @@ const Annotations = {
 
       // Last resort: popup with only the navigation link
       let resolvedHref = href;
-      if (context.rendition) {
+      if (curZip && typeof context.book?.resolveHref === 'function') {
         try {
-          const cur    = context.rendition.currentLocation()?.start?.href || '';
-          const curDir = cur.substring(0, cur.lastIndexOf('/') + 1);
-          resolvedHref = curDir + href.replace(/^(\.\.\/)+/, '');
+          const r = context.book.resolveHref(curZip, href);
+          if (r?.zipPath) resolvedHref = r.fragment ? `${r.zipPath}#${r.fragment}` : r.zipPath;
         } catch (err) {
           console.warn('[Annotations] Resolved href fallback failed:', err);
         }
@@ -1013,139 +1054,113 @@ const Annotations = {
    * @param  {object} cancelToken
    * @returns {Promise<{html:string, href:string}|null>}
    */
-  async _loadFromBook(sectionHref, targetId, cancelToken, context = this._currentContext()) {
+  async _loadFromBook(sectionHref, targetId, cancelToken, context = this._currentContext(), curZipPath = '') {
     if (!this._isCurrentContext(context) || !context.book) return null;
     const activeBook = context.book;
-    const activeRendition = context.rendition;
-    const activeLoad = typeof activeBook.load === 'function' ? activeBook.load.bind(activeBook) : undefined;
+    const baseZip = curZipPath || _normalizeSectionHref(context.renderer?.getCurrentLocation?.()?.href || '');
     try {
-      let section = null;
+      let match = null;
 
       if (sectionHref) {
-        // Method 1
-        section = activeBook.spine.get(sectionHref);
-
-        // Method 2
-        if (!section && activeRendition) {
+        // Method 1: resolveHref against active chapter or direct path lookup
+        if (baseZip && typeof activeBook.resolveHref === 'function') {
           try {
-            const cur    = activeRendition.currentLocation()?.start?.href || '';
-            section      = activeBook.spine.get(_resolveRelativeSectionHref(cur, sectionHref));
-          } catch (e) {
-            console.warn('[Annotations] _resolveRelativeSectionHref failed:', e);
+            const resolved = activeBook.resolveHref(baseZip, sectionHref);
+            if (resolved?.zipPath) match = _findSpineItemByPath(activeBook, resolved.zipPath);
+          } catch (err) {
+            console.warn('[Annotations] book.resolveHref failed:', err);
           }
         }
+        if (!match) {
+          match = _findSpineItemByPath(activeBook, sectionHref);
+        }
 
-        // Method 3
-        if (!section) {
-          const filename = _parseHref(sectionHref).sectionHref.split('/').pop();
-          for (let i = 0; i < activeBook.spine.length; i++) {
-            const s = activeBook.spine.get(i);
-            if (s?.href?.split('/').pop() === filename) { section = s; break; }
+        // Method 2: relative path fallback
+        if (!match && baseZip) {
+          match = _findSpineItemByPath(activeBook, _resolveRelativeSectionHref(baseZip, sectionHref));
+        }
+
+        // Method 3: filename match (handles OPF path-prefix differences)
+        if (!match) {
+          const filename = _sectionFilename(sectionHref);
+          const count = _getSpineItemCount(activeBook);
+          for (let i = 0; i < count; i++) {
+            const item = _getSpineItemAt(activeBook, i);
+            const itemName = _sectionFilename(item?.zipPath || item?.href);
+            if (filename && itemName === filename) {
+              match = { item, index: _asSpineIndex(item?.index) >= 0 ? item.index : i };
+              break;
+            }
           }
         }
       }
 
-      if (section) {
-        const loadedResult = await this._loadSectionDocument(
-          section,
-          activeLoad,
-          section.href || sectionHref,
-          cancelToken,
-          context
-        );
-        if (!loadedResult) return null;
-        try {
-          const loaded = loadedResult.loaded;
-          if (targetId) {
-            const el = this._findTarget(loaded, targetId);
-            if (el) {
-              if (this._targetIdIndex) this._targetIdIndex.set(targetId, section.href || sectionHref);
-              const html = this._extractContent(el);
-              return { html, href: section.href };
-            }
-          } else {
-            const bodyEl = loaded.querySelector?.('body');
-            const html   = bodyEl
-              ? _limitFootnoteHtml(
-                  bodyEl.innerHTML || new XMLSerializer().serializeToString(bodyEl),
-                  bodyEl.textContent
-                )
-              : '';
-            if (html) return { html, href: section.href };
+      if (match?.item) {
+        const item = { ...match.item, index: match.index };
+        const cacheKey = item.zipPath || item.href || sectionHref;
+        const loaded = await this._loadSectionDocument(activeBook, item, cacheKey, cancelToken, context);
+        if (!loaded) return null;
+        if (targetId) {
+          const el = this._findTarget(loaded, targetId);
+          if (el) {
+            this._targetIdIndex.set(targetId, cacheKey);
+            return { html: this._extractContent(el), href: item.zipPath || item.href || cacheKey };
           }
-        } finally {
-          if (loadedResult.shouldUnload) {
-            try { section.unload(); } catch (err) {
-              console.warn('[Annotations] section.unload error:', err);
-            }
-          }
+        } else {
+          const bodyEl = loaded.querySelector?.('body');
+          const html = bodyEl
+            ? _limitFootnoteHtml(
+                bodyEl.innerHTML || new XMLSerializer().serializeToString(bodyEl),
+                bodyEl.textContent
+              )
+            : '';
+          if (html) return { html, href: item.zipPath || item.href || cacheKey };
         }
       }
 
       // Method 3.5: targetId index lookup
-      if (targetId && this._targetIdIndex && this._targetIdIndex.has(targetId)) {
+      if (targetId && this._targetIdIndex.has(targetId)) {
         const indexedHref = this._targetIdIndex.get(targetId);
-        const indexedSection = activeBook.spine.get(indexedHref);
-        if (indexedSection) {
-          const loadedResult = await this._loadSectionDocument(
-            indexedSection,
-            activeLoad,
-            indexedSection.href || indexedHref,
-            cancelToken,
-            context
-          );
-          if (loadedResult) {
-            try {
-              const el = this._findTarget(loadedResult.loaded, targetId);
-              if (el) {
-                return { html: this._extractContent(el), href: indexedSection.href || indexedHref };
-              }
-              this._targetIdIndex.delete(targetId);
-            } finally {
-              if (loadedResult.shouldUnload) {
-                try { indexedSection.unload(); } catch (err) {
-                  console.warn('[Annotations] indexedSection.unload error:', err);
-                }
-              }
+        const indexedMatch = _findSpineItemByPath(activeBook, indexedHref);
+        if (indexedMatch?.item) {
+          const item = { ...indexedMatch.item, index: indexedMatch.index };
+          const cacheKey = item.zipPath || item.href || indexedHref;
+          const loaded = await this._loadSectionDocument(activeBook, item, cacheKey, cancelToken, context);
+          if (loaded) {
+            const el = this._findTarget(loaded, targetId);
+            if (el) {
+              return { html: this._extractContent(el), href: item.zipPath || item.href || indexedHref };
             }
+            this._targetIdIndex.delete(targetId);
           }
         } else {
           this._targetIdIndex.delete(targetId);
         }
       }
 
-      // Method 4: brute-force
-      if (targetId && sectionHref) {
-        for (let i = 0; i < activeBook.spine.length; i++) {
-          if (cancelToken?.cancelled) return null;
-          if (!this._isCurrentContext(context)) return null;
-          const s = activeBook.spine.get(i);
-          if (!s) continue;
-          let loadedResult = null;
+      // Method 4: brute-force scan with raw HTML string pre-filter before DOMParser
+      if (targetId && sectionHref && typeof activeBook.getSectionRawHtml === 'function') {
+        const count = _getSpineItemCount(activeBook);
+        for (let i = 0; i < count; i++) {
+          if (cancelToken?.cancelled || !this._isCurrentContext(context)) return null;
+          const item = _getSpineItemAt(activeBook, i);
+          if (!item) continue;
+          const idx = _asSpineIndex(item.index) >= 0 ? item.index : i;
           try {
-            loadedResult = await this._loadSectionDocument(
-              s,
-              activeLoad,
-              s.href || String(i),
-              cancelToken,
-              context
-            );
-            if (!loadedResult) return null;
-            const loaded = loadedResult.loaded;
+            const rawHtml = await activeBook.getSectionRawHtml(idx);
+            if (cancelToken?.cancelled || !this._isCurrentContext(context)) return null;
+            if (!rawHtml || (typeof rawHtml === 'string' && !rawHtml.includes(targetId))) continue;
+            const cacheKey = item.zipPath || item.href || String(idx);
+            const loaded = _parseSectionHtml(rawHtml);
+            if (!loaded) continue;
+            this._rememberSectionDocument(cacheKey, loaded);
             const el = this._findTarget(loaded, targetId);
             if (el) {
-              if (this._targetIdIndex) this._targetIdIndex.set(targetId, s.href || String(i));
-              const html = this._extractContent(el);
-              return { html, href: s.href };
+              this._targetIdIndex.set(targetId, cacheKey);
+              return { html: this._extractContent(el), href: item.zipPath || item.href || cacheKey };
             }
           } catch (err) {
-            console.warn('[Annotations] brute-force section load error:', s.href, err);
-          } finally {
-            if (loadedResult?.shouldUnload) {
-              try { s.unload(); } catch (err) {
-                console.warn('[Annotations] s.unload error:', s.href, err);
-              }
-            }
+            console.warn('[Annotations] brute-force section load error:', item.zipPath || item.href, err);
           }
         }
       }
@@ -1181,17 +1196,15 @@ const Annotations = {
       if (!this._isCurrentContext(context)) return;
       this.close();
       if (!href) return;
-      const nav = this.navigate || ((t) => context.rendition?.display(t));
+      const nav = this.navigate || ((t) => context.renderer?.display(t));
       try {
         await nav(href);
-        await this._compensatePaginationOffset(href, context);
       } catch (navErr) {
         console.warn('[Annotations] navigate direct href failed, retrying base:', href, navErr);
         try {
           const base = _parseHref(href).sectionHref;
           if (base && base !== href) {
             await nav(base);
-            await this._compensatePaginationOffset(href, context);
           }
         } catch (baseErr) { console.warn('[Annotations] navigate base href failed:', href, baseErr); }
       }
@@ -1210,35 +1223,6 @@ const Annotations = {
     }
   },
 
-  /**
-   * After programmatic navigation, epub.js paginated mode sometimes lands on
-   * the page before the target due to floating-point column-index rounding.
-   * We check whether the target fragment is visible and advance one page if not.
-   *
-   * @param {string} href
-   */
-  async _compensatePaginationOffset(href, context = this._currentContext()) {
-    const fragment = _parseHref(href).fragmentId;
-    if (!fragment || !this._isCurrentContext(context) || !context.rendition) return;
-
-    await new Promise(r => (typeof setTimeout === 'function' ? setTimeout(r, _PAGINATION_SETTLE_MS) : r()));
-    if (!this._isCurrentContext(context)) return;
-
-    try {
-      const contents = context.rendition.getContents?.()?.[0];
-      if (!contents?.document) return;
-      const target = this._findTarget(contents.document, fragment);
-      if (!target || typeof target.getBoundingClientRect !== 'function') return;
-      const rect = target.getBoundingClientRect();
-      const viewWidth = contents.window?.innerWidth || contents.document.documentElement?.clientWidth || 0;
-      if (viewWidth > 0 && rect.left >= viewWidth) {
-        await context.rendition.next?.();
-      }
-    } catch (err) {
-      console.warn('[Annotations] _compensatePaginationOffset failed:', err);
-    }
-  },
-
   close() {
     this.overlay?.classList.remove('is-visible');
     this.popup?.classList.remove('is-visible');
@@ -1252,70 +1236,42 @@ const Annotations = {
     if (this.body) this.body.innerHTML = '';
   },
 
-  // ── Rendition hook ─────────────────────────────────────────────────────────
+  // ── Chapter render hook ───────────────────────────────────────────────────
 
-  /**
-   * Register this module with an epub.js Rendition.
-   * Call from reader.js after every rendition creation or rebuild.
-   *
-   * @param {Rendition} rendition
-   */
-  hookRendition(rendition) {
-    if (this.rendition !== rendition) {
-      this._contextSeq++;
-      this.close();
-    }
-    this.rendition = rendition;
-    if (!rendition) return;
-    const context = this._currentContext();
-
-    if (!_hookedRenditions.has(rendition)) {
-      _hookedRenditions.add(rendition);
-      rendition.hooks.content.register((contents) => this._hookContents(contents, context));
-    }
-
-    if (typeof rendition.getContents === 'function') {
-      rendition.getContents().forEach((contents) => this._hookContents(contents, context));
-    }
-  },
-
-  _hookContents(contents, context = this._currentContext()) {
+  _hookChapter({ spineIndex, doc, sectionEl }, context = this._currentContext()) {
     if (!this._isCurrentContext(context)) return;
-    const doc = contents && contents.document;
-    if (!doc ||
-        typeof doc.addEventListener !== 'function' ||
-        typeof doc.querySelectorAll !== 'function' ||
-        _hookedContentDocuments.has(doc)) return;
-    _hookedContentDocuments.add(doc);
+    const root = sectionEl || doc;
+    if (!root || typeof root.querySelectorAll !== 'function' || _hookedSections.has(root)) return;
+    _hookedSections.add(root);
+
+    const spineItem = _getSpineItemAt(context.book, spineIndex);
+    const contents = {
+      doc: root,
+      sectionEl: sectionEl || null,
+      spineIndex,
+      zipPath: spineItem?.zipPath || spineItem?.href || ''
+    };
 
     // Phase 0 ────────────────────────────────────────────────────────────────
-    const ctx = this._buildDocContext(doc, contents, context.book);
+    const ctx = this._buildDocContext(root, contents, context.book);
     if (ctx.isGlobalTocDoc) return;
 
     // Inject per-iframe styles ───────────────────────────────────────────────
-    try {
-      if (!doc.getElementById(_FN_STYLE_ID)) {
-        const styleEl = doc.createElement('style');
-        styleEl.id          = _FN_STYLE_ID;
-        styleEl.textContent = _FN_STYLE_CSS;
-        (doc.head || doc.documentElement).appendChild(styleEl);
+    if (doc && typeof doc.getElementById === 'function' && typeof doc.createElement === 'function') {
+      try {
+        if (!doc.getElementById(_FN_STYLE_ID)) {
+          const styleEl = doc.createElement('style');
+          styleEl.id          = _FN_STYLE_ID;
+          styleEl.textContent = _FN_STYLE_CSS;
+          (doc.head || doc.documentElement).appendChild(styleEl);
+        }
+      } catch (err) {
+        console.warn('[Annotations] Failed to inject footnote stylesheet:', err);
       }
-    } catch (err) {
-      console.warn('[Annotations] Failed to inject footnote stylesheet:', err);
     }
 
-    // Cancel token (scoped to this section load) ─────────────────────────────
-    const cancelToken = { cancelled: false };
-
-    // Document-level capture handler ─────────────────────────────────────────
-    // Capture phase fires before any element-level listener, and before
-    // epub.js's own document-level delegation.
-    const docCaptureHandler = _makeDocCaptureHandler(this, contents, cancelToken, context);
-    doc.addEventListener('click', docCaptureHandler, true);
-
-    // Stamp footnote reference links ─────────────────────────────────────────
-    // 读写分离两阶段执行，避免 isFootnoteLink 读取 getComputedStyle 与 DOM 修改交替触发强制同步布局
-    const links = doc.querySelectorAll('a[href]');
+    // Stamp footnote reference links (read-before-write) ──────────────────────
+    const links = root.querySelectorAll('a[href]');
     const footnoteTargets = [];
     for (let i = 0; i < links.length; i++) {
       const link = links[i];
@@ -1328,37 +1284,14 @@ const Annotations = {
       const { link, href } = footnoteTargets[i];
       link.setAttribute(_FN_DATA_ATTR, href);
       if (typeof link.removeAttribute === 'function') {
-        link.removeAttribute('href');    // prevent browser default navigation
+        link.removeAttribute('href');
       } else {
         delete link.href;
       }
-
-      // epub.js linksHandler set link.onclick = function(){ rendition.display(href) }
-      // before our hook ran. The closure captured the original href, so removing
-      // the attribute is not enough. We must null onclick directly.
-      // stopImmediatePropagation() in our capture handler cannot block onclick
-      // because onclick is an IDL attribute, not an addEventListener listener.
-      link.onclick = null;
-
       link.classList.add(_FN_CSS_CLASS);
     }
 
-    // Cleanup ─────────────────────────────────────────────────────────────────
-    // 'destroy' fires exactly once when the iframe is torn down.
-    // We do NOT use 'relocated': epub.js fires it on every page turn AND on
-    // initial layout, which would kill cancelToken before the first click.
-    const cleanup = () => {
-      if (cancelToken.cancelled) return;
-      cancelToken.cancelled = true;
-      try { doc.removeEventListener('click', docCaptureHandler, true); } catch (err) {
-        console.warn('[Annotations] cleanup removeEventListener failed:', err);
-      }
-      ctx.doc = null;
-    };
-
-    try { contents.on('destroy', cleanup); } catch (err) {
-      console.warn('[Annotations] contents.on destroy failed:', err);
-    }
+    this._chapterCancelTokens.set(sectionEl || doc, { cancelled: false });
   },
   };
 

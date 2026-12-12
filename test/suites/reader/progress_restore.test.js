@@ -5,17 +5,13 @@ const assert = require('node:assert/strict');
 
 const { loadWindowScript, createMockDocument } = require('../../helpers/browser_env');
 
-// 加载被测模块
-loadWindowScript('src/reader/reader-state.js');
+loadWindowScript('src/reader/reader-runtime.js');
 loadWindowScript('src/reader/reader-persistence.js');
 
 /**
  * progress_restore.test.js
  *
- * 验证 openBook 位置恢复期间，relocated 事件不会覆写 storage 中的已保存进度。
- * 根因：rendition.display(savedCfi) 触发 relocated → onRelocated →
- *       schedulePositionSave(cfi, null)，在 locations 未加载时以 null percentage
- *       覆盖正确的已存进度。
+ * 验证原生引擎位置恢复期间 isRestoringPosition 的保护契约。
  */
 test.describe('Progress Restore — isRestoringPosition 保护', () => {
   const originalDocument = global.document;
@@ -24,23 +20,15 @@ test.describe('Progress Restore — isRestoringPosition 保护', () => {
     global.document = originalDocument;
   });
 
-  /**
-   * 核心场景：位置恢复期间 onRelocated 不触发 schedulePositionSave。
-   * 模拟 openBook 流程中 rendition.display(savedCfi) 触发 relocated，
-   * 此时 state.isRestoringPosition = true，onRelocated 应跳过位置写入。
-   */
   test.it('isRestoringPosition 为 true 时 onRelocated 不调用 schedulePositionSave', () => {
     const { document } = createMockDocument(['chapter-title']);
     global.document = document;
 
-    const state = ReaderState.createReaderState();
+    const state = ReaderRuntime.createReaderState();
     state.currentBookId = 'book-test';
     state.isBookLoaded = true;
     state.isRestoringPosition = true;
-    state.book = {
-      navigation: { toc: [] },
-      locations: { length: () => 0 }
-    };
+    state.book = { toc: [] };
 
     let savePositionCalls = 0;
     const mockUi = {
@@ -51,41 +39,32 @@ test.describe('Progress Restore — isRestoringPosition 保护', () => {
     };
 
     const persistence = ReaderPersistence.createReaderPersistence({ state, ui: mockUi });
-
-    // 拦截 EpubStorage.savePosition 统计调用次数
     const origSavePosition = EpubStorage.savePosition;
     EpubStorage.savePosition = async () => { savePositionCalls++; };
 
     persistence.onRelocated({
-      start: { cfi: 'epubcfi(/6/4)', href: 'chapter1.xhtml' }
+      anchor: 'p:1:120',
+      spineIndex: 1,
+      offset: 120,
+      href: 'chapter1.xhtml',
+      percentage: 12.5
     });
 
     EpubStorage.savePosition = origSavePosition;
 
-    // 恢复期间 page-start CFI 不应进入可落盘状态
-    assert.equal(state.currentStableCfi, null);
+    assert.equal(state.currentStableAnchor, null);
     assert.equal(savePositionCalls, 0, '位置恢复期间不应调用 savePosition');
   });
 
-  /**
-   * 验证 isRestoringPosition 期间，即使 locations 已加载，
-   * onRelocated 仍然更新内存状态（percent/progress）但不写入 storage。
-   */
-  test.it('isRestoringPosition 为 true 且 locations 已加载时，更新内存状态但不写入', () => {
+  test.it('isRestoringPosition 为 true 且有百分比时更新内存状态但不写入', () => {
     const { document } = createMockDocument(['chapter-title']);
     global.document = document;
 
-    const state = ReaderState.createReaderState();
+    const state = ReaderRuntime.createReaderState();
     state.currentBookId = 'book-test';
     state.isBookLoaded = true;
     state.isRestoringPosition = true;
-    state.book = {
-      navigation: { toc: [] },
-      locations: {
-        length: () => 100,
-        percentageFromCfi: () => 0.35
-      }
-    };
+    state.book = { toc: [] };
 
     let savePositionCalls = 0;
     const origSavePosition = EpubStorage.savePosition;
@@ -102,46 +81,37 @@ test.describe('Progress Restore — isRestoringPosition 保护', () => {
     const persistence = ReaderPersistence.createReaderPersistence({ state, ui: mockUi });
 
     persistence.onRelocated({
-      start: { cfi: 'epubcfi(/6/8)', href: 'chapter3.xhtml' }
+      anchor: 'p:2:500',
+      spineIndex: 2,
+      offset: 500,
+      href: 'chapter3.xhtml',
+      percentage: 35.0
     });
 
     EpubStorage.savePosition = origSavePosition;
 
-    // 进度状态应更新，但 page-start CFI 不应进入可落盘状态
-    assert.equal(state.currentStableCfi, null);
+    assert.equal(state.currentStableAnchor, null);
     assert.equal(state.lastPercent, 35.0);
     assert.equal(state.lastProgress, 0.35);
     assert.equal(mockUi.progressUpdated, 35.0);
-    // 但不应写入 storage
     assert.equal(savePositionCalls, 0, '位置恢复期间不应调用 savePosition');
   });
 
-  /**
-   * 回归：刷新/重开时 display(savedCfi) 触发的 relocated 可能回报上一页边界 CFI。
-   * 恢复期间不能让该 page-start CFI 进入 currentStableCfi，否则关闭页面时
-   * flushPositionSave 会把它落盘，造成每次刷新继续向前倒退一页。
-   */
-  test.it('isRestoringPosition 期间不替换 currentStableCfi，避免关闭时落盘 page-start CFI', async () => {
+  test.it('isRestoringPosition 期间不替换 currentStableAnchor，避免关闭时落盘过渡锚点', async () => {
     const { document } = createMockDocument(['chapter-title']);
     global.document = document;
 
-    const state = ReaderState.createReaderState();
+    const state = ReaderRuntime.createReaderState();
     state.currentBookId = 'book-restore-flush';
-    state.currentStableCfi = 'epubcfi(/6/10!/4/20)';
+    state.currentStableAnchor = 'p:4:800';
     state.isBookLoaded = true;
     state.isRestoringPosition = true;
-    state.book = {
-      navigation: { toc: [] },
-      locations: {
-        length: () => 100,
-        percentageFromCfi: () => 0.42
-      }
-    };
+    state.book = { toc: [] };
 
     const savedArgs = [];
     const origSavePosition = EpubStorage.savePosition;
-    EpubStorage.savePosition = async (bookId, cfi, percent) => {
-      savedArgs.push({ bookId, cfi, percent });
+    EpubStorage.savePosition = async (bookId, anchor, percent) => {
+      savedArgs.push({ bookId, anchor, percent });
     };
 
     const persistence = ReaderPersistence.createReaderPersistence({
@@ -150,40 +120,34 @@ test.describe('Progress Restore — isRestoringPosition 保护', () => {
     });
 
     persistence.onRelocated({
-      start: { cfi: 'epubcfi(/6/8!/4/2)', href: 'chapter3.xhtml' }
+      anchor: 'p:3:10',
+      spineIndex: 3,
+      offset: 10,
+      href: 'chapter3.xhtml',
+      percentage: 42.0
     });
     state.isRestoringPosition = false;
     await persistence.flushPositionSave();
 
     EpubStorage.savePosition = origSavePosition;
 
-    assert.equal(state.currentStableCfi, 'epubcfi(/6/10!/4/20)');
+    assert.equal(state.currentStableAnchor, 'p:4:800');
     assert.deepEqual(savedArgs, [{
       bookId: 'book-restore-flush',
-      cfi: 'epubcfi(/6/10!/4/20)',
+      anchor: 'p:4:800',
       percent: 42
     }]);
   });
 
-  /**
-   * 验证 isRestoringPosition = false（正常阅读）时，
-   * onRelocated 调度 500ms 尾沿防抖保存位置。
-   */
   test.it('isRestoringPosition 为 false 时 onRelocated 防抖保存位置', () => {
     const { document } = createMockDocument(['chapter-title']);
     global.document = document;
 
-    const state = ReaderState.createReaderState();
+    const state = ReaderRuntime.createReaderState();
     state.currentBookId = 'book-test';
     state.isBookLoaded = true;
     state.isRestoringPosition = false;
-    state.book = {
-      navigation: { toc: [] },
-      locations: {
-        length: () => 100,
-        percentageFromCfi: () => 0.50
-      }
-    };
+    state.book = { toc: [] };
 
     let savePositionCalls = 0;
     const origSavePosition = EpubStorage.savePosition;
@@ -197,7 +161,11 @@ test.describe('Progress Restore — isRestoringPosition 保护', () => {
     const persistence = ReaderPersistence.createReaderPersistence({ state, ui: mockUi });
 
     persistence.onRelocated({
-      start: { cfi: 'epubcfi(/6/10)', href: 'chapter5.xhtml' }
+      anchor: 'p:5:300',
+      spineIndex: 5,
+      offset: 300,
+      href: 'chapter5.xhtml',
+      percentage: 50.0
     });
 
     assert.equal(savePositionCalls, 0, '防抖窗口内不应立即调用 savePosition');
@@ -209,24 +177,21 @@ test.describe('Progress Restore — isRestoringPosition 保护', () => {
     global.setTimeout = origSetTimeout;
 
     assert.equal(savePositionCalls, 1, '防抖定时器触发后应调用 savePosition');
-    assert.equal(state.currentStableCfi, 'epubcfi(/6/10)');
+    assert.equal(state.currentStableAnchor, 'p:5:300');
     assert.equal(state.lastPercent, 50.0);
   });
 
-  /**
-   * 验证 flushPositionSave 始终使用 state 中最新的内存值写入。
-   */
-  test.it('flushPositionSave 使用 state.currentStableCfi 和 state.lastPercent 写入', async () => {
-    const state = ReaderState.createReaderState();
+  test.it('flushPositionSave 使用 state.currentStableAnchor 和 state.lastPercent 写入', async () => {
+    const state = ReaderRuntime.createReaderState();
     state.currentBookId = 'book-flush';
-    state.currentStableCfi = 'epubcfi(/6/20)';
+    state.currentStableAnchor = 'p:8:120';
     state.lastPercent = 75.5;
     state.isRestoringPosition = false;
 
     const savedArgs = [];
     const origSavePosition = EpubStorage.savePosition;
-    EpubStorage.savePosition = async (bookId, cfi, percent) => {
-      savedArgs.push({ bookId, cfi, percent });
+    EpubStorage.savePosition = async (bookId, anchor, percent) => {
+      savedArgs.push({ bookId, anchor, percent });
     };
 
     const persistence = ReaderPersistence.createReaderPersistence({
@@ -240,25 +205,19 @@ test.describe('Progress Restore — isRestoringPosition 保护', () => {
 
     assert.equal(savedArgs.length, 1);
     assert.equal(savedArgs[0].bookId, 'book-flush');
-    assert.equal(savedArgs[0].cfi, 'epubcfi(/6/20)');
+    assert.equal(savedArgs[0].anchor, 'p:8:120');
     assert.equal(savedArgs[0].percent, 75.5);
   });
 
-  /**
-   * 验证 createReaderState 包含 isRestoringPosition 字段且默认为 false。
-   */
   test.it('createReaderState 初始 isRestoringPosition 为 false', () => {
-    const state = ReaderState.createReaderState();
+    const state = ReaderRuntime.createReaderState();
     assert.equal(state.isRestoringPosition, false);
   });
 
-  /**
-   * 验证 resetReadingSession 重置 isRestoringPosition 为 false。
-   */
   test.it('resetReadingSession 重置 isRestoringPosition', () => {
-    const state = ReaderState.createReaderState();
+    const state = ReaderRuntime.createReaderState();
     state.isRestoringPosition = true;
-    ReaderState.resetReadingSession(state);
+    ReaderRuntime.resetReadingSession(state);
     assert.equal(state.isRestoringPosition, false);
   });
 });

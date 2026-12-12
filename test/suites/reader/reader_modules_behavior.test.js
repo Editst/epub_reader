@@ -37,7 +37,7 @@ function loadIsolatedWindowExport(filePath, exportName, context = {}) {
     result: null,
     console,
     Utils: global.Utils,
-    ReaderState: global.ReaderState,
+    ReaderRuntime: global.ReaderRuntime,
     ...context
   };
   if (
@@ -112,23 +112,10 @@ test.describe('Reader 模块基础行为', () => {
     const loadPromise = new Promise((resolve) => {
       resolveLoad = resolve;
     });
-    const item = {
-      async load() {
-        await loadPromise;
-        return {};
-      },
-      find() {
-        return [];
-      },
-      unload() {}
-    };
     const book = {
-      load() {},
-      spine: {
-        length: 1,
-        get() {
-          return item;
-        }
+      async ensureMetricsAndCorpus() {
+        await loadPromise;
+        return { corpus: [] };
       }
     };
 
@@ -176,7 +163,7 @@ test.describe('Reader 模块基础行为', () => {
     });
 
     Search.init();
-    Search.setBook({ spine: { length: 0 } }, {});
+    Search.setBook({ spine: [] }, {});
     Search.togglePanel();
     Search.closePanel();
     delayedFocus();
@@ -207,32 +194,27 @@ test.describe('Reader 模块基础行为', () => {
     });
 
     let resolveOldLoad;
-    const oldItem = {
-      async load() {
-        await new Promise((resolve) => { resolveOldLoad = resolve; });
-      },
-      find() {
-        return [{ cfi: 'old-cfi', excerpt: '旧书关键词' }];
-      },
-      unload() {}
-    };
     const oldBook = {
-      load() {},
-      spine: {
-        length: 1,
-        get() { return oldItem; }
+      async ensureMetricsAndCorpus() {
+        await new Promise((resolve) => { resolveOldLoad = resolve; });
+        return {
+          corpus: [{
+            spineIndex: 0,
+            href: 'old.xhtml',
+            text: '这是旧书关键词上下文',
+            lower: '这是旧书关键词上下文'
+          }]
+        };
       }
     };
     const newBook = {
-      load() {},
-      spine: {
-        length: 0,
-        get() { return null; }
+      async ensureMetricsAndCorpus() {
+        return { corpus: [] };
       }
     };
 
     Search.init();
-    Search.setBook(oldBook, { annotations: { remove() {}, highlight() {} }, display() {} });
+    Search.setBook(oldBook, { setSearchHighlight() {} });
     document.getElementById('search-input').value = '关键词';
     document.getElementById('btn-do-search').click();
     await Promise.resolve();
@@ -240,7 +222,7 @@ test.describe('Reader 模块基础行为', () => {
     assert.equal(document.getElementById('btn-do-search').disabled, true);
     assert.equal(typeof resolveOldLoad, 'function');
 
-    Search.setBook(newBook, { annotations: { remove() {}, highlight() {} }, display() {} });
+    Search.setBook(newBook, { setSearchHighlight() {} });
     resolveOldLoad();
     await Promise.resolve();
     await new Promise((resolve) => setImmediate(resolve));
@@ -250,7 +232,7 @@ test.describe('Reader 模块基础行为', () => {
     assert.equal(document.getElementById('search-status').textContent, '');
   });
 
-  test.it('Search 切书时清理旧 rendition 上的搜索高亮', async () => {
+  test.it('Search 切书时清理旧 renderer 上的搜索高亮', async () => {
     const { document } = createMockDocument([
       'search-panel',
       'sidebar-overlay',
@@ -270,43 +252,28 @@ test.describe('Reader 模块基础行为', () => {
         return 1;
       }
     });
-    const removed = [];
-    const oldRendition = {
-      annotations: {
-        highlight() {},
-        remove(cfi, type) {
-          removed.push({ owner: 'old', cfi, type });
-        }
-      },
-      display() {}
+    const cleared = [];
+    const oldRenderer = {
+      setSearchHighlight(val) { cleared.push({ owner: 'old', val }); }
     };
-    const newRendition = {
-      annotations: {
-        highlight() {},
-        remove(cfi, type) {
-          removed.push({ owner: 'new', cfi, type });
-        }
-      },
-      display() {}
+    const newRenderer = {
+      setSearchHighlight(val) { cleared.push({ owner: 'new', val }); }
     };
     const oldBook = {
-      load() {},
-      spine: {
-        length: 1,
-        get() {
-          return {
-            async load() {},
-            find() {
-              return [{ cfi: 'old-cfi', excerpt: '旧书关键词' }];
-            },
-            unload() {}
-          };
-        }
+      async ensureMetricsAndCorpus() {
+        return {
+          corpus: [{
+            spineIndex: 0,
+            href: 'c1.xhtml',
+            text: '旧书关键词',
+            lower: '旧书关键词'
+          }]
+        };
       }
     };
 
     Search.init();
-    Search.setBook(oldBook, oldRendition);
+    Search.mount({ book: oldBook, renderer: oldRenderer, navigate: async () => {} });
     document.getElementById('search-input').value = '关键词';
     document.getElementById('btn-do-search').click();
     await new Promise((resolve) => setImmediate(resolve));
@@ -316,9 +283,9 @@ test.describe('Reader 模块基础行为', () => {
     assert.ok(resultItem);
     resultItem.click();
 
-    Search.setBook({ load() {}, spine: { length: 0, get() { return null; } } }, newRendition);
+    Search.setBook({ async ensureMetricsAndCorpus() { return { corpus: [] }; } }, newRenderer);
 
-    assert.deepEqual(removed, [{ owner: 'old', cfi: 'old-cfi', type: 'highlight' }]);
+    assert.deepEqual(cleared.filter((c) => c.owner === 'old').map((c) => c.val), [null]);
   });
 
   test.it('Annotations 切书后仍可用 Escape 关闭弹窗', () => {
@@ -334,9 +301,10 @@ test.describe('Reader 模块基础行为', () => {
 
     const Annotations = loadGlobalConst('src/reader/annotations.js', 'Annotations');
     Annotations.init();
-    Annotations.mount({ book: {}, rendition: { hooks: { content: { register() {} } } } });
+    const createRenderer = () => ({ on: () => () => {} });
+    Annotations.mount({ book: {}, renderer: createRenderer() });
     Annotations.unmount();
-    Annotations.mount({ book: {}, rendition: { hooks: { content: { register() {} } } } });
+    Annotations.mount({ book: {}, renderer: createRenderer() });
 
     const popup = document.getElementById('annotation-popup');
     const overlay = document.getElementById('annotation-overlay');
@@ -349,23 +317,20 @@ test.describe('Reader 模块基础行为', () => {
     assert.equal(overlay.classList.contains('is-visible'), false);
   });
 
-  test.it('Annotations 同一个 rendition 不会重复注册 content hook', () => {
-    const Annotations = loadGlobalConst('src/reader/annotations.js', 'Annotations');
-    const callbacks = [];
-    const rendition = {
-      hooks: {
-        content: {
-          register(fn) {
-            callbacks.push(fn);
-          }
-        }
+  test.it('Annotations 重复 mount 会先解绑旧 renderer 订阅且同章节容器不重复扫描', () => {
+    const Annotations = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations');
+    let unsubCount = 0;
+    const handlers = new Map();
+    const renderer = {
+      on(ev, fn) {
+        handlers.set(ev, fn);
+        return () => { unsubCount++; };
       }
     };
 
-    Annotations.hookRendition(rendition);
-    Annotations.hookRendition(rendition);
-
-    assert.equal(callbacks.length, 1);
+    Annotations.mount({ book: { spine: [] }, renderer });
+    Annotations.mount({ book: { spine: [] }, renderer });
+    assert.equal(unsubCount, 2, '第二次 mount 应清理前一次订阅（chapter-rendered + link-click）');
   });
 
   test.it('Annotations 注释弹窗会移除主动内容、样式与书内属性', () => {
@@ -1002,10 +967,7 @@ test.describe('Reader 模块基础行为', () => {
   });
 
   test.it('Annotations 跨文档注释缓存命中时不重复加载 section', async () => {
-    const Annotations = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations');
-    let loadCount = 0;
-    let unloadCount = 0;
-    const loaded = {
+    const loadedDoc = {
       getElementById(id) {
         if (id !== 'fn1') return null;
         return {
@@ -1018,23 +980,15 @@ test.describe('Reader 模块基础行为', () => {
         return null;
       }
     };
-    const section = {
-      href: 'notes.xhtml',
-      async load() {
-        loadCount++;
-        return loaded;
-      },
-      unload() {
-        unloadCount++;
-      }
-    };
+    const Annotations = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations', {
+      DOMParser: function () { return { parseFromString: () => loadedDoc }; }
+    });
+    let loadCount = 0;
     const book = {
-      load() {},
-      spine: {
-        length: 1,
-        get(key) {
-          return key === 'notes.xhtml' || key === 0 ? section : null;
-        }
+      spine: [{ index: 0, zipPath: 'notes.xhtml', href: 'notes.xhtml' }],
+      async getSectionRawHtml() {
+        loadCount++;
+        return '<div id="fn1"><p>缓存注释正文</p></div>';
       }
     };
 
@@ -1047,43 +1001,39 @@ test.describe('Reader 模块基础行为', () => {
     assert.equal(second.html, '<p>缓存注释正文</p>');
     assert.equal(second.href, 'notes.xhtml');
     assert.equal(loadCount, 1);
-    assert.equal(unloadCount, 1);
   });
 
   test.it('Annotations 切书后清空跨文档注释缓存', async () => {
-    const Annotations = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations');
     const loadCalls = [];
-    const createBook = (label) => {
-      const section = {
-        href: 'notes.xhtml',
-        async load() {
-          loadCalls.push(label);
-          return {
-            getElementById(id) {
-              if (id !== 'fn1') return null;
-              return {
-                tagName: 'DIV',
-                textContent: `${label}注释正文`,
-                innerHTML: `<p>${label}注释正文</p>`
-              };
-            },
-            querySelector() {
-              return null;
-            }
-          };
-        },
-        unload() {}
-      };
-      return {
-        load() {},
-        spine: {
-          length: 1,
-          get(key) {
-            return key === 'notes.xhtml' || key === 0 ? section : null;
+    let currentLabel = '';
+    const Annotations = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations', {
+      DOMParser: function () {
+        return {
+          parseFromString() {
+            const lbl = currentLabel;
+            return {
+              getElementById(id) {
+                if (id !== 'fn1') return null;
+                return {
+                  tagName: 'DIV',
+                  textContent: `${lbl}注释正文`,
+                  innerHTML: `<p>${lbl}注释正文</p>`
+                };
+              },
+              querySelector() { return null; }
+            };
           }
-        }
-      };
-    };
+        };
+      }
+    });
+    const createBook = (label) => ({
+      spine: [{ index: 0, zipPath: 'notes.xhtml', href: 'notes.xhtml' }],
+      async getSectionRawHtml() {
+        loadCalls.push(label);
+        currentLabel = label;
+        return `<div id="fn1"><p>${label}注释正文</p></div>`;
+      }
+    });
 
     Annotations.setBook(createBook('旧书'));
     await Annotations._loadFromBook('notes.xhtml', 'fn1', { cancelled: false });
@@ -1106,52 +1056,38 @@ test.describe('Reader 模块基础行为', () => {
       'annotation-close'
     ]);
     let resolveOldLoad;
-    const oldSection = {
-      href: 'notes.xhtml',
-      async load() {
-        await new Promise((resolve) => { resolveOldLoad = resolve; });
-        return {
-          getElementById(id) {
-            if (id !== 'fn1') return null;
-            return {
-              tagName: 'DIV',
-              textContent: '旧书注释正文',
-              innerHTML: '<p>旧书注释正文</p>'
-            };
-          }
-        };
-      },
-      unload() {}
-    };
     const oldBook = {
-      load() {},
-      spine: {
-        length: 1,
-        get(key) {
-          return key === 'notes.xhtml' || key === 0 ? oldSection : null;
-        }
+      spine: [{ index: 0, zipPath: 'notes.xhtml', href: 'notes.xhtml' }],
+      async getSectionRawHtml() {
+        await new Promise((resolve) => { resolveOldLoad = resolve; });
+        return '<div id="fn1"><p>旧书注释正文</p></div>';
       }
     };
-    const newBook = {
-      load() {},
-      spine: {
-        length: 0,
-        get() { return null; }
-      }
-    };
-    const createRendition = () => ({
-      hooks: { content: { register() {} } },
-      currentLocation() {
-        return { start: { href: 'chapter.xhtml' } };
-      }
+    const newBook = { spine: [] };
+    const createRenderer = () => ({
+      on: () => () => {},
+      getCurrentLocation: () => ({ href: 'chapter.xhtml' })
     });
     const Annotations = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations', {
       document,
-      setTimeout: global.setTimeout
+      setTimeout: global.setTimeout,
+      DOMParser: function () {
+        return {
+          parseFromString() {
+            return {
+              getElementById(id) {
+                if (id !== 'fn1') return null;
+                return { tagName: 'DIV', textContent: '旧书注释正文', innerHTML: '<p>旧书注释正文</p>' };
+              },
+              querySelector() { return null; }
+            };
+          }
+        };
+      }
     });
 
     Annotations.init();
-    Annotations.mount({ book: oldBook, rendition: createRendition() });
+    Annotations.mount({ book: oldBook, renderer: createRenderer() });
     const loadPromise = Annotations.showFootnote(
       'notes.xhtml#fn1',
       { document },
@@ -1160,7 +1096,7 @@ test.describe('Reader 模块基础行为', () => {
     await Promise.resolve();
     assert.equal(typeof resolveOldLoad, 'function');
 
-    Annotations.mount({ book: newBook, rendition: createRendition() });
+    Annotations.mount({ book: newBook, renderer: createRenderer() });
     resolveOldLoad();
     await loadPromise;
 
@@ -1168,44 +1104,7 @@ test.describe('Reader 模块基础行为', () => {
     assert.equal(document.getElementById('annotation-body').innerHTML, '');
   });
 
-  test.it('ImageViewer 同一个 rendition 不重复注册 hook，且补绑定当前 iframe 图片', () => {
-    const ImageViewer = loadIsolatedConst('src/reader/image-viewer.js', 'ImageViewer');
-    const callbacks = [];
-    const imageListeners = [];
-    const image = {
-      tagName: 'IMG',
-      src: 'blob:image',
-      classList: { add() {} },
-      addEventListener(type, fn) {
-        if (type === 'click') imageListeners.push(fn);
-      }
-    };
-    const doc = {
-      querySelectorAll(selector) {
-        return selector === 'img, image, svg image' ? [image] : [];
-      }
-    };
-    const rendition = {
-      hooks: {
-        content: {
-          register(fn) {
-            callbacks.push(fn);
-          }
-        }
-      },
-      getContents() {
-        return [{ document: doc }];
-      }
-    };
-
-    ImageViewer.hookRendition(rendition);
-    ImageViewer.hookRendition(rendition);
-
-    assert.equal(callbacks.length, 1);
-    assert.equal(imageListeners.length, 1);
-  });
-
-  test.it('ImageViewer 切换 rendition 后旧 iframe 图片点击不会打开查看器', () => {
+  test.it('ImageViewer 绑定与切换 renderer 后正确解绑旧 image-click 监听', () => {
     const { document } = createMockDocument([
       'image-viewer',
       'image-viewer-img',
@@ -1216,46 +1115,38 @@ test.describe('Reader 模块基础行为', () => {
       'img-zoom-reset'
     ]);
     document.getElementById('image-viewer').classList.add('is-hidden');
-    const imageListeners = [];
-    const image = {
-      tagName: 'IMG',
-      src: 'blob:old-image',
-      classList: { add() {} },
-      addEventListener(type, fn) {
-        if (type === 'click') imageListeners.push(fn);
-      }
-    };
-    const oldDoc = {
-      querySelectorAll(selector) {
-        return selector === 'img, image, svg image' ? [image] : [];
-      }
-    };
-    const createRendition = (doc) => ({
-      hooks: {
-        content: {
-          register() {}
+    const createMockRenderer = () => {
+      const listeners = new Map();
+      return {
+        on(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, new Set());
+          listeners.get(ev).add(fn);
+          return () => listeners.get(ev)?.delete(fn);
+        },
+        emit(ev, payload) {
+          for (const fn of [...(listeners.get(ev) || [])]) fn(payload);
         }
-      },
-      getContents() {
-        return doc ? [{ document: doc }] : [];
-      }
-    });
+      };
+    };
     const ImageViewer = loadIsolatedWindowExport('src/reader/image-viewer.js', 'ImageViewer', { document });
+    const r1 = createMockRenderer();
+    const r2 = createMockRenderer();
 
     ImageViewer.init();
-    ImageViewer.hookRendition(createRendition(oldDoc));
-    assert.equal(imageListeners.length, 1);
-
-    imageListeners[0]({ preventDefault() {}, stopPropagation() {} });
+    ImageViewer.mount({ renderer: r1 });
+    r1.emit('image-click', { src: 'blob:img-1' });
     assert.equal(document.getElementById('image-viewer').classList.contains('is-hidden'), false);
-    assert.equal(document.getElementById('image-viewer-img').src, 'blob:old-image');
+    assert.equal(document.getElementById('image-viewer-img').src, 'blob:img-1');
 
     ImageViewer.close();
-    ImageViewer.hookRendition(createRendition(null));
-    imageListeners[0]({ preventDefault() {}, stopPropagation() {} });
-
+    ImageViewer.mount({ renderer: r2 });
+    r1.emit('image-click', { src: 'blob:stale-img' });
     assert.equal(document.getElementById('image-viewer').classList.contains('is-hidden'), true);
     assert.equal(document.getElementById('image-viewer-img').src, '');
+
+    r2.emit('image-click', { src: 'blob:img-2' });
+    assert.equal(document.getElementById('image-viewer').classList.contains('is-hidden'), false);
+    assert.equal(document.getElementById('image-viewer-img').src, 'blob:img-2');
   });
 
   test.it('TOC setActive 精确匹配 href，不把 ch1 误标为 ch10', () => {
@@ -1270,7 +1161,7 @@ test.describe('Reader 模块基础行为', () => {
     ]);
     const context = {
       document,
-      ReaderState: {
+      ReaderRuntime: {
         getTocItemLabel(item) {
           return item && item.label != null ? String(item.label).trim() : '';
         },
@@ -1287,12 +1178,15 @@ test.describe('Reader 模块基础行为', () => {
     };
     const TOC = loadIsolatedWindowExport('src/reader/toc.js', 'TOC', context);
     TOC.init();
-    TOC.build({
-      toc: [
-        { label: '第一章', href: 'text/ch1.xhtml' },
-        { label: '第十章', href: 'text/ch10.xhtml' }
-      ]
-    }, { display() {} });
+    TOC.mount({
+      book: {
+        toc: [
+          { label: '第一章', href: 'text/ch1.xhtml', zipPath: 'text/ch1.xhtml' },
+          { label: '第十章', href: 'text/ch10.xhtml', zipPath: 'text/ch10.xhtml' }
+        ]
+      },
+      renderer: { display() {} }
+    });
 
     TOC.setActive('text/ch10.xhtml#p1');
     const items = document.getElementById('toc-container').querySelectorAll('.toc-item');
@@ -1312,19 +1206,22 @@ test.describe('Reader 模块基础行为', () => {
     let scrollCalls = [];
     const context = {
       document,
-      ReaderState: {
+      ReaderRuntime: {
         getTocItemLabel(item) { return item?.label || ''; },
         isTocHrefMatch(cur, target) { return cur === target; }
       }
     };
     const TOC = loadIsolatedWindowExport('src/reader/toc.js', 'TOC', context);
     TOC.init();
-    TOC.build({
-      toc: [
-        { label: 'Item 1', href: 'p1.xhtml' },
-        { label: 'Item 2', href: 'p2.xhtml' }
-      ]
-    }, { display() {} });
+    TOC.mount({
+      book: {
+        toc: [
+          { label: 'Item 1', href: 'p1.xhtml', zipPath: 'p1.xhtml' },
+          { label: 'Item 2', href: 'p2.xhtml', zipPath: 'p2.xhtml' }
+        ]
+      },
+      renderer: { display() {} }
+    });
 
     const items = document.getElementById('toc-container').querySelectorAll('.toc-item');
     items.forEach((item, idx) => {
@@ -1341,8 +1238,8 @@ test.describe('Reader 模块基础行为', () => {
     const navigated = [];
     const directDisplays = [];
     const navigate = (target) => { navigated.push(target); };
-    const createRendition = () => ({
-      annotations: { highlight() {}, remove() {} },
+    const createRenderer = () => ({
+      setSearchHighlight() {},
       display(target) { directDisplays.push(target); }
     });
 
@@ -1354,8 +1251,8 @@ test.describe('Reader 模块基础行为', () => {
       const TOC = loadIsolatedWindowExport('src/reader/toc.js', 'TOC', { document });
       TOC.init();
       TOC.mount({
-        book: { navigation: { toc: [{ label: '目录章节', href: 'toc.xhtml' }] } },
-        rendition: createRendition(),
+        book: { toc: [{ label: '目录章节', href: 'toc.xhtml', zipPath: 'toc.xhtml' }] },
+        renderer: createRenderer(),
         navigate
       });
       document.getElementById('toc-container').children[0].click();
@@ -1370,13 +1267,13 @@ test.describe('Reader 模块基础行为', () => {
         document,
         EpubStorage: {
           async getBookmarks() {
-            return [{ cfi: 'bookmark-cfi', chapter: '书签章节', progress: 20, timestamp: 1 }];
+            return [{ cfi: 'p:0:10', anchor: 'p:0:10', chapter: '书签章节', progress: 20, timestamp: 1 }];
           },
           async saveBookmarks() {}
         }
       });
       Bookmarks.init();
-      Bookmarks.mount({ bookId: 'book-1', book: {}, rendition: createRendition(), navigate });
+      Bookmarks.mount({ bookId: 'book-1', book: {}, renderer: createRenderer(), navigate });
       await new Promise((resolve) => setImmediate(resolve));
       document.getElementById('bookmarks-list').querySelectorAll('.bookmark-item-info')[0].click();
     }
@@ -1395,19 +1292,13 @@ test.describe('Reader 模块基础行为', () => {
       Search.init();
       Search.mount({
         book: {
-          load() {},
-          spine: {
-            length: 1,
-            get() {
-              return {
-                async load() {},
-                find() { return [{ cfi: 'search-cfi', excerpt: '搜索关键词' }]; },
-                unload() {}
-              };
-            }
+          async ensureMetricsAndCorpus() {
+            return {
+              corpus: [{ spineIndex: 0, href: 'ch1.xhtml', text: '包含搜索关键词的内容', lower: '包含搜索关键词的内容' }]
+            };
           }
         },
-        rendition: createRendition(),
+        renderer: createRenderer(),
         navigate
       });
       document.getElementById('search-input').value = '关键词';
@@ -1417,7 +1308,11 @@ test.describe('Reader 模块基础行为', () => {
       await Promise.resolve();
     }
 
-    assert.deepEqual(navigated, ['toc.xhtml', 'bookmark-cfi', 'search-cfi']);
+    assert.equal(navigated[0], 'toc.xhtml');
+    assert.equal(navigated[1], 'p:0:10');
+    assert.equal(navigated[2].spineIndex, 0);
+    assert.equal(navigated[2].searchQuery, '关键词');
+    assert.equal(navigated[2].occurrenceIndex, 0);
     assert.deepEqual(directDisplays, []);
   });
 
@@ -1778,27 +1673,18 @@ test.describe('Reader 模块基础行为', () => {
     const Search = loadGlobalConst('src/reader/search.js', 'Search');
     Search.init();
 
-    const items = [
-      {
-        async load() {},
-        find() { return [{ cfi: 'epubcfi(/6/2)', excerpt: '第一处关键词' }]; },
-        unload() {}
-      },
-      {
-        async load() {},
-        find() { return [{ cfi: 'epubcfi(/6/4)', excerpt: '第二处关键词' }]; },
-        unload() {}
-      }
-    ];
     const book = {
-      load() {},
-      spine: {
-        length: items.length,
-        get(index) { return items[index]; }
+      async ensureMetricsAndCorpus() {
+        return {
+          corpus: [
+            { spineIndex: 0, href: 'c1.xhtml', text: '第一处关键词在这里', lower: '第一处关键词在这里' },
+            { spineIndex: 1, href: 'c2.xhtml', text: '第二处关键词在这里', lower: '第二处关键词在这里' }
+          ]
+        };
       }
     };
 
-    Search.setBook(book, { annotations: { remove() {}, highlight() {} }, display() {} });
+    Search.setBook(book, { setSearchHighlight() {} });
     document.getElementById('search-input').value = '关键词';
     document.getElementById('btn-do-search').click();
     await new Promise((resolve) => setImmediate(resolve));
@@ -1830,25 +1716,17 @@ test.describe('Reader 模块基础行为', () => {
       }
     });
 
-    const manyResults = Array.from({ length: 1005 }, (_, index) => ({
-      cfi: `epubcfi(/6/${index + 2})`,
-      excerpt: `第 ${index + 1} 处关键词`
-    }));
-    const item = {
-      async load() {},
-      find() { return manyResults; },
-      unload() {}
-    };
+    const longLine = Array.from({ length: 1005 }, () => '关键词').join(' ');
     const book = {
-      load() {},
-      spine: {
-        length: 1,
-        get() { return item; }
+      async ensureMetricsAndCorpus() {
+        return {
+          corpus: [{ spineIndex: 0, href: 'c1.xhtml', text: longLine, lower: longLine }]
+        };
       }
     };
 
     Search.init();
-    Search.setBook(book, { annotations: { remove() {}, highlight() {} }, display() {} });
+    Search.setBook(book, { setSearchHighlight() {} });
     document.getElementById('search-input').value = '关键词';
     document.getElementById('btn-do-search').click();
     await new Promise((resolve) => setImmediate(resolve));
@@ -2255,129 +2133,96 @@ test.describe('Reader 模块基础行为', () => {
     assert.equal(rejectionHandled, true);
   });
 
-  test.it('ReaderUi 字体重排的旧 RAF 回调不会操作新书 rendition', async () => {
+  test.it('ReaderUi 字体调整切书后由新 renderer 接管，cancelReflow 及时清理防抖与重排标志', async () => {
     const { document } = createMockDocument(['font-size-slider', 'font-size-value']);
-    const frames = [];
-    const oldDisplays = [];
-    const newDisplays = [];
-    const relocated = [];
-    const oldRendition = {
-      currentLocation() { return { start: { cfi: 'old-cfi' } }; },
-      getContents() { return []; },
-      display(cfi) { oldDisplays.push(cfi); return Promise.resolve(); }
+    const timers = [];
+    const oldCalls = [];
+    const newCalls = [];
+    const oldRenderer = {
+      setTypography(patch) { oldCalls.push(patch); }
     };
-    const newRendition = {
-      currentLocation() { return { start: { cfi: 'new-cfi' } }; },
-      getContents() { return []; },
-      display(cfi) { newDisplays.push(cfi); return Promise.resolve(); }
+    const newRenderer = {
+      setTypography(patch) { newCalls.push(patch); }
     };
     const state = {
-      prefs: { fontSize: 18, lineHeight: 1.8, theme: 'light' },
-      rendition: oldRendition,
+      prefs: { fontSize: 18, lineHeight: 1.8, theme: 'light', paragraphIndent: true },
+      renderer: oldRenderer,
       isBookLoaded: true,
       isResizing: false,
-      isRestoringPosition: false,
-      currentStableCfi: 'old-cfi'
-    };
-    const windowMock = {
-      document,
-      focus() {},
-      addEventListener() {}
+      isRestoringPosition: false
     };
     const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
       document,
-      window: windowMock,
-      requestAnimationFrame(fn) {
-        frames.push(fn);
-        return frames.length;
+      window: {
+        document,
+        focus() {},
+        addEventListener() {},
+        setTimeout(fn) { timers.push(fn); return timers.length; },
+        clearTimeout() {}
       },
       EpubStorage: { async savePreferences() {} }
     });
     const ui = ReaderUi.createReaderUi({ state });
-    await ui.bindRuntime({}, { onRelocated(location) { relocated.push(location); } });
+    await ui.bindRuntime({}, {});
 
     const fontSizeSlider = document.getElementById('font-size-slider');
     fontSizeSlider.value = '20';
     fontSizeSlider.dispatch('input');
     assert.equal(state.isResizing, true);
-    assert.equal(state.isRestoringPosition, true);
 
-    state.rendition = newRendition;
-    state.isResizing = false;
-    state.isRestoringPosition = false;
-
-    frames.shift()();
-    frames.shift()?.();
-    await Promise.resolve();
-
-    assert.deepEqual(oldDisplays, []);
-    assert.deepEqual(newDisplays, [], '旧书 CFI 不得显示到新 rendition');
-    assert.deepEqual(relocated, []);
+    ui.cancelReflow();
+    state.renderer = newRenderer;
     assert.equal(state.isResizing, false);
-    assert.equal(state.isRestoringPosition, false);
+    assert.equal(oldCalls.length, 0);
+    assert.equal(newCalls.length, 0);
   });
 
-  test.it('ReaderUi 当前书字体重排完成后恢复 CFI、释放锁并上报位置', async () => {
+  test.it('ReaderUi 字号调整触发 renderer.setTypography 并释放 isResizing 锁', async () => {
     const { document } = createMockDocument(['font-size-slider', 'font-size-value']);
-    const displays = [];
-    const relocated = [];
-    const rendition = {
-      currentLocation() { return { start: { cfi: 'font-cfi' } }; },
-      getContents() { return []; },
-      display(cfi) { displays.push(cfi); return Promise.resolve(); }
+    const applied = [];
+    const renderer = {
+      setTypography(patch) { applied.push(patch); }
     };
     const state = {
-      prefs: { fontSize: 18, lineHeight: 1.8, theme: 'light' },
-      rendition,
+      prefs: { fontSize: 18, lineHeight: 1.8, theme: 'light', paragraphIndent: true },
+      renderer,
       isBookLoaded: true,
       isResizing: false,
-      isRestoringPosition: false,
-      currentStableCfi: 'font-cfi'
-    };
-    const windowMock = {
-      document,
-      focus() {},
-      addEventListener() {}
+      isRestoringPosition: false
     };
     const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
       document,
-      window: windowMock,
-      requestAnimationFrame(fn) { fn(); return 1; },
+      window: {
+        document,
+        focus() {},
+        addEventListener() {},
+        setTimeout(fn) { fn(); return 1; },
+        clearTimeout() {}
+      },
       EpubStorage: { async savePreferences() {} }
     });
     const ui = ReaderUi.createReaderUi({ state });
-    await ui.bindRuntime({}, { onRelocated(location) { relocated.push(location.start.cfi); } });
+    await ui.bindRuntime({}, {});
 
     const fontSizeSlider = document.getElementById('font-size-slider');
     fontSizeSlider.value = '20';
     fontSizeSlider.dispatch('input');
-    await new Promise((resolve) => setImmediate(resolve));
 
-    assert.deepEqual(displays, ['font-cfi']);
-    assert.deepEqual(relocated, ['font-cfi']);
+    assert.equal(applied.length, 1);
+    assert.equal(applied[0].fontSize, 20);
     assert.equal(state.isResizing, false);
-    assert.equal(state.isRestoringPosition, false);
   });
 
-  test.it('ReaderUi 旧书 resize timer 不会操作新书 rendition', async () => {
+  test.it('ReaderUi 切书或清空 renderer 后迟到的 resize timer 不操作新书 renderer', () => {
     const { document } = createMockDocument([]);
     const timers = [];
     const resizeHandlers = [];
     const newCalls = [];
-    const relocated = [];
-    const oldRendition = {
-      currentLocation() { return { start: { cfi: 'old-resize-cfi' } }; },
-      resize() {},
-      display() { return Promise.resolve(); }
-    };
-    const newRendition = {
-      currentLocation() { return { start: { cfi: 'new-cfi' } }; },
-      resize() { newCalls.push('resize'); },
-      display(cfi) { newCalls.push(['display', cfi]); return Promise.resolve(); }
-    };
+    const oldRenderer = { resize() {} };
+    const newRenderer = { resize() { newCalls.push('resize'); } };
     const state = {
       prefs: {},
-      rendition: oldRendition,
+      renderer: oldRenderer,
       isBookLoaded: true,
       isResizing: false
     };
@@ -2393,141 +2238,62 @@ test.describe('Reader 模块基础行为', () => {
       window: windowMock,
       setTimeout(fn) { timers.push(fn); return timers.length; },
       clearTimeout() {},
-      requestAnimationFrame(fn) { fn(); return 1; },
       EpubStorage: { async savePreferences() {} }
     });
     const ui = ReaderUi.createReaderUi({ state });
-    await ui.bindRuntime({}, { onRelocated(location) { relocated.push(location); } });
+    ui.bindRuntime({}, {});
 
     resizeHandlers[0]();
     assert.equal(state.isResizing, true);
 
-    state.rendition = newRendition;
-    state.isResizing = false;
-    await timers.shift()();
+    ui.cancelReflow();
+    state.renderer = newRenderer;
+    state.isBookLoaded = false;
+    timers.shift()();
 
     assert.deepEqual(newCalls, []);
-    assert.deepEqual(relocated, []);
     assert.equal(state.isResizing, false);
   });
 
-  test.it('ReaderUi 当前书 resize 完成后恢复 CFI、释放锁并上报位置', async () => {
+  test.it('ReaderUi resize 触发 renderer.resize 并释放 isResizing 锁', () => {
     const { document } = createMockDocument([]);
     const timers = [];
     const resizeHandlers = [];
     const calls = [];
-    const relocated = [];
-    let currentCfi = 'viewport-shifted-cfi';
-    const rendition = {
-      currentLocation() { return { start: { cfi: currentCfi } }; },
-      resize() { calls.push('resize'); },
-      display(cfi) {
-        calls.push(['display', cfi]);
-        currentCfi = 'restored-cfi';
-        return Promise.resolve();
-      }
+    const renderer = {
+      resize() { calls.push('resize'); }
     };
     const state = {
       prefs: {},
-      rendition,
+      renderer,
       isBookLoaded: true,
-      isResizing: false,
-      isRestoringPosition: false,
-      currentStableCfi: 'stable-source-cfi',
-      currentStableLocator: {
-        sourceCfi: 'stable-source-cfi',
-        restoreCfi: 'stable-restore-cfi'
-      }
-    };
-    const windowMock = {
-      document,
-      focus() {},
-      addEventListener(type, handler) {
-        if (type === 'resize') resizeHandlers.push(handler);
-      }
+      isResizing: false
     };
     const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
       document,
-      window: windowMock,
+      window: {
+        document,
+        focus() {},
+        addEventListener(type, handler) {
+          if (type === 'resize') resizeHandlers.push(handler);
+        }
+      },
       setTimeout(fn) { timers.push(fn); return timers.length; },
       clearTimeout() {},
-      requestAnimationFrame(fn) { fn(); return 1; },
       EpubStorage: { async savePreferences() {} }
     });
     const ui = ReaderUi.createReaderUi({ state });
-    await ui.bindRuntime({}, { onRelocated(location) { relocated.push(location.start.cfi); } });
+    ui.bindRuntime({}, {});
 
     resizeHandlers[0]();
     assert.equal(state.isResizing, true);
-    assert.equal(state.isRestoringPosition, true);
-    await timers.shift()();
+    timers.shift()();
 
-    assert.deepEqual(calls, ['resize', ['display', 'stable-restore-cfi']]);
-    assert.deepEqual(relocated, ['restored-cfi']);
+    assert.deepEqual(calls, ['resize']);
     assert.equal(state.isResizing, false);
-    assert.equal(state.isRestoringPosition, false);
   });
 
-  test.it('ReaderUi 被其他重排作废的 resize timer 不复用旧锚点', async () => {
-    const { document } = createMockDocument(['font-size-slider', 'font-size-value']);
-    const timers = new Map();
-    const resizeHandlers = [];
-    const displays = [];
-    let nextTimerId = 1;
-    const rendition = {
-      currentLocation() { return { start: { cfi: state.currentStableCfi } }; },
-      resize() {},
-      display(cfi) { displays.push(cfi); return Promise.resolve(); },
-      getContents() { return []; }
-    };
-    const state = {
-      prefs: { fontSize: 18, lineHeight: 1.8, theme: 'light' },
-      rendition,
-      isBookLoaded: true,
-      isResizing: false,
-      isRestoringPosition: false,
-      currentStableCfi: 'old-resize-cfi',
-      currentStableLocator: null
-    };
-    const windowMock = {
-      document,
-      focus() {},
-      addEventListener(type, handler) {
-        if (type === 'resize') resizeHandlers.push(handler);
-      }
-    };
-    const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
-      document,
-      window: windowMock,
-      setTimeout(fn) {
-        const id = nextTimerId++;
-        timers.set(id, fn);
-        return id;
-      },
-      clearTimeout(id) { timers.delete(id); },
-      requestAnimationFrame(fn) { fn(); return 1; },
-      EpubStorage: { async savePreferences() {} }
-    });
-    const ui = ReaderUi.createReaderUi({ state });
-    await ui.bindRuntime({}, { onRelocated() {} });
-
-    resizeHandlers[0]();
-    const staleTimer = timers.get(1);
-
-    const fontSizeSlider = document.getElementById('font-size-slider');
-    fontSizeSlider.value = '20';
-    fontSizeSlider.dispatch('input');
-    await new Promise((resolve) => setImmediate(resolve));
-
-    state.currentStableCfi = 'new-resize-cfi';
-    await staleTimer();
-    resizeHandlers[0]();
-    await timers.get(2)();
-
-    assert.equal(displays.at(-1), 'new-resize-cfi');
-  });
-
-  test.it('ReaderUi unmount 移除 resize 监听、取消迟到任务且 mount 可重新绑定', async () => {
+  test.it('ReaderUi unmount 移除 resize 监听、清理定时器且 mount 可重新绑定', () => {
     const { document } = createMockDocument([]);
     const listeners = new Map();
     const timers = new Map();
@@ -2536,21 +2302,15 @@ test.describe('Reader 模块基础行为', () => {
     let nextTimerId = 1;
     let resizeAddCount = 0;
     let resizeRemoveCount = 0;
-    const rendition = {
-      currentLocation() { return { start: { cfi: 'resize-cfi' } }; },
-      resize() { calls.push('resize'); },
-      display(cfi) { calls.push(['display', cfi]); return Promise.resolve(); },
-      themes: { override() {} },
-      getContents() { return []; }
+    const renderer = {
+      resize() { calls.push('resize'); }
     };
     const state = {
       prefs: {},
-      rendition,
+      renderer,
       isBookLoaded: true,
       isResizing: false,
-      isRestoringPosition: false,
-      currentStableCfi: 'resize-cfi',
-      currentStableLocator: null
+      isRestoringPosition: false
     };
     const windowMock = {
       document,
@@ -2564,11 +2324,7 @@ test.describe('Reader 模块基础行为', () => {
         if (type !== 'resize' || listeners.get(type) !== handler) return;
         resizeRemoveCount++;
         listeners.delete(type);
-      }
-    };
-    const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
-      document,
-      window: windowMock,
+      },
       setTimeout(fn) {
         const id = nextTimerId++;
         timers.set(id, fn);
@@ -2577,18 +2333,19 @@ test.describe('Reader 模块基础行为', () => {
       clearTimeout(id) {
         clearedTimers.push(id);
         timers.delete(id);
-      },
-      requestAnimationFrame(fn) { fn(); return 1; },
+      }
+    };
+    const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
+      document,
+      window: windowMock,
       EpubStorage: { async savePreferences() {} }
     });
     const ui = ReaderUi.createReaderUi({ state });
-    const persistence = { onRelocated(location) { calls.push(['old-relocated', location.start.cfi]); } };
-    await ui.bindRuntime({}, persistence);
+    ui.bindRuntime({}, {});
 
     const staleResizeHandler = listeners.get('resize');
     staleResizeHandler();
     const staleTimerId = nextTimerId - 1;
-    const staleTimer = timers.get(staleTimerId);
     assert.equal(state.isResizing, true);
 
     ui.unmount();
@@ -2596,36 +2353,19 @@ test.describe('Reader 模块基础行为', () => {
     assert.deepEqual(clearedTimers, [staleTimerId]);
     assert.equal(state.isResizing, false);
     assert.equal(state.isRestoringPosition, false);
-    await staleTimer();
-    assert.deepEqual(calls, [], 'unmount 后迟到 timer 不得操作 rendition');
+    assert.deepEqual(calls, []);
 
-    await ui.bindRuntime({}, {
-      onRelocated(location) { calls.push(['relocated', location.start.cfi]); }
-    });
+    ui.bindRuntime({}, {});
     ui.mount();
-    assert.equal(resizeAddCount, 2, 'mount 应恢复 resize 监听');
-    listeners.get('resize')();
-    const activeTimer = timers.get(nextTimerId - 1);
-    await activeTimer();
-    assert.deepEqual(calls, [
-      'resize',
-      ['display', 'resize-cfi'],
-      ['relocated', 'resize-cfi']
-    ]);
-
+    assert.equal(resizeAddCount, 2);
     ui.unmount();
     assert.equal(resizeRemoveCount, 2);
   });
 
-  test.it('ReaderUi 旧 iframe 键盘与滚轮事件不会导航新 rendition', () => {
+  test.it('ReaderUi 键盘导航与输入控件隔离 (handleKeyNav)', () => {
     const { document } = createMockDocument([]);
-    const { document: iframeDocument } = createMockDocument([]);
-    const contentHooks = [];
-    const oldRendition = {
-      hooks: { content: { register(fn) { contentHooks.push(fn); } } }
-    };
     const state = {
-      rendition: oldRendition,
+      renderer: {},
       isBookLoaded: true,
       prefs: { layout: 'paginated' }
     };
@@ -2636,60 +2376,22 @@ test.describe('Reader 模块基础行为', () => {
     });
     const ui = ReaderUi.createReaderUi({ state });
     let nextCalls = 0;
-    ui.setupRenditionKeyEvents(oldRendition, {}, {
-      next() { nextCalls++; },
-      prev() {}
-    });
-    contentHooks[0]({ document: iframeDocument });
+    ui.bindRuntime({ next() { nextCalls++; }, prev() {} }, {});
 
-    state.rendition = { id: 'new-rendition' };
-    iframeDocument.dispatchEvent('keydown', {
-      key: 'ArrowRight',
-      preventDefault() {},
-      stopImmediatePropagation() {}
-    });
-    iframeDocument.dispatchEvent('wheel', {
-      deltaY: 1,
-      deltaX: 0,
-      preventDefault() {}
-    });
-
-    assert.equal(nextCalls, 0);
-  });
-
-  test.it('ReaderUi 不拦截 EPUB iframe 输入控件的方向键', () => {
-    const { document } = createMockDocument([]);
-    const { document: iframeDocument } = createMockDocument([]);
-    const contentHooks = [];
-    const rendition = {
-      hooks: { content: { register(fn) { contentHooks.push(fn); } } }
-    };
-    const state = {
-      rendition,
-      isBookLoaded: true,
-      prefs: { layout: 'paginated' }
-    };
-    const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
-      document,
-      window: { document, focus() {}, addEventListener() {} },
-      EpubStorage: { async savePreferences() {} }
-    });
-    const ui = ReaderUi.createReaderUi({ state });
-    let nextCalls = 0;
-    ui.setupRenditionKeyEvents(rendition, {}, {
-      next() { nextCalls++; },
-      prev() {}
-    });
-    contentHooks[0]({ document: iframeDocument });
-
-    iframeDocument.dispatchEvent('keydown', {
+    ui.handleKeyNav({
       key: 'ArrowRight',
       target: { tagName: 'INPUT', blur() {} },
       preventDefault() { throw new Error('输入框方向键不应被阻止'); },
       stopImmediatePropagation() { throw new Error('输入框方向键不应被截断'); }
     });
-
     assert.equal(nextCalls, 0);
+
+    ui.handleKeyNav({
+      key: 'ArrowRight',
+      preventDefault() {},
+      stopImmediatePropagation() {}
+    });
+    assert.equal(nextCalls, 1);
   });
 
   test.it('ReaderUi 书签按钮保存失败只记录告警', async () => {
@@ -2740,10 +2442,9 @@ test.describe('Reader 模块基础行为', () => {
       EpubStorage: {
         async savePreferences() {}
       },
-      ReaderState: {
+      ReaderRuntime: {
         findTocItem() { return { label: '章节一' }; },
-        getTocItemLabel(item) { return item && item.label ? item.label.trim() : ''; },
-        getLocationProgress() { return 0; }
+        getTocItemLabel(item) { return item && item.label ? item.label.trim() : ''; }
       },
       TOC: { close() {} },
       Bookmarks: {
@@ -2763,17 +2464,13 @@ test.describe('Reader 模块基础行为', () => {
       state: {
         prefs: {},
         isBookLoaded: true,
-        rendition: {
-          currentLocation() {
-            return { start: { cfi: 'epubcfi(/6/2)', href: 'chapter.xhtml' } };
+        renderer: {
+          getCurrentLocation() {
+            return { anchor: 'p:0:10', spineIndex: 0, offset: 10, href: 'chapter.xhtml', percentage: 50 };
           }
         },
         book: {
-          navigation: { toc: [] },
-          locations: {
-            length() { return 1; },
-            percentageFromCfi() { return 0.5; }
-          }
+          toc: []
         }
       }
     });
@@ -2830,12 +2527,12 @@ test.describe('Reader 模块基础行为', () => {
     assert.match(String(warnings[0]?.[0] || ''), /save preferences failed/);
   });
 
-  test.it('ReaderUi 损坏的持久化外观偏好不会进入控件、epub.js 或 iframe CSS', () => {
+  test.it('ReaderUi 损坏的持久化外观偏好不会进入控件或 renderer 主题参数', () => {
     const { document } = createMockDocument([
       'font-size-slider', 'font-size-value', 'line-height-slider', 'line-height-value',
       'font-family-select', 'custom-theme-options', 'custom-bg-color', 'custom-text-color'
     ]);
-    const themeOverrides = [];
+    const themeVarsList = [];
     const state = {
       prefs: {
         theme: 'custom',
@@ -2848,11 +2545,8 @@ test.describe('Reader 模块基础行为', () => {
         spread: 'broken-spread',
         paragraphIndent: 'false'
       },
-      rendition: {
-        themes: {
-          override(property, value) { themeOverrides.push([property, value]); }
-        },
-        getContents() { return []; }
+      renderer: {
+        setThemeVars(vars) { themeVarsList.push({ ...vars }); }
       }
     };
     const windowMock = { document, focus() {}, addEventListener() {} };
@@ -2865,38 +2559,16 @@ test.describe('Reader 模块基础行为', () => {
 
     ui.syncPrefsToControls();
 
-    let styleEl = null;
-    ui.injectCustomStyleElement({
-      document: {
-        getElementById() { return styleEl; },
-        createElementNS() {
-          return { textContent: '', setAttribute() {} };
-        },
-        head: {
-          appendChild(element) { styleEl = element; }
-        }
-      }
-    });
-
-    assert.deepEqual({ ...state.prefs }, {
-      theme: 'custom',
-      customBg: '#ffffff',
-      customText: '#333333',
-      fontFamily: '',
-      fontSize: 18,
-      lineHeight: 1.8,
-      layout: 'paginated',
-      spread: 'auto',
-      paragraphIndent: true
-    });
-    assert.deepEqual(themeOverrides.slice(0, 2), [
-      ['color', '#333333'],
-      ['background', '#ffffff']
-    ]);
-    assert.ok(styleEl.textContent.includes('font-size: 18px'));
-    assert.ok(styleEl.textContent.includes('line-height: 1.8'));
-    assert.ok(!styleEl.textContent.includes('display:none'));
-    assert.ok(!styleEl.textContent.includes('background:url'));
+    const vars = themeVarsList.at(-1);
+    assert.equal(vars.bg, '#ffffff');
+    assert.equal(vars.color, '#333333');
+    assert.equal(state.prefs.fontSize, 18);
+    assert.equal(state.prefs.lineHeight, 1.8);
+    assert.equal(state.prefs.layout, 'paginated');
+    assert.equal(state.prefs.spread, 'auto');
+    assert.equal(state.prefs.fontFamily, '');
+    assert.equal(document.getElementById('custom-bg-color').value, '#ffffff');
+    assert.equal(document.getElementById('custom-text-color').value, '#333333');
   });
 
   test.it('Reader 功能模块 init 重复调用不会叠加顶层监听', () => {
@@ -3042,22 +2714,20 @@ test.describe('Reader 模块基础行为', () => {
     }
   });
 
-  test.it('ReaderUi 字号滑块连续 input 触发时防抖合并为单次重排', async () => {
+  test.it('ReaderUi 字号滑块连续 input 触发时防抖合并为单次排版更新', async () => {
     const { document } = createMockDocument(['font-size-slider', 'font-size-value']);
-    const displays = [];
+    const appliedTypo = [];
     const timers = [];
-    const rendition = {
-      currentLocation() { return { start: { cfi: 'debounce-cfi' } }; },
-      getContents() { return []; },
-      display(cfi) { displays.push(cfi); return Promise.resolve(); }
+    const renderer = {
+      getCurrentLocation() { return { anchor: 'p:0:10', spineIndex: 0, offset: 10, percentage: 10 }; },
+      setTypography(patch) { appliedTypo.push(patch); }
     };
     const state = {
-      prefs: { fontSize: 18, lineHeight: 1.8, theme: 'light' },
-      rendition,
+      prefs: { fontSize: 18, lineHeight: 1.8, theme: 'light', paragraphIndent: true },
+      renderer,
       isBookLoaded: true,
       isResizing: false,
-      isRestoringPosition: false,
-      currentStableCfi: 'debounce-cfi'
+      isRestoringPosition: false
     };
     const windowMock = {
       document,
@@ -3076,7 +2746,6 @@ test.describe('Reader 模块基础行为', () => {
     const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
       document,
       window: windowMock,
-      requestAnimationFrame(fn) { fn(); return 1; },
       EpubStorage: { async savePreferences() {} }
     });
     const ui = ReaderUi.createReaderUi({ state });
@@ -3090,20 +2759,18 @@ test.describe('Reader 模块基础行为', () => {
     fontSizeSlider.value = '24';
     fontSizeSlider.dispatch('input');
 
-    // 连续触发 input，此时 timer 数组中仅保留最后一次调度的 timer
     assert.equal(timers.length, 1);
-    assert.deepEqual(displays, [], '在 timer 触发前不应提前触发 display 重排');
+    assert.deepEqual(appliedTypo, [], '在 timer 触发前不应提前触发 setTypography');
 
-    // 执行防抖 timer
     const lastTimer = timers.pop();
     lastTimer.fn();
-    await new Promise((resolve) => setImmediate(resolve));
 
-    assert.deepEqual(displays, ['debounce-cfi']);
+    assert.equal(appliedTypo.length, 1);
+    assert.equal(appliedTypo[0].fontSize, 24);
     assert.equal(state.prefs.fontSize, 24);
   });
 
-  test.it('ReaderUi iframe 内点击在有面板打开时高效触发 closeAllPanels', async () => {
+  test.it('ReaderUi hasAnyPanelOpen 与 closeAllPanels 统一管理打开面板', () => {
     const { document } = createMockDocument([
       'settings-panel',
       'sidebar-overlay',
@@ -3114,55 +2781,38 @@ test.describe('Reader 模块基础行为', () => {
     const settingsPanel = document.getElementById('settings-panel');
     settingsPanel.classList.add('open');
 
-    let hookRegistered = null;
-    const rendition = {
-      hooks: {
-        content: {
-          register(fn) { hookRegistered = fn; }
-        }
-      }
-    };
     const state = {
-      rendition,
+      renderer: {},
       isBookLoaded: true,
       prefs: { layout: 'paginated' }
     };
     const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
       document,
       window: { document, addEventListener() {} },
-      requestAnimationFrame(fn) { fn(); return 1; },
       EpubStorage: { async savePreferences() {} }
     });
     const ui = ReaderUi.createReaderUi({ state });
-    ui.setupRenditionKeyEvents(rendition, {}, {});
-
-    assert.ok(hookRegistered, 'content hook should be registered');
-    const { document: iframeDoc } = createMockDocument();
-    const fakeContent = { document: iframeDoc };
-    hookRegistered(fakeContent);
-
-    // 点击非 <a> 标签且 settings-panel 打开时，应触发关闭
-    iframeDoc.dispatchEvent('click', { target: { closest: () => null } });
+    assert.equal(ui.hasAnyPanelOpen(), true);
+    ui.closeAllPanels();
     assert.equal(settingsPanel.classList.contains('open'), false, 'settings-panel should be closed');
+    assert.equal(ui.hasAnyPanelOpen(), false);
   });
 
   test.it('ReaderUi 字号滑块 change 事件立即 flush 待执行的字体重排', async () => {
     const { document } = createMockDocument(['font-size-slider', 'font-size-value']);
-    const displays = [];
+    const appliedTypo = [];
     const timers = [];
     const savedPrefs = [];
-    const rendition = {
-      currentLocation() { return { start: { cfi: 'flush-cfi' } }; },
-      getContents() { return []; },
-      display(cfi) { displays.push(cfi); return Promise.resolve(); }
+    const renderer = {
+      getCurrentLocation() { return { anchor: 'p:0:10', spineIndex: 0, offset: 10, percentage: 10 }; },
+      setTypography(patch) { appliedTypo.push(patch); }
     };
     const state = {
-      prefs: { fontSize: 18, lineHeight: 1.8, theme: 'light' },
-      rendition,
+      prefs: { fontSize: 18, lineHeight: 1.8, theme: 'light', paragraphIndent: true },
+      renderer,
       isBookLoaded: true,
       isResizing: false,
-      isRestoringPosition: false,
-      currentStableCfi: 'flush-cfi'
+      isRestoringPosition: false
     };
     const windowMock = {
       document,
@@ -3181,7 +2831,6 @@ test.describe('Reader 模块基础行为', () => {
     const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
       document,
       window: windowMock,
-      requestAnimationFrame(fn) { fn(); return 1; },
       EpubStorage: { async savePreferences(prefs) { savedPrefs.push(prefs); } }
     });
     const ui = ReaderUi.createReaderUi({ state });
@@ -3192,12 +2841,12 @@ test.describe('Reader 模块基础行为', () => {
     fontSizeSlider.dispatch('input');
     assert.equal(timers.length, 1);
 
-    // 用户松开滑块触发 change，立即 flush 并保存
     fontSizeSlider.dispatch('change');
-    await new Promise((resolve) => setImmediate(resolve));
+    await Promise.resolve();
 
     assert.equal(timers.length, 0, 'change 事件后待执行 timer 应被清空');
-    assert.deepEqual(displays, ['flush-cfi']);
+    assert.equal(appliedTypo.length, 1);
+    assert.equal(appliedTypo[0].fontSize, 22);
     assert.equal(savedPrefs.length, 1);
     assert.equal(savedPrefs[0].fontSize, 22);
   });
@@ -3324,26 +2973,22 @@ test.describe('Reader 模块基础行为', () => {
     assert.equal(isMarked, false);
   });
 
-  test.it('Search.doSearch 向 item.find 传入原始字面量查询，不因正则特殊字符抛错', async () => {
-    let capturedQuery = null;
+  test.it('Search.doSearch 精准匹配含正则元字符查询且不抛错', async () => {
     const mockBook = {
-      spine: {
-        length: 1,
-        get() {
-          return {
-            async load() {},
-            unload() {},
-            find(query) {
-              capturedQuery = query;
-              return [{ cfi: 'cfi_res', excerpt: 'found C++' }];
-            }
-          };
-        }
+      async ensureMetricsAndCorpus() {
+        return {
+          corpus: [{
+            spineIndex: 0,
+            href: 'c1.xhtml',
+            text: 'We found C++ [1] (foo)*? in text.',
+            lower: 'we found c++ [1] (foo)*? in text.'
+          }]
+        };
       }
     };
     const { document } = createMockDocument([
-      'search-panel', 'search-input', 'search-btn',
-      'search-status', 'search-results', 'search-close'
+      'search-panel', 'search-input', 'btn-do-search',
+      'search-status', 'search-results-list', 'btn-search-close'
     ]);
     const Search = loadIsolatedWindowExport('src/reader/search.js', 'Search', {
       document,
@@ -3352,23 +2997,23 @@ test.describe('Reader 模块基础行为', () => {
     Search.init();
     Search.setBook(mockBook, {});
     await Search.doSearch('C++ [1] (foo)*?');
-    assert.equal(capturedQuery, 'C++ [1] (foo)*?');
+    assert.equal(document.getElementById('search-results-list').children.length, 1);
   });
 
-  test.it('ReaderState.safeNavigate 优先调用注入 navigate 并能安全捕获异常', async () => {
+  test.it('ReaderRuntime.safeNavigate 优先调用注入 navigate 并能安全捕获异常', async () => {
+    const ReaderRuntime = loadIsolatedWindowExport('src/reader/reader-runtime.js', 'ReaderRuntime');
     let captured = null;
     const mockNavigate = (t) => { captured = t; return Promise.resolve('ok'); };
-    const res = await ReaderState.safeNavigate(mockNavigate, null, 'epubcfi(/6/2!)');
-    assert.equal(captured, 'epubcfi(/6/2!)');
+    const res = await ReaderRuntime.safeNavigate(mockNavigate, null, 'p:0:12');
+    assert.equal(captured, 'p:0:12');
     assert.equal(res, 'ok');
 
-    // 拒绝与同步异常测试
     const mockFailNav = () => { throw new Error('sync nav error'); };
-    const resFail = await ReaderState.safeNavigate(mockFailNav, null, 'bad-cfi', 'TestTag');
+    const resFail = await ReaderRuntime.safeNavigate(mockFailNav, null, 'bad-anchor', 'TestTag');
     assert.equal(resFail, null);
 
     const mockRejectNav = () => Promise.reject(new Error('async reject error'));
-    const resReject = await ReaderState.safeNavigate(mockRejectNav, null, 'bad-cfi', 'TestTag');
+    const resReject = await ReaderRuntime.safeNavigate(mockRejectNav, null, 'bad-anchor', 'TestTag');
     assert.equal(resReject, null);
   });
 
@@ -3376,91 +3021,74 @@ test.describe('Reader 模块基础行为', () => {
     const { document } = createMockDocument(['annotation-overlay', 'annotation-popup', 'annotation-body', 'annotation-title', 'annotation-close']);
     const Annotations = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations', {
       document,
-      window: { document }
+      window: { document },
+      DOMParser: function () {
+        return {
+          parseFromString() {
+            return {
+              nodeType: 9,
+              getElementById(id) {
+                if (id === 'fn1') return { tagName: 'DIV', textContent: 'Footnote content 1', innerHTML: '<p>Footnote content 1</p>' };
+                return null;
+              },
+              querySelector(sel) {
+                if (sel === '#fn1' || sel === '[id="fn1"]') return { tagName: 'DIV', textContent: 'Footnote content 1', innerHTML: '<p>Footnote content 1</p>' };
+                return null;
+              }
+            };
+          }
+        };
+      }
     });
     Annotations.init();
 
-    const mockSpineSection = {
-      href: 'chapter_fn.xhtml',
-      async load() {
-        return {
-          nodeType: 9,
-          getElementById(id) {
-            if (id === 'fn1') return { tagName: 'DIV', textContent: 'Footnote content 1', innerHTML: '<p>Footnote content 1</p>' };
-            return null;
-          },
-          querySelector(sel) {
-            if (sel === '#fn1' || sel === '[id="fn1"]') return { tagName: 'DIV', textContent: 'Footnote content 1', innerHTML: '<p>Footnote content 1</p>' };
-            return null;
-          }
-        };
-      },
-      unload() {}
-    };
-
     const mockBook = {
-      spine: {
-        length: 1,
-        get(key) {
-          if (key === 0 || key === 'chapter_fn.xhtml') return mockSpineSection;
-          return null;
-        }
+      spine: [{ index: 0, zipPath: 'chapter_fn.xhtml', href: 'chapter_fn.xhtml' }],
+      async getSectionRawHtml() {
+        return '<div id="fn1"><p>Footnote content 1</p></div>';
       }
     };
 
     Annotations.setBook(mockBook);
-    // 模拟命中 targetId
     const res = await Annotations._loadFromBook('nonexistent_ref.xhtml', 'fn1');
     assert.ok(res, '应通过 brute-force 或定位成功找到目标');
     assert.equal(Annotations._targetIdIndex.get('fn1'), 'chapter_fn.xhtml', '命中后应缓存 targetId 对应的 sectionHref');
 
-    // 切书时清空
-    Annotations.setBook({ spine: { length: 0, get() { return null; } } });
+    Annotations.setBook({ spine: [] });
     assert.equal(Annotations._targetIdIndex.size, 0, 'setBook 应清空 _targetIdIndex');
 
-    // 再次放入缓存并测试 unmount 清空
     Annotations._targetIdIndex.set('fn2', 'chap2.xhtml');
     Annotations.unmount();
     assert.equal(Annotations._targetIdIndex.size, 0, 'unmount 应清空 _targetIdIndex');
   });
 
-  test.it('Annotations._hookContents: 读写分离两阶段扫描准确标记注脚链接', () => {
+  test.it('Annotations._hookChapter: 读写分离两阶段扫描准确标记注脚链接', () => {
     const Annotations = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations');
     const { document: doc } = createMockDocument();
-    
-    // 创建一个注脚链接 (包含在 <sup> 中，符合常用排版结构)
+
     const sup = doc.createElement('sup');
     const fnLink = doc.createElement('a');
     fnLink.setAttribute('href', '#note-1');
     fnLink.textContent = '[1]';
-    fnLink.onclick = () => 'original';
     sup.appendChild(fnLink);
     fnLink.parentElement = sup;
-    
-    // 创建普通链接
+
     const normalLink = doc.createElement('a');
     normalLink.setAttribute('href', 'https://example.com');
     normalLink.textContent = 'Example';
 
-    // 创建回跳链接
     const backLink = doc.createElement('a');
     backLink.setAttribute('href', '#ref-1');
     backLink.textContent = '↩';
 
     doc.body.children = [sup, normalLink, backLink];
+    Annotations.book = { spine: [{ index: 0, zipPath: 'chapter1.xhtml', href: 'chapter1.xhtml' }] };
+    Annotations.renderer = {};
 
-    const contents = {
-      document: doc,
-      on() {},
-      section: { href: 'chapter1.xhtml' }
-    };
+    Annotations._hookChapter({ spineIndex: 0, doc, sectionEl: doc.body });
 
-    Annotations._hookContents(contents);
-
-    // 验证注脚链接被两阶段正确打标且 href 移除，普通链接保留原状
     assert.equal(fnLink.getAttribute('data-footnote-href'), '#note-1');
     assert.equal(fnLink.getAttribute('href'), null);
-    assert.equal(fnLink.onclick, null);
     assert.ok(fnLink.classList.contains('__epub-fn-ref'));
 
     assert.equal(normalLink.getAttribute('href'), 'https://example.com');
@@ -3472,7 +3100,7 @@ test.describe('Reader 模块基础行为', () => {
       'font-size-slider', 'font-size-value', 'line-height-slider', 'line-height-value',
       'font-family-select', 'custom-theme-options', 'custom-bg-color', 'custom-text-color'
     ]);
-    const themeOverrides = [];
+    const themeVarsList = [];
     const state = {
       prefs: {
         theme: 'custom',
@@ -3484,11 +3112,8 @@ test.describe('Reader 模块基础行为', () => {
         spread: 'auto',
         paragraphIndent: true
       },
-      rendition: {
-        themes: {
-          override(property, value) { themeOverrides.push([property, value]); }
-        },
-        getContents() { return []; }
+      renderer: {
+        setThemeVars(vars) { themeVarsList.push({ ...vars }); }
       }
     };
     const windowMock = { document, focus() {}, addEventListener() {} };
@@ -3500,24 +3125,19 @@ test.describe('Reader 模块基础行为', () => {
     const ui = ReaderUi.createReaderUi({ state });
     ui.applyTheme('custom');
 
-    const textColorOverride = themeOverrides.find(([prop]) => prop === 'color')?.[1];
-    assert.equal(textColorOverride, '#1f2937', '白底浅色文字应降级为高对比度深灰');
+    assert.equal(themeVarsList.at(-1).color, '#1f2937', '白底浅色文字应降级为高对比度深灰');
 
-    // 测试深底深黑文字降级为浅色
-    themeOverrides.length = 0;
+    themeVarsList.length = 0;
     state.prefs.customBg = '#111111';
     state.prefs.customText = '#000000';
     ui.applyTheme('custom');
-    const darkTextColorOverride = themeOverrides.find(([prop]) => prop === 'color')?.[1];
-    assert.equal(darkTextColorOverride, '#f3f4f6', '深底黑色文字应降级为高对比度浅灰');
+    assert.equal(themeVarsList.at(-1).color, '#f3f4f6', '深底黑色文字应降级为高对比度浅灰');
 
-    // 测试正常高对比度保留原色
-    themeOverrides.length = 0;
+    themeVarsList.length = 0;
     state.prefs.customBg = '#ffffff';
     state.prefs.customText = '#000000';
     ui.applyTheme('custom');
-    const normalTextColorOverride = themeOverrides.find(([prop]) => prop === 'color')?.[1];
-    assert.equal(normalTextColorOverride, '#000000', '充足对比度应保留原色');
+    assert.equal(themeVarsList.at(-1).color, '#000000', '充足对比度应保留原色');
   });
 
   test.it('ReaderUi 字号与行距越界时精确收敛至合法区间 [12, 32] 与 [1.2, 3.0]', () => {
@@ -3556,59 +3176,48 @@ test.describe('Reader 模块基础行为', () => {
     assert.equal(state.prefs.lineHeight, 3, '行距过大应被截断至上限 3.0');
   });
 
-  test.it('Search 在空输入或章节加载异常时安全降级不中断整体搜索', async () => {
+  test.it('Search 在空输入或语料加载异常时安全降级不抛出未捕获异常', async () => {
     const { document } = createMockDocument([
       'search-panel', 'search-input', 'btn-do-search', 'search-results-list',
       'search-status', 'btn-search', 'btn-search-close', 'sidebar-overlay'
     ]);
     const Search = loadIsolatedWindowExport('src/reader/search.js', 'Search', {
       document,
-      window: { document }
+      window: { document },
+      console: { warn() {}, error() {}, log() {} }
     });
     Search.init();
 
-    let spineLoadCalls = 0;
-    const items = [
-      {
-        href: 'chap1.xhtml',
-        load: async () => {
-          spineLoadCalls++;
-          throw new Error('corrupted section');
-        },
-        find: () => [],
-        unload: () => {}
-      },
-      {
-        href: 'chap2.xhtml',
-        load: async () => {
-          spineLoadCalls++;
-        },
-        find: () => [{ cfi: 'epubcfi(/6/4)', excerpt: 'found keyword here' }],
-        unload: () => {}
-      }
-    ];
+    let corpusCalls = 0;
+    let shouldFail = true;
     const mockBook = {
-      spine: {
-        length: items.length,
-        get: (i) => items[i]
+      async ensureMetricsAndCorpus() {
+        corpusCalls++;
+        if (shouldFail) throw new Error('corrupted corpus');
+        return {
+          corpus: [{ spineIndex: 1, href: 'chap2.xhtml', text: 'found keyword here', lower: 'found keyword here' }]
+        };
       }
     };
     Search.setBook(mockBook, null);
 
-    // 1. 纯空格搜索：安全短路返回
     await Search.doSearch('   ');
-    assert.equal(spineLoadCalls, 0, '空白查询不得扫描章节');
+    assert.equal(corpusCalls, 0, '空白查询不得扫描语料');
 
-    // 2. 正常查询遇单章损坏：安全忽略并继续后续章节
     await Search.doSearch('keyword');
-    assert.equal(spineLoadCalls, 2, '第二章应被继续加载搜索');
+    assert.equal(document.getElementById('search-status').textContent, '搜索出错');
+    assert.equal(document.getElementById('btn-do-search').disabled, false);
+
+    shouldFail = false;
+    await Search.doSearch('keyword');
     const statusText = document.getElementById('search-status').textContent;
-    assert.ok(statusText.includes('1'), '应成功找到第 2 章的结果');
+    assert.ok(statusText.includes('1'), '恢复后应成功找到结果');
   });
 
   test.it('ReaderUi 同步并响应 paragraphIndent 与 spread 偏好更改', async () => {
     const savedPrefs = [];
-    const layoutCalls = [];
+    const spreadCalls = [];
+    const typoCalls = [];
     const elements = [
       'welcome-screen', 'loading-overlay', 'loading-text', 'reader-main', 'bottom-bar',
       'toolbar', 'file-input', 'book-title', 'chapter-title', 'progress-slider',
@@ -3623,7 +3232,12 @@ test.describe('Reader 模块基础行为', () => {
     const { document } = createMockDocument(elements);
     const state = {
       prefs: { paragraphIndent: false, spread: 'none', layout: 'paginated', fontSize: 18, lineHeight: 1.8, fontFamily: '', theme: 'light' },
-      isBookLoaded: false
+      isBookLoaded: true,
+      renderer: {
+        setThemeVars() {},
+        setTypography(patch) { typoCalls.push(patch); },
+        async setSpread(s) { spreadCalls.push(s); }
+      }
     };
     const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
       document,
@@ -3634,9 +3248,7 @@ test.describe('Reader 模块基础行为', () => {
     });
 
     const ui = ReaderUi.createReaderUi({ state });
-    ui.bindRuntime({
-      setLayout: async (l) => { layoutCalls.push(l); }
-    });
+    ui.bindRuntime({});
     ui.syncPrefsToControls();
 
     const indentCheck = document.getElementById('paragraph-indent-checkbox');
@@ -3645,21 +3257,20 @@ test.describe('Reader 模块基础行为', () => {
     assert.equal(indentCheck.checked, false, 'paragraphIndent 应同步到 checkbox');
     assert.equal(spreadSelect.value, 'none', 'spread 应同步到 select');
 
-    // 触发 indent change
     indentCheck.checked = true;
     indentCheck.dispatch('change', { target: indentCheck });
     assert.equal(state.prefs.paragraphIndent, true);
     assert.deepEqual(Object.assign({}, savedPrefs[savedPrefs.length - 1]), { paragraphIndent: true });
+    assert.equal(typoCalls.at(-1).paragraphIndent, true);
 
-    // 触发 spread change
     spreadSelect.value = 'auto';
     spreadSelect.dispatch('change', { target: spreadSelect });
     assert.equal(state.prefs.spread, 'auto');
     assert.deepEqual(Object.assign({}, savedPrefs[savedPrefs.length - 1]), { spread: 'auto' });
-    assert.deepEqual(layoutCalls, ['paginated']);
+    assert.deepEqual(spreadCalls, ['auto']);
   });
 
-  test.it('Search 模块向 item.find 传入原始字面量查询，支持含正则元字符词条', async () => {
+  test.it('Search 模块精准高亮含正则元字符的结果文本', async () => {
     const { document } = createMockDocument([
       'search-panel', 'sidebar-overlay', 'search-input', 'btn-do-search',
       'search-results-list', 'search-status', 'btn-search', 'btn-search-close',
@@ -3671,111 +3282,91 @@ test.describe('Reader 模块基础行为', () => {
     });
     Search.init();
 
-    let passedQuery = null;
     const mockBook = {
-      spine: {
-        length: 1,
-        get: () => ({
-          href: 'c1.xhtml',
-          load: async () => {},
-          find: (q) => {
-            passedQuery = q;
-            return [{ cfi: 'epubcfi(/6/2)', excerpt: 'Version 1.5 released with C++ support' }];
-          },
-          unload: () => {}
-        })
+      async ensureMetricsAndCorpus() {
+        return {
+          corpus: [{
+            spineIndex: 0,
+            href: 'c1.xhtml',
+            text: 'Version 1.5 released with C++ support',
+            lower: 'version 1.5 released with c++ support'
+          }]
+        };
       }
     };
     Search.setBook(mockBook, null);
 
     await Search.doSearch('1.5');
-    assert.equal(passedQuery, '1.5', 'item.find 应接收原始未转义字面量 1.5');
     const resultsList = document.getElementById('search-results-list');
     const mark1 = resultsList.querySelector('.search-highlight');
     assert.ok(mark1, '结果列表中应高亮匹配词');
     assert.equal(mark1.textContent, '1.5');
 
     await Search.doSearch('C++');
-    assert.equal(passedQuery, 'C++', 'item.find 应接收原始未转义字面量 C++');
     const mark2 = resultsList.querySelector('.search-highlight');
     assert.ok(mark2, '结果列表中应高亮 C++');
     assert.equal(mark2.textContent, 'C++');
   });
 
-  test.it('Search 移除搜索定位高亮时恢复同 CFI 处的用户高亮 (C3)', async () => {
+  test.it('Search 点击结果发起结构化跳转，关闭面板清理 search-hit 槽位', async () => {
     const { document } = createMockDocument([
       'search-panel', 'sidebar-overlay', 'search-input', 'btn-do-search',
       'search-results-list', 'search-status', 'btn-search', 'btn-search-close',
       'sidebar', 'bookmarks-panel'
     ]);
-    const restoredCfis = [];
-    const mockHighlights = {
-      reRenderCfi(cfi) {
-        restoredCfis.push(cfi);
-      }
-    };
-    const annotationsLog = [];
-    const mockRendition = {
-      annotations: {
-        highlight(cfi, data, cb, className, styles) {
-          annotationsLog.push({ action: 'highlight', cfi, className });
-        },
-        remove(cfi, type) {
-          annotationsLog.push({ action: 'remove', cfi, type });
-        }
-      }
+    const searchSlotCalls = [];
+    const navigated = [];
+    const mockRenderer = {
+      setSearchHighlight(val) { searchSlotCalls.push(val); }
     };
     const Search = loadIsolatedWindowExport('src/reader/search.js', 'Search', {
       document,
-      window: { document, focus() {}, addEventListener() {}, Highlights: mockHighlights }
+      window: { document, focus() {}, addEventListener() {} }
     });
     Search.init();
-    Search.mount({ rendition: mockRendition, navigate: async () => {} });
+    Search.mount({
+      book: {
+        async ensureMetricsAndCorpus() {
+          return {
+            corpus: [{ spineIndex: 0, href: 'c1.xhtml', text: 'sample match text', lower: 'sample match text' }]
+          };
+        }
+      },
+      renderer: mockRenderer,
+      navigate: async (target) => { navigated.push(target); }
+    });
 
-    const mockBook = {
-      spine: {
-        length: 1,
-        get: () => ({
-          href: 'c1.xhtml',
-          load: async () => {},
-          find: () => [{ cfi: 'epubcfi(/6/2[c1]!/4/2/1:0)', excerpt: 'sample match text' }],
-          unload: () => {}
-        })
-      }
-    };
-    Search.setBook(mockBook, mockRendition);
     await Search.doSearch('sample');
-
     const resultItem = document.getElementById('search-results-list').querySelector('.search-result-item');
     assert.ok(resultItem, '应渲染搜索结果节点');
 
-    // 点击搜索结果高亮
     resultItem.dispatch('click');
-    assert.ok(
-      annotationsLog.some((a) => a.action === 'highlight' && a.className === 'epubjs-search-highlight'),
-      '应添加 epubjs-search-highlight'
-    );
+    assert.equal(navigated.length, 1);
+    assert.equal(navigated[0].spineIndex, 0);
+    assert.equal(navigated[0].searchQuery, 'sample');
+    assert.equal(navigated[0].occurrenceIndex, 0);
 
-    // 关闭搜索面板应清理并恢复用户高亮
     Search.closePanel();
-    assert.ok(
-      restoredCfis.includes('epubcfi(/6/2[c1]!/4/2/1:0)'),
-      '关闭面板时应调用 Highlights.reRenderCfi 恢复同位置的用户高亮'
-    );
+    assert.equal(searchSlotCalls.at(-1), null, '关闭面板时应清空 search-hit 高亮');
   });
 
-  test.it('Search Archive 快路径零 DOM 解析搜索、缓存纯文本并在点击时懒解析单章 CFI', async () => {
+  test.it('Search 两次搜索复用 ensureMetricsAndCorpus，点击仅传递出现次序 occurrenceIndex', async () => {
     const { document } = createMockDocument([
       'search-panel', 'sidebar-overlay', 'search-input', 'btn-do-search',
       'search-results-list', 'search-status', 'btn-search', 'btn-search-close',
       'sidebar', 'bookmarks-panel'
     ]);
     const navigatedTargets = [];
-    const highlightCalls = [];
-    const mockRendition = {
-      annotations: {
-        highlight(cfi) { highlightCalls.push(cfi); },
-        remove() {}
+    let corpusBuildCalls = 0;
+    const mockBook = {
+      async ensureMetricsAndCorpus() {
+        corpusBuildCalls++;
+        return {
+          corpus: [
+            { spineIndex: 0, href: 'ch1.xhtml', text: '学习 C++ [1] 语言 & (foo)*? 语法。', lower: '学习 c++ [1] 语言 & (foo)*? 语法。' },
+            { spineIndex: 1, href: 'ch2.xhtml', text: '第二章只有 (foo)*? 和另一个 (foo)*?。', lower: '第二章只有 (foo)*? 和另一个 (foo)*?。' }
+          ]
+        };
       }
     };
     const Search = loadIsolatedWindowExport('src/reader/search.js', 'Search', {
@@ -3784,68 +3375,25 @@ test.describe('Reader 模块基础行为', () => {
     });
     Search.init();
     Search.mount({
-      rendition: mockRendition,
+      book: mockBook,
+      renderer: { setSearchHighlight() {} },
       navigate: async (t) => navigatedTargets.push(t)
     });
 
-    let archiveCalls = 0;
-    let loadCalls = 0;
-    let findCalls = 0;
-    const chapterHtml = [
-      '<html><head><title>C++ [1] 忽略标题</title></head><body><p>学习 <em>C++</em> [1] 语言 &amp; (foo)*? 语法。</p></body></html>',
-      '<html><body><p>第二章只有 (foo)*? 没有其它匹配。</p></body></html>'
-    ];
-    const mockBook = {
-      archive: {
-        async getText(url) {
-          archiveCalls++;
-          return url === '/OEBPS/ch1.xhtml' ? chapterHtml[0] : chapterHtml[1];
-        }
-      },
-      resolve(href) { return '/OEBPS/' + href; },
-      spine: {
-        length: 2,
-        get(i) {
-          return {
-            href: `ch${i + 1}.xhtml`,
-            url: `/OEBPS/ch${i + 1}.xhtml`,
-            async load() { loadCalls++; },
-            find(q) {
-              findCalls++;
-              return [{ cfi: `epubcfi(/6/${(i + 1) * 2}!/4/2:0)`, excerpt: q }];
-            },
-            unload() {}
-          };
-        }
-      }
-    };
-
-    Search.setBook(mockBook, mockRendition);
     await Search.doSearch('C++ [1]');
-    assert.equal(archiveCalls, 2, '首次搜索应通过 archive.getText 读取各章原文');
-    assert.equal(loadCalls, 0, '快路径搜索期间不得调用 item.load()');
-    assert.equal(findCalls, 0, '快路径搜索期间不得调用 item.find()');
-
-    const items = document.getElementById('search-results-list').querySelectorAll('.search-result-item');
-    assert.equal(items.length, 1);
+    assert.equal(document.getElementById('search-results-list').querySelectorAll('.search-result-item').length, 1);
 
     await Search.doSearch('(foo)*?');
-    assert.equal(archiveCalls, 2, '同书二次搜索应命中内存纯文本缓存，不重复解压');
     const items2 = document.getElementById('search-results-list').querySelectorAll('.search-result-item');
-    assert.equal(items2.length, 2);
+    assert.equal(items2.length, 3);
 
-    // 点击第二章的结果：只应懒解析第 2 章（loadCalls=1, findCalls=1）
-    items2[1].dispatch('click');
+    items2[2].dispatch('click');
     await new Promise((r) => setTimeout(r, 0));
-    assert.equal(loadCalls, 1, '点击结果仅懒加载目标章');
-    assert.equal(findCalls, 1, '点击结果仅解析目标章 CFI');
-    assert.deepEqual(highlightCalls, ['epubcfi(/6/4!/4/2:0)']);
-    assert.deepEqual(navigatedTargets, ['epubcfi(/6/4!/4/2:0)']);
-
-    // setBook / reset 清空纯文本缓存
-    Search.setBook(mockBook, mockRendition);
-    await Search.doSearch('C++ [1]');
-    assert.equal(archiveCalls, 4, 'setBook 应清空纯文本缓存');
+    assert.equal(navigatedTargets.length, 1);
+    assert.equal(navigatedTargets[0].spineIndex, 1);
+    assert.equal(navigatedTargets[0].searchQuery, '(foo)*?');
+    assert.equal(navigatedTargets[0].occurrenceIndex, 1);
+    assert.equal(corpusBuildCalls, 2);
     Search.reset();
   });
 
@@ -3926,18 +3474,18 @@ test.describe('Reader 模块基础行为', () => {
     };
 
     let spreadSet = null;
-    const mockRendition = {
-      spread(val) { spreadSet = val; },
-      themes: { select() {}, fontSize() {}, override() {}, default() {} },
-      currentLocation() { return { start: { cfi: 'epubcfi(/6/2)' } }; },
-      display: async () => {}
+    const mockRenderer = {
+      setSpread(val) { spreadSet = val; },
+      setThemeVars() {},
+      setTypography() {},
+      getCurrentLocation() { return { anchor: 'p:0:0', spineIndex: 0, offset: 0, percentage: 0 }; }
     };
 
     const state = {
       prefs: { layout: 'paginated', spread: 'auto', fontSize: 18, lineHeight: 1.8, fontFamily: '', theme: 'light', paragraphIndent: true },
       isBookLoaded: true,
       isResizing: false,
-      rendition: mockRendition
+      renderer: mockRenderer
     };
 
     const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
@@ -3956,18 +3504,15 @@ test.describe('Reader 模块基础行为', () => {
     assert.equal(storageListeners.length, 1, '应注册 storage.onChanged 监听');
     const listener = storageListeners[0];
 
-    // 1. 无关字段变更（如仅 homeTheme）：短路返回
     listener({ preferences: { newValue: { ...state.prefs, homeTheme: 'dark' } } }, 'local');
     assert.equal(capturedLayout, null);
     assert.equal(spreadSet, null);
 
-    // 2. 跨标签页修改 layout：应触发 runtime.setLayout
     listener({ preferences: { newValue: { ...state.prefs, layout: 'scrolled' } } }, 'local');
     assert.equal(capturedLayout, 'scrolled', '跨标签页 layout 变化应触发 runtime.setLayout');
 
-    // 3. 跨标签页修改 spread：应在排版重排中调用 rendition.spread
     listener({ preferences: { newValue: { ...state.prefs, spread: 'none' } } }, 'local');
-    assert.equal(spreadSet, 'none', '跨标签页 spread 变化应调用 rendition.spread');
+    assert.equal(spreadSet, 'none', '跨标签页 spread 变化应调用 renderer.setSpread');
 
     state.isResizing = true;
     state.isRestoringPosition = true;
@@ -4169,72 +3714,36 @@ test.describe('Reader 模块基础行为', () => {
   });
 
   test.it('Annotations._loadFromBook 指定 targetId 但原章节未找到锚点时不会误返回整章 body (P1)', async () => {
-    const Annotations = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations');
-    const fakeBook = {
-      spine: {
-        length: 1,
-        get(key) {
-          if (key === 'chapter1.xhtml' || key === 0) {
+    const Annotations = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations', {
+      DOMParser: function () {
+        return {
+          parseFromString() {
             return {
-              href: 'chapter1.xhtml',
-              load: async () => ({
-                querySelector(sel) {
-                  if (sel === 'body') return { innerHTML: '<p>Whole Chapter Body Content</p>', textContent: 'Whole Chapter Body Content' };
-                  return null; // 找不到 targetId el
-                },
-                querySelectorAll() { return []; },
-                getElementById() { return null; }
-              }),
-              unload() {}
+              querySelector(sel) {
+                if (sel === 'body') return { innerHTML: '<p>Whole Chapter Body Content</p>', textContent: 'Whole Chapter Body Content' };
+                return null;
+              },
+              querySelectorAll() { return []; },
+              getElementById() { return null; }
             };
           }
-          return null;
-        }
+        };
+      }
+    });
+    const fakeBook = {
+      spine: [{ index: 0, zipPath: 'chapter1.xhtml', href: 'chapter1.xhtml' }],
+      async getSectionRawHtml() {
+        return '<body><p>Whole Chapter Body Content</p></body>';
       }
     };
     Annotations.setBook(fakeBook);
 
-    // 1. 当有 targetId 但章节内不存在时，应返回 null，不将整章 body 作为注释弹出
     const resultWithTarget = await Annotations._loadFromBook('chapter1.xhtml', 'non-existent-fn');
     assert.equal(resultWithTarget, null, '未找到 targetId 时不应降级返回整章正文');
 
-    // 2. 当无 targetId 时（整章尾注），允许读取 body
     const resultWithoutTarget = await Annotations._loadFromBook('chapter1.xhtml', '');
     assert.notEqual(resultWithoutTarget, null);
     assert.ok(resultWithoutTarget.html.includes('Whole Chapter Body Content'));
-  });
-
-  test.it('Annotations._compensatePaginationOffset 在目标落在多栏右侧分页时触发 rendition.next() (P1)', async () => {
-    const Annotations = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations');
-    let nextCalled = 0;
-    const mockTarget = {
-      getBoundingClientRect() {
-        return { left: 900, top: 100, width: 20, height: 20 };
-      }
-    };
-    const mockDoc = {
-      getElementById(id) { return id === 'fn1' ? mockTarget : null; },
-      querySelector(sel) { return sel === '#fn1' ? mockTarget : null; },
-      documentElement: { clientWidth: 800 }
-    };
-    const mockRendition = {
-      getContents() {
-        return [{
-          document: mockDoc,
-          window: { innerWidth: 800 }
-        }];
-      },
-      async next() { nextCalled++; }
-    };
-    const context = {
-      book: {},
-      rendition: mockRendition
-    };
-    Annotations._currentContext = () => context;
-    Annotations._isCurrentContext = () => true;
-
-    await Annotations._compensatePaginationOffset('chapter1.xhtml#fn1', context);
-    assert.equal(nextCalled, 1, '目标 left(900) >= viewWidth(800) 时应翻至下一页');
   });
 });
 

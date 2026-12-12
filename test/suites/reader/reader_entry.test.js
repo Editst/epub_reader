@@ -5,10 +5,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 
 test.describe('Reader 入口与装配契约', () => {
-  test.it('reader.js 显式装配四层依赖与异常收口', () => {
+  test.it('reader.js 显式装配三层依赖与异常收口', () => {
     const src = fs.readFileSync('src/reader/reader.js', 'utf8');
 
-    assert.ok(src.includes('ReaderState.createReaderState'));
+    assert.ok(src.includes('ReaderRuntime.createReaderState'));
     assert.ok(src.includes('ReaderUi.createReaderUi'));
     assert.ok(src.includes('ReaderPersistence.createReaderPersistence'));
     assert.ok(src.includes('ReaderRuntime.createReaderRuntime'));
@@ -17,19 +17,21 @@ test.describe('Reader 入口与装配契约', () => {
     assert.ok(!src.includes('style.display'));
   });
 
-  test.it('reader.html 按文档顺序加载 reader 四层脚本', () => {
+  test.it('reader.html 按文档顺序加载原生引擎与 reader 三层脚本', () => {
     const html = fs.readFileSync('src/reader/reader.html', 'utf8');
-    const stateIdx = html.indexOf('reader-state.js');
+    const engineIdx = html.indexOf('../engine/epub-renderer.js');
     const runtimeIdx = html.indexOf('reader-runtime.js');
     const persistenceIdx = html.indexOf('reader-persistence.js');
     const uiIdx = html.indexOf('reader-ui.js');
     const readerIdx = html.indexOf('reader.js');
 
-    assert.notEqual(stateIdx, -1);
+    assert.equal(html.indexOf('reader-state.js'), -1);
+    assert.equal(html.indexOf('../lib/'), -1);
+    assert.notEqual(engineIdx, -1);
     assert.notEqual(runtimeIdx, -1);
     assert.notEqual(persistenceIdx, -1);
     assert.notEqual(uiIdx, -1);
-    assert.ok(stateIdx < uiIdx, 'reader-state.js 应在 reader-ui.js 之前加载');
+    assert.ok(engineIdx < uiIdx, '原生引擎应在 reader-ui.js 之前加载');
     assert.ok(uiIdx < persistenceIdx, 'reader-ui.js 应在 reader-persistence.js 之前加载');
     assert.ok(persistenceIdx < runtimeIdx, 'reader-persistence.js 应在 reader-runtime.js 之前加载');
     assert.ok(runtimeIdx < readerIdx, 'reader-runtime.js 应在 reader.js 之前加载');

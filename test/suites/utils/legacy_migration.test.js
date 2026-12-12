@@ -2,6 +2,12 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { loadWindowScript } = require('../../helpers/browser_env');
+const { buildEdgeCasesEpub } = require('../../fixtures/epub_fixtures');
+
+loadWindowScript('src/engine/epub-zip.js');
+loadWindowScript('src/engine/epub-anchor.js');
+loadWindowScript('src/engine/epub-book.js');
 
 test.describe('LegacyMigration v4 → v5 迁移器', () => {
   test.beforeEach(() => {
@@ -105,5 +111,98 @@ test.describe('LegacyMigration v4 → v5 迁移器', () => {
     assert.ok(rawChrome.preferences, '旧 chrome.storage.local 键必须保留一版');
     assert.ok(rawChrome.recentBooks, '旧 recentBooks 键必须保留一版');
     assert.ok(rawChrome['highlights_book-keep'], '旧 highlights 键必须保留一版');
+  });
+
+  test.it('parseLegacyCfiInfo 准确提取 spine 序号与 stepHint', () => {
+    assert.deepEqual(LegacyMigration.parseLegacyCfiInfo('epubcfi(/6/4!/4/2:0)'), { s: 1, stepHint: 4.02 });
+    assert.deepEqual(LegacyMigration.parseLegacyCfiInfo('epubcfi(/6/2!/4/10:12)'), { s: 0, stepHint: 4.1 });
+    assert.equal(LegacyMigration.parseLegacyCfiInfo('r:0:1:5'), null);
+  });
+
+  test.it('migrateAnchorsIfNeeded 将 legacyCfi 转换为 r:s:o:e / p:s:o 并保留原记录与快照，缺失二进制时安全跳过', async () => {
+    const now = Date.now();
+    await EpubStorage.connect();
+    const epubBytes = new Uint8Array(buildEdgeCasesEpub());
+    await EpubStorage.storeFile('mig.epub', epubBytes, 'book-mig');
+    await EpubStorage.saveBookIdentity('book-mig', { title: '测试书', author: '作者' });
+    await EpubStorage.saveBookIdentity('book-evicted', { title: '已淘汰书', author: '作者' });
+
+    await EpubStorage.saveHighlights('book-mig', [
+      { id: 'h1', cfi: 'epubcfi(/6/2!/4/2:0,/4/2:6)', text: 'Target text', color: '#ffeb3b', note: '笔记', timestamp: now }
+    ]);
+    await EpubStorage.saveBookmarks('book-mig', [
+      { id: 'b1', cfi: 'epubcfi(/6/2!/4/2:0)', chapter: 'Ch1', progress: 0.2, timestamp: now }
+    ]);
+    await EpubStorage.saveHighlights('book-evicted', [
+      { id: 'h2', cfi: 'epubcfi(/6/4!/4/2:0)', text: '无正文文件高亮', color: 'transparent', note: '纯笔记', timestamp: now }
+    ]);
+
+    const origDOMParser = global.DOMParser;
+    const origOpen = EpubBook.open;
+    const origBuildTextIndex = EpubAnchor.buildTextIndex;
+    global.DOMParser = function MockDOMParser() {
+      return {
+        parseFromString() {
+          return {
+            querySelector() { return null; },
+            body: { nodeType: 1 },
+            documentElement: { nodeType: 1 }
+          };
+        }
+      };
+    };
+    EpubBook.open = async () => ({
+      spine: [{ index: 0, zipPath: 'ch1.xhtml' }],
+      async getSectionRawHtml() { return '<p>Intro prefix Target text suffix end.</p>'; },
+      anchorFromProgress() { return { s: 0, o: 0, ratio: 0 }; },
+      destroy() {}
+    });
+    EpubAnchor.buildTextIndex = () => ({
+      text: 'Intro prefix Target text suffix end.',
+      totalLength: 36,
+      segments: []
+    });
+
+    try {
+      const res1 = await LegacyMigration.migrateAnchorsIfNeeded(EpubStorage);
+      assert.equal(res1.skipped, false);
+      assert.equal(res1.convertedHighlights, 1);
+      assert.equal(res1.convertedBookmarks, 1);
+
+      const migratedHls = await EpubStorage.getHighlights('book-mig');
+      assert.equal(migratedHls.length, 1);
+      assert.equal(migratedHls[0].id, 'r:0:13:24');
+      assert.equal(migratedHls[0].cfi, 'r:0:13:24');
+      assert.equal(migratedHls[0].legacyCfi, 'epubcfi(/6/2!/4/2:0,/4/2:6)');
+      assert.equal(migratedHls[0].s, 0);
+      assert.equal(migratedHls[0].o, 13);
+      assert.equal(migratedHls[0].e, 24);
+      assert.equal(migratedHls[0].note, '笔记');
+
+      const migratedBms = await EpubStorage.getBookmarks('book-mig');
+      assert.equal(migratedBms.length, 1);
+      assert.equal(migratedBms[0].id, 'p:0:3');
+      assert.equal(migratedBms[0].cfi, 'p:0:3');
+      assert.equal(migratedBms[0].legacyCfi, 'epubcfi(/6/2!/4/2:0)');
+      assert.equal(migratedBms[0].s, 0);
+      assert.equal(migratedBms[0].o, 3);
+
+      // 无文件的已淘汰书籍应完整保留原高亮数据，不丢数据
+      const evictedHls = await EpubStorage.getHighlights('book-evicted');
+      assert.equal(evictedHls.length, 1);
+      assert.equal(evictedHls[0].cfi, 'epubcfi(/6/4!/4/2:0)');
+
+      // 验证备份快照与幂等标记
+      assert.equal(await EpubStorage.getKv('migrated_anchor_v1'), true);
+      const backup = await EpubStorage.getKv('backup_anchor_v1_snapshot');
+      assert.ok(backup && Array.isArray(backup.books));
+
+      const res2 = await LegacyMigration.migrateAnchorsIfNeeded(EpubStorage);
+      assert.equal(res2.skipped, true);
+    } finally {
+      global.DOMParser = origDOMParser;
+      EpubBook.open = origOpen;
+      EpubAnchor.buildTextIndex = origBuildTextIndex;
+    }
   });
 });

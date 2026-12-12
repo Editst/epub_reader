@@ -371,27 +371,27 @@ const E2E_HOOK_SCRIPT = `(() => {
   window.__E2E_BENCH_HOOK__ = true;
   const B = window.__E2E_BENCH__ = {
     openToFirstRenderLogMs: null,
-    locationsGenLogMs: null,
-    locationsSavedAt: null,
     contentUnitsReadyAt: null,
-    storageGetCalls: 0,
-    storageSetCalls: 0,
+    activeBlobUrls: new Set(),
+    createdBlobUrlsTotal: 0,
+    revokedBlobUrlsTotal: 0,
     book: null,
-    rendition: null
+    renderer: null
   };
 
-  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-    const origGet = chrome.storage.local.get.bind(chrome.storage.local);
-    const origSet = chrome.storage.local.set.bind(chrome.storage.local);
-    chrome.storage.local.get = function (...args) {
-      B.storageGetCalls++;
-      return origGet(...args);
-    };
-    chrome.storage.local.set = function (...args) {
-      B.storageSetCalls++;
-      return origSet(...args);
-    };
-  }
+  const origCreateObj = URL.createObjectURL.bind(URL);
+  const origRevokeObj = URL.revokeObjectURL.bind(URL);
+  URL.createObjectURL = function (blob) {
+    const u = origCreateObj(blob);
+    B.activeBlobUrls.add(u);
+    B.createdBlobUrlsTotal++;
+    return u;
+  };
+  URL.revokeObjectURL = function (u) {
+    B.activeBlobUrls.delete(u);
+    B.revokedBlobUrlsTotal++;
+    return origRevokeObj(u);
+  };
 
   const origInfo = console.info.bind(console);
   console.info = (...args) => {
@@ -400,35 +400,30 @@ const E2E_HOOK_SCRIPT = `(() => {
       const n = Number(args[1]);
       if (Number.isFinite(n)) B.openToFirstRenderLogMs = n;
     }
-    if (text.includes('locations_generate_duration(ms):')) {
-      const n = Number(args[1]);
-      if (Number.isFinite(n)) B.locationsGenLogMs = n;
-    }
     return origInfo(...args);
   };
 
-  let _ePub;
-  Object.defineProperty(window, 'ePub', {
+  let _EpubRenderer;
+  Object.defineProperty(window, 'EpubRenderer', {
     configurable: true,
     enumerable: true,
-    get() { return _ePub; },
+    get() { return _EpubRenderer; },
     set(val) {
-      if (typeof val !== 'function') { _ePub = val; return; }
-      const wrapped = function (...args) {
-        const book = val.apply(this, args);
-        B.book = book;
-        if (book && typeof book.renderTo === 'function') {
-          const origRenderTo = book.renderTo.bind(book);
-          book.renderTo = function (...ra) {
-            const rend = origRenderTo(...ra);
-            B.rendition = rend;
-            return rend;
+      if (!val || typeof val.create !== 'function') { _EpubRenderer = val; return; }
+      const origCreate = val.create.bind(val);
+      _EpubRenderer = {
+        ...val,
+        create(...args) {
+          const rend = origCreate(...args);
+          B.renderer = rend;
+          const origLoadBook = rend.loadBook.bind(rend);
+          rend.loadBook = async function (book, opts) {
+            B.book = book;
+            return origLoadBook(book, opts);
           };
+          return rend;
         }
-        return book;
       };
-      Object.assign(wrapped, val);
-      _ePub = wrapped;
     }
   });
 
@@ -440,15 +435,9 @@ const E2E_HOOK_SCRIPT = `(() => {
     set(val) {
       _EpubStorage = val;
       if (!val || val.__e2eWrapped) return;
-      const oSL = val.saveLocations.bind(val);
-      val.saveLocations = async function (bookId, json) {
-        const res = await oSL(bookId, json);
-        B.locationsSavedAt = performance.now();
-        return res;
-      };
       const oSS = val.saveReadingSpeed.bind(val);
-      val.saveReadingSpeed = async function (bookId, patch) {
-        const res = await oSS(bookId, patch);
+      val.saveReadingSpeed = async function (bookId, patch, epoch) {
+        const res = await oSS(bookId, patch, epoch);
         if (patch && Number.isFinite(patch.contentUnitCount)) {
           B.contentUnitsReadyAt = performance.now();
         }
@@ -505,6 +494,12 @@ async function benchExtensionInChrome(book) {
     await pClient.send('Runtime.enable');
     await pClient.send('DOM.enable');
     await pClient.send('Performance.enable');
+    pClient.ws.addEventListener('message', (ev) => {
+      const m = JSON.parse(ev.data);
+      if (m.method === 'Runtime.exceptionThrown') {
+        console.error('[Chrome Page Exception]', m.params?.exceptionDetails?.exception?.description || m.params?.exceptionDetails?.text);
+      }
+    });
     await pClient.send('Page.addScriptToEvaluateOnNewDocument', { source: E2E_HOOK_SCRIPT });
     await pClient.send('Page.navigate', { url: readerUrl });
 
@@ -518,41 +513,65 @@ async function benchExtensionInChrome(book) {
 
     await waitUntil(() => pClient.eval(`(() => {
       const iframe = document.querySelector('#epub-viewer iframe');
-      const body = iframe?.contentDocument?.body;
+      const sec = iframe?.contentDocument?.querySelector('.epub-chapter');
       const overlay = document.getElementById('loading-overlay');
-      return !!body && body.childElementCount > 0 && (!overlay || overlay.classList.contains('is-hidden')) && window.__E2E_BENCH__.openToFirstRenderLogMs !== null;
+      return !!sec && (sec.childElementCount > 0 || sec.textContent.trim().length > 0) && (!overlay || overlay.classList.contains('is-hidden')) && window.__E2E_BENCH__.openToFirstRenderLogMs !== null;
     })()`), 60000, 20);
     const coldT1 = await pClient.eval(`performance.now()`);
 
-    await waitUntil(() => pClient.eval(`window.__E2E_BENCH__.locationsSavedAt !== null && window.__E2E_BENCH__.contentUnitsReadyAt !== null`), 90000, 40);
+    await waitUntil(() => pClient.eval(`window.__E2E_BENCH__.contentUnitsReadyAt !== null`), 90000, 40);
 
-    // Jump to ~15% and measure 5 page turns + storage IPC counts during page turns
+    // Jump to ~15% and measure 5 page turns
     await pClient.eval(`(async () => {
-      const cfi = window.__E2E_BENCH__.book.locations.cfiFromPercentage(0.15);
-      if (cfi) await window.__E2E_BENCH__.rendition.display(cfi);
+      const B = window.__E2E_BENCH__;
+      const pos = B.book.anchorFromProgress(0.15);
+      await B.renderer.display(pos.anchor);
     })()`);
-    await delay(600);
+    await delay(200);
 
     const turnResult = await pClient.eval(`(async () => {
       const B = window.__E2E_BENCH__;
-      const getStart = B.storageGetCalls;
-      const setStart = B.storageSetCalls;
       const times = [];
       for (let i = 0; i < 5; i++) {
         const t0 = performance.now();
-        await B.rendition.next();
+        await B.renderer.next();
         await new Promise((r) => requestAnimationFrame(() => r()));
         times.push(performance.now() - t0);
-        await new Promise((r) => setTimeout(r, 40));
+        await new Promise((r) => setTimeout(r, 30));
       }
-      return {
-        times,
-        immediateStorageGetsDuring5Turns: B.storageGetCalls - getStart,
-        immediateStorageSetsDuring5Turns: B.storageSetCalls - setStart
-      };
+      return { times };
     })()`);
 
-    // Search cold & hot + verify clicking first hit navigates
+    // Measure in-place layout switches (paginated <-> scrolled)
+    const layoutSwitchMs = await pClient.eval(`(async () => {
+      const B = window.__E2E_BENCH__;
+      const t0 = performance.now();
+      await B.renderer.setLayout('scrolled');
+      const toScrolled = +(performance.now() - t0).toFixed(2);
+      const t1 = performance.now();
+      await B.renderer.setLayout('paginated');
+      const toPaginated = +(performance.now() - t1).toFixed(2);
+      return { toScrolled, toPaginated, maxMs: Math.max(toScrolled, toPaginated) };
+    })()`);
+
+    // Measure 1,000 highlights first paint via CSS.highlights
+    const highlights1kMs = await pClient.eval(`(async () => {
+      const B = window.__E2E_BENCH__;
+      const loc = B.renderer.getCurrentLocation();
+      const s = loc ? loc.spineIndex : 0;
+      const list = [];
+      for (let i = 0; i < 1000; i++) {
+        const start = (i * 2) % 400;
+        list.push({ id: 'r:' + s + ':' + start + ':' + (start + 2), s, o: start, e: start + 2, color: '#ffeb3b' });
+      }
+      const t0 = performance.now();
+      B.renderer.setHighlights(list);
+      const paintMs = +(performance.now() - t0).toFixed(2);
+      B.renderer.setHighlights([]);
+      return paintMs;
+    })()`);
+
+    // Search cold & hot + click hit navigation
     const runSearch = async (q) => pClient.eval(`(async () => {
       const t0 = performance.now();
       await Search.doSearch(${JSON.stringify(q)});
@@ -568,41 +587,61 @@ async function benchExtensionInChrome(book) {
     assert.equal(searchHot.count, book.expectedHits, `${book.label} hot search count mismatch`);
 
     const clickNavOk = await pClient.eval(`(async () => {
-      const before = window.__E2E_BENCH__.rendition.currentLocation()?.start?.cfi || '';
+      const before = window.__E2E_BENCH__.renderer.getCurrentLocation()?.anchor || '';
       const first = document.querySelector('#search-results-list .search-result-item');
       if (!first) return false;
       first.click();
       const deadline = performance.now() + 3000;
       while (performance.now() < deadline) {
-        const after = window.__E2E_BENCH__.rendition.currentLocation()?.start?.cfi || '';
+        const after = window.__E2E_BENCH__.renderer.getCurrentLocation()?.anchor || '';
         if (after && after !== before) return true;
-        await new Promise((r) => setTimeout(r, 40));
+        await new Promise((r) => setTimeout(r, 30));
       }
       return false;
     })()`);
 
     const searchMiss = await runSearch(book.missQuery);
 
+    // Measure 10-round open/destroy Blob URL leak count
+    const blobLeakCount = await pClient.eval(`(async () => {
+      const B = window.__E2E_BENCH__;
+      const fileRec = await EpubStorage.getShelfSnapshot().then((s) => EpubStorage.getFile(s[0].id));
+      const blob = fileRec.blob || fileRec.data;
+      if (B.renderer) { B.renderer.destroy(); B.renderer = null; }
+      if (B.book) { B.book.destroy(); B.book = null; }
+      const before = B.activeBlobUrls.size;
+      for (let round = 0; round < 10; round++) {
+        const bk = await EpubBook.open(blob);
+        const container = document.getElementById('epub-viewer');
+        const rnd = EpubRenderer.create(container);
+        await rnd.loadBook(bk, { layout: round % 2 === 0 ? 'paginated' : 'scrolled', spread: 'auto' });
+        await rnd.display(null);
+        await bk.getCoverBlob();
+        rnd.destroy();
+        bk.destroy();
+      }
+      return B.activeBlobUrls.size - before;
+    })()`);
+
     const { metrics } = await pClient.send('Performance.getMetrics');
     const m = Object.fromEntries(metrics.map((x) => [x.name, x.value]));
 
     const timings = await pClient.eval(`({
-      openToFirstRenderMs: window.__E2E_BENCH__.openToFirstRenderLogMs,
-      locationsGenMs: window.__E2E_BENCH__.locationsGenLogMs
+      openToFirstRenderMs: window.__E2E_BENCH__.openToFirstRenderLogMs
     })`);
 
     return {
       book: book.label,
       wallToFirstRenderMs: +(coldT1 - coldT0).toFixed(2),
       openToFirstRenderMs: timings.openToFirstRenderMs,
-      locationsGenMs: timings.locationsGenMs,
+      layoutSwitchMs,
+      highlights1kMs,
       pageTurnMs: stats(turnResult.times),
-      pageTurnStorageGets: turnResult.immediateStorageGetsDuring5Turns,
-      pageTurnStorageSets: turnResult.immediateStorageSetsDuring5Turns,
       searchCold,
       searchHot,
       searchMiss,
       searchResultClickNavigated: clickNavOk,
+      blobUrlLeak10Rounds: blobLeakCount,
       jsHeapUsedMB: +((m.JSHeapUsedSize || 0) / 1048576).toFixed(2),
       domNodes: m.Nodes || 0
     };

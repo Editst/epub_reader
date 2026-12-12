@@ -331,7 +331,6 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
     };
     const { bookId } = await EpubStorage.importBookFile(fakeFile);
     await EpubStorage.saveCover(bookId, { type: 'cover' });
-    await EpubStorage.saveLocations(bookId, '["loc"]');
     await EpubStorage.saveHighlights(bookId, [{ cfi: 'c1', text: 'hi', color: '#ff0', timestamp: 1 }]);
     await EpubStorage.saveBookmarks(bookId, [{ cfi: 'b1', chapter: 'C1', progress: 10, timestamp: 1 }]);
 
@@ -340,7 +339,6 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
     assert.equal(await EpubStorage.getBookMeta(bookId), null);
     assert.equal(await EpubStorage.getFile(bookId), null);
     assert.equal(await EpubStorage.getCover(bookId), null);
-    assert.equal(await EpubStorage.getLocations(bookId), null);
     assert.deepEqual(await EpubStorage.getHighlights(bookId), []);
     assert.deepEqual(await EpubStorage.getBookmarks(bookId), []);
   });

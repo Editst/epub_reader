@@ -1336,60 +1336,6 @@ html, body {
   color: var(--text-primary);
 }
 
-/* --- Annotation Visual Distinctions --- */
-/* Only strip default strokes from the exact inner SVG elements built by epub.js
-   when they reside inside an annotation container. Never touch book SVGs! */
-svg.epubjs-annotation polyline,
-svg.epubjs-annotation line,
-svg.epubjs-annotation path {
-  stroke-width: 0 !important;
-  stroke: none !important;
-}
-
-/* Line-height can detach annotation lines from the text bottom.
-   Pull the SVG container up slightly to re-dock it tightly. */
-svg.epubjs-annotation {
-  transform: translateY(-4px) !important;
-}
-
-/* For base color highlights, keep them stroke-less */
-.epubjs-hl-base {
-  stroke: none !important; 
-}
-
-/* Highlight that also has a note gets only a distinct dashed underline indicator.
-   Target exact inner shapes instead of `*` to avoid styling the invisible mouse <rect>. */
-.epubjs-hl-note-only line, .epubjs-hl-note-only polyline, .epubjs-hl-note-only path,
-.epubjs-hl-with-note line, .epubjs-hl-with-note polyline, .epubjs-hl-with-note path {
-  stroke: var(--text-accent) !important;
-  stroke-width: 3px !important;
-  stroke-dasharray: 12, 6 !important; /* 高亮与纯笔记使用一致的长虚线 */
-  stroke-linecap: round !important;
-  stroke-opacity: 0.9 !important;
-  fill: none !important;
-}
-
-/* Keep the interaction bounding box <rect> invisible. */
-.epubjs-hl-note-only rect,
-.epubjs-hl-with-note rect {
-  stroke: none !important;
-  fill: none !important;
-}
-
-[data-theme="dark"] .epubjs-hl-note-only line,
-[data-theme="dark"] .epubjs-hl-note-only polyline,
-[data-theme="dark"] .epubjs-hl-note-only path,
-[data-theme="dark"] .epubjs-hl-with-note line,
-[data-theme="dark"] .epubjs-hl-with-note polyline,
-[data-theme="dark"] .epubjs-hl-with-note path {
-  stroke: #60a5fa !important;
-}
-
-[data-theme="dark"] .epubjs-hl-note-only,
-[data-theme="dark"] .epubjs-hl-with-note {
-  stroke: #60a5fa;
-}
-
 #btn-show-toolbar {
   color: var(--text-accent);
   font-weight: 600;

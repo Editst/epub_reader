@@ -486,25 +486,26 @@
       async function _ensureScrolledWindow(centerSpine, targetOffset = 0) {
         chapterIndices.clear();
         scrolledCssMap.clear();
-        const start = Math.max(0, centerSpine);
-        const end = Math.min(book.spine.length - 1, centerSpine + 1);
-        const frag = doc.createDocumentFragment();
-        for (let s = start; s <= end; s++) {
-          const { sectionEl, combinedCss } = await _buildChapterSection(s);
-          if (destroyed) return;
-          scrolledCssMap.set(s, combinedCss);
-          frag.appendChild(sectionEl);
-          chapterIndices.set(s, { sectionEl, textIndex: EpubAnchor.buildTextIndex(sectionEl) });
-        }
+        const { sectionEl, combinedCss } = await _buildChapterSection(centerSpine);
+        if (destroyed) return;
+        scrolledCssMap.set(centerSpine, combinedCss);
+        chapterIndices.set(centerSpine, { sectionEl, textIndex: EpubAnchor.buildTextIndex(sectionEl) });
         _rebuildScrolledAuthorSheet(scrolledCssMap);
-        stage.replaceChildren(frag);
+        stage.replaceChildren(sectionEl);
         _refreshBaseAndUserSheets();
         if (targetOffset > 0) _scrollToOffsetInChapter(centerSpine, targetOffset);
         _reapplyHighlights();
-        for (const [s, entry] of chapterIndices.entries()) {
-          emit('chapter-rendered', { spineIndex: s, doc, sectionEl: entry.sectionEl, window: win });
-        }
+        emit('chapter-rendered', { spineIndex: centerSpine, doc, sectionEl, window: win });
         _emitRelocated();
+
+        // 下一帧再异步挂载邻接后续章节，保证滚动布局切换首帧耗时极低
+        if (centerSpine + 1 < book.spine.length) {
+          setTimeout(() => {
+            if (!destroyed && layout === 'scrolled' && book && chapterIndices.has(centerSpine) && !chapterIndices.has(centerSpine + 1)) {
+              _extendScrolledWindow('next').catch((err) => console.warn('[EpubRenderer] preload scrolled next failed:', err));
+            }
+          }, 0);
+        }
       }
 
       async function _extendScrolledWindow(direction) {
@@ -522,6 +523,7 @@
             scrolledCssMap.set(nextS, combinedCss);
             stage.appendChild(sectionEl);
             chapterIndices.set(nextS, { sectionEl, textIndex: EpubAnchor.buildTextIndex(sectionEl) });
+            emit('chapter-rendered', { spineIndex: nextS, doc, sectionEl, window: win });
             if (chapterIndices.size > MAX_SCROLLED_CHAPTERS) {
               const oldestS = loaded[0];
               const oldEl = chapterIndices.get(oldestS)?.sectionEl;
@@ -540,6 +542,7 @@
             const prevHeight = stage.scrollHeight;
             stage.prepend(sectionEl);
             chapterIndices.set(prevS, { sectionEl, textIndex: EpubAnchor.buildTextIndex(sectionEl) });
+            emit('chapter-rendered', { spineIndex: prevS, doc, sectionEl, window: win });
             const deltaHeight = stage.scrollHeight - prevHeight;
             if (deltaHeight > 0) stage.scrollTop += deltaHeight;
             if (chapterIndices.size > MAX_SCROLLED_CHAPTERS) {

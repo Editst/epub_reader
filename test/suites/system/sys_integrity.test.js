@@ -106,7 +106,6 @@ test.describe('项目工程完整性检查', () => {
         'search.js',
         'bookmarks.js',
         'highlights.js',
-        'reader-state.js',
         'reader-ui.js',
         'reader-persistence.js',
         'reader-runtime.js',
@@ -117,10 +116,10 @@ test.describe('项目工程完整性检查', () => {
     for (const [file, expectedScripts] of Object.entries(expectations)) {
       const html = fs.readFileSync(file, 'utf8');
       const scripts = Array.from(html.matchAll(/<script src="([^"]+)"><\/script>/g))
-        .map((m) => m[1])
-        .filter((src) => !src.startsWith('../lib/'));
+        .map((m) => m[1]);
 
       assert.deepEqual(scripts, expectedScripts, `${file} 脚本加载顺序不符`);
+      assert.ok(scripts.every((src) => !src.startsWith('../lib/')), `${file} 不应引用第三方库`);
       assert.ok(scripts.every((src) => !src.includes('?')), `${file} 本地脚本不应使用查询串刷新缓存`);
     }
   });

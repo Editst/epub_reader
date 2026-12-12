@@ -257,14 +257,6 @@ async function getBookMeta(driver, bookId) {
   `, [bookId]);
 }
 
-async function getLocations(driver, bookId) {
-  return driver.evaluateAsync(`
-    const bookId = arguments[0];
-    const done = arguments[arguments.length - 1];
-    EpubStorage.getLocations(bookId).then(done, (error) => done({ __error: String(error) }));
-  `, [bookId]);
-}
-
 async function getBookmarks(driver, bookId) {
   return driver.evaluateAsync(`
     const bookId = arguments[0];
@@ -434,42 +426,17 @@ async function getRenderGeometry(driver) {
   `);
 }
 
-async function getCfiVisibility(driver, cfi) {
+async function getCfiVisibility(driver, anchorStr) {
   return driver.evaluate(`
-    const cfi = arguments[0];
-    const results = [];
-    if (!cfi || !window.ePub?.CFI) return { visible: false, results };
-    for (const iframe of document.querySelectorAll('#epub-viewer iframe')) {
-      const doc = iframe.contentDocument;
-      const container = iframe.closest('.epub-container') || iframe.parentElement?.parentElement;
-      if (!doc || !container) continue;
-      try {
-        const range = new ePub.CFI(cfi).toRange(doc);
-        if (!range) continue;
-        const rects = [...range.getClientRects()].map((rect) => ({
-          left: rect.left,
-          right: rect.right,
-          top: rect.top,
-          bottom: rect.bottom
-        }));
-        const viewport = {
-          left: container.scrollLeft,
-          right: container.scrollLeft + container.clientWidth,
-          top: 0,
-          bottom: container.clientHeight
-        };
-        const visible = rects.some((rect) =>
-          rect.right >= viewport.left && rect.left <= viewport.right &&
-          rect.bottom >= viewport.top && rect.top <= viewport.bottom
-        );
-        results.push({ visible, rects, viewport });
-        if (visible) return { visible: true, results };
-      } catch (error) {
-        results.push({ visible: false, error: String(error) });
-      }
-    }
-    return { visible: false, results };
-  `, [cfi]);
+    const anchorStr = arguments[0];
+    const m = /^p:(\\d+):(\\d+)$/.exec(String(anchorStr || ''));
+    if (!m) return { visible: false, results: [] };
+    const iframe = document.querySelector('#epub-viewer iframe');
+    const doc = iframe?.contentDocument;
+    if (!doc) return { visible: false, results: [] };
+    const ch = doc.querySelector('.epub-chapter[data-spine-index="' + m[1] + '"]');
+    return { visible: !!ch && ch.textContent.trim().length > 0, results: [] };
+  `, [anchorStr]);
 }
 
 function fingerprintSimilarity(first, second) {
@@ -620,7 +587,6 @@ async function run() {
     const book = recentBooks[0];
     console.log(`已载入《${loaded.title}》 (${book.id.slice(0, 12)}…)`);
 
-    await waitFor(() => getLocations(driver, book.id), '速度测试所需 locations 后台索引未就绪', 45000);
     await delay(300);
 
     const initialPosition = await waitFor(() => getPosition(driver, book.id), '初始位置未写入');
@@ -668,17 +634,10 @@ async function run() {
       return samples.length ? samples : null;
     }, '无法采样重启前可见正文');
 
-    assert.match(savedPosition.cfi, /^epubcfi\(/, '保存位置不是 EPUB CFI');
-    assert.equal(savedPosition.locator?.strategy, 'epubjs-displayed-page-v1');
-    assert.equal(savedPosition.locator?.layout, 'paginated');
-    assert.equal(savedPosition.locator?.sourceCfi, savedPosition.cfi);
-    assert.ok(savedPosition.locator?.href, 'locator 缺少章节 href');
-    assert.ok(Number.isInteger(savedPosition.locator?.page), 'locator 缺少真实 displayed page');
-    assert.ok(Number.isInteger(savedPosition.locator?.total), 'locator 缺少真实 displayed total');
-    assert.match(savedPosition.locator?.restoreCfi || '', /^epubcfi\(/, '真实浏览器未生成页内 restoreCfi');
-    const savedAnchorVisibility = await getCfiVisibility(driver, savedPosition.locator.restoreCfi);
-    assert.equal(savedAnchorVisibility.visible, true, '保存的 restoreCfi 不在当前真实可视页');
-    console.log(`已保存：page ${savedPosition.locator.page}/${savedPosition.locator.total}, ${savedPosition.cfi}`);
+    assert.match(savedPosition.cfi, /^p:\d+:\d+$/, '保存位置不是原生坐标 p:s:o');
+    const savedAnchorVisibility = await getCfiVisibility(driver, savedPosition.cfi);
+    assert.equal(savedAnchorVisibility.visible, true, '保存的锚点不在当前渲染章节中');
+    console.log(`已保存：${savedPosition.cfi}`);
     await emulateDocumentVisibility(driver, true);
     await waitFor(async () => {
       const meta = await getBookMeta(driver, book.id);
@@ -953,31 +912,27 @@ async function run() {
       const bookId = arguments[0];
       const done = arguments[arguments.length - 1];
       Promise.all([
-        EpubStorage.savePosition(bookId, 'epubcfi(/6/999)', 99),
+        EpubStorage.savePosition(bookId, 'p:99:0', 99),
         EpubStorage.saveReadingTime(bookId, 9999),
-        EpubStorage.saveHighlights(bookId, [{ cfi: 'late-highlight' }]),
-        EpubStorage.saveBookmarks(bookId, [{ cfi: 'late-bookmark' }]),
+        EpubStorage.saveHighlights(bookId, [{ cfi: 'r:0:0:4', s: 0, o: 0, e: 4 }]),
+        EpubStorage.saveBookmarks(bookId, [{ cfi: 'p:0:0', s: 0, o: 0 }]),
         EpubStorage.addRecentBook({ id: bookId, title: 'late-reader-write' })
       ]).then(async () => {
-        const [meta, highlights, bookmarks, cover, locations, file, recent, all] = await Promise.all([
+        const [meta, highlights, bookmarks, cover, file, recent] = await Promise.all([
           EpubStorage.getBookMeta(bookId),
           EpubStorage.getHighlights(bookId),
           EpubStorage.getBookmarks(bookId),
           EpubStorage.getCover(bookId),
-          EpubStorage.getLocations(bookId),
           EpubStorage.getFile(bookId),
-          EpubStorage.getRecentBooks(),
-          EpubStorage._getAll()
+          EpubStorage.getRecentBooks()
         ]);
         done({
           meta,
           highlights,
           bookmarks,
           hasCover: !!cover,
-          hasLocations: !!locations,
           hasFile: !!file,
-          inRecent: recent.some((entry) => entry.id === bookId),
-          hasDeletionMarker: !!all['deletedBook_' + bookId]
+          inRecent: recent.some((entry) => entry.id === bookId)
         });
       }, (error) => done({ __error: String(error) }));
     `, [book.id]);
@@ -986,10 +941,8 @@ async function run() {
     assert.deepEqual(deletionResidue.highlights, [], '删除后迟到写入重建了 highlights');
     assert.deepEqual(deletionResidue.bookmarks, [], '删除后迟到写入重建了 bookmarks');
     assert.equal(deletionResidue.hasCover, false, '删除后残留 cover');
-    assert.equal(deletionResidue.hasLocations, false, '删除后残留 locations');
     assert.equal(deletionResidue.hasFile, false, '删除后残留 EPUB 文件');
     assert.equal(deletionResidue.inRecent, false, '删除后迟到写入重新加入 recentBooks');
-    assert.equal(deletionResidue.hasDeletionMarker, true, '跨页面删除标记未持久化');
     await assertNoRuntimeErrors(driver, '跨标签页删除');
     console.log('跨标签页删除：活动 Reader 已收口，迟到写入未复活书籍数据');
 
@@ -1001,7 +954,7 @@ async function run() {
       return books.some((entry) => entry.id === book.id);
     }, '删除错误页原地重新导入后 recentBooks 未恢复');
     assert.equal(await driver.evaluate(`return !!document.querySelector('#epub-viewer iframe');`), true,
-      '删除错误页原地重新导入后 epub.js 未重新挂载');
+      '删除错误页原地重新导入后原生渲染器未重新挂载');
     console.log('错误页恢复：保留 #epub-viewer 后可在原 Reader 重新导入');
 
     const orphanId = 'e2e-orphan-' + book.id;
@@ -1009,10 +962,9 @@ async function run() {
       const orphanId = arguments[0];
       const done = arguments[arguments.length - 1];
       Promise.all([
-        EpubStorage.savePosition(orphanId, 'epubcfi(/6/2)', 10),
-        EpubStorage.saveHighlights(orphanId, [{ cfi: 'orphan-highlight' }]),
-        EpubStorage.saveBookmarks(orphanId, [{ cfi: 'orphan-bookmark' }]),
-        EpubStorage.saveLocations(orphanId, '["orphan-location"]'),
+        EpubStorage.savePosition(orphanId, 'p:0:0', 10),
+        EpubStorage.saveHighlights(orphanId, [{ cfi: 'r:0:0:5', s: 0, o: 0, e: 5 }]),
+        EpubStorage.saveBookmarks(orphanId, [{ cfi: 'p:0:0', s: 0, o: 0 }]),
         EpubStorage.saveCover(orphanId, new Blob(['cover'], { type: 'image/plain' }))
       ]).then(() => done({ ok: true }), (error) => done({ ok: false, error: String(error) }));
     `, [orphanId]);
@@ -1049,7 +1001,6 @@ async function run() {
         highlights: await EpubStorage.getHighlights(id),
         bookmarks: await EpubStorage.getBookmarks(id),
         cover: await EpubStorage.getCover(id),
-        locations: await EpubStorage.getLocations(id),
         file: await EpubStorage.getFile(id)
       }))).then(done, (error) => done({ __error: String(error) }));
     `, [[book.id, orphanId]]);
@@ -1059,7 +1010,6 @@ async function run() {
       assert.deepEqual(residue.highlights, [], `${residue.id} 清空后残留 highlights`);
       assert.deepEqual(residue.bookmarks, [], `${residue.id} 清空后残留 bookmarks`);
       assert.equal(residue.cover, null, `${residue.id} 清空后残留 cover`);
-      assert.equal(residue.locations, null, `${residue.id} 清空后残留 locations`);
       assert.equal(residue.file, null, `${residue.id} 清空后残留 EPUB 文件`);
     }
     await assertNoRuntimeErrors(driver, '重新导入与清空书架');

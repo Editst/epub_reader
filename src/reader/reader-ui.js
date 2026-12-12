@@ -5,11 +5,11 @@
  *   - DOM 元素缓存（一次性查找）
  *   - 显隐 / 进度 / 主题 / 自定义样式更新
  *   - 所有事件监听注册（键盘、鼠标、拖拽、滑块、主题按钮……）
- *   - _withCfiLock：字号/行高/字体变更时保护阅读位置
+ *   - _applyTypographyToRenderer：字号/行高/字体变更时防抖同步给原生渲染器
  *   - setLayout 按钮状态同步
  *   - 书签按钮触发（实际写入由 Bookmarks 模块完成）
  *
- * 本层不持有 book / rendition 引用，所有阅读行为通过 runtime.* 调用。
+ * 本层不直接操作 epub 内容文档 DOM，所有阅读行为通过 runtime.* 与 state.renderer.* 调用。
  * 所有 DOM 显隐必须使用 classList，禁止 style.* 直写。
  */
 (function () {
@@ -88,13 +88,9 @@
   function createReaderUi({ state }) {
     let _runtime = null;
     let _isRuntimeBound = false;
-    let _reflowSeq = 0;
-    let _reflowOwner = null;
     let _openLocalFileQueue = Promise.resolve();
     let _resizeHandler = null;
     let _resizeTimer = null;
-    let _preResizeCfi = null;
-    let _resizeRendition = null;
     let _resizePersistence = null;
     let _typographyDebounceTimer = null;
     let _navKeyDownHandler = null;
@@ -121,6 +117,7 @@
       loadingOverlay:     document.getElementById('loading-overlay'),
       loadingText:        document.querySelector('#loading-overlay .loading-text'),
       readerMain:         document.getElementById('reader-main'),
+      viewerContainer:    document.getElementById('epub-viewer'),
       bottomBar:          document.getElementById('bottom-bar'),
       toolbar:            document.getElementById('toolbar'),
       fileInput:          document.getElementById('file-input'),
@@ -291,26 +288,6 @@
       if (dom.progressCurrent) dom.progressCurrent.textContent = percent.toFixed(1) + '%';
     }
 
-    function setLocationIndexStatus(status, detail = '') {
-      if (!dom.progressLocation) return;
-      if (status === 'ready') {
-        dom.progressLocation.textContent = '';
-        return;
-      }
-      if (detail) {
-        dom.progressLocation.textContent = detail;
-        return;
-      }
-      const fallbackText = {
-        idle: '',
-        pending: '准备生成阅读定位索引...',
-        generating: '后台生成阅读定位索引...',
-        ready: '阅读定位索引已就绪',
-        failed: '阅读定位索引不可用'
-      };
-      dom.progressLocation.textContent = fallbackText[status] || '';
-    }
-
     function _applyExternalPreferences(rawNext) {
       if (!rawNext || typeof rawNext !== 'object') return;
       const prev = normalizePreferences(state.prefs || {});
@@ -323,7 +300,7 @@
 
       state.prefs = next;
       syncPrefsToControls();
-      if (!state.rendition || !state.isBookLoaded) return;
+      if (!state.renderer || !state.isBookLoaded) return;
 
       if (changed.layout && _runtime && typeof _runtime.setLayout === 'function') {
         Promise.resolve(_runtime.setLayout(state.prefs.layout)).catch((e) => {
@@ -331,17 +308,14 @@
         });
         return;
       }
-      if (changed.typography || changed.spread) {
-        _withCfiLock(() => {
-          if (changed.spread && typeof state.rendition.spread === 'function') {
-            state.rendition.spread(state.prefs.spread);
-          }
-          if (changed.theme) applyThemeToRendition(state.prefs.theme);
-          updateCustomStyles();
-        }, _resizePersistence);
-      } else if (changed.theme) {
-        applyThemeToRendition(state.prefs.theme);
-        updateCustomStyles();
+      if (changed.spread && typeof state.renderer.setSpread === 'function') {
+        state.renderer.setSpread(state.prefs.spread);
+      }
+      if (changed.theme) {
+        applyThemeToRenderer(state.prefs.theme);
+      }
+      if (changed.typography) {
+        _applyTypographyToRenderer();
       }
     }
 
@@ -421,16 +395,14 @@
       return ensureReadableTheme(themes[theme] || themes.light);
     }
 
-    function applyThemeToRendition(theme) {
-      if (!state.rendition) return;
+    function applyThemeToRenderer(theme) {
+      if (!state.renderer || typeof state.renderer.setThemeVars !== 'function') return;
       const t = getActiveThemeColors(theme);
-      state.rendition.themes.override('color', t.color);
-      state.rendition.themes.override('background', t.bg);
-      updateCustomStyles();
+      state.renderer.setThemeVars(t);
     }
 
     /**
-     * 设置主题（body data-theme + 按钮 active + customThemeOptions + rendition）。
+     * 设置主题（data-theme + 按钮 active + customThemeOptions + renderer）。
      * @param {string}  theme
      * @param {boolean} save   是否持久化到 storage
      */
@@ -444,93 +416,22 @@
       if (dom.customThemeOptions) {
         dom.customThemeOptions.classList.toggle('is-visible', normalizedTheme === 'custom');
       }
-      applyThemeToRendition(normalizedTheme);
+      applyThemeToRenderer(normalizedTheme);
       if (save) _savePreferencesSafely({ theme: normalizedTheme });
     }
 
-    // ── Custom Styles ─────────────────────────────────────────────────────────
-
-    function generateCustomCss() {
+    function _applyTypographyToRenderer() {
+      if (!state.renderer || typeof state.renderer.setTypography !== 'function' || !state.isBookLoaded) return;
       const prefs = normalizePreferences(state.prefs);
-      const fontFamily = prefs.fontFamily || DEFAULT_FONT_STACK;
-      const activeTheme = getActiveThemeColors(prefs.theme);
-      const indentRule = prefs.paragraphIndent !== false ? 'text-indent: 2em !important;' : 'text-indent: 0 !important;';
-      return `
-        @namespace xmlns "http://www.w3.org/1999/xhtml";
-        html, body {
-          background-color: ${activeTheme.bg} !important;
-          color: ${activeTheme.color} !important;
-          font-size: ${prefs.fontSize}px !important;
-          font-family: ${fontFamily} !important;
-          line-height: ${prefs.lineHeight} !important;
-        }
-        p, div, li, h1, h2, h3, h4, h5, h6 { font-family: inherit; line-height: inherit !important; text-align: justify; }
-        p { ${indentRule} }
-        a { color: var(--text-accent, #0078D7) !important; }
-      `;
+      state.renderer.setTypography({
+        fontSize: prefs.fontSize,
+        lineHeight: prefs.lineHeight,
+        fontFamily: prefs.fontFamily,
+        paragraphIndent: prefs.paragraphIndent !== false
+      });
     }
 
-    function injectCustomStyleElement(contents) {
-      if (!contents || !contents.document) return;
-      const doc = contents.document;
-      let styleEl = doc.getElementById('epub-reader-custom-styles');
-      if (!styleEl) {
-        styleEl = doc.createElementNS('http://www.w3.org/1999/xhtml', 'style');
-        styleEl.setAttribute('id', 'epub-reader-custom-styles');
-        const target = doc.head || doc.documentElement || doc.body;
-        if (target) target.appendChild(styleEl);
-      }
-      styleEl.textContent = generateCustomCss();
-    }
-
-    function updateCustomStyles() {
-      if (!state.rendition || !state.rendition.getContents) return;
-      state.rendition.getContents().forEach(contents => injectCustomStyleElement(contents));
-    }
-
-    // ── CFI Lock ──────────────────────────────────────────────────────────────
-
-    function _beginReflow(rendition) {
-      const operationId = ++_reflowSeq;
-      const context = { operationId, rendition };
-      _reflowOwner = context;
-      state.isResizing = true;
-      state.isRestoringPosition = true;
-      dom.readerMain?.classList.add('reader-reflowing');
-      return context;
-    }
-
-    function _isCurrentReflow(context) {
-      return context.operationId === _reflowSeq &&
-        context.rendition === state.rendition &&
-        state.isBookLoaded;
-    }
-
-    function _releaseReflow(context) {
-      // 只有当前锁持有者可以释放；新重排已接管时不得清掉新锁。
-      if (!context || _reflowOwner !== context) return false;
-      _reflowOwner = null;
-      state.isResizing = false;
-      state.isRestoringPosition = false;
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(() => {
-          if (!state.isResizing) {
-            dom.readerMain?.classList.remove('reader-reflowing');
-          }
-        });
-      } else {
-        dom.readerMain?.classList.remove('reader-reflowing');
-      }
-      return true;
-    }
-
-    /**
-     * 取消所有在途重排。用于 rendition 即将被销毁/替换的场景（如布局切换、
-     * 切书），避免旧回调因 rendition 身份不匹配而跳过锁释放。
-     */
     function cancelReflow() {
-      _reflowSeq++;
-      _reflowOwner = null;
       state.isResizing = false;
       state.isRestoringPosition = false;
       dom.readerMain?.classList.remove('reader-reflowing');
@@ -538,109 +439,10 @@
         _safeClearTimeout(_resizeTimer);
         _resizeTimer = null;
       }
-      _preResizeCfi = null;
-      _resizeRendition = null;
       if (_typographyDebounceTimer !== null) {
         _safeClearTimeout(_typographyDebounceTimer);
         _typographyDebounceTimer = null;
       }
-    }
-
-    /**
-     * 在可能触发 epub.js 重排的同步操作前后保护当前阅读位置。
-     *
-     * 流程：
-     *   1. 记录 loc.start.cfi 作为恢复锚点
-     *   2. isResizing = true，阻止 relocated 期间写入 storage
-     *   3. 执行 fn()（同步，如 updateCustomStyles）
-     *   4. 等两帧让 epub.js 完成重排
-     *   5. display(savedCfi) 恢复位置
-     *   6. 解锁 isResizing，手动触发 onRelocated
-     *
-     * @param {Function} fn  同步操作
-     */
-    function _withCfiLock(fn, persistence) {
-      if (!state.rendition || !state.isBookLoaded) {
-        fn();
-        return;
-      }
-      const rendition = state.rendition;
-      const locator = state.currentStableLocator;
-      const hasMatchingRestoreCfi = locator &&
-        locator.sourceCfi === state.currentStableCfi &&
-        typeof locator.restoreCfi === 'string' &&
-        locator.restoreCfi;
-      const loc = rendition.currentLocation();
-      const savedCfi = hasMatchingRestoreCfi || (loc && loc.start ? loc.start.cfi : state.currentStableCfi);
-      const context = _beginReflow(rendition);
-      try {
-        fn();
-      } catch (e) {
-        _releaseReflow(context);
-        console.warn('[Ui] _withCfiLock update failed:', e);
-        return;
-      }
-      requestAnimationFrame(() => {
-        if (!_isCurrentReflow(context)) {
-          _releaseReflow(context);
-          return;
-        }
-        requestAnimationFrame(async () => {
-          if (!_isCurrentReflow(context)) {
-            _releaseReflow(context);
-            return;
-          }
-          try {
-            if (savedCfi) await rendition.display(savedCfi);
-          } catch (e) {
-            console.warn('[Ui] _withCfiLock display failed:', e);
-          } finally {
-            if (!_isCurrentReflow(context)) {
-              _releaseReflow(context);
-              return;
-            }
-            state.isResizing = false;
-            // 等待 relocated 事件处理完毕后解除恢复保护
-            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-            if (!_releaseReflow(context)) return;
-          }
-          const newLoc = rendition.currentLocation();
-          if (newLoc && newLoc.start && typeof persistence?.onRelocated === 'function') {
-            persistence.onRelocated(newLoc);
-          }
-        });
-      });
-    }
-
-    // ── Rendition Hooks ───────────────────────────────────────────────────────
-
-    /**
-     * 注册 rendition.hooks.content 内的键盘/滚轮事件（epub iframe 内部）。
-     */
-    function setupRenditionKeyEvents(rend, persistence, runtime) {
-      rend.hooks.content.register((contents) => {
-        if (state.rendition !== rend) return;
-        const doc = contents.document;
-        doc.addEventListener('keydown', (e) => {
-          if (state.rendition !== rend) return;
-          _handleKeyNav(e, runtime);
-        });
-        doc.addEventListener('click', (e) => {
-          if (state.rendition !== rend) return;
-          if (!e.target.closest('a')) {
-            if (hasAnyPanelOpen()) {
-              closeAllPanels();
-            }
-          }
-        });
-        doc.addEventListener('wheel', (e) => {
-          if (state.rendition !== rend || !state.isBookLoaded) return;
-          if (state.prefs.layout === 'scrolled') return;
-          e.preventDefault();
-          if (e.deltaY > 0 || e.deltaX > 0) { if (runtime) runtime.next(); }
-          else { if (runtime) runtime.prev(); }
-        }, { passive: false });
-      });
     }
 
     // ── Panels ────────────────────────────────────────────────────────────────
@@ -732,22 +534,14 @@
 
     async function _toggleBookmarkAtCurrent() {
       try {
-        if (!state.rendition || !state.isBookLoaded) return;
-        const location = state.rendition.currentLocation();
-        if (!location || !location.start) return;
-        const cfi = location.start.cfi;
-        const currentSection = location.start.href;
-        const tocItem = ReaderState.findTocItem(
-          state.book && state.book.navigation ? state.book.navigation.toc : [],
-          currentSection
-        );
-        const chapterName = ReaderState.getTocItemLabel(tocItem);
-        const progress = ReaderState.getLocationProgress(
-          state.book && state.book.locations,
-          cfi
-        ) ?? 0;
-        await Bookmarks.toggle(cfi, chapterName, progress);
-        const isBookmarked = await Bookmarks.isBookmarked(cfi);
+        if (!state.renderer || !state.isBookLoaded) return;
+        const loc = state.renderer.getCurrentLocation?.();
+        if (!loc || !loc.anchor) return;
+        const tocItem = ReaderRuntime.findTocItem(state.book?.toc || [], loc.href || '');
+        const chapterName = ReaderRuntime.getTocItemLabel(tocItem);
+        const progress = Number.isFinite(loc.percentage) ? Math.min(1, Math.max(0, loc.percentage / 100)) : 0;
+        await Bookmarks.toggle(loc.anchor, chapterName, progress);
+        const isBookmarked = await Bookmarks.isBookmarked(loc.anchor, chapterName, progress);
         updateBookmarkButtonState(isBookmarked);
       } catch (err) {
         console.warn('[ReaderUi] toggle bookmark failed:', err);
@@ -795,7 +589,7 @@
       dom.btnNext?.addEventListener('click', () => _runtime && _runtime.next());
 
       dom.readerMain?.addEventListener('wheel', (e) => {
-        if (!state.isBookLoaded || !state.rendition) return;
+        if (!state.isBookLoaded || !state.renderer) return;
         if (state.prefs.layout === 'scrolled') return;
         e.preventDefault();
         if (!_runtime) return;
@@ -819,7 +613,7 @@
       });
       dom.progressSlider.addEventListener('change', (e) => {
         state.isScrubbing = false;
-        if (!state.book || !ReaderState.hasLocations(state.book.locations)) {
+        if (!state.book) {
           const resetPercent = state.lastProgress != null ? (state.lastProgress * 100).toFixed(1) : '0.0';
           dom.progressSlider.value = resetPercent;
           if (dom.progressCurrent) {
@@ -862,14 +656,14 @@
       if (dom.customBgColor && dom.customTextColor) {
         dom.customBgColor.addEventListener('input', (e) => {
           state.prefs.customBg = normalizeHexColor(e.target.value) || DEFAULT_CUSTOM_BG;
-          if (state.prefs.theme === 'custom') applyThemeToRendition('custom');
+          if (state.prefs.theme === 'custom') applyThemeToRenderer('custom');
         });
         dom.customBgColor.addEventListener('change', (e) => {
           _savePreferencesSafely({ customBg: normalizeHexColor(e.target.value) || DEFAULT_CUSTOM_BG });
         });
         dom.customTextColor.addEventListener('input', (e) => {
           state.prefs.customText = normalizeHexColor(e.target.value) || DEFAULT_CUSTOM_TEXT;
-          if (state.prefs.theme === 'custom') applyThemeToRendition('custom');
+          if (state.prefs.theme === 'custom') applyThemeToRenderer('custom');
         });
         dom.customTextColor.addEventListener('change', (e) => {
           _savePreferencesSafely({ customText: normalizeHexColor(e.target.value) || DEFAULT_CUSTOM_TEXT });
@@ -878,30 +672,39 @@
     }
 
     function _beginTypographyAdjustment() {
-      if (!state.rendition || !state.isBookLoaded) return;
+      if (!state.renderer || !state.isBookLoaded) return;
       state.isResizing = true;
-      state.isRestoringPosition = true;
     }
 
-    function _scheduleTypographyReflow(persistence) {
+    function _scheduleTypographyReflow() {
       if (_typographyDebounceTimer !== null) {
         _safeClearTimeout(_typographyDebounceTimer);
       }
       _typographyDebounceTimer = _safeSetTimeout(() => {
         _typographyDebounceTimer = null;
-        _withCfiLock(() => updateCustomStyles(), persistence);
+        try {
+          _applyTypographyToRenderer();
+        } finally {
+          state.isResizing = false;
+        }
       }, TYPOGRAPHY_REFLOW_DEBOUNCE_MS);
     }
 
-    function _flushTypographyReflow(persistence) {
+    function _flushTypographyReflow() {
       if (_typographyDebounceTimer !== null) {
         _safeClearTimeout(_typographyDebounceTimer);
         _typographyDebounceTimer = null;
-        _withCfiLock(() => updateCustomStyles(), persistence);
+        try {
+          _applyTypographyToRenderer();
+        } finally {
+          state.isResizing = false;
+        }
+      } else {
+        state.isResizing = false;
       }
     }
 
-    function bindTypography(persistence) {
+    function bindTypography() {
       if (!dom.fontSizeSlider) return;
 
       dom.fontSizeSlider.addEventListener('input', (e) => {
@@ -910,10 +713,10 @@
         if (dom.fontSizeValue) dom.fontSizeValue.textContent = size + 'px';
         state.prefs.fontSize = size;
         _beginTypographyAdjustment();
-        _scheduleTypographyReflow(persistence);
+        _scheduleTypographyReflow();
       });
       dom.fontSizeSlider.addEventListener('change', (e) => {
-        _flushTypographyReflow(persistence);
+        _flushTypographyReflow();
         _savePreferencesSafely({
           fontSize: normalizeNumber(Number(e.target.value), DEFAULT_FONT_SIZE, 12, 32)
         });
@@ -925,10 +728,10 @@
         if (dom.lineHeightValue) dom.lineHeightValue.textContent = val.toFixed(1);
         state.prefs.lineHeight = val;
         _beginTypographyAdjustment();
-        _scheduleTypographyReflow(persistence);
+        _scheduleTypographyReflow();
       });
       dom.lineHeightSlider?.addEventListener('change', (e) => {
-        _flushTypographyReflow(persistence);
+        _flushTypographyReflow();
         _savePreferencesSafely({
           lineHeight: normalizeNumber(Number(e.target.value) / 10, DEFAULT_LINE_HEIGHT, 1.2, 3)
         });
@@ -942,7 +745,7 @@
           _safeClearTimeout(_typographyDebounceTimer);
           _typographyDebounceTimer = null;
         }
-        _withCfiLock(() => updateCustomStyles(), persistence);
+        _applyTypographyToRenderer();
         _savePreferencesSafely({ fontFamily });
       });
 
@@ -953,7 +756,7 @@
           _safeClearTimeout(_typographyDebounceTimer);
           _typographyDebounceTimer = null;
         }
-        _withCfiLock(() => updateCustomStyles(), persistence);
+        _applyTypographyToRenderer();
         _savePreferencesSafely({ paragraphIndent: isChecked });
       });
 
@@ -962,9 +765,9 @@
         state.prefs.spread = spread;
         e.target.value = spread;
         _savePreferencesSafely({ spread });
-        if (_runtime && typeof _runtime.setLayout === 'function') {
-          Promise.resolve(_runtime.setLayout(state.prefs.layout)).catch((err) => {
-            console.warn('[ReaderUi] spreadSelect setLayout failed:', err);
+        if (state.renderer && typeof state.renderer.setSpread === 'function' && state.isBookLoaded) {
+          Promise.resolve(state.renderer.setSpread(spread)).catch((err) => {
+            console.warn('[ReaderUi] spreadSelect setSpread failed:', err);
           });
         }
       });
@@ -1015,64 +818,24 @@
       document.addEventListener('drop', _dropHandler);
     }
 
-    function bindResize(persistence) {
-      _resizePersistence = persistence;
+    function bindResize() {
       if (_resizeHandler) return;
 
       _resizeHandler = () => {
-        if (!state.rendition || !state.isBookLoaded) return;
-        const rendition = state.rendition;
-        if (_resizeRendition !== rendition) {
-          _resizeRendition = rendition;
-          _preResizeCfi = null;
-        }
-        if (!_preResizeCfi) {
-          const locator = state.currentStableLocator;
-          const hasMatchingRestoreCfi = locator &&
-            locator.sourceCfi === state.currentStableCfi &&
-            typeof locator.restoreCfi === 'string' &&
-            locator.restoreCfi;
-          // resize 事件触发时 viewport 已改变，此时 currentLocation() 可能已指向
-          // 新布局的错误页。优先使用变化前持久化的可视锚点，再退回主 CFI。
-          _preResizeCfi = hasMatchingRestoreCfi || state.currentStableCfi;
-          if (!_preResizeCfi) {
-            const loc = rendition.currentLocation();
-            if (loc && loc.start) _preResizeCfi = loc.start.cfi;
-          }
-        }
-        const targetCfi = _preResizeCfi;
-        const resizePersistence = _resizePersistence;
-        const context = _beginReflow(rendition);
-        if (_resizeTimer !== null) clearTimeout(_resizeTimer);
-        const resizeTimer = setTimeout(async () => {
-          // timer 状态也有所有权：被其他重排作废时清理自己的旧锚点，
-          // 但迟到回调不得清除更新 resize 任务刚写入的状态。
-          if (_resizeTimer === resizeTimer) {
-            _resizeTimer = null;
-            _preResizeCfi = null;
-            if (_resizeRendition === rendition) _resizeRendition = null;
-          }
-          if (!_isCurrentReflow(context)) {
-            _releaseReflow(context);
-            return;
-          }
-          let newLoc = null;
+        if (!state.renderer || !state.isBookLoaded) return;
+        state.isResizing = true;
+        if (_resizeTimer !== null) _safeClearTimeout(_resizeTimer);
+        const resizeTimer = _safeSetTimeout(() => {
+          if (_resizeTimer === resizeTimer) _resizeTimer = null;
           try {
-            rendition.resize();
-            await new Promise(resolve => requestAnimationFrame(resolve));
-            if (!_isCurrentReflow(context)) {
-              _releaseReflow(context);
-              return;
+            if (state.renderer && state.isBookLoaded && typeof state.renderer.resize === 'function') {
+              state.renderer.resize();
             }
-            if (targetCfi) await rendition.display(targetCfi);
-            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-            if (_isCurrentReflow(context)) newLoc = rendition.currentLocation();
           } catch (e) {
-            console.warn('[Ui] bindResize display failed:', e);
+            console.warn('[Ui] bindResize failed:', e);
           } finally {
-            if (!_releaseReflow(context)) return;
+            state.isResizing = false;
           }
-          if (newLoc && newLoc.start && resizePersistence) resizePersistence.onRelocated(newLoc);
         }, RESIZE_DEBOUNCE_MS);
         _resizeTimer = resizeTimer;
       };
@@ -1179,10 +942,10 @@
       bindProgress();
       bindLayoutSettings();
       bindTheme();
-      bindTypography(persistence);
+      bindTypography();
       bindPanelState();
       bindDragAndDrop();
-      bindResize(_resizePersistence);
+      bindResize();
 
       if (typeof EpubStorage.subscribeSync === 'function') {
         _syncUnsubscribe = EpubStorage.subscribeSync((msg) => {
@@ -1259,10 +1022,6 @@
         }
         _storageOnChangedHandler = null;
       }
-      _preResizeCfi = null;
-      _resizeRendition = null;
-      _reflowSeq++;
-      _reflowOwner = null;
       state.isResizing = false;
       state.isRestoringPosition = false;
     }
@@ -1282,12 +1041,14 @@
       showLoading,
       showLoadError,
       updateProgress,
-      setLocationIndexStatus,
       applyTheme,
-      applyThemeToRendition,
+      applyThemeToRenderer,
+      getActiveThemeColors,
+      getViewerContainer: () => dom.viewerContainer || null,
       ensureFocus,
-      setupRenditionKeyEvents,
-      injectCustomStyleElement,
+      handleKeyNav: (e) => _handleKeyNav(e, _runtime),
+      hasAnyPanelOpen,
+      closeAllPanels,
       openExclusivePanel,
       closePanelWithOverlayCheck,
       syncPrefsToControls

@@ -1,12 +1,11 @@
 /**
  * reader.js — EPUB Reader 入口编排层
  *
- * 职责：仅负责按序初始化四个子模块，串联生命周期，处理 URL 参数启动。
+ * 职责：仅负责按序初始化各模块与三层内核，串联生命周期，处理 URL 参数启动。
  * 业务逻辑一律委托给各子层：
- *   - ReaderState     : 状态字段声明与重置
- *   - ReaderUi        : DOM 渲染与交互绑定
+ *   - ReaderUi         : DOM 渲染与交互绑定
  *   - ReaderPersistence: 位置/时间/速度持久化
- *   - ReaderRuntime   : epub.js 生命周期与阅读行为
+ *   - ReaderRuntime    : 原生引擎生命周期、状态容器与阅读行为
  */
 (function () {
   'use strict';
@@ -52,7 +51,7 @@
     Highlights.init();
 
     // ── 状态实例化 ────────────────────────────────────────────────────────────
-    const state = ReaderState.createReaderState();
+    const state = ReaderRuntime.createReaderState();
 
     // ── 加载偏好到 state.prefs ────────────────────────────────────────────────
     try {

@@ -12,15 +12,6 @@ function createElement(id) {
     dataset: {},
     style: {},
     value: '',
-    ownerDocument: {
-      defaultView: {
-        frameElement: {
-          getBoundingClientRect() {
-            return { top: 0, left: 0 };
-          }
-        }
-      }
-    },
     classList: {
       _set: new Set(),
       add(name) { this._set.add(name); },
@@ -37,7 +28,7 @@ function createElement(id) {
     },
     dispatch(type, event = {}) {
       const ev = { stopPropagation() {}, preventDefault() {}, ...event };
-      const results = (listeners[type] || []).map(fn => fn(ev));
+      const results = (listeners[type] || []).map((fn) => fn(ev));
       return Promise.all(results);
     },
     contains(node) {
@@ -67,6 +58,36 @@ function createElement(id) {
   };
 }
 
+function createMockRenderer() {
+  const listeners = new Map();
+  const painted = [];
+  let clearSelectionCount = 0;
+
+  return {
+    painted,
+    get clearSelectionCount() { return clearSelectionCount; },
+    on(event, fn) {
+      if (!listeners.has(event)) listeners.set(event, new Set());
+      listeners.get(event).add(fn);
+      return () => listeners.get(event)?.delete(fn);
+    },
+    emit(event, payload) {
+      const set = listeners.get(event);
+      if (!set) return;
+      for (const fn of [...set]) fn(payload);
+    },
+    listenerCount(event) {
+      return listeners.get(event)?.size || 0;
+    },
+    setHighlights(list) {
+      painted.push(list.map((h) => ({ ...h })));
+    },
+    clearNativeSelection() {
+      clearSelectionCount++;
+    }
+  };
+}
+
 function loadHighlights(storedHighlights, options = {}) {
   const elements = new Map();
   const documentMock = {
@@ -74,73 +95,6 @@ function loadHighlights(storedHighlights, options = {}) {
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, createElement(id));
       return elements.get(id);
-    }
-  };
-
-  const annotations = [];
-  const currentContents = [];
-  const selectedHandlers = new Set();
-  const rendition = {
-    annotations: {
-      highlight(cfi, data, cb, className, styles) {
-        annotations.push({ type: 'highlight', cfi, cb, className, styles });
-      },
-      underline(cfi, data, cb, className, styles) {
-        annotations.push({ type: 'underline', cfi, cb, className, styles });
-      },
-      remove(cfi, type) {
-        const index = annotations.findIndex(item => item.cfi === cfi && item.type === type);
-        if (index !== -1) annotations.splice(index, 1);
-      },
-      getAnnotations() {
-        return annotations;
-      }
-    },
-    getContents() {
-      return currentContents;
-    },
-    hooks: {
-      content: {
-        callbacks: [],
-        register(fn) {
-          this.callbacks.push(fn);
-        }
-      }
-    },
-    on(type, fn) {
-      if (type === 'selected') selectedHandlers.add(fn);
-    },
-    off(type, fn) {
-      if (type === 'selected') selectedHandlers.delete(fn);
-    },
-    triggerSelected(cfiRange, contents) {
-      const mockContents = contents || {
-        window: {
-          getSelection() {
-            return {
-              rangeCount: 1,
-              getRangeAt() {
-                return {
-                  getBoundingClientRect() {
-                    return { top: 100, left: 100, bottom: 120, width: 20 };
-                  }
-                };
-              }
-            };
-          },
-          frameElement: {
-            getBoundingClientRect() {
-              return { top: 0, left: 0 };
-            }
-          }
-        }
-      };
-      selectedHandlers.forEach(fn => fn(cfiRange, mockContents));
-    },
-    book: {
-      async getRange() {
-        return { toString: () => 'text' };
-      }
     }
   };
 
@@ -153,22 +107,24 @@ function loadHighlights(storedHighlights, options = {}) {
       },
       removeEventListener(type, fn) {
         if (windowListeners[type]) {
-          windowListeners[type] = windowListeners[type].filter(f => f !== fn);
+          windowListeners[type] = windowListeners[type].filter((f) => f !== fn);
         }
       },
       dispatchEvent(event) {
-        (windowListeners[event.type] || []).forEach(fn => fn(event));
+        (windowListeners[event.type] || []).forEach((fn) => fn(event));
       },
-      innerHeight: 800
+      innerHeight: 800,
+      innerWidth: 1200
     },
-    setTimeout(fn) { fn(); },
+    setTimeout(fn) { fn(); return 1; },
+    clearTimeout() {},
     document: documentMock,
     EpubStorage: {
       async getHighlights() {
-        return storedHighlights.map(item => ({ ...item }));
+        return storedHighlights.map((item) => ({ ...item }));
       },
       async saveHighlights(bookId, highlights) {
-        storedHighlights.splice(0, storedHighlights.length, ...highlights.map(item => ({ ...item })));
+        storedHighlights.splice(0, storedHighlights.length, ...highlights.map((item) => ({ ...item })));
       }
     },
     Utils: {
@@ -181,6 +137,14 @@ function loadHighlights(storedHighlights, options = {}) {
       resolveDisplayColor(color) {
         const safeColor = this.sanitizeColor(color);
         return safeColor && safeColor !== 'transparent' ? safeColor : '#ffeb3b';
+      },
+      async safeWrite(fn, label = '[Utils] write failed:') {
+        try {
+          return await fn();
+        } catch (err) {
+          context.console.warn(label, err);
+          return undefined;
+        }
       }
     },
     console
@@ -201,564 +165,299 @@ function loadHighlights(storedHighlights, options = {}) {
   if (options.console) {
     context.console = options.console;
   }
-  context.Utils.safeWrite = (writer, warningLabel) => {
-    try {
-      return Promise.resolve(writer()).catch((error) => {
-        context.console.warn(warningLabel, error);
-      });
-    } catch (error) {
-      context.console.warn(warningLabel, error);
-      return Promise.resolve();
-    }
-  };
-  if (options.setTimeout) {
-    context.setTimeout = options.setTimeout;
-  }
   context.window.window = context.window;
-  context.window.document = documentMock;
-
+  const dispatchMouseDown = (target) => context.window.dispatchEvent({ type: 'mousedown', target });
   vm.createContext(context);
-  vm.runInContext(fs.readFileSync('src/reader/highlights.js', 'utf8'), context);
+  vm.runInContext(fs.readFileSync('src/reader/highlights.js', 'utf8'), context, {
+    filename: 'src/reader/highlights.js'
+  });
   context.window.Highlights.init();
-
   return {
     Highlights: context.window.Highlights,
-    rendition,
-    annotations,
-    currentContents,
     elements,
-    context
+    documentMock,
+    renderer: createMockRenderer(),
+    window: { ...context.window, dispatchMouseDown },
+    createMockRenderer
   };
 }
 
-test.describe('Reader Highlights 行为', () => {
+test.describe('Highlights 核心行为', () => {
   test.it('切书后忽略上一书延迟返回的高亮列表', async () => {
-    let resolveOldHighlights;
-    const { Highlights, rendition, annotations } = loadHighlights([], {
+    let resolveFirst;
+    const { Highlights, createMockRenderer } = loadHighlights([], {
       EpubStorage: {
-        async getHighlights(bookId) {
-          if (bookId === 'old-book') {
-            return new Promise((resolve) => { resolveOldHighlights = resolve; });
+        getHighlights(bookId) {
+          if (bookId === 'book-1') {
+            return new Promise((resolve) => { resolveFirst = resolve; });
           }
-          return [{ cfi: 'epubcfi(/6/4)', text: 'new', color: '#81c784', note: '', timestamp: 2 }];
+          return Promise.resolve([{ id: 'r:0:10:20', cfi: 'r:0:10:20', s: 0, o: 10, e: 20, color: '#ffeb3b' }]);
         },
         async saveHighlights() {}
       }
     });
 
-    const oldLoad = Highlights.setBookDetails('old-book', rendition);
-    await Highlights.setBookDetails('new-book', rendition);
-    resolveOldHighlights([{ cfi: 'epubcfi(/6/2)', text: 'old', color: '#ffeb3b', note: '', timestamp: 1 }]);
-    await oldLoad;
+    const r1 = createMockRenderer();
+    const r2 = createMockRenderer();
+    const first = Highlights.setBookDetails('book-1', r1, 'e1');
+    await Highlights.setBookDetails('book-2', r2, 'e2');
+    resolveFirst([{ id: 'r:0:0:5', cfi: 'r:0:0:5', s: 0, o: 0, e: 5, color: '#81c784' }]);
+    await first;
 
-    assert.deepEqual(annotations.map(item => item.cfi), ['epubcfi(/6/4)']);
+    assert.equal(r1.painted.length, 0);
+    assert.deepEqual(r2.painted.at(-1).map((h) => h.id), ['r:0:10:20']);
   });
 
   test.it('高亮列表加载失败只记录告警并按空列表继续绑定', async () => {
     const warnings = [];
-    const { Highlights, rendition, annotations } = loadHighlights([], {
-      console: { ...console, warn(...args) { warnings.push(args); } },
+    const { Highlights, renderer } = loadHighlights([], {
       EpubStorage: {
-        async getHighlights() {
-          throw new Error('storage failed');
-        },
+        async getHighlights() { throw new Error('storage down'); },
         async saveHighlights() {}
-      }
+      },
+      console: { warn: (...args) => warnings.push(args.join(' ')), log() {}, error() {} }
     });
 
-    await Highlights.setBookDetails('book-1', rendition);
+    await Highlights.setBookDetails('book-1', renderer);
 
-    assert.deepEqual(annotations, []);
-    assert.match(String(warnings[0]?.[0] || ''), /load highlights failed/);
+    assert.equal(warnings.length, 1);
+    assert.equal(renderer.painted.length, 1);
+    assert.equal(renderer.painted[0].length, 0);
   });
 
   test.it('缺失或损坏的高亮颜色按默认高亮色渲染，显式 transparent 仍为纯笔记', async () => {
-    const stored = [
-      { cfi: 'epubcfi(/6/2)', text: 'missing', color: null, note: '', timestamp: 1 },
-      { cfi: 'epubcfi(/6/4)', text: 'bad', color: '#12345', note: '', timestamp: 2 },
-      { cfi: 'epubcfi(/6/6)', text: 'note', color: 'transparent', note: 'n', timestamp: 3 }
-    ];
-    const { Highlights, rendition, annotations } = loadHighlights(stored);
+    const { Highlights, renderer } = loadHighlights([
+      { id: 'r:0:1:2', cfi: 'r:0:1:2', s: 0, o: 1, e: 2, color: '' },
+      { id: 'r:0:3:4', cfi: 'r:0:3:4', s: 0, o: 3, e: 4, color: 'javascript:alert(1)' },
+      { id: 'r:0:5:6', cfi: 'r:0:5:6', s: 0, o: 5, e: 6, color: 'transparent', note: 'note' }
+    ]);
 
-    await Highlights.setBookDetails('book-1', rendition);
+    await Highlights.setBookDetails('book-1', renderer);
 
-    const baseHighlights = annotations.filter(item => item.type === 'highlight');
-    assert.deepEqual(
-      baseHighlights.map(item => [item.cfi, item.styles.fill]),
-      [
-        ['epubcfi(/6/2)', '#ffeb3b'],
-        ['epubcfi(/6/4)', '#ffeb3b']
-      ]
-    );
-    assert.equal(
-      annotations.find(item => item.cfi === 'epubcfi(/6/6)' && item.type === 'underline')?.className,
-      'epubjs-hl-note-only'
-    );
-    assert.equal(
-      annotations.some(item => item.cfi === 'epubcfi(/6/6)' && item.type === 'highlight'),
-      false
-    );
+    const list = renderer.painted[0];
+    assert.equal(list[0].color, '#ffeb3b');
+    assert.equal(list[1].color, '#ffeb3b');
+    assert.equal(list[2].color, 'transparent');
   });
 
-  test.it('切书后旧选择的高亮保存不会写入新书', async () => {
-    const saveCalls = [];
-    let resolveOldRange;
-    const { Highlights, rendition, elements } = loadHighlights([], {
-      EpubStorage: {
-        async getHighlights() {
-          return [];
-        },
-        async saveHighlights(bookId, highlights) {
-          saveCalls.push({ bookId, highlights });
-        }
-      }
-    });
-    rendition.book.getRange = async () => new Promise((resolve) => { resolveOldRange = resolve; });
-
-    await Highlights.setBookDetails('old-book', rendition);
-    rendition.triggerSelected('epubcfi(/6/2)', {
-      window: {
-        frameElement: {
-          getBoundingClientRect() {
-            return { top: 0, left: 0 };
-          }
-        },
-        getSelection() {
-          return {
-            rangeCount: 1,
-            getRangeAt() {
-              return {
-                getBoundingClientRect() {
-                  return { top: 100, left: 100, bottom: 120, width: 20 };
-                }
-              };
-            }
-          };
-        }
-      }
-    });
-    elements.get('selection-toolbar').querySelectorAll('.color-btn')[0].dispatch('click', {
-      stopPropagation() {}
-    });
-
-    await Highlights.setBookDetails('new-book', rendition);
-    resolveOldRange({ toString: () => 'old text' });
-    await new Promise((resolve) => setImmediate(resolve));
-
-    assert.deepEqual(saveCalls, []);
-  });
-
-  test.it('高亮保存失败只记录告警', async () => {
-    const warnings = [];
-    const stored = [{ cfi: 'epubcfi(/6/2)', text: 'A', color: '#ffeb3b', note: '', timestamp: 1 }];
-    const { Highlights, rendition, annotations, elements } = loadHighlights(stored, {
-      console: { ...console, warn(...args) { warnings.push(args); } },
-      EpubStorage: {
-        async getHighlights() {
-          return stored.map(item => ({ ...item }));
-        },
-        async saveHighlights() {
-          throw new Error('save failed');
-        }
-      }
-    });
-
-    await Highlights.setBookDetails('book-1', rendition);
-    annotations[0].cb({
-      stopPropagation() {},
-      target: createElement('rendered-highlight')
-    }, 'epubcfi(/6/2)');
-    elements.get('selection-toolbar').querySelectorAll('.color-btn')[1].dispatch('click', {
-      stopPropagation() {}
-    });
-    await new Promise((resolve) => setImmediate(resolve));
-
-    assert.match(String(warnings[0]?.[0] || ''), /save highlights failed/);
-  });
-
-  test.it('重复绑定同一本书不会叠加已有高亮注解', async () => {
-    const stored = [{ cfi: 'epubcfi(/6/2)', text: 'A', color: '#ffeb3b', note: '', timestamp: 1 }];
-    const { Highlights, rendition, annotations } = loadHighlights(stored);
-
-    await Highlights.setBookDetails('book-1', rendition);
-    await Highlights.setBookDetails('book-1', rendition);
-
-    assert.equal(annotations.filter(item => item.type === 'highlight').length, 1);
-  });
-
-  test.it('删除高亮后当前页面不残留重复渲染的注解', async () => {
-    const stored = [{ cfi: 'epubcfi(/6/2)', text: 'A', color: '#ffeb3b', note: '', timestamp: 1 }];
-    const { Highlights, rendition, annotations, elements } = loadHighlights(stored);
-
-    await Highlights.setBookDetails('book-1', rendition);
-    await Highlights.setBookDetails('book-1', rendition);
-    annotations[0].cb({
-      stopPropagation() {},
-      target: createElement('rendered-highlight')
-    }, 'epubcfi(/6/2)');
-    elements.get('btn-clear-hl').dispatch('click', { stopPropagation() {} });
-    await new Promise((resolve) => setImmediate(resolve));
-
-    assert.equal(annotations.length, 0);
-    assert.deepEqual(stored, []);
-  });
-
-  test.it('重复绑定同一个 rendition 不会叠加 content hook', async () => {
-    const stored = [{ cfi: 'epubcfi(/6/2)', text: 'A', color: '#ffeb3b', note: '', timestamp: 1 }];
-    const { Highlights, rendition } = loadHighlights(stored);
-
-    await Highlights.setBookDetails('book-1', rendition);
-    await Highlights.setBookDetails('book-1', rendition);
-
-    assert.equal(rendition.hooks.content.callbacks.length, 1);
-  });
-
-  test.it('iframe 空白点击即使保留原生选区也会关闭高亮悬浮栏', async () => {
-    const stored = [{ cfi: 'epubcfi(/6/2)', text: 'A', color: '#ffeb3b', note: '', timestamp: 1 }];
-    const { Highlights, rendition, annotations, elements } = loadHighlights(stored);
-    const contentListeners = {};
-    const contents = {
-      document: {
-        addEventListener(type, fn) {
-          contentListeners[type] = fn;
-        }
-      },
-      window: {
-        getSelection() {
-          return { isCollapsed: false };
-        }
-      }
-    };
-
-    await Highlights.setBookDetails('book-1', rendition);
-    rendition.hooks.content.callbacks[0](contents);
-    annotations[0].cb({
-      stopPropagation() {},
-      target: createElement('rendered-highlight')
-    }, 'epubcfi(/6/2)');
-
-    assert.equal(elements.get('selection-toolbar').classList.contains('show'), true);
-
-    contentListeners.mousedown({ target: createElement('blank-page') });
-
-    assert.equal(elements.get('selection-toolbar').classList.contains('show'), false);
-  });
-
-  test.it('setBookDetails 在首屏 display 后调用时也会绑定当前 iframe 空白点击关闭', async () => {
-    const stored = [{ cfi: 'epubcfi(/6/2)', text: 'A', color: '#ffeb3b', note: '', timestamp: 1 }];
-    const { Highlights, rendition, annotations, currentContents, elements } = loadHighlights(stored);
-    const contentListeners = {};
-    currentContents.push({
-      document: {
-        addEventListener(type, fn) {
-          contentListeners[type] = fn;
-        }
-      },
-      window: {
-        getSelection() {
-          return { isCollapsed: false };
-        }
-      }
-    });
-
-    await Highlights.setBookDetails('book-1', rendition);
-    annotations[0].cb({
-      stopPropagation() {},
-      target: createElement('rendered-highlight')
-    }, 'epubcfi(/6/2)');
-
-    assert.equal(elements.get('selection-toolbar').classList.contains('show'), true);
-    assert.equal(typeof contentListeners.mousedown, 'function');
-
-    contentListeners.mousedown({ target: createElement('blank-page') });
-
-    assert.equal(elements.get('selection-toolbar').classList.contains('show'), false);
-  });
-
-  test.it('切书后旧 iframe 的迟到空白点击不会关闭新书悬浮栏', async () => {
-    const timers = [];
-    const { Highlights, rendition, elements } = loadHighlights([], {
-      setTimeout(fn) { timers.push(fn); }
-    });
-    const oldListeners = {};
-    const oldContents = {
-      document: {
-        addEventListener(type, fn) { oldListeners[type] = fn; }
-      },
-      window: {
-        getSelection() { return { isCollapsed: true }; }
-      }
-    };
-
-    await Highlights.setBookDetails('old-book', rendition);
-    rendition.hooks.content.callbacks[0](oldContents);
-    await Highlights.setBookDetails('new-book', rendition);
-
-    const toolbar = elements.get('selection-toolbar');
-    toolbar.classList.add('show');
-    oldListeners.mousedown();
-    timers.splice(0).forEach((fn) => fn());
-
-    assert.equal(toolbar.classList.contains('show'), true);
-  });
-
-  test.it('切书后旧高亮点击回调不会打开新书悬浮层', async () => {
-    const stored = [{ cfi: 'epubcfi(/6/2)', text: 'A', color: '#ffeb3b', note: 'note', timestamp: 1 }];
-    const { Highlights, rendition, annotations, elements } = loadHighlights(stored);
-
-    await Highlights.setBookDetails('old-book', rendition);
-    const oldClick = annotations[0].cb;
-    await Highlights.setBookDetails('new-book', rendition);
-
-    oldClick({
-      stopPropagation() {},
-      target: createElement('old-rendered-highlight')
-    });
-
-    assert.equal(elements.get('selection-toolbar').classList.contains('show'), false);
-    assert.equal(elements.get('note-popup').classList.contains('show'), false);
-  });
-
-  test.it('旧上下文内部操作计时器不会提前释放新书交互锁', async () => {
-    const timers = [];
-    const stored = [{ cfi: 'epubcfi(/6/2)', text: 'A', color: '#ffeb3b', note: '', timestamp: 1 }];
-    const { Highlights, rendition, annotations, elements } = loadHighlights(stored, {
-      setTimeout(fn) { timers.push(fn); }
-    });
-
-    await Highlights.setBookDetails('old-book', rendition);
-    annotations[0].cb({ stopPropagation() {}, target: createElement('old-highlight') });
-
-    await Highlights.setBookDetails('new-book', rendition);
-    const newClick = annotations[0].cb;
-    const contentListeners = {};
-    rendition.hooks.content.callbacks[0]({
-      document: { addEventListener(type, fn) { contentListeners[type] = fn; } },
-      window: { getSelection() { return { isCollapsed: true }; } }
-    });
-    newClick({ stopPropagation() {}, target: createElement('new-highlight') });
-
-    timers.shift()(); // 旧上下文的 INTERNAL_ACTION_LOCK timer
-    contentListeners.mousedown();
-    timers.pop()(); // 当前 iframe 空白点击的 settle timer
-
-    assert.equal(elements.get('selection-toolbar').classList.contains('show'), true);
-  });
-
-  test.it('更新已有高亮重渲染失败时会记录告警且保留数据保存', async () => {
-    const stored = [{ cfi: 'epubcfi(/6/2)', text: 'A', color: '#ffeb3b', note: '', timestamp: 1 }];
-    const { Highlights, rendition, annotations, elements } = loadHighlights(stored);
-    const warnCalls = [];
-    const originalWarn = console.warn;
-
-    await Highlights.setBookDetails('book-1', rendition);
-    annotations[0].cb({
-      stopPropagation() {},
-      target: createElement('rendered-highlight')
-    }, 'epubcfi(/6/2)');
-
-    rendition.annotations.remove = () => {
-      throw new Error('remove failed');
-    };
-    console.warn = (...args) => warnCalls.push(args);
-    elements.get('note-textarea').value = '新的笔记';
-    elements.get('btn-save-note').dispatch('click', {});
-    await Promise.resolve();
-    await Promise.resolve();
-    console.warn = originalWarn;
-
-    assert.equal(stored[0].note, '新的笔记');
-    assert.equal(warnCalls.length, 1);
-    assert.match(String(warnCalls[0][0]), /reRenderHighlight failed/);
-  });
-
-  test.it('清空纯笔记内容会删除不可见记录', async () => {
-    const stored = [{
-      cfi: 'epubcfi(/6/2)', text: 'A', color: 'transparent', note: '旧笔记', timestamp: 1
-    }];
-    const { Highlights, rendition, annotations, elements } = loadHighlights(stored);
-
-    await Highlights.setBookDetails('book-note-only', rendition);
-    annotations[0].cb({
-      stopPropagation() {},
-      target: createElement('rendered-note')
-    });
-    elements.get('note-textarea').value = '   ';
-    elements.get('btn-save-note').dispatch('click', {});
-    await Promise.resolve();
-    await Promise.resolve();
-
-    assert.deepEqual(stored, []);
-    assert.equal(annotations.length, 0);
-  });
-
-  test.it('新建空白纯笔记不会产生幽灵记录', async () => {
-    const stored = [];
-    const { Highlights, rendition, elements } = loadHighlights(stored);
-
-    await Highlights.setBookDetails('book-empty-note', rendition);
-    rendition.triggerSelected('epubcfi(/6/4)', {
-      window: {
-        frameElement: { getBoundingClientRect() { return { top: 0, left: 0 }; } },
-        getSelection() {
-          return {
-            rangeCount: 1,
-            getRangeAt() {
-              return { getBoundingClientRect() { return { top: 10, left: 10, width: 10 }; } };
-            }
-          };
-        }
-      }
-    });
-    elements.get('btn-add-note').dispatch('click', { stopPropagation() {} });
-    elements.get('note-textarea').value = '';
-    elements.get('btn-save-note').dispatch('click', {});
-    await Promise.resolve();
-
-    assert.deepEqual(stored, []);
-  });
-
-  test.it('renderAllHighlights 超过 20 条时分批调度，且切书时自动中断旧批次', async () => {
-    // 构造 50 条高亮记录
-    const stored = [];
-    for (let i = 0; i < 50; i++) {
-      stored.push({
-        cfi: `epubcfi(/6/2!/4/${i * 2})`,
-        text: `Highlight ${i}`,
-        color: '#ffeb3b',
-        timestamp: Date.now()
-      });
-    }
-
-    const rafCallbacks = [];
-    const { Highlights, rendition, annotations, context } = loadHighlights(stored, {
+  test.it('创建高亮保留 s/o/e/prefix/suffix 并切书后忽略旧书迟到保存', async () => {
+    let releaseFirstSave;
+    const savedByBook = new Map();
+    const { Highlights, elements, createMockRenderer } = loadHighlights([], {
       EpubStorage: {
         async getHighlights(bookId) {
-          if (bookId === 'book-other') return [];
-          return stored.map(item => ({ ...item }));
+          return savedByBook.get(bookId) || [];
         },
-        async saveHighlights() {}
+        async saveHighlights(bookId, list) {
+          if (bookId === 'book-1') {
+            await new Promise((resolve) => { releaseFirstSave = resolve; });
+          }
+          savedByBook.set(bookId, list);
+        }
       }
     });
-    context.requestAnimationFrame = (fn) => {
-      rafCallbacks.push(fn);
-    };
 
-    await Highlights.setBookDetails('book-batch-hl', rendition);
-
-    // 首批 20 条立即同步渲染
-    assert.equal(annotations.length, 20, '首批应立即同步渲染 20 条高亮');
-    assert.equal(rafCallbacks.length, 1, '应排队第 2 批 rAF 回调');
-
-    // 执行第 2 批 (20-40)
-    const nextFn = rafCallbacks.shift();
-    nextFn();
-    assert.equal(annotations.length, 40, '第 2 批执行后渲染数达到 40');
-    assert.equal(rafCallbacks.length, 1, '应排队第 3 批 rAF 回调');
-
-    // 此时模拟切书 (setBookDetails 到空高亮书籍)
-    await Highlights.setBookDetails('book-other', rendition);
-
-    // 切书后 annotations 应已被清空
-    assert.equal(annotations.length, 0, '切书后旧高亮应被清空');
-
-    // 触发旧的第 3 批回调，由于 contextSeq 已变，应被代次守卫 abort
-    const abortedFn = rafCallbacks.shift();
-    abortedFn();
-
-    // 验证旧批次未在 annotations 中新增渲染（切书清空后无新污染）
-    assert.equal(annotations.length, 0, '旧批次在代次变化后应被 abort');
-  });
-
-  test.it('点击 #toolbar 或 #settings-panel 时不误关选区浮层与笔记弹窗', async () => {
-    const { Highlights, rendition, elements, context } = loadHighlights([], {});
-    await Highlights.setBookDetails('book-toolbar-test', rendition);
+    const r1 = createMockRenderer();
+    const r2 = createMockRenderer();
+    await Highlights.setBookDetails('book-1', r1, 'epoch-1');
+    r1.emit('selected', {
+      anchor: 'r:1:10:25',
+      s: 1,
+      o: 10,
+      e: 25,
+      text: 'selected phrase',
+      prefix: 'before ',
+      suffix: ' after',
+      rect: { top: 100, bottom: 120, left: 50, width: 80 }
+    });
 
     const toolbar = elements.get('selection-toolbar');
-    toolbar.classList.add('show');
+    const colorBtn = toolbar.querySelectorAll('.color-btn')[0];
+    const savePromise = colorBtn.dispatch('click');
+    await Promise.resolve();
 
-    // 构造位于 #toolbar 内的按钮点击事件
-    const toolbarBtn = createElement('btn-toc');
-    toolbarBtn.closest = (sel) => {
-      if (sel.includes('#toolbar')) return { id: 'toolbar' };
-      return null;
-    };
+    await Highlights.setBookDetails('book-2', r2, 'epoch-2');
+    releaseFirstSave();
+    await savePromise;
 
-    // 派发 mousedown
-    context.window.dispatchEvent({ type: 'mousedown', target: toolbarBtn });
-    assert.equal(toolbar.classList.contains('show'), true, '点击 #toolbar 时不应关闭浮层');
-
-    // 构造位于 #settings-panel 内的元素点击事件
-    const settingsEl = createElement('settings-content');
-    settingsEl.closest = (sel) => {
-      if (sel.includes('#settings-panel') || sel.includes('.settings-panel')) return { id: 'settings-panel' };
-      return null;
-    };
-
-    context.window.dispatchEvent({ type: 'mousedown', target: settingsEl });
-    assert.equal(toolbar.classList.contains('show'), true, '点击 #settings-panel 时不应关闭浮层');
-
-    // 构造位于外部空白处的点击事件
-    const outsideEl = createElement('random-outside');
-    outsideEl.closest = () => null;
-
-    context.window.dispatchEvent({ type: 'mousedown', target: outsideEl });
-    assert.equal(toolbar.classList.contains('show'), false, '点击外部空白处应正常关闭浮层');
+    assert.equal((savedByBook.get('book-1') || []).length, 1);
+    assert.equal(savedByBook.get('book-1')[0].prefix, 'before ');
+    assert.equal(savedByBook.get('book-1')[0].suffix, ' after');
+    assert.equal(savedByBook.has('book-2'), false);
+    assert.equal(r1.clearSelectionCount, 0);
   });
 
-  test.it('Highlights.reRenderCfi 能重新挂载指定 CFI 的用户高亮 (C3)', async () => {
-    const existing = [
-      { cfi: 'epubcfi(/6/2[c1]!/4/2/1:0)', color: '#ffeb3b', text: 'highlit' }
+  test.it('高亮保存失败只记录告警且不抛出未捕获异常', async () => {
+    const warnings = [];
+    const { Highlights, elements, renderer } = loadHighlights([], {
+      EpubStorage: {
+        async getHighlights() { return []; },
+        async saveHighlights() { throw new Error('disk full'); }
+      },
+      console: { warn: (...args) => warnings.push(args.join(' ')), log() {}, error() {} }
+    });
+
+    await Highlights.setBookDetails('book-1', renderer);
+    renderer.emit('selected', {
+      anchor: 'r:0:5:10',
+      s: 0,
+      o: 5,
+      e: 10,
+      text: 'hello',
+      prefix: '',
+      suffix: '',
+      rect: { top: 80, bottom: 100, left: 40, width: 30 }
+    });
+
+    const colorBtn = elements.get('selection-toolbar').querySelectorAll('.color-btn')[0];
+    await colorBtn.dispatch('click');
+
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /save highlights? failed/i);
+  });
+
+  test.it('重复绑定 renderer 清理旧监听，删除高亮触发重绘并从存储移除', async () => {
+    const stored = [
+      { id: 'r:0:1:5', cfi: 'r:0:1:5', s: 0, o: 1, e: 5, color: '#ffeb3b', text: 'test' }
     ];
-    const { Highlights, rendition } = loadHighlights(existing, {});
-    await Highlights.setBookDetails('book-rerender-test', rendition);
+    const { Highlights, elements, renderer } = loadHighlights(stored);
 
-    const initialHighlightCount = rendition.annotations.getAnnotations().filter((a) => a.type === 'highlight').length;
-    assert.equal(initialHighlightCount, 1, '初次加载应渲染高亮');
+    await Highlights.setBookDetails('book-1', renderer);
+    await Highlights.setBookDetails('book-1', renderer);
+    assert.equal(renderer.listenerCount('selected'), 1);
 
-    // 调用 reRenderCfi
-    Highlights.reRenderCfi('epubcfi(/6/2[c1]!/4/2/1:0)');
-    const updatedCount = rendition.annotations.getAnnotations().filter((a) => a.type === 'highlight').length;
-    assert.equal(updatedCount, 1, 'reRenderCfi 应先清理旧注解再重新挂载，不产生叠加');
+    renderer.emit('highlight-click', {
+      highlight: stored[0],
+      rect: { top: 100, bottom: 120, left: 50, width: 30 }
+    });
+    await elements.get('btn-clear-hl').dispatch('click');
+
+    assert.equal(stored.length, 0);
+    assert.equal(renderer.painted.at(-1).length, 0);
   });
 
-  test.it('点击 #note-popup 内部不会触发关闭 (C4)', async () => {
-    const { Highlights, rendition, elements, context } = loadHighlights([], {});
-    await Highlights.setBookDetails('book-note-popup-test', rendition);
+  test.it('blank-click 关闭浮层；切书后旧 renderer 回调不影响新书浮层', async () => {
+    const { Highlights, elements, createMockRenderer } = loadHighlights([]);
+    const r1 = createMockRenderer();
+    const r2 = createMockRenderer();
 
-    const notePopup = elements.get('note-popup');
-    notePopup.classList.add('show');
+    await Highlights.setBookDetails('book-1', r1);
+    await Highlights.setBookDetails('book-2', r2);
 
-    // 模拟点击 textarea
-    const noteTextarea = elements.get('note-textarea');
-    noteTextarea.closest = (sel) => {
-      if (sel.includes('#note-popup')) return notePopup;
-      return null;
-    };
-
-    // 触发 mousedown
-    context.window.dispatchEvent({ type: 'mousedown', target: noteTextarea });
-    assert.equal(notePopup.classList.contains('show'), true, '点击 #note-popup 内部不应关闭浮层');
-  });
-
-  test.it('_activeHighlightCfi 指向不存在的记录时点击颜色按钮回退到创建高亮 (H5)', async () => {
-    const stored = [];
-    const { Highlights, rendition, elements } = loadHighlights(stored, {});
-    await Highlights.setBookDetails('book-h5-test', rendition);
-
-    // 模拟选中文本产生选区
-    rendition.triggerSelected('epubcfi(/6/2!/4/10:0,/4/10:5)');
-
-    // 强制把 _activeHighlightCfi 设为不存在的 CFI（模拟错误残留或竞态）
-    // 通过点击颜色按钮
+    r2.emit('selected', {
+      anchor: 'r:0:2:8',
+      s: 0,
+      o: 2,
+      e: 8,
+      text: 'book2',
+      rect: { top: 100, bottom: 120, left: 50, width: 30 }
+    });
     const toolbar = elements.get('selection-toolbar');
-    const colorBtns = toolbar.querySelectorAll('.color-btn');
-    const yellowBtn = colorBtns.find((b) => b.dataset.color === '#ffeb3b');
-    assert.ok(yellowBtn, '应存在黄色按钮');
-    await yellowBtn.dispatch('click');
+    assert.equal(toolbar.classList.contains('show'), true);
 
-    assert.equal(stored.length, 1, '应回退并成功创建新高亮');
-    assert.equal(stored[0].color, '#ffeb3b');
-    assert.equal(stored[0].cfi, 'epubcfi(/6/2!/4/10:0,/4/10:5)');
+    r1.emit('blank-click');
+    r1.emit('highlight-click', {
+      highlight: { id: 'r:0:0:1', color: '#81c784' },
+      rect: { top: 50, bottom: 70, left: 10, width: 20 }
+    });
+    assert.equal(toolbar.classList.contains('show'), true);
+
+    r2.emit('blank-click');
+    assert.equal(toolbar.classList.contains('show'), false);
+  });
+
+  test.it('清空纯笔记内容会删除不可见记录，新建空白纯笔记不会产生幽灵记录', async () => {
+    const stored = [
+      { id: 'r:0:10:20', cfi: 'r:0:10:20', s: 0, o: 10, e: 20, color: 'transparent', note: 'initial', text: 'txt' }
+    ];
+    const { Highlights, elements, renderer } = loadHighlights(stored);
+
+    await Highlights.setBookDetails('book-1', renderer);
+    renderer.emit('highlight-click', {
+      highlight: stored[0],
+      rect: { top: 100, bottom: 120, left: 50, width: 20 }
+    });
+    elements.get('btn-add-note').dispatch('click');
+    elements.get('note-textarea').value = '   ';
+    await elements.get('btn-save-note').dispatch('click');
+
+    assert.equal(stored.length, 0);
+
+    renderer.emit('selected', {
+      anchor: 'r:0:30:40',
+      s: 0,
+      o: 30,
+      e: 40,
+      text: 'ghost',
+      rect: { top: 140, bottom: 160, left: 50, width: 20 }
+    });
+    elements.get('btn-add-note').dispatch('click');
+    elements.get('note-textarea').value = '   ';
+    await elements.get('btn-save-note').dispatch('click');
+
+    assert.equal(stored.length, 0);
+  });
+
+  test.it('点击 #toolbar、#settings-panel 或 #note-popup 内部时不误关悬浮层', async () => {
+    const { Highlights, elements, documentMock, renderer, window } = loadHighlights([]);
+    await Highlights.setBookDetails('book-1', renderer);
+
+    renderer.emit('selected', {
+      anchor: 'r:0:2:9',
+      s: 0,
+      o: 2,
+      e: 9,
+      text: 'keep',
+      rect: { top: 100, bottom: 120, left: 50, width: 30 }
+    });
+
+    const toolbar = elements.get('selection-toolbar');
+    const notePopup = elements.get('note-popup');
+    assert.equal(toolbar.classList.contains('show'), true);
+
+    const toolbarButton = {
+      closest: (sel) => (String(sel).includes('#toolbar') ? documentMock.getElementById('toolbar') : null)
+    };
+    window.dispatchMouseDown(toolbarButton);
+    assert.equal(toolbar.classList.contains('show'), true);
+
+    elements.get('btn-add-note').dispatch('click');
+    assert.equal(notePopup.classList.contains('show'), true);
+
+    const insideNote = {
+      closest: (sel) => (String(sel).includes('#note-popup') ? notePopup : null)
+    };
+    window.dispatchMouseDown(insideNote);
+    assert.equal(notePopup.classList.contains('show'), true);
+
+    const outsideTarget = { closest: () => null };
+    window.dispatchMouseDown(outsideTarget);
+    assert.equal(notePopup.classList.contains('show'), false);
+  });
+
+  test.it('activeHighlightId 指向不存在记录时点击颜色按钮回退到新建高亮', async () => {
+    const stored = [];
+    const { Highlights, elements, renderer } = loadHighlights(stored);
+    await Highlights.setBookDetails('book-1', renderer);
+
+    renderer.emit('highlight-click', {
+      highlight: { id: 'missing-id', color: '#ffeb3b' },
+      rect: { top: 100, bottom: 120, left: 50, width: 20 }
+    });
+    renderer.emit('selected', {
+      anchor: 'r:0:40:55',
+      s: 0,
+      o: 40,
+      e: 55,
+      text: 'new hl',
+      rect: { top: 100, bottom: 120, left: 50, width: 30 }
+    });
+
+    const colorBtn = elements.get('selection-toolbar').querySelectorAll('.color-btn')[1];
+    await colorBtn.dispatch('click');
+
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0].id, 'r:0:40:55');
+    assert.equal(stored[0].color, '#81c784');
   });
 });

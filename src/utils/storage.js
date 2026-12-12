@@ -723,37 +723,6 @@
       await done;
     },
 
-    // ── Locations (Phase 2 过渡兼容，Phase 3b 移除) ──────────────────────────
-
-    async saveLocations(bookId, locationsJSON) {
-      if (!bookId || !locationsJSON) return;
-      const db = await this.connect();
-      if (!db.objectStoreNames.contains(STORES.locations)) return;
-      const tx = db.transaction(STORES.locations, 'readwrite');
-      const done = _txDone(tx, `saveLocations:${bookId}`);
-      tx.objectStore(STORES.locations).put({ bookId, json: locationsJSON, timestamp: Date.now() });
-      await done;
-    },
-
-    async getLocations(bookId) {
-      if (!bookId) return null;
-      const db = await this.connect();
-      if (!db.objectStoreNames.contains(STORES.locations)) return null;
-      const tx = db.transaction(STORES.locations, 'readonly');
-      const rec = await _reqToPromise(tx.objectStore(STORES.locations).get(bookId));
-      return rec ? rec.json : null;
-    },
-
-    async removeLocations(bookId) {
-      if (!bookId) return;
-      const db = await this.connect();
-      if (!db.objectStoreNames.contains(STORES.locations)) return;
-      const tx = db.transaction(STORES.locations, 'readwrite');
-      const done = _txDone(tx, `removeLocations:${bookId}`);
-      tx.objectStore(STORES.locations).delete(bookId);
-      await done;
-    },
-
     // ── Files & Import & LRU ─────────────────────────────────────────────────
 
     async _readHeaderBytes(file) {

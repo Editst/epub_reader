@@ -8,10 +8,10 @@ const vm = require('node:vm');
 const { createMockDocument, createMockElement } = require('../../helpers/browser_env');
 
 const expectedContracts = [
-  ['src/reader/annotations.js', 'Annotations', ['init', 'setBook', 'hookRendition']],
+  ['src/reader/annotations.js', 'Annotations', ['init', 'setBook', 'mount', 'unmount']],
   ['src/reader/bookmarks.js', 'Bookmarks', ['init', 'setBook', 'toggle', 'isBookmarked', 'mount', 'unmount']],
   ['src/reader/highlights.js', 'Highlights', ['init', 'setBookDetails', 'closePanels', 'mount', 'unmount']],
-  ['src/reader/image-viewer.js', 'ImageViewer', ['init', 'hookRendition', 'open', 'close', 'mount', 'unmount']],
+  ['src/reader/image-viewer.js', 'ImageViewer', ['init', 'open', 'close', 'mount', 'unmount']],
   ['src/reader/search.js', 'Search', ['init', 'setBook', 'togglePanel', 'closePanel', 'reset', 'mount', 'unmount']],
   ['src/reader/toc.js', 'TOC', ['init', 'build', 'setActive', 'open', 'close', 'toggle', 'reset', 'mount', 'unmount']]
 ];
@@ -107,8 +107,6 @@ test.describe('Reader 功能模块公开契约', () => {
     assert.match(src, /^\/\*[\s\S]*?\*\/\s*\(function \(\) \{\s*'use strict';/);
     assert.ok(src.indexOf("document.getElementById('selection-toolbar')") > initIndex);
     assert.ok(src.includes('window.Highlights = Highlights'));
-    assert.ok(src.includes('const INTERNAL_ACTION_LOCK_MS'));
-    assert.ok(src.includes('const IFRAME_CLICK_SETTLE_MS'));
     assert.ok(src.includes('const FLOATING_UI_GAP_PX'));
     assert.ok(!/FIX P\d|Issue \d|v1\.\d/.test(src), '实现注释不应保留历史版本/工单标签');
   });
@@ -169,14 +167,9 @@ test.describe('Reader 功能模块公开契约', () => {
       'ReaderPersistence 必须导出 flushSessionBundle');
   });
 
-  test.it('ReaderUi 与 reader.css 支持重排平滑过渡类 .reader-reflowing', () => {
+  test.it('ReaderUi 保留 cancelReflow 防抖清理且不残留 epub.js 重排锁', () => {
     const ui = fs.readFileSync('src/reader/reader-ui.js', 'utf8');
-    const css = fs.readFileSync('src/reader/reader.css', 'utf8');
-
-    assert.match(ui, /dom\.readerMain\?\.classList\.add\('reader-reflowing'\)/,
-      '进入重排时必须为 readerMain 添加 reader-reflowing 类');
-    assert.match(ui, /dom\.readerMain\?\.classList\.remove\('reader-reflowing'\)/,
-      '重排结束与失败时必须清理 reader-reflowing 类');
-    assert.ok(css.includes('.reader-reflowing'), 'reader.css 必须声明 .reader-reflowing 样式');
+    assert.ok(ui.includes('function cancelReflow()'));
+    assert.ok(!ui.includes('_withCfiLock'));
   });
 });
