@@ -1,19 +1,18 @@
 /**
  * src/popup/popup.js
- * Popup 快速入口 — 最近书籍列表 + 打开新书
+ * Popup 快速入口 — 1 事务最近书籍列表 + 按需前 6 张封面 + 事件委托
  */
 
 document.addEventListener('DOMContentLoaded', () => {
+  const MAX_POPUP_COVERS = 6;
   const openBtn    = document.getElementById('open-btn');
   const homeBtn    = document.getElementById('home-btn');
   const recentList = document.getElementById('recent-list');
   const emptyState = document.getElementById('empty-state');
   let recentBooksRenderSeq = 0;
 
-  // ── 打开新书 ───────────────────────────────────────────────────────────────
   // Chrome 扩展 popup 在系统文件选择框弹出时失焦被自动销毁（close-on-deactivate），
-  // JS 上下文终止，change 事件永远无法触发。DevTools 打开时此限制被放宽，故开发时
-  // 不易发现。正确做法是直接在独立标签页（reader 欢迎页）中由用户发起文件选择。
+  // 故在独立标签页（reader 欢迎页）中由用户发起文件选择。
   openBtn.addEventListener('click', () => {
     chrome.tabs.create({ url: chrome.runtime.getURL('reader/reader.html') });
     window.close();
@@ -23,8 +22,6 @@ document.addEventListener('DOMContentLoaded', () => {
     chrome.tabs.create({ url: chrome.runtime.getURL('home/home.html') });
     window.close();
   });
-
-  loadRecentBooksSafely();
 
   function releaseCoverObjectUrl(item) {
     if (typeof Utils !== 'undefined' && typeof Utils.releaseElementCoverUrl === 'function') {
@@ -62,23 +59,56 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  function onRecentListClick(e) {
+    const removeBtn = e.target.closest('.recent-item-remove');
+    if (removeBtn) {
+      e.stopPropagation();
+      const item = removeBtn.closest('.recent-item');
+      const bookId = item?.dataset?.bookId;
+      const bookTitle = item?.dataset?.bookTitle || '该书籍';
+      if (!bookId) return;
+      if (typeof confirm === 'function' && !confirm(Utils.formatRemoveBookConfirm(bookTitle))) {
+        return;
+      }
+      Promise.resolve(EpubStorage.removeBook(bookId))
+        .catch((err) => {
+          console.warn('[Popup] remove recent book failed:', err);
+          if (typeof alert === 'function') alert('删除失败，请重试');
+        })
+        .finally(() => {
+          releaseCoverObjectUrl(item);
+          loadRecentBooksSafely();
+        });
+      return;
+    }
 
-  // ── 最近书籍列表（并行加载） ───────────────────────────────────────────────
+    const item = e.target.closest('.recent-item');
+    if (item && item.dataset?.bookId) {
+      chrome.tabs.create({
+        url: chrome.runtime.getURL('reader/reader.html') + '?bookId=' + encodeURIComponent(item.dataset.bookId)
+      });
+      window.close();
+    }
+  }
+  recentList.addEventListener('click', onRecentListClick);
+
   async function loadRecentBooks(renderSeq) {
-    const books = await EpubStorage.getRecentBooks();
+    let books = [];
+    let metaMap = {};
+    if (typeof EpubStorage.getShelfSnapshot === 'function') {
+      books = (await EpubStorage.getShelfSnapshot()).slice(0, 20);
+      for (const b of books) metaMap[b.id] = b;
+    } else {
+      books = await EpubStorage.getRecentBooks();
+      if (books.length > 0 && typeof EpubStorage.getBookMetaBatch === 'function') {
+        metaMap = await EpubStorage.getBookMetaBatch(books.map((b) => b.id)).catch(() => ({}));
+      }
+    }
     if (renderSeq !== recentBooksRenderSeq) return;
     if (books.length === 0) {
       showEmptyState();
       return;
     }
-
-    // 批量读取元数据 + 并行读取封面，单本容错不影响整体渲染。
-    const bookIds = books.map((b) => b.id);
-    const [metaMap, covers] = await Promise.all([
-      EpubStorage.getBookMetaBatch(bookIds).catch(() => ({})),
-      Promise.all(bookIds.map((id) => EpubStorage.getCover(id).catch(() => null)))
-    ]);
-    if (renderSeq !== recentBooksRenderSeq) return;
 
     emptyState.classList.add('is-hidden');
     clearRenderedRecentItems();
@@ -86,40 +116,28 @@ document.addEventListener('DOMContentLoaded', () => {
     const fragment = typeof document.createDocumentFragment === 'function'
       ? document.createDocumentFragment()
       : null;
+    const itemEls = [];
 
     for (let i = 0; i < books.length; i++) {
       const book = books[i];
-      const coverBlob = covers[i];
-      const meta = metaMap[book.id] || null;
+      const meta = metaMap[book.id] || book;
       const item = document.createElement('div');
       item.className = 'recent-item';
+      item.dataset.bookId = book.id;
+      const label = book.title || book.filename || '未知书名';
+      item.dataset.bookTitle = label;
 
-      // 封面
       const iconEl = document.createElement('div');
       iconEl.className = 'recent-item-icon';
-      let coverObjectUrl = null;
-      if (coverBlob) {
-        coverObjectUrl = URL.createObjectURL(coverBlob);
-        item.dataset.coverUrl = coverObjectUrl;
-        const img = document.createElement('img');
-        img.className = 'cover-img';
-        img.alt = 'Cover';
-        img.addEventListener('load',  () => releaseCoverObjectUrl(item), { once: true });
-        img.addEventListener('error', () => releaseCoverObjectUrl(item), { once: true });
-        img.src = coverObjectUrl;
-        iconEl.appendChild(img);
-      } else {
-        iconEl.textContent = '📖';
-      }
+      iconEl.textContent = '📖';
 
-      // 书目信息
       const infoEl = document.createElement('div');
       infoEl.className = 'recent-item-info';
 
       const titleEl = document.createElement('div');
       titleEl.className = 'recent-item-title';
       titleEl.title = book.title || book.filename || '';
-      titleEl.textContent = book.title || book.filename || '未知书名';
+      titleEl.textContent = label;
 
       const authorEl = document.createElement('div');
       authorEl.className = 'recent-item-date';
@@ -131,7 +149,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
       infoEl.append(titleEl, authorEl, dateEl);
 
-      // 移除按钮
       const removeBtn = document.createElement('button');
       removeBtn.className = 'recent-item-remove';
       removeBtn.title = '移除';
@@ -139,7 +156,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
       item.append(iconEl, infoEl);
 
-      // 进度
       if (meta && meta.pos && meta.pos.percentage != null) {
         const percent = Utils.normalizePercent(meta.pos.percentage);
         const progressEl = document.createElement('div');
@@ -149,37 +165,34 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       item.appendChild(removeBtn);
-
-      item.addEventListener('click', (e) => {
-        if (e.target.closest('.recent-item-remove')) return;
-        chrome.tabs.create({
-          url: chrome.runtime.getURL('reader/reader.html') + '?bookId=' + encodeURIComponent(book.id)
-        });
-        window.close();
-      });
-
-      removeBtn.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        const bookTitle = book.title || book.filename || '该书籍';
-        if (typeof confirm === 'function' && !confirm(Utils.formatRemoveBookConfirm(bookTitle))) {
-          return;
-        }
-        try {
-          await EpubStorage.removeBook(book.id);
-        } catch (err) {
-          console.warn('[Popup] remove recent book failed:', err);
-          if (typeof alert === 'function') alert('删除失败，请重试');
-        } finally {
-          releaseCoverObjectUrl(item);
-          await loadRecentBooksSafely();
-        }
-      });
-
+      itemEls.push({ book, item, iconEl });
       (fragment || recentList).appendChild(item);
     }
 
-    if (fragment) {
-      recentList.appendChild(fragment);
-    }
+    if (fragment) recentList.appendChild(fragment);
+
+    // 仅按需并行加载前 6 张可见封面
+    const visibleSlice = itemEls.slice(0, MAX_POPUP_COVERS);
+    const covers = await Promise.all(
+      visibleSlice.map(({ book }) => EpubStorage.getCover(book.id).catch(() => null))
+    );
+    if (renderSeq !== recentBooksRenderSeq) return;
+
+    visibleSlice.forEach(({ item, iconEl }, idx) => {
+      const coverBlob = covers[idx];
+      if (!coverBlob) return;
+      const coverObjectUrl = URL.createObjectURL(coverBlob);
+      item.dataset.coverUrl = coverObjectUrl;
+      const img = document.createElement('img');
+      img.className = 'cover-img';
+      img.alt = 'Cover';
+      img.addEventListener('load', () => releaseCoverObjectUrl(item), { once: true });
+      img.addEventListener('error', () => releaseCoverObjectUrl(item), { once: true });
+      img.src = coverObjectUrl;
+      iconEl.textContent = '';
+      iconEl.appendChild(img);
+    });
   }
+
+  loadRecentBooksSafely();
 });

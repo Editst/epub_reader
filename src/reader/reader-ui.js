@@ -35,6 +35,33 @@
     'sans-serif'
   ]);
 
+  function normalizeHexColor(input) {
+    if (typeof input !== 'string') return null;
+    const val = input.trim();
+    if (!/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(val)) return null;
+    if (val.length === 4) {
+      return '#' + val.slice(1).split('').map(ch => ch + ch).join('').toLowerCase();
+    }
+    return val.toLowerCase();
+  }
+
+  function normalizeNumber(value, fallback, min, max) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+    return Math.min(max, Math.max(min, value));
+  }
+
+  const PREF_SCHEMA = Object.freeze({
+    theme:           { default: DEFAULT_THEME, sanitize: (v) => (VALID_THEMES.has(v) ? v : DEFAULT_THEME), category: 'theme' },
+    customBg:        { default: DEFAULT_CUSTOM_BG, sanitize: (v) => normalizeHexColor(v) || DEFAULT_CUSTOM_BG, category: 'theme' },
+    customText:      { default: DEFAULT_CUSTOM_TEXT, sanitize: (v) => normalizeHexColor(v) || DEFAULT_CUSTOM_TEXT, category: 'theme' },
+    fontFamily:      { default: '', sanitize: (v) => (VALID_FONT_FAMILIES.has(v) ? v : ''), category: 'typography' },
+    fontSize:        { default: DEFAULT_FONT_SIZE, sanitize: (v) => normalizeNumber(v, DEFAULT_FONT_SIZE, 12, 32), category: 'typography' },
+    lineHeight:      { default: DEFAULT_LINE_HEIGHT, sanitize: (v) => normalizeNumber(v, DEFAULT_LINE_HEIGHT, 1.2, 3), category: 'typography' },
+    paragraphIndent: { default: true, sanitize: (v) => (typeof v === 'boolean' ? v : true), category: 'typography' },
+    layout:          { default: 'paginated', sanitize: (v) => (VALID_LAYOUTS.has(v) ? v : 'paginated'), category: 'layout' },
+    spread:          { default: 'auto', sanitize: (v) => (VALID_SPREADS.has(v) ? v : 'auto'), category: 'spread' }
+  });
+
   // isolated 测试沙箱可能没有全局定时器；浏览器环境始终走 window.setTimeout。
   function _safeSetTimeout(fn, ms) {
     if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
@@ -76,6 +103,16 @@
     let _dragLeaveHandler = null;
     let _dropHandler = null;
     let _storageOnChangedHandler = null;
+    let _syncUnsubscribe = null;
+    let _visibilityHandler = null;
+    let _eventAbortController = null;
+
+    function _getSignal() {
+      if (!_eventAbortController && typeof AbortController === 'function') {
+        _eventAbortController = new AbortController();
+      }
+      return _eventAbortController ? _eventAbortController.signal : undefined;
+    }
 
     // ── DOM Cache ─────────────────────────────────────────────────────────────
 
@@ -274,38 +311,77 @@
       dom.progressLocation.textContent = fallbackText[status] || '';
     }
 
-    // ── Theme ─────────────────────────────────────────────────────────────────
-
-    // 主题颜色进入 EPUB iframe 前先做格式与对比度校验。
-    function normalizeHexColor(input) {
-      if (typeof input !== 'string') return null;
-      const val = input.trim();
-      if (!/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(val)) return null;
-      if (val.length === 4) {
-        return '#' + val.slice(1).split('').map(ch => ch + ch).join('').toLowerCase();
+    function _applyExternalPreferences(rawNext) {
+      if (!rawNext || typeof rawNext !== 'object') return;
+      const prev = normalizePreferences(state.prefs || {});
+      const next = normalizePreferences(rawNext);
+      const changed = { theme: false, typography: false, layout: false, spread: false };
+      for (const [key, spec] of Object.entries(PREF_SCHEMA)) {
+        if (next[key] !== prev[key]) changed[spec.category] = true;
       }
-      return val.toLowerCase();
+      if (!changed.layout && !changed.spread && !changed.typography && !changed.theme) return;
+
+      state.prefs = next;
+      syncPrefsToControls();
+      if (!state.rendition || !state.isBookLoaded) return;
+
+      if (changed.layout && _runtime && typeof _runtime.setLayout === 'function') {
+        Promise.resolve(_runtime.setLayout(state.prefs.layout)).catch((e) => {
+          console.warn('[ReaderUi] cross-tab setLayout failed:', e);
+        });
+        return;
+      }
+      if (changed.typography || changed.spread) {
+        _withCfiLock(() => {
+          if (changed.spread && typeof state.rendition.spread === 'function') {
+            state.rendition.spread(state.prefs.spread);
+          }
+          if (changed.theme) applyThemeToRendition(state.prefs.theme);
+          updateCustomStyles();
+        }, _resizePersistence);
+      } else if (changed.theme) {
+        applyThemeToRendition(state.prefs.theme);
+        updateCustomStyles();
+      }
     }
 
-    function normalizeNumber(value, fallback, min, max) {
-      if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
-      return Math.min(max, Math.max(min, value));
+    function _bindVisibilitySync() {
+      if (_visibilityHandler) return;
+      _visibilityHandler = async () => {
+        if (document.visibilityState !== 'visible') return;
+        try {
+          const [freshPrefs, freshBook] = await Promise.all([
+            EpubStorage.getPreferences().catch(() => null),
+            state.currentBookId && state.isBookLoaded
+              ? EpubStorage.getBookMeta(state.currentBookId).catch(() => undefined)
+              : Promise.resolve(undefined)
+          ]);
+          if (freshPrefs) _applyExternalPreferences(freshPrefs);
+          if (
+            state.currentBookId &&
+            state.isBookLoaded &&
+            freshBook !== undefined &&
+            (!freshBook || (state.bookEpoch && freshBook.epoch && freshBook.epoch !== state.bookEpoch))
+          ) {
+            if (_runtime && typeof _runtime.discardDeletedBook === 'function' && _runtime.discardDeletedBook(state.currentBookId)) {
+              showLoadError('这本书已从书架删除。若要继续阅读，请重新导入 EPUB 文件。');
+            }
+          }
+        } catch (err) {
+          console.warn('[ReaderUi] visibility recheck failed:', err);
+        }
+      };
+      const signal = _getSignal();
+      document.addEventListener('visibilitychange', _visibilityHandler, signal ? { signal } : undefined);
     }
 
     function normalizePreferences(prefs) {
       const source = prefs && typeof prefs === 'object' ? prefs : {};
-      return {
-        ...source,
-        theme: VALID_THEMES.has(source.theme) ? source.theme : DEFAULT_THEME,
-        customBg: normalizeHexColor(source.customBg) || DEFAULT_CUSTOM_BG,
-        customText: normalizeHexColor(source.customText) || DEFAULT_CUSTOM_TEXT,
-        fontFamily: VALID_FONT_FAMILIES.has(source.fontFamily) ? source.fontFamily : '',
-        fontSize: normalizeNumber(source.fontSize, DEFAULT_FONT_SIZE, 12, 32),
-        lineHeight: normalizeNumber(source.lineHeight, DEFAULT_LINE_HEIGHT, 1.2, 3),
-        layout: VALID_LAYOUTS.has(source.layout) ? source.layout : 'paginated',
-        spread: VALID_SPREADS.has(source.spread) ? source.spread : 'auto',
-        paragraphIndent: typeof source.paragraphIndent === 'boolean' ? source.paragraphIndent : true
-      };
+      const out = { ...source };
+      for (const [key, spec] of Object.entries(PREF_SCHEMA)) {
+        out[key] = spec.sanitize(source[key]);
+      }
+      return out;
     }
 
     function luminance(hexColor) {
@@ -1024,14 +1100,23 @@
       try {
         showLoading(true);
         let firstResult = null;
-        for (const file of fileList) {
-          try {
-            const res = await EpubStorage.importBookFile(file, { skipLRU: true });
-            if (!firstResult && res) {
-              firstResult = { res, file };
+        if (typeof EpubStorage.importEpubFiles === 'function') {
+          const batch = await EpubStorage.importEpubFiles(fileList, { maxCachedFiles: 10 });
+          if (batch.imported && batch.imported.length > 0) {
+            const first = batch.imported[0];
+            firstResult = { res: first, file: first.fileData || fileList[0] };
+          }
+        } else {
+          for (const file of fileList) {
+            try {
+              const res = await EpubStorage.importBookFile(file, { skipLRU: true });
+              if (!firstResult && res) firstResult = { res, file };
+            } catch (itemErr) {
+              console.error('[ReaderUi] failed to import file:', file.name, itemErr);
             }
-          } catch (itemErr) {
-            console.error('[ReaderUi] failed to import file:', file.name, itemErr);
+          }
+          if (firstResult && typeof EpubStorage.enforceFileLRU === 'function') {
+            await EpubStorage.enforceFileLRU(10);
           }
         }
         if (firstResult) {
@@ -1042,9 +1127,6 @@
               title: firstResult.file.name.replace(/\.epub$/i, ''),
               filename: firstResult.file.name
             });
-          }
-          if (typeof EpubStorage.enforceFileLRU === 'function') {
-            await EpubStorage.enforceFileLRU(10);
           }
           await runtime.openBook(fileData || firstResult.file, bookId, firstResult.file.name);
           const readerUrl = chrome.runtime.getURL('reader/reader.html') +
@@ -1102,55 +1184,19 @@
       bindDragAndDrop();
       bindResize(_resizePersistence);
 
+      if (typeof EpubStorage.subscribeSync === 'function') {
+        _syncUnsubscribe = EpubStorage.subscribeSync((msg) => {
+          if (msg && msg.type === 'prefs' && msg.prefs) {
+            _applyExternalPreferences(msg.prefs);
+          }
+        });
+      }
+      _bindVisibilitySync();
+
       if (typeof chrome !== 'undefined' && chrome.storage?.onChanged?.addListener) {
         _storageOnChangedHandler = (changes, area) => {
           if (area !== 'local' || !changes.preferences?.newValue) return;
-
-          const prev = normalizePreferences(state.prefs || {});
-          const next = normalizePreferences(changes.preferences.newValue);
-
-          const layoutChanged = next.layout !== prev.layout;
-          const spreadChanged = next.spread !== prev.spread;
-          const typographyChanged =
-            next.fontSize !== prev.fontSize ||
-            next.lineHeight !== prev.lineHeight ||
-            next.fontFamily !== prev.fontFamily ||
-            Boolean(next.paragraphIndent) !== Boolean(prev.paragraphIndent);
-          const themeChanged =
-            next.theme !== prev.theme ||
-            next.customBg !== prev.customBg ||
-            next.customText !== prev.customText;
-
-          if (!layoutChanged && !spreadChanged && !typographyChanged && !themeChanged) {
-            return;
-          }
-
-          state.prefs = next;
-          syncPrefsToControls();
-
-          if (!state.rendition || !state.isBookLoaded) return;
-
-          if (layoutChanged && _runtime && typeof _runtime.setLayout === 'function') {
-            Promise.resolve(_runtime.setLayout(state.prefs.layout)).catch((e) => {
-              console.warn('[ReaderUi] cross-tab setLayout failed:', e);
-            });
-            return;
-          }
-
-          if (typographyChanged || spreadChanged) {
-            _withCfiLock(() => {
-              if (spreadChanged && typeof state.rendition.spread === 'function') {
-                state.rendition.spread(state.prefs.spread);
-              }
-              if (themeChanged) {
-                applyThemeToRendition(state.prefs.theme);
-              }
-              updateCustomStyles();
-            }, _resizePersistence);
-          } else if (themeChanged) {
-            applyThemeToRendition(state.prefs.theme);
-            updateCustomStyles();
-          }
+          _applyExternalPreferences(changes.preferences.newValue);
         };
         chrome.storage.onChanged.addListener(_storageOnChangedHandler);
       }
@@ -1196,6 +1242,15 @@
         document.removeEventListener('drop', _dropHandler);
         _dropHandler = null;
       }
+      if (_eventAbortController) {
+        _eventAbortController.abort();
+        _eventAbortController = null;
+      }
+      if (_syncUnsubscribe) {
+        _syncUnsubscribe();
+        _syncUnsubscribe = null;
+      }
+      _visibilityHandler = null;
       if (_storageOnChangedHandler && typeof chrome !== 'undefined' && chrome.storage?.onChanged?.removeListener) {
         try {
           chrome.storage.onChanged.removeListener(_storageOnChangedHandler);

@@ -53,15 +53,15 @@ test.describe('Home 书架页面安全与防注入契约', () => {
   test.it('home.html 与 home.js 支持拖放遮罩与 dragover/dragleave/drop 导入', () => {
     const html = fs.readFileSync('src/home/home.html', 'utf8');
     const js = fs.readFileSync('src/home/home.js', 'utf8');
-    const css = fs.readFileSync('src/home/home.css', 'utf8');
+    const themesCss = fs.readFileSync('src/styles/themes.css', 'utf8');
 
     assert.ok(html.includes('id="drag-overlay"'), 'home.html 必须包含 drag-overlay 元素');
     assert.ok(html.includes('drag-overlay is-hidden'), 'drag-overlay 初始状态必须包含 is-hidden 类');
-    assert.ok(css.includes('.drag-overlay'), 'home.css 必须包含 drag-overlay 样式');
+    assert.ok(themesCss.includes('.drag-overlay'), 'themes.css 必须包含共享 drag-overlay 样式');
     assert.ok(js.includes("document.addEventListener('dragover'"), 'home.js 必须监听 dragover');
     assert.ok(js.includes("document.addEventListener('dragleave'"), 'home.js 必须监听 dragleave');
     assert.ok(js.includes("document.addEventListener('drop'"), 'home.js 必须监听 drop');
-    assert.ok(/EpubStorage\.importBookFile\(file/.test(js), 'drop 事件必须接入 EpubStorage.importBookFile');
+    assert.ok(/EpubStorage\.importEpubFiles\(/.test(js), 'drop 事件必须接入 EpubStorage.importEpubFiles');
   });
 
 });

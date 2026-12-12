@@ -514,6 +514,13 @@ const Annotations = {
     document.getElementById('annotation-close')
       ?.addEventListener('click', () => this.close());
     this.overlay?.addEventListener('click', () => this.close());
+    this.popup?.addEventListener('click', (e) => {
+      if (e.target === this.popup) this.close();
+    });
+    this.popup?.addEventListener('cancel', (e) => {
+      e.preventDefault();
+      this.close();
+    });
     this._onKeyDown = (e) => {
       if (e.key === 'Escape' && this.popup?.classList.contains('is-visible')) this.close();
     };
@@ -1192,8 +1199,15 @@ const Annotations = {
     jumpWrap.appendChild(anchor);
     this.body.appendChild(jumpWrap);
 
-    this.overlay.classList.add('is-visible');
+    this.overlay?.classList.add('is-visible');
     this.popup.classList.add('is-visible');
+    if (typeof this.popup.showModal === 'function' && !this.popup.open) {
+      try {
+        this.popup.showModal();
+      } catch (err) {
+        console.warn('[Annotations] dialog.showModal fallback:', err);
+      }
+    }
   },
 
   /**
@@ -1228,6 +1242,13 @@ const Annotations = {
   close() {
     this.overlay?.classList.remove('is-visible');
     this.popup?.classList.remove('is-visible');
+    if (this.popup && typeof this.popup.close === 'function' && this.popup.open) {
+      try {
+        this.popup.close();
+      } catch (err) {
+        console.warn('[Annotations] dialog.close fallback:', err);
+      }
+    }
     if (this.body) this.body.innerHTML = '';
   },
 

@@ -1,8 +1,14 @@
 /* ============================================
-   EPUB Reader - Theme System
-   Three themes: light, dark, sepia
-   Uses CSS custom properties for easy switching
+   EPUB Reader - Theme & Shared Base System
+   5 Themes: light, dark, sepia, green, custom
+   Uses CSS custom properties + color-mix()
    ============================================ */
+
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
 
 /* --- Light Theme (Default) --- */
 :root,
@@ -19,11 +25,9 @@
   --text-muted: #6e6a66;
   --text-accent: #e94560;
 
-  --border-color: rgba(0, 0, 0, 0.06);
-
-  --btn-hover-bg: rgba(0, 0, 0, 0.04);
-
-  --scrollbar-thumb: rgba(0, 0, 0, 0.15);
+  --border-color: color-mix(in srgb, var(--text-primary) 8%, transparent);
+  --btn-hover-bg: color-mix(in srgb, var(--text-primary) 5%, transparent);
+  --scrollbar-thumb: color-mix(in srgb, var(--text-primary) 18%, transparent);
   --scrollbar-track: transparent;
 
   --shadow-lg: 0 8px 30px rgba(0, 0, 0, 0.12);
@@ -32,10 +36,9 @@
   --reader-bg: #ffffff;
   --reader-text: #2d2d2d;
 
-  --progress-bg: rgba(0, 0, 0, 0.06);
-
-  --toc-active-bg: rgba(233, 69, 96, 0.08);
-  --toc-hover-bg: rgba(0, 0, 0, 0.03);
+  --progress-bg: color-mix(in srgb, var(--text-primary) 8%, transparent);
+  --toc-active-bg: color-mix(in srgb, var(--text-accent) 10%, transparent);
+  --toc-hover-bg: color-mix(in srgb, var(--text-primary) 4%, transparent);
 }
 
 /* --- Dark Theme --- */
@@ -52,11 +55,9 @@
   --text-muted: #9a948e;
   --text-accent: #ff6b81;
 
-  --border-color: rgba(255, 255, 255, 0.06);
-
-  --btn-hover-bg: rgba(255, 255, 255, 0.06);
-
-  --scrollbar-thumb: rgba(255, 255, 255, 0.15);
+  --border-color: color-mix(in srgb, var(--text-primary) 8%, transparent);
+  --btn-hover-bg: color-mix(in srgb, var(--text-primary) 7%, transparent);
+  --scrollbar-thumb: color-mix(in srgb, var(--text-primary) 18%, transparent);
   --scrollbar-track: transparent;
 
   --shadow-lg: 0 8px 30px rgba(0, 0, 0, 0.5);
@@ -65,10 +66,9 @@
   --reader-bg: #1a1a1a;
   --reader-text: #d4d0c8;
 
-  --progress-bg: rgba(255, 255, 255, 0.06);
-
-  --toc-active-bg: rgba(255, 107, 129, 0.12);
-  --toc-hover-bg: rgba(255, 255, 255, 0.04);
+  --progress-bg: color-mix(in srgb, var(--text-primary) 8%, transparent);
+  --toc-active-bg: color-mix(in srgb, var(--text-accent) 14%, transparent);
+  --toc-hover-bg: color-mix(in srgb, var(--text-primary) 5%, transparent);
 }
 
 /* --- Sepia Theme --- */
@@ -85,11 +85,9 @@
   --text-muted: #736248;
   --text-accent: #c0523e;
 
-  --border-color: rgba(100, 70, 30, 0.1);
-
-  --btn-hover-bg: rgba(100, 70, 30, 0.06);
-
-  --scrollbar-thumb: rgba(100, 70, 30, 0.2);
+  --border-color: color-mix(in srgb, var(--text-primary) 12%, transparent);
+  --btn-hover-bg: color-mix(in srgb, var(--text-primary) 7%, transparent);
+  --scrollbar-thumb: color-mix(in srgb, var(--text-primary) 22%, transparent);
   --scrollbar-track: transparent;
 
   --shadow-lg: 0 8px 30px rgba(100, 70, 30, 0.12);
@@ -98,10 +96,9 @@
   --reader-bg: #f8f0dc;
   --reader-text: #3e2f1c;
 
-  --progress-bg: rgba(100, 70, 30, 0.08);
-
-  --toc-active-bg: rgba(192, 82, 62, 0.1);
-  --toc-hover-bg: rgba(100, 70, 30, 0.04);
+  --progress-bg: color-mix(in srgb, var(--text-primary) 10%, transparent);
+  --toc-active-bg: color-mix(in srgb, var(--text-accent) 12%, transparent);
+  --toc-hover-bg: color-mix(in srgb, var(--text-primary) 5%, transparent);
 }
 
 /* --- Green (Eye Protection) Theme --- */
@@ -118,11 +115,9 @@
   --text-muted: #4e6348;
   --text-accent: #3a7d44;
 
-  --border-color: rgba(40, 80, 40, 0.1);
-
-  --btn-hover-bg: rgba(40, 80, 40, 0.06);
-
-  --scrollbar-thumb: rgba(40, 80, 40, 0.2);
+  --border-color: color-mix(in srgb, var(--text-primary) 12%, transparent);
+  --btn-hover-bg: color-mix(in srgb, var(--text-primary) 7%, transparent);
+  --scrollbar-thumb: color-mix(in srgb, var(--text-primary) 22%, transparent);
   --scrollbar-track: transparent;
 
   --shadow-lg: 0 8px 30px rgba(40, 80, 40, 0.12);
@@ -131,14 +126,12 @@
   --reader-bg: #c7e6c1;
   --reader-text: #2b3a2b;
 
-  --progress-bg: rgba(40, 80, 40, 0.08);
-
-  --toc-active-bg: rgba(58, 125, 68, 0.1);
-  --toc-hover-bg: rgba(40, 80, 40, 0.04);
+  --progress-bg: color-mix(in srgb, var(--text-primary) 10%, transparent);
+  --toc-active-bg: color-mix(in srgb, var(--text-accent) 12%, transparent);
+  --toc-hover-bg: color-mix(in srgb, var(--text-primary) 5%, transparent);
 }
 
-
-/* --- Custom Theme (runtime colors come from reader.js overrides) --- */
+/* --- Custom Theme (runtime colors come from reader overrides) --- */
 [data-theme="custom"] {
   --bg-primary: #ffffff;
   --bg-secondary: #f7f8fa;
@@ -152,11 +145,9 @@
   --text-muted: #757575;
   --text-accent: #e94560;
 
-  --border-color: rgba(0, 0, 0, 0.08);
-
-  --btn-hover-bg: rgba(0, 0, 0, 0.06);
-
-  --scrollbar-thumb: rgba(0, 0, 0, 0.2);
+  --border-color: color-mix(in srgb, var(--text-primary) 10%, transparent);
+  --btn-hover-bg: color-mix(in srgb, var(--text-primary) 6%, transparent);
+  --scrollbar-thumb: color-mix(in srgb, var(--text-primary) 20%, transparent);
   --scrollbar-track: transparent;
 
   --shadow-lg: 0 8px 30px rgba(0, 0, 0, 0.12);
@@ -165,8 +156,50 @@
   --reader-bg: #ffffff;
   --reader-text: #2d2d2d;
 
-  --progress-bg: rgba(0, 0, 0, 0.08);
-
-  --toc-active-bg: rgba(233, 69, 96, 0.1);
-  --toc-hover-bg: rgba(0, 0, 0, 0.04);
+  --progress-bg: color-mix(in srgb, var(--text-primary) 8%, transparent);
+  --toc-active-bg: color-mix(in srgb, var(--text-accent) 10%, transparent);
+  --toc-hover-bg: color-mix(in srgb, var(--text-primary) 4%, transparent);
 }
+
+/* --- Shared Base Utilities (Home + Reader) --- */
+::-webkit-scrollbar { width: 6px; }
+::-webkit-scrollbar-track { background: var(--scrollbar-track); }
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
+
+.is-hidden { display: none !important; }
+.svg-sprite { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }
+
+.drag-overlay {
+  position: fixed;
+  inset: 0;
+  background: color-mix(in srgb, var(--text-accent, #e94560) 10%, transparent);
+  border: 3px dashed var(--text-accent, #e94560);
+  z-index: 3000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.drag-overlay.is-hidden { display: none !important; }
+.drag-overlay-content {
+  text-align: center;
+  color: var(--text-accent, #e94560);
+}
+.drag-overlay-content svg { width: 48px; height: 48px; margin-bottom: 12px; }
+.drag-overlay-content p { font-size: 18px; font-weight: 600; }
+
+/* Native <dialog> modal backdrop resets */
+dialog.image-viewer-overlay,
+dialog.annotation-popup {
+  border: none;
+  padding: 0;
+  color: inherit;
+  max-width: none;
+  max-height: none;
+}
+dialog.image-viewer-overlay:not([open]).is-hidden { display: none !important; }
+dialog.image-viewer-overlay::backdrop { background: rgba(0, 0, 0, 0.88); backdrop-filter: blur(8px); }
+dialog.annotation-popup::backdrop { background: var(--bg-overlay, rgba(0, 0, 0, 0.4)); }

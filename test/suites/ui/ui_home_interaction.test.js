@@ -84,6 +84,36 @@ function loadHomeInSandbox({ mockStorage = {}, mockPrefs = {} } = {}) {
     async removeBook() {},
     ...mockStorage
   };
+  if (typeof defaultStorage.importEpubFiles !== 'function') {
+    defaultStorage.importEpubFiles = async (rawFiles) => {
+      const files = Array.from(rawFiles || []);
+      const epubFiles = files.filter((f) => f && f.name && f.name.toLowerCase().endsWith('.epub'));
+      const imported = [];
+      const failed = [];
+      for (const file of epubFiles) {
+        try {
+          const res = await defaultStorage.importBookFile(file, { skipLRU: true });
+          if (res) imported.push({ ...res, filename: file.name, fileData: file });
+        } catch (err) {
+          failed.push({ file, error: err });
+        }
+      }
+      return { imported, failed, invalidCount: files.length - epubFiles.length };
+    };
+  }
+  if (typeof defaultStorage.getShelfSnapshot !== 'function') {
+    defaultStorage.getShelfSnapshot = async () => {
+      const books = await defaultStorage.getRecentBooks();
+      const out = [];
+      for (const b of books) {
+        const hasFile = typeof defaultStorage.hasFile === 'function'
+          ? await defaultStorage.hasFile(b.id)
+          : (b.hasFile !== undefined ? b.hasFile : true);
+        out.push({ ...b, hasFile });
+      }
+      return out;
+    };
+  }
 
   const windowMock = {
     document,
@@ -96,7 +126,15 @@ function loadHomeInSandbox({ mockStorage = {}, mockPrefs = {} } = {}) {
       estimateReadingSpeed: () => ({ unitsPerMinute: null, isEstimating: true }),
       resolveDisplayColor: (c) => c || '#ffeb3b',
       releaseElementCoverUrl: () => {},
-      formatDuration: (s) => (s ? '1 小时' : '')
+      formatDuration: (s) => (s ? '1 小时' : ''),
+      renderList(container, items, renderItem) {
+        if (!container) return;
+        container.innerHTML = '';
+        for (let i = 0; i < (items || []).length; i++) {
+          const node = renderItem(items[i], i);
+          if (node) container.appendChild(node);
+        }
+      }
     },
     URL: {
       createObjectURL: () => 'blob:mock-cover',

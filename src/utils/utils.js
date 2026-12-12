@@ -364,6 +364,50 @@ const Utils = {
     const tag = el.tagName ? el.tagName.toUpperCase() : '';
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return true;
     return !!el.isContentEditable;
+  },
+
+  /**
+   * 共享列表渲染原语：使用 DocumentFragment 批量挂载并统一处理空态。
+   */
+  renderList(container, items, renderItem, emptyCfg = null) {
+    if (!container) return;
+    container.innerHTML = '';
+    const list = Array.isArray(items) ? items : [];
+    if (emptyCfg?.emptyEl) {
+      emptyCfg.emptyEl.classList.toggle(emptyCfg.showClass || 'show', list.length === 0);
+    }
+    if (list.length === 0) {
+      if (emptyCfg?.fallbackText && typeof document !== 'undefined') {
+        const empty = document.createElement('div');
+        empty.className = emptyCfg.fallbackClass || 'empty-state-inline';
+        empty.textContent = emptyCfg.fallbackText;
+        container.appendChild(empty);
+      }
+      return;
+    }
+    const frag = typeof document !== 'undefined' && typeof document.createDocumentFragment === 'function'
+      ? document.createDocumentFragment()
+      : null;
+    for (let i = 0; i < list.length; i++) {
+      const node = renderItem(list[i], i);
+      if (node) (frag || container).appendChild(node);
+    }
+    if (frag) container.appendChild(frag);
+  },
+
+  /**
+   * 共享事件委托原语，返回解绑函数并支持 AbortSignal。
+   */
+  delegate(root, eventType, selector, handler, options) {
+    if (!root || typeof root.addEventListener !== 'function') return () => {};
+    const listener = (e) => {
+      const target = e?.target && typeof e.target.closest === 'function'
+        ? e.target.closest(selector)
+        : null;
+      if (target) handler(e, target);
+    };
+    root.addEventListener(eventType, listener, options);
+    return () => root.removeEventListener(eventType, listener, options);
   }
 };
 

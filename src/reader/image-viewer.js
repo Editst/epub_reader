@@ -63,9 +63,10 @@
       this.zoom(delta);
     }, { passive: false });
 
-    // Drag to pan (bind mousemove/mouseup on demand to eliminate idle event overhead)
+    // Drag to pan (pointer capture + mouse fallback for mock DOM)
     let dragStartX = 0;
     let dragStartY = 0;
+    let activePointerId = null;
 
     this._onMouseMove = (e) => {
       if (!this.isDragging) return;
@@ -77,11 +78,17 @@
       this.applyTransform();
     };
 
-    this._onMouseUp = () => {
+    this._onMouseUp = (e) => {
+      if (activePointerId !== null && this.container?.releasePointerCapture) {
+        try { this.container.releasePointerCapture(activePointerId); } catch (err) {
+          console.warn('[ImageViewer] releasePointerCapture failed:', err);
+        }
+      }
+      activePointerId = null;
       this._stopDragging();
     };
 
-    this.container?.addEventListener('mousedown', (e) => {
+    const startDrag = (e) => {
       if (e.button !== 0) return;
       this.isDragging = true;
       dragStartX = e.clientX || 0;
@@ -90,8 +97,25 @@
       this.startX = e.clientX - this.translateX;
       this.startY = e.clientY - this.translateY;
       e.preventDefault();
+      if (e.pointerId !== undefined && this.container?.setPointerCapture) {
+        activePointerId = e.pointerId;
+        try { this.container.setPointerCapture(e.pointerId); } catch (err) {
+          console.warn('[ImageViewer] setPointerCapture failed:', err);
+        }
+      }
+      document.addEventListener('pointermove', this._onMouseMove);
+      document.addEventListener('pointerup', this._onMouseUp);
       document.addEventListener('mousemove', this._onMouseMove);
       document.addEventListener('mouseup', this._onMouseUp);
+    };
+
+    this.container?.addEventListener('pointerdown', startDrag);
+    this.container?.addEventListener('mousedown', (e) => {
+      if (!this.isDragging) startDrag(e);
+    });
+    this.overlay?.addEventListener('cancel', (e) => {
+      e.preventDefault();
+      this.close();
     });
 
     // Keyboard
@@ -127,9 +151,11 @@
       if (this.img) this.img.style.transition = 'transform 0.2s ease';
     }
     if (this._onMouseMove) {
+      document.removeEventListener('pointermove', this._onMouseMove);
       document.removeEventListener('mousemove', this._onMouseMove);
     }
     if (this._onMouseUp) {
+      document.removeEventListener('pointerup', this._onMouseUp);
       document.removeEventListener('mouseup', this._onMouseUp);
     }
   },
@@ -143,13 +169,29 @@
     this.resetTransform();
     this.img.src = src;
     this.overlay.classList.remove('is-hidden');
+    if (typeof this.overlay.showModal === 'function' && !this.overlay.open) {
+      try {
+        this.overlay.showModal();
+      } catch (err) {
+        console.warn('[ImageViewer] dialog.showModal fallback:', err);
+      }
+    }
     document.body?.classList.add('image-viewer-open');
   },
 
   close() {
     this._stopDragging();
     this._suppressNextClick = false;
-    if (this.overlay) this.overlay.classList.add('is-hidden');
+    if (this.overlay) {
+      if (typeof this.overlay.close === 'function' && this.overlay.open) {
+        try {
+          this.overlay.close();
+        } catch (err) {
+          console.warn('[ImageViewer] dialog.close fallback:', err);
+        }
+      }
+      this.overlay.classList.add('is-hidden');
+    }
     if (this.img) this.img.src = '';
     document.body?.classList.remove('image-viewer-open');
   },
