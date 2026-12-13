@@ -857,6 +857,33 @@ test.describe('EpubStorage 行为覆盖 (IDB v6)', () => {
     await assert.rejects(() => EpubStorage.importBackupJson('{"schema":"other"}'), /backup|schema|books/i);
   });
 
+  test.it('O(1) 单条高亮/书签写入 (put/delete/replaceHighlightId) 与开书聚合事务 (getBookOpenBundle/recordBookOpened)', async () => {
+    await EpubStorage.addRecentBook({ id: 'b-o1', title: '单条测试书', author: '作者', filename: 'o1.epub' });
+    const meta = await EpubStorage.getBookMeta('b-o1');
+    const ep = meta.epoch;
+
+    const h1 = await EpubStorage.putHighlight('b-o1', { id: 'r:0:1:5', text: '甲', color: 'yellow', timestamp: 10 }, ep);
+    const h2 = await EpubStorage.putHighlight('b-o1', { id: 'r:0:6:9', text: '乙', color: 'green', timestamp: 20 }, ep);
+    assert.equal(h1.id, 'r:0:1:5');
+    assert.equal(h2.id, 'r:0:6:9');
+    const replaced = await EpubStorage.replaceHighlightId('b-o1', 'r:0:1:5', { id: 'r:0:2:6', text: '甲', color: 'yellow', timestamp: 10 }, ep);
+    assert.equal(replaced.id, 'r:0:2:6');
+    assert.equal(await EpubStorage.deleteHighlight('b-o1', 'r:0:6:9', ep), true);
+
+    await EpubStorage.putBookmark('b-o1', { id: 'p:0:10', chapter: '一', progress: 12, timestamp: 1 }, ep);
+    await EpubStorage.putBookmark('b-o1', { id: 'p:0:20', chapter: '二', progress: 25, timestamp: 2 }, ep);
+    assert.equal(await EpubStorage.deleteBookmark('b-o1', 'p:0:10', ep), true);
+
+    await EpubStorage.recordBookOpened('b-o1', { title: '新书名', writingMode: 'vertical-rl' }, ep);
+    const bundle = await EpubStorage.getBookOpenBundle('b-o1');
+    assert.equal(bundle.meta.title, '新书名');
+    assert.equal(bundle.meta.writingMode, 'vertical-rl');
+    assert.equal(bundle.highlights.length, 1);
+    assert.equal(bundle.highlights[0].id, 'r:0:2:6');
+    assert.equal(bundle.bookmarks.length, 1);
+    assert.equal(bundle.bookmarks[0].id, 'p:0:20');
+  });
+
   test.it('importBackupJson 将恶意偏好与高亮颜色收敛到白名单默认值', async () => {
     const summary = await EpubStorage.importBackupJson({
       schema: 'epub-reader-backup-v5',
