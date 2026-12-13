@@ -4,6 +4,32 @@
 
 ---
 
+## [3.0.1] - 2026-12-13
+
+### fix
+- **原生 EPUB 引擎与锚点定位修复 (`epub-zip.js`, `epub-anchor.js`, `epub-book.js`, `epub-renderer.js`)**：
+  - 修复 `EpubZip` 对 Stored (`method === 0`) 且带 Data Descriptor 条目的大小核对、2 字节压缩流边界及空归档处理；显式拒绝加密条目与越界 LFH 偏移，统一清理 `DecompressionStream` 流引用。
+  - 修复 `EpubAnchor` 对 `NaN` / 非数字坐标校验、元素边界点位向后代文本节点回落定位，以及 `\u00a0` / 跨空白场景下的 `findNthOccurrence` 与 `resolveWithQuote` 自愈匹配。
+  - 修复 `EpubBook` 纯文本提取对 XML 声明/注释/嵌套跳读标签的剥离一致性、URL 编码与大小写路径解析、`getAssetBlobUrl` 并发解压去重及 `ensureMetricsAndCorpus()` 失败后的重试恢复。
+  - 修复 `EpubRenderer` 点击命中矩形精确判定 (`_findHitRangeRect`)、划词多行主矩形选取 (`_pickSelectionRect`)、高亮点击在弹窗打开或 `collapsed` 失效时的误触防御、固定版式缩放与双栏奇数列尾页补白对齐、滚动窗口顶章回收偏移。
+- **IndexedDB 存储并发一致性与持久化边界 (`utils/storage.js`, `reader-persistence.js`)**：
+  - 消除 `removeBook`、`removeAllBooks`、跨标签广播、过期 `expectedEpoch` 封面写入及并发 `updateHighlights` / `updateBookmarks` 的单事务 ACID 与失配漏洞；收口 KV 热读短路径缓存，补全 `IDBOpenDBRequest` `blockedTimer` 超时保护与单事务原子会话刷盘 (`flushSessionBundle`)。
+- **UI 交互隔离、重排锁与 WCAG AA 对比度 (`reader-ui.js`, `highlights.js`, `annotations.js`, `image-viewer.js`, `bookmarks.js`, `toc.js`, `search.js`, `home.js`, `popup.js`, `themes.css`)**：
+  - 修正 `ReaderUi` `_beginReflow` / `_releaseReflow` 重排锁唯一所有权与 `_sharedSidebarPanels`（含 `#settings-panel`）互斥；原生 `<dialog>` 开启时统一拦截 TOC/Search/Shortcuts 穿透并修复外部偏好应用 (`skipSave`) 与自定义背景色对比度自动适配（≥ 4.5:1）。
+  - 修复高亮弹窗左侧 300 px 边界夹紧与 `.flip` 垂直防重叠、脚注 `<template>` 属性黑名单加固与纯 DOM Fragment 注入、`data-body-name` 笔记识别、图片双击 1x/2x 切换与 Pointer/Mouse 事件隔离、Home 全局拖放与 `_isImporting` 重入保护、LRU 淘汰条目标记及 WCAG AA 配色达标。
+
+### refactor
+- **代码精简与死分支清理 (`storage.js`, `annotations.js`, `reader.html`, `reader-ui.js`, `home.js`, `popup.js`)**：
+  - 移除 `EpubStorage` 已无人调用的 14 个遗留单表兼容方法、无效索引（`by_lastOpened` / `by_filename`）及主题镜像冗余键，收拢 `_readPrefixBytes` 读取路径。
+  - 清理 `annotations.js` 旧版 `epub.js` 胶水逻辑，内联 `reader.html` 20 个单次使用 SVG 图标（仅保留 `#icon-file` 与 `#icon-close` 于精灵表），`reader-ui.js` 统一使用 `_listen()` (`AbortController`) 管理挂载监听生命周期并移除死常量与降级回退死分支。
+
+### test
+- **测试体系重建与真实 Chrome E2E / 性能基准对齐**：
+  - 全量补齐 `epub-renderer.js` 运行态 Mock DOM 测试、`EpubStorage` ACID/LRU/BroadcastChannel 行为测试、`ReaderRuntime` / `ReaderPersistence` / 各功能模块边界用例及 Home/Popup/WCAG AA 静态与交互回归（共 301 项原生单测）。
+  - 重写 `test/e2e/real_browser.js` 对齐 IDB v5、`getShelfSnapshot`、`p:s:o` / `r:s:o:e` 坐标与全流程真实 Chrome CDP 回归，并联动 `upgrade_v268_e2e.js`、`spike_sandbox_iframe.js` 与 `run_bench.js --chrome` 完成上线门禁验证。
+
+---
+
 ## [3.0.0] - 2026-12-12
 
 ### feat

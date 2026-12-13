@@ -1,8 +1,8 @@
 # EPUB Reader — 模块与架构参考
 
-版本：v3.0.0
+版本：v3.0.1
 
-更新：2026-12-12
+更新：2026-12-13
 
 本文档包含项目系统架构、核心数据模型、模块接口契约与关键调度约束。
 
@@ -53,7 +53,7 @@ flowchart TB
 
     subgraph PHYSICAL_STORAGE["6. 物理存储介质 (Physical Storage Media)"]
         IDB[("IndexedDB: EpubReaderDB (v5)<br/>• kv (preferences / 迁移标记与备份)<br/>• books (元数据 / pos / time / speed / epoch)<br/>• highlights (主键 [bookId, id])<br/>• bookmarks (主键 [bookId, id])<br/>• covers (封面 Blob)<br/>• files (EPUB 二进制原文件 Blob)")]
-        LOCAL_MIRROR[("轻量镜像与向后兼容层<br/>• localStorage (主题防闪屏 &lt;200B)<br/>• chrome.storage.local (保留 v2.6.x 旧键一版作回退安全网)")]
+        LOCAL_MIRROR[("向后兼容存储层<br/>• chrome.storage.local (保留 v2.6.x 旧键一版作回退安全网)")]
     end
 
     %% 连接关系
@@ -85,7 +85,6 @@ flowchart TB
 
     STORAGE --> UTILS
     STORAGE -->|IDB 多表串行事务| IDB
-    STORAGE -->|主题镜像| LOCAL_MIRROR
     MIGRATION -->|只读旧数据生成备份| LOCAL_MIRROR
 ```
 
@@ -110,7 +109,7 @@ flowchart TB
 /** 偏好设置 */
 interface Preferences {
   theme: 'light' | 'dark' | 'sepia' | 'green' | 'custom';
-  homeTheme: 'light' | 'dark' | 'sepia' | 'green' | null;
+  homeTheme: 'light' | 'dark' | null;
   fontSize: number;          // 取值范围 12 - 32，默认 18
   fontFamily: string;        // 字体族白名单，空字符串代表默认宋体/明体
   lineHeight: number;        // 取值范围 1.2 - 3.0，默认 1.8
@@ -207,7 +206,7 @@ interface BookmarkItem {
   s: number;                 // Spine 章节索引
   o: number;                 // 渲染后 DOM 文本偏移
   chapter: string;           // 章节标题显示文本
-  progress: number;          // 0.0 - 100.0 百分比
+  progress: number;          // 0.0 - 100.0 百分比 (toggle/isBookmarked 入参为 0.0 - 1.0)
   timestamp: number;         // 创建时间戳 (Unix ms)
   cfi: string;               // 与 id 一致的标识
   legacyCfi?: string;        // v2.6.x 迁移保留的只读旧 CFI
@@ -232,67 +231,56 @@ interface FileRecord {
 
 ```typescript
 interface IEpubStorage {
+  // ── 连接与 KV / 跨页同步 ──
+  connect(): Promise<IDBDatabase>;
+  getKv(key: string): Promise<any>;
+  setKv(key: string, value: any): Promise<void>;
+  subscribeSync(callback: (msg: object) => void): () => void;
+  subscribeBookDeletion(callback: (bookId: string) => void): () => void;
+
   // ── 偏好设置 ──
   savePreferences(prefs: Partial<Preferences>): Promise<void>;
   getPreferences(): Promise<Preferences>;
 
-  // ── 最近书籍 ──
+  // ── 最近书籍与书架快照 ──
   addRecentBook(book: RecentBook): Promise<void>;
+  getShelfSnapshot(): Promise<RecentBook[]>;
   getRecentBooks(): Promise<RecentBook[]>;
-  removeRecentBook(bookId: string): Promise<void>;
 
   // ── 书籍元数据 (BookMeta, IDB books store) ──
   getBookMeta(bookId: string): Promise<BookMeta | null>;
   getBookMetaBatch(bookIds: string[]): Promise<Record<string, BookMeta | null>>;
-  saveBookMeta(bookId: string, meta: BookMeta, expectedEpoch?: string): Promise<void>;
+  touchBookOpened(bookId: string, expectedEpoch?: string): Promise<boolean>;
   saveBookIdentity(bookId: string, identity: { title?: string; author?: string }, expectedEpoch?: string): Promise<BookMeta | null>;
-  savePosition(bookId: string, cfi: string, percentage?: number | null, _unused?: any, observedAt?: number, expectedEpoch?: string): Promise<void>;
-  getPosition(bookId: string): Promise<BookPosition | null>;
-  removePosition(bookId: string, expectedEpoch?: string): Promise<void>;
-  getReadingTime(bookId: string): Promise<number>;
-  saveReadingTime(bookId: string, seconds: number, expectedEpoch?: string): Promise<void>;
+  savePosition(bookId: string, cfiOrAnchor: string, percentage?: number | null, locator?: object, observedAt?: number, expectedEpoch?: string): Promise<void>;
   addReadingTime(bookId: string, seconds: number, expectedEpoch?: string): Promise<number | undefined>;
-  removeReadingTime(bookId: string, expectedEpoch?: string): Promise<void>;
   saveReadingSpeed(bookId: string, speedPatch: Partial<ReadingSpeed>, expectedEpoch?: string): Promise<void>;
   addReadingSpeedSample(bookId: string, sampledSeconds: number, sampledProgress: number, expectedEpoch?: string): Promise<ReadingSpeed | undefined>;
-  getReadingSpeed(bookId: string): Promise<ReadingSpeed>;
   flushSessionBundle(bookId: string, bundle?: SessionBundle, expectedEpoch?: string): Promise<BookMeta | undefined>;
-  removeBookMeta(bookId: string): Promise<void>;
 
   // ── 标注与书签 (IDB highlights / bookmarks stores) ──
   getHighlights(bookId: string): Promise<HighlightItem[]>;
-  saveHighlights(bookId: string, highlights: HighlightItem[]): Promise<void>;
-  updateHighlights(bookId: string, mutator: (items: HighlightItem[]) => HighlightItem[] | false | Promise<HighlightItem[] | false>): Promise<HighlightItem[] | undefined>;
-  removeHighlights(bookId: string): Promise<void>;
+  saveHighlights(bookId: string, highlights: HighlightItem[], expectedEpoch?: string): Promise<void>;
+  updateHighlights(bookId: string, mutator: (items: HighlightItem[]) => HighlightItem[] | false | Promise<HighlightItem[] | false>, expectedEpoch?: string): Promise<HighlightItem[] | undefined>;
   getAllHighlights(): Promise<Record<string, HighlightItem[]>>;
   getBookmarks(bookId: string): Promise<BookmarkItem[]>;
-  saveBookmarks(bookId: string, bookmarks: BookmarkItem[]): Promise<void>;
-  updateBookmarks(bookId: string, mutator: (items: BookmarkItem[]) => BookmarkItem[] | false | Promise<BookmarkItem[] | false>): Promise<BookmarkItem[] | undefined>;
-  removeBookmarks(bookId: string): Promise<void>;
+  saveBookmarks(bookId: string, bookmarks: BookmarkItem[], expectedEpoch?: string): Promise<void>;
+  updateBookmarks(bookId: string, mutator: (items: BookmarkItem[]) => BookmarkItem[] | false | Promise<BookmarkItem[] | false>, expectedEpoch?: string): Promise<BookmarkItem[] | undefined>;
 
-  // ── 封面与 KV (IndexedDB) ──
-  saveCover(bookId: string, blob: Blob): Promise<void>;
+  // ── 封面与文件管理 (IndexedDB) ──
+  saveCover(bookId: string, blob: Blob, expectedEpoch?: string): Promise<void>;
   getCover(bookId: string): Promise<Blob | null>;
-  removeCover(bookId: string): Promise<void>;
-  getKv(key: string): Promise<any>;
-  setKv(key: string, value: any): Promise<void>;
-
-  // ── 文件管理与批量快照 (IndexedDB) ──
-  importBookFile(file: File): Promise<{ bookId: string; filename: string; fileData: File | ArrayBuffer; skipped?: boolean; epoch?: string }>;
+  importBookFile(file: File, options?: object): Promise<{ bookId: string; filename: string; fileData: File | ArrayBuffer; skipped?: boolean; epoch?: string }>;
   importEpubFiles(files: File[] | FileList, options?: object): Promise<object>;
-  storeFile(filename: string, data: Uint8Array | ArrayBuffer | Blob, bookId: string): Promise<void>;
   getFile(bookId: string): Promise<FileRecord | null>;
+  isBookDeleted(bookId: string): Promise<boolean>;
   hasFile(bookId: string): Promise<boolean>;
-  removeFile(bookId: string): Promise<void>;
   enforceFileLRU(maxCount?: number): Promise<void>;
-  getShelfSnapshot(): Promise<RecentBook[]>;
-  exportBackupJson(): Promise<object>;
 
-  // ── 级联清理与跨页同步 ──
+  // ── 级联清理与备份 ──
   removeBook(bookId: string): Promise<void>;
-  getAllBookIds(): Promise<string[]>;
   removeAllBooks(): Promise<void>;
-  subscribeBookDeletion(callback: (bookId: string) => void): () => void;
+  exportBackupJson(): Promise<string>;
   generateBookId(filename: string, data: ArrayBuffer | Blob | Uint8Array): Promise<string>;
 }
 ```
@@ -347,7 +335,7 @@ Utils.releaseElementCoverUrl(element: HTMLElement | null, attrName?: string): vo
 interface IReaderRuntime {
   createReaderState(): ReaderStateObject;
   resetReadingSession(state: ReaderStateObject): void;
-  isTocHrefMatch(currentHref: string, itemHref: string): boolean;
+  isTocHrefMatch(itemHref: string, currentHref: string): boolean;
   getTocItemLabel(item: object | null): string;
   findTocItem(items: object[], href: string): object | null;
   safeNavigate(navigateFn: Function | null, renderer: object | null, target: string, logTag?: string): Promise<any>;
@@ -371,7 +359,7 @@ interface IReaderRuntime {
 |---|---|---|
 | `POST_OPEN_FOCUS_DELAY_MS` | `300ms` | 书籍打开完成后延迟聚焦时间 |
 | `NAV_DEBOUNCE_MS` | `150ms` | 翻页防连击防抖释放时间 |
-| `FILE_LOAD_RETRY_ATTEMPTS` | `2` | 刚导入书籍打开时 IDB 写入未落盘的短暂重试次数 |
+| `FILE_LOAD_RETRY_ATTEMPTS` | `5` | 刚导入书籍打开时 IDB 写入未落盘的短暂重试次数 |
 | `CONTENT_UNIT_VERSION` | `1` | 正文统计口径版本号 |
 
 ### 4.2 ReaderPersistence (`src/reader/reader-persistence.js`)
@@ -401,7 +389,7 @@ interface IReaderPersistence {
 | `SPEED_MIN_SESSION_SECONDS` | `30s` | 有效速度会话最短持续秒数 |
 | `JUMP_DETECTION_THRESHOLD` | `0.05` | 跳读判定阈值 (进度差 > 5% 判定为跳转) |
 | `READING_TIMER_INTERVAL_MS` | `1000ms` | 活跃阅读计时器滴答周期 |
-| `READING_TIME_FLUSH_INTERVAL_S` | `10s` | 阅读时长自动落盘周期 |
+| `READING_TIME_FLUSH_INTERVAL_S` | `30s` | 阅读时长自动落盘周期 |
 | `PERIODIC_BUNDLE_FLUSH_MS` | `30000ms` | 周期性位置与阅读数据聚合刷盘周期 |
 | `READING_STATS_UPDATE_INTERVAL_S` | `60s` | 底部 ETA 与平均字速刷新周期 |
 
@@ -448,7 +436,7 @@ interface IReaderUi {
 | `DEFAULT_LINE_HEIGHT` | `1.8` | 默认行距 |
 | `DEFAULT_THEME` | `'light'` | 默认主题 |
 
-重排上下文 `_beginReflow()` 持有唯一 `_reflowOwner`；`_releaseReflow()` 只在 `_reflowOwner === context` 时释放锁，`cancelReflow()` 在布局切换、切书与容器销毁前主动递增代次并释放锁。
+重排上下文 `_beginReflow(owner)` 持有唯一 `_reflowOwner` 与递增 `_reflowSeq` 令牌；`_releaseReflow(token)` 仅在 `_reflowSeq === token.seq && _reflowOwner === token.owner` 时释放锁，`cancelReflow()` 在布局切换、切书与容器销毁前主动递增代次并清空 `_reflowOwner`。
 
 ---
 
@@ -480,8 +468,8 @@ interface LifecycleContext {
 | **Bookmarks** (`bookmarks.js`) | `init(): void`<br/>`setBook(bookId, renderer): void`<br/>`toggle(anchor, chapter, progress, spineIndex, offset): Promise<void>`<br/>`isBookmarked(anchor, chapter, progress, spineIndex, offset): Promise<boolean>`<br/>`loadBookmarks(): Promise<void>`<br/>`renderList(bookmarks): void`<br/>`togglePanel(): void`<br/>`closePanel(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • UI 状态委托 `panelController` 更新<br/>• 读改写采用 Copy-on-Write 机制<br/>• 基于 `"p:s:o"` 精确锚点或章节 + ±0.5% 进度匹配<br/>• 用户点击跳转直调注入的 `navigate(target)` |
 | **TOC** (`toc.js`) | `init(): void`<br/>`build(tocItems, book): void`<br/>`setActive(href): void`<br/>`open(): void`<br/>`close(): void`<br/>`toggle(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • 递归构建原生 `book.toc`，支持 3 级嵌套<br/>• 目录路径匹配使用 `isTocHrefMatch` 校验边界<br/>• 侧边栏互斥委托 `panelController`<br/>• 目录点击跳转直调注入的 `navigate(target)` |
 | **Search** (`search.js`) | `init(): void`<br/>`setBook(book, renderer): void`<br/>`doSearch(query): Promise<void>`<br/>`togglePanel(): void`<br/>`closePanel(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • `_SEARCH_MAX_RESULTS = 1000` 结果上限<br/>• `_SEARCH_TIME_BUDGET_MS = 16ms` 连续帧预算让步<br/>• 走 `EpubBook` 纯文本快路径与章内第 `n` 次出现高亮<br/>• 搜索结果跳转直调注入的 `navigate(target)` |
-| **ImageViewer** (`image-viewer.js`) | `init(): void`<br/>`hookRenderer(renderer): void`<br/>`open(src): void`<br/>`close(): void`<br/>`zoom(delta): void`<br/>`resetTransform(): void`<br/>`applyTransform(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • 基于原生 `<dialog>` 展示，CSS 显式覆写 UA 尺寸为 `100vw × 100vh`（透明 `::backdrop`）保证全屏居中<br/>• 缩放范围 `0.2x` ~ `8.0x`，滚轮 `0.15` / 按钮 `0.3`<br/>• 拖拽平移时临时禁用 CSS transition |
-| **Annotations** (`annotations.js`) | `init(): void`<br/>`setBook(book): void`<br/>`hookRenderer(renderer): void`<br/>`showFootnote(href, sourceSectionIndex, cancelToken, context): Promise<boolean>`<br/>`isBackLink(link, ctx): boolean`<br/>`isFootnoteLink(link, ctx): boolean`<br/>`close(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • `_FOOTNOTE_SECTION_CACHE_LIMIT = 5` LRU 缓存<br/>• 完整保留 24 条脚注判定启发式<br/>• Method 4 先对 raw HTML 字符串预筛唯一章节再解析<br/>• 弹窗正文经 `<template>` 逐属性严格清洗后落入 `<dialog>` |
+| **ImageViewer** (`image-viewer.js`) | `init(): void`<br/>`open(src): void`<br/>`close(): void`<br/>`zoom(delta): void`<br/>`resetTransform(): void`<br/>`applyTransform(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • 基于原生 `<dialog>` 展示，CSS 显式覆写 UA 尺寸为 `100vw × 100vh`（透明 `::backdrop`）保证全屏居中<br/>• 缩放范围 `0.2x` ~ `8.0x`，滚轮 `0.15` / 按钮 `0.3`<br/>• 拖拽平移时临时禁用 CSS transition |
+| **Annotations** (`annotations.js`) | `init(): void`<br/>`setBook(book): void`<br/>`showFootnote(href, sourceSectionIndex, cancelToken, context): Promise<boolean>`<br/>`isBackLink(link, ctx): boolean`<br/>`isFootnoteLink(link, ctx): boolean`<br/>`close(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • `_FOOTNOTE_SECTION_CACHE_LIMIT = 5` LRU 缓存<br/>• 完整保留 24 条脚注判定启发式<br/>• Method 4 先对 raw HTML 字符串预筛唯一章节再解析<br/>• 弹窗正文经 `<template>` 逐属性严格清洗后落入 `<dialog>` |
 
 ---
 

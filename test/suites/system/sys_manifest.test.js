@@ -13,9 +13,9 @@ const path = require('node:path');
 
 test.describe('Manifest 配置检查', () => {
 
-  test.it('manifest 版本升级到 3.0.0 且声明 minimum_chrome_version 为 120', () => {
+  test.it('manifest 版本升级到 3.0.1 且声明 minimum_chrome_version 为 120', () => {
     const manifest = JSON.parse(fs.readFileSync(path.join('src', 'manifest.json'), 'utf8'));
-    assert.strictEqual(manifest.version, '3.0.0');
+    assert.strictEqual(manifest.version, '3.0.1');
     assert.strictEqual(manifest.minimum_chrome_version, '120');
   });
 
@@ -30,6 +30,7 @@ test.describe('Manifest 配置检查', () => {
     assert.ok(csp.includes("style-src 'self' 'unsafe-inline'"), 'style-src 应仅允许本地与内联样式');
     assert.ok(!csp.includes('fonts.googleapis.com'), 'style-src 不应再放行 Google Fonts');
     assert.ok(!csp.includes('fonts.gstatic.com'), 'font-src 不应再放行 Google Fonts');
+    assert.ok(csp.includes("media-src 'self' blob:"), 'manifest 应配置 media-src 限制');
     assert.ok(csp.includes("connect-src 'self' blob:"), 'manifest 应配置 connect-src 限制');
   });
 

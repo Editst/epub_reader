@@ -34,7 +34,7 @@ test.describe('项目工程完整性检查', () => {
 
     assert.ok(architecture.includes(`版本：v${manifest.version}`));
     assert.ok(roadmap.includes(`（v${manifest.version}）`));
-    assert.ok(architecture.includes('isTocHrefMatch(currentHref: string, itemHref: string): boolean'));
+    assert.ok(architecture.includes('isTocHrefMatch(itemHref: string, currentHref: string): boolean'));
     assert.ok(architecture.includes('Utils.formatDateTime(timestamp: number, fallback?: string): string'));
     assert.ok(!architecture.includes('onLocationChanged'));
   });

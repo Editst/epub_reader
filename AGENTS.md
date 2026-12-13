@@ -23,7 +23,7 @@ node --test-name-pattern="ReaderPersistence" test/run_tests.js  # 按名称过�
 
 ## 3. 架构分层与加载顺序（`reader.html`）
 
-1. **工具与存储层**：`utils/utils.js` → `utils/legacy-migration.js`（v3.0.0 保留作一次性旧数据升级与安全网）→ `utils/storage.js`
+1. **工具与存储层**：`utils/utils.js` → `utils/legacy-migration.js`（v3.0.x 保留作一次性旧数据升级与安全网）→ `utils/storage.js`
 2. **零依赖原生引擎**：`engine/epub-zip.js` → `engine/epub-anchor.js` → `engine/epub-book.js` → `engine/epub-renderer.js`
 3. **功能模块**（依赖 `EpubStorage` / `EpubAnchor`，互不依赖）：`image-viewer.js` → `annotations.js` → `toc.js` → `search.js` → `bookmarks.js` → `highlights.js`
 4. **Reader 三层**：`reader-ui.js` → `reader-persistence.js` → `reader-runtime.js`
@@ -46,9 +46,9 @@ node --test-name-pattern="ReaderPersistence" test/run_tests.js  # 按名称过�
 - **唯一入口**：所有持久化必须经 `EpubStorage`；禁止业务代码直接调用 `chrome.storage.local` 或 `indexedDB`。
 - **分区（单一 `EpubReaderDB`, version = 5）**：
   - `kv`（key 主键）：`preferences`、`migrated_v5`、`migrated_anchor_v1`、`backup_v4_snapshot`、`backup_anchor_v1_snapshot`。
-  - `books`（id 主键，`by_lastOpened` 索引）：元数据、`hasFile`、`fileTs`、`epoch`、`pos`（`anchor` / `cfi` / `percentage` / `observedAt`）、`time`、`speed`。
+  - `books`（id 主键）：元数据、`hasFile`、`fileTs`、`epoch`、`pos`（`anchor` / `cfi` / `percentage` / `observedAt`）、`time`、`speed`。
   - `highlights`（`[bookId, id]` 主键）、`bookmarks`（`[bookId, id]` 主键）、`covers`（`bookId` 主键）、`files`（`bookId` 主键，仅存 EPUB 二进制 Blob，书架与 LRU 永不扫描此表）。
-  - 兼容留存：`chrome.storage.local` 的 v2.6.x 旧键在 v3.0.0 保留一版作回退安全网，由 `LegacyMigration` 一次性迁移。
+  - 兼容留存：`chrome.storage.local` 的 v2.6.x 旧键在 v3.0.x 保留作回退安全网，由 `LegacyMigration` 一次性迁移。
 - **并发与隔离**：
   - 依靠 IndexedDB 多表 `readwrite` 事务天然串行，不使用常驻 Web Locks 或 `deletedBook_` 墓碑；跨标签页变更通过 `BroadcastChannel('epub-reader-sync')` 同步，`visibilitychange -> visible` 直查 IDB 校对偏好与当前书。
   - `epoch` 隔离删后重导并发写（LRU 淘汰后重导保留旧 `epoch`）；`savePosition` / `flushSessionBundle` 优先比较已存 `pos.observedAt`（缺省回退 `timestamp`）；`saveBookIdentity` 仅补 `title`/`author`。

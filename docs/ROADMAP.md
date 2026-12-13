@@ -1,6 +1,6 @@
 # EPUB Reader — Roadmap
 
-> 更新：2026-12-12（v3.0.0）
+> 更新：2026-12-13（v3.0.1）
 
 本文件只记录未来方向和仍需评估的工作。已完成版本、修复细节与历史演进统一归档到 `CHANGELOG.md`；架构约束与设计决策统一维护在 `docs/architecture.md`。
 
@@ -17,7 +17,7 @@
 
 ## v3.1 — 存量迁移收尾（Post-3b，稳定使用一版后执行）
 
-- [ ] 清理仍保留在 `chrome.storage.local` 的 v2.6.x 历史兼容旧键（当前 v3.0.0 保留作回退安全网）。
+- [ ] 清理仍保留在 `chrome.storage.local` 的 v2.6.x 历史兼容旧键（当前 v3.0.x 保留作回退安全网）。
 - [ ] 整文件删除 `src/utils/legacy-migration.js`，并从 `reader.html`、`home.html`、`popup.html` 与 `sys_integrity.test.js` 移除对应依赖。
 
 ## 未来评估 — 大文件与阅读体验增强
