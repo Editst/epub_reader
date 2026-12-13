@@ -841,10 +841,14 @@
     function prev() {
       let dimmed = false;
       return _runSerializedNav('prev', { coalesce: false }, async () => {
-        const loc = typeof state.renderer.getCurrentLocation === 'function'
-          ? state.renderer.getCurrentLocation()
-          : null;
-        dimmed = !!loc && loc.spineIndex > 0 && (loc.page || 1) <= 1 && state.prefs.layout !== 'scrolled';
+        if (typeof state.renderer.isAtChapterStart === 'function') {
+          dimmed = state.prefs.layout !== 'scrolled' && state.renderer.isAtChapterStart();
+        } else {
+          const loc = typeof state.renderer.getCurrentLocation === 'function'
+            ? state.renderer.getCurrentLocation()
+            : null;
+          dimmed = !!loc && loc.spineIndex > 0 && (loc.page || 1) <= 1 && state.prefs.layout !== 'scrolled';
+        }
         if (dimmed) ui.setReaderDimmed(true);
         try {
           await state.renderer.prev();

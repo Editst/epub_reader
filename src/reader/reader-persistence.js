@@ -296,7 +296,7 @@
         state.lastProgress = progress;
       }
 
-      updateReadingStats();
+      updateReadingStats(location);
 
       if (typeof ui.updateProgressLocation === 'function') {
         if (Number.isInteger(location.page) && Number.isInteger(location.total) && location.total > 0) {

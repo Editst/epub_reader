@@ -332,6 +332,7 @@
       let columnStepPx = 800;
       let columnsPerView = 1;
       let chapterIndices = new Map(); // spineIndex -> { sectionEl, textIndex }
+      const sanitizedCssCache = new Map(); // cssPath -> sanitized CSS text
       let activeHighlights = [];
       let renderedHighlightRanges = []; // { hl, range }
       let searchHighlightSpec = null;
@@ -718,8 +719,13 @@
 
         const cssChunks = [];
         for (const cssPath of cssUrls) {
-          const txt = await book.getRewrittenCss(cssPath);
-          if (txt) cssChunks.push(_sanitizeAuthorCss(txt));
+          let cleanCss = sanitizedCssCache.get(cssPath);
+          if (cleanCss === undefined) {
+            const txt = await book.getRewrittenCss(cssPath);
+            cleanCss = txt ? _sanitizeAuthorCss(txt) : '';
+            sanitizedCssCache.set(cssPath, cleanCss);
+          }
+          if (cleanCss) cssChunks.push(cleanCss);
         }
         for (const st of inlineStyles) {
           const txt = typeof book.rewriteCssText === 'function'
@@ -950,6 +956,7 @@
         const seq = ++renderSeq;
         currentSpineIndex = s;
         chapterIndices.clear();
+        sanitizedCssCache.clear();
         activeChapterTarget = null;
         const needsReposition = Boolean(
           toEnd ||
@@ -1011,7 +1018,8 @@
           } else {
             _applyChapterTarget(s, sectionEl, textIndex, targetOffset, targetFragment, searchSpec, targetRatio);
           }
-          activeChapterTarget.stableOffset = getCurrentLocation()?.offset || 0;
+          const initialLoc = getCurrentLocation();
+          activeChapterTarget.stableOffset = initialLoc?.offset || 0;
           _watchAsyncChapterImages(sectionEl, seq, textIndex);
         if (typeof book?.releaseChapterAssets === 'function') {
           const keepUrls = new Set();
@@ -1027,7 +1035,7 @@
 
           _reapplyHighlights();
           emit('chapter-rendered', { spineIndex: s, doc, sectionEl, window: win });
-          _emitRelocated();
+          _emitRelocated(initialLoc);
         } finally {
           if (seq === renderSeq && stage?.classList) {
             stage.classList.remove('is-positioning');
@@ -1090,6 +1098,7 @@
         const seq = ++renderSeq;
         currentSpineIndex = centerSpine;
         chapterIndices.clear();
+        sanitizedCssCache.clear();
         scrolledCssMap.clear();
         activeChapterTarget = null;
         const needsReposition = Boolean(
@@ -1515,8 +1524,9 @@
         if (currentPage < totalPages) {
           currentPage++;
           _applyPageScroll(currentPage);
-          _markManualStableOffset(getCurrentLocation());
-          _emitRelocated();
+          const loc = getCurrentLocation();
+          _markManualStableOffset(loc);
+          _emitRelocated(loc);
           return true;
         }
         if (currentSpineIndex + 1 < book.spine.length) {
@@ -1551,8 +1561,9 @@
         if (currentPage > 1) {
           currentPage--;
           _applyPageScroll(currentPage);
-          _markManualStableOffset(getCurrentLocation());
-          _emitRelocated();
+          const loc = getCurrentLocation();
+          _markManualStableOffset(loc);
+          _emitRelocated(loc);
           return true;
         }
         if (currentSpineIndex - 1 >= 0) {
@@ -1666,6 +1677,7 @@
         }
         listeners.clear();
         chapterIndices.clear();
+        sanitizedCssCache.clear();
         scrolledCssMap.clear();
         renderedHighlightRanges = [];
         book = null;
@@ -1691,6 +1703,7 @@
         setSearchHighlight,
         clearNativeSelection,
         getCurrentLocation,
+        isAtChapterStart: () => layout !== 'scrolled' && currentSpineIndex > 0 && currentPage <= 1,
         on,
         destroy
       };
