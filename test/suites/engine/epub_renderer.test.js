@@ -22,7 +22,7 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
       this.parentNode = null;
       this.childNodes = [];
       this.dataset = {};
-      this.attributes = new Map();
+      this._attrMap = new Map();
       this.classList = {
         _set: new Set(),
         add: (...cls) => { cls.forEach((c) => this.classList._set.add(c)); },
@@ -121,9 +121,13 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
       return false;
     }
 
+    get attributes() {
+      return Array.from(this._attrMap.entries(), ([name, value]) => ({ name, value }));
+    }
+
     setAttribute(name, value) {
       const val = String(value);
-      this.attributes.set(name, val);
+      this._attrMap.set(name, val);
       if (name === 'id') this.id = val;
       if (name === 'style') {
         const decls = val.split(';');
@@ -147,13 +151,14 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
     getAttribute(name) {
       if (name === 'id' && this.id) return this.id;
       if (name === 'class') return this.className || null;
-      if (this.attributes.has(name)) return this.attributes.get(name);
+      if (this._attrMap.has(name)) return this._attrMap.get(name);
       return null;
     }
 
     getAttributeNS(_ns, name) { return this.getAttribute(name); }
-    hasAttribute(name) { return this.attributes.has(name) || (name === 'id' && !!this.id); }
-    removeAttribute(name) { this.attributes.delete(name); }
+    hasAttribute(name) { return this._attrMap.has(name) || (name === 'id' && !!this.id); }
+    removeAttribute(name) { this._attrMap.delete(name); }
+    removeAttributeNS(_ns, name) { this._attrMap.delete(name); }
 
     getBoundingClientRect() {
       if (this.dataset && this.dataset.spineIndex !== undefined) {
@@ -209,6 +214,7 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
       const out = [];
       const rawParts = String(sel || '').split(',').map((s) => s.trim()).filter(Boolean);
       const matchOne = (el, rule) => {
+        if (rule === '*') return true;
         if (rule === 'style') return el.tagName === 'STYLE';
         if (rule === 'a') return el.tagName === 'A';
         if (rule === 'img' || rule === 'img, image') return el.tagName === 'IMG' || el.tagName === 'IMAGE';
@@ -221,6 +227,10 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
         const tagAttrMatch = /^([a-z0-9]+)\[([^\]=]+)="([^"]*)"\]$/i.exec(rule);
         if (tagAttrMatch) {
           return el.tagName === tagAttrMatch[1].toUpperCase() && el.getAttribute(tagAttrMatch[2].trim()) === tagAttrMatch[3];
+        }
+        const tagHasAttrMatch = /^([a-z0-9]+)\[([^\]=]+)\]$/i.exec(rule);
+        if (tagHasAttrMatch) {
+          return el.tagName === tagHasAttrMatch[1].toUpperCase() && el.hasAttribute(tagHasAttrMatch[2].trim());
         }
         if (rule.startsWith('[') && rule.endsWith(']')) {
           const inner = rule.slice(1, -1);
@@ -908,5 +918,247 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
     assert.equal(await r2.display('missing.xhtml'), false);
     assert.equal(await r2.display(0), true);
     r2.destroy();
+  });
+
+  test.it('运行态: 主动剥离书内远程字体/@import/媒体与内联外链，保留本地资源与超链接外跳', async () => {
+    const sb = createDomSandbox({ width: 800, height: 600 });
+    global.document = sb.hostDoc;
+
+    // 构造支持 link / style / img / video / image / a / span[style] 的 MockDOMParser
+    global.DOMParser = class {
+      parseFromString() {
+        const doc = new sb.MockDOMParser().parseFromString('<body><p>安全正文</p></body>');
+        const linkPreload = doc.createElement('link');
+        linkPreload.setAttribute('rel', 'preload');
+        linkPreload.setAttribute('as', 'font');
+        linkPreload.setAttribute('href', 'https://fastly.jsdelivr.net/font.woff2');
+        doc.head.appendChild(linkPreload);
+
+        const st = doc.createElement('style');
+        st.textContent = [
+          '@import url("https://cdn.example.com/ext.css");',
+          '@font-face { font-family: "HYQiHei"; src: url("https://fastly.jsdelivr.net/gh/Sec-ant/weread-scraper/public/fonts/HYQiHei_50S.woff2") format("woff2"); }',
+          'body { background-image: url("//cdn.example.com/bg.png"); }'
+        ].join('\n');
+        doc.head.appendChild(st);
+
+        const span = doc.createElement('span');
+        span.setAttribute('style', 'background-image: url("https://tracker.example.com/px.png"); color: red;');
+        span.textContent = '行内样式';
+        doc.body.appendChild(span);
+
+        const imgRemote = doc.createElement('img');
+        imgRemote.setAttribute('src', 'https://tracker.example.com/cover.png');
+        imgRemote.setAttribute('srcset', 'https://tracker.example.com/2x.png 2x, local.png 1x');
+        imgRemote.setAttribute('alt', '封面');
+        doc.body.appendChild(imgRemote);
+
+        const videoEl = doc.createElement('video');
+        videoEl.setAttribute('poster', '//cdn.example.com/poster.jpg');
+        videoEl.setAttribute('src', 'https://cdn.example.com/v.mp4');
+        doc.body.appendChild(videoEl);
+
+        const svgImg = doc.createElement('image');
+        svgImg.setAttribute('href', 'https://cdn.example.com/svg.png');
+        doc.body.appendChild(svgImg);
+
+        const extLink = doc.createElement('a');
+        extLink.setAttribute('href', 'https://example.com/ref');
+        extLink.textContent = '外部参考';
+        doc.body.appendChild(extLink);
+        return doc;
+      }
+    };
+
+    const renderer = EpubRenderer.create(sb.container);
+    const fakeBook = createFakeBook([{ href: 'ch0.xhtml', html: 'stub' }]);
+    fakeBook.resolveHref = (_base, href) => {
+      const [base, frag = ''] = String(href || '').split('#');
+      const idx = fakeBook.spine.findIndex((s) => s.href === base || s.zipPath === base);
+      return { zipPath: idx >= 0 ? fakeBook.spine[idx].zipPath : `OEBPS/${base}`, fragment: frag, spineIndex: idx };
+    };
+    await renderer.loadBook(fakeBook);
+    await renderer.display(0);
+
+    const authorCss = sb.iframeDoc.adoptedStyleSheets[1].text;
+    assert.ok(!authorCss.includes('fastly.jsdelivr.net') && !authorCss.includes('cdn.example.com'), 'authorSheet 不得残留任何远程 CSS URL');
+    assert.ok(!authorCss.includes('HYQiHei'), '纯远程 @font-face 应整块移除');
+
+    const sec = sb.iframeDoc.getElementById('epub-stage').querySelector('.epub-chapter');
+    assert.equal(sec.querySelectorAll('link').length, 0, '章节中不得残留 <link preload>');
+    const span = sec.querySelectorAll('span')[0];
+    assert.ok(!span.getAttribute('style').includes('tracker.example.com') && span.getAttribute('style').includes('none'), '内联 style 远程 url 应替换为 none');
+    const img = sec.querySelectorAll('img')[0];
+    assert.equal(img.getAttribute('src'), null, '远程 img[src] 应被移除');
+    assert.equal(img.getAttribute('srcset'), 'blob:mock/OEBPS/local.png 1x', 'img[srcset] 应仅保留本地候选并转为 blob');
+    const video = sec.querySelectorAll('video')[0];
+    assert.equal(video.getAttribute('poster'), null, '远程 video[poster] 应被移除');
+    assert.equal(video.getAttribute('src'), null, '远程 video[src] 应被移除');
+    const svgImg = sec.querySelectorAll('image')[0];
+    assert.equal(svgImg.getAttribute('href'), null, '远程 SVG <image href> 应被移除');
+    const extAnchor = sec.querySelectorAll('a')[0];
+    assert.equal(extAnchor.getAttribute('href'), 'https://example.com/ref', '普通 <a href> 外部跳转链接应完整保留');
+
+    renderer.destroy();
+  });
+
+  test.it('运行态: 跨章带 #fragment 跳转与 prev() 跨章回翻在异步图片解码撑开布局后仍精确对齐', async () => {
+    const sb = createDomSandbox({ width: 800, height: 600 });
+    const origCss = global.CSS;
+    global.document = sb.hostDoc;
+    global.CSS = { escape: (s) => String(s) };
+
+    // 1. 跨章带 #fragment 跳转：图片先在 400ms 窗口内解码撑开多栏，再由慢图在超时后继续撑开
+    let currentImg1 = null;
+    let currentImg2 = null;
+    let stageWidth = 1568; // 2 页 (columnStepPx = 768)
+    let fragRelFromStageContent = 800; // 第 2 页
+
+    const origCreateElement = sb.iframeDoc.createElement.bind(sb.iframeDoc);
+    const wrappedSetSrcdoc = Object.getOwnPropertyDescriptor(sb.iframe, 'srcdoc').set;
+    Object.defineProperty(sb.iframe, 'srcdoc', {
+      configurable: true,
+      get() { return sb.iframe._srcdoc || ''; },
+      set(val) {
+        wrappedSetSrcdoc.call(sb.iframe, val);
+        const st = sb.iframeDoc.getElementById('epub-stage');
+        Object.defineProperty(st, 'scrollWidth', {
+          configurable: true,
+          get() { return stageWidth; }
+        });
+      }
+    });
+
+    const origCreateRange = sb.iframeDoc.createRange.bind(sb.iframeDoc);
+    sb.iframeDoc.createRange = () => {
+      const r = origCreateRange();
+      r.getBoundingClientRect = () => {
+        const st = sb.iframeDoc.getElementById('epub-stage');
+        const left = 40 + fragRelFromStageContent - (st ? st.scrollLeft : 0);
+        return { left, top: 40, width: 100, height: 24, right: left + 100, bottom: 64 };
+      };
+      return r;
+    };
+
+    global.DOMParser = class {
+      parseFromString(raw) {
+        const doc = new sb.MockDOMParser().parseFromString(raw);
+        if (String(raw).includes('ch1-body')) {
+          const intro = doc.createElement('p');
+          intro.textContent = '引子段落';
+          doc.body.appendChild(intro);
+
+          const img1 = doc.createElement('img');
+          img1.setAttribute('src', 'fig1.png');
+          img1.complete = false;
+          currentImg1 = img1;
+          doc.body.appendChild(img1);
+
+          const img2 = doc.createElement('img');
+          img2.setAttribute('src', 'fig2.png');
+          img2.complete = false;
+          currentImg2 = img2;
+          doc.body.appendChild(img2);
+
+          const h2 = doc.createElement('h2');
+          const anchor = doc.createElement('a');
+          anchor.setAttribute('id', 'sec006');
+          h2.appendChild(anchor);
+          const titleText = doc.createTextNode('目标小节标题');
+          h2.appendChild(titleText);
+          doc.body.appendChild(h2);
+        }
+        return doc;
+      }
+    };
+    void origCreateElement;
+
+    const renderer = EpubRenderer.create(sb.container);
+    const fakeBook = createFakeBook([
+      { href: 'ch0.xhtml', html: '<body><p>ch0-body</p></body>' },
+      { href: 'ch1.xhtml', html: '<body><p>ch1-body</p></body>' }
+    ]);
+    fakeBook.resolveHref = (_base, href) => {
+      const [base, frag = ''] = String(href || '').split('#');
+      const idx = fakeBook.spine.findIndex((s) => s.href === base || s.zipPath === base);
+      return { zipPath: idx >= 0 ? fakeBook.spine[idx].zipPath : `OEBPS/${base}`, fragment: frag, spineIndex: idx };
+    };
+    try {
+      await renderer.loadBook(fakeBook);
+      await renderer.display(0);
+
+      // 启动跨章 #sec006 跳转：20ms 后 img1 解码使布局扩至 4 页，目标移到第 4 页；img2 保持超过 400ms 才晚到
+      setTimeout(() => {
+        stageWidth = 3104; // 4 页
+        fragRelFromStageContent = 2350; // 第 4 页 (3 * 768 = 2304)
+        currentImg1.complete = true;
+        currentImg1.dispatchEvent('load');
+      }, 20);
+
+      await renderer.display('ch1.xhtml#sec006');
+      let loc = renderer.getCurrentLocation();
+      assert.equal(loc.spineIndex, 1);
+      assert.equal(loc.page, 4, '在等待窗口内图片解码后应直接落到目标 #sec006 所在第 4 页');
+      assert.equal(loc.total, 4);
+
+      // 模拟超慢 img2 在 400ms 超时后才完成解码，进一步将总页数推至 5 页、#sec006 推至第 5 页
+      stageWidth = 3872; // 5 页
+      fragRelFromStageContent = 3120; // 第 5 页 (4 * 768 = 3072)
+      currentImg2.complete = true;
+      currentImg2.dispatchEvent('load');
+      await new Promise((r) => setTimeout(r, 20));
+
+      loc = renderer.getCurrentLocation();
+      assert.equal(loc.total, 5);
+      assert.equal(loc.page, 5, '慢图晚到后应按原 #sec006 意图重定位至第 5 页而非锁定旧 scrollLeft');
+
+      // 2. prev() 跨章回翻：ch1 -> ch0（ch0 含未解码大图，初始 2 页 -> 解码后 4 页 -> 慢图后 5 页）
+      let ch0Img1 = null;
+      let ch0Img2 = null;
+      stageWidth = 1568;
+      const prevParse = global.DOMParser;
+      global.DOMParser = class {
+        parseFromString(raw) {
+          if (!String(raw).includes('ch0-body')) return new prevParse().parseFromString(raw);
+          const doc = new sb.MockDOMParser().parseFromString('<body><p>第一章长正文</p></body>');
+          ch0Img1 = doc.createElement('img');
+          ch0Img1.setAttribute('src', 'c0_1.png');
+          ch0Img1.complete = false;
+          doc.body.appendChild(ch0Img1);
+          ch0Img2 = doc.createElement('img');
+          ch0Img2.setAttribute('src', 'c0_2.png');
+          ch0Img2.complete = false;
+          doc.body.appendChild(ch0Img2);
+          return doc;
+        }
+      };
+
+      // 先将当前页置回 ch1 第 1 页，再触发 prev() 跨章回翻 ch0
+      await renderer.display({ spineIndex: 1 });
+      stageWidth = 1568; // ch0 初始 2 页
+      setTimeout(() => {
+        stageWidth = 3104; // ch0 图片解码撑开至 4 页
+        ch0Img1.complete = true;
+        ch0Img1.dispatchEvent('load');
+      }, 20);
+
+      await renderer.prev();
+      loc = renderer.getCurrentLocation();
+      assert.equal(loc.spineIndex, 0);
+      assert.equal(loc.page, 4, 'prev() 跨章回翻应等待图片布局后直接落到真实末页 4/4');
+      assert.equal(loc.total, 4);
+
+      // 慢图 ch0Img2 晚到扩至 5 页，prev() 意图仍应追齐到末页 5/5
+      stageWidth = 3872;
+      ch0Img2.complete = true;
+      ch0Img2.dispatchEvent('load');
+      await new Promise((r) => setTimeout(r, 20));
+      loc = renderer.getCurrentLocation();
+      assert.equal(loc.total, 5);
+      assert.equal(loc.page, 5, '慢图晚到撑大总页数后应追齐到新末页 5/5');
+    } finally {
+      global.CSS = origCss;
+      renderer.destroy();
+    }
   });
 });

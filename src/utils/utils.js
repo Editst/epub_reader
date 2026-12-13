@@ -15,6 +15,37 @@ const HTML5_VOID_TAGS = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
   'link', 'meta', 'param', 'source', 'track', 'wbr'
 ]);
+const REMOTE_URL_PATTERN = /^(?:(?:https?|ftp|wss?):|\/\/)/i;
+
+function _splitCssTopLevel(str, delimiter) {
+  const parts = [];
+  let start = 0;
+  let quote = '';
+  let parenDepth = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '(') {
+      parenDepth++;
+    } else if (ch === ')' && parenDepth > 0) {
+      parenDepth--;
+    } else if (parenDepth === 0 && ch === delimiter) {
+      parts.push(str.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(str.slice(start));
+  return parts;
+}
 
 function _classifyReadingCodePoint(cp) {
   // 0 = other, 1 = CJK char, 2 = non-CJK word char, 3 = apostrophe (' or ’)
@@ -434,6 +465,88 @@ const Utils = {
         return `<${tagName}${attrs}></${tagName}>`;
       }
     );
+  },
+
+  /**
+   * 判断资源引用是否为会触发网络请求的远程 URL（含协议相对 //）。
+   * 单斜杠 ZIP 根路径（/OEBPS/...）、相对路径、blob:、data:、#fragment 均返回 false。
+   *
+   * @param {*} rawUrl
+   * @returns {boolean}
+   */
+  isRemoteResourceUrl(rawUrl) {
+    const trimmed = String(rawUrl || '').trim();
+    return REMOTE_URL_PATTERN.test(trimmed);
+  },
+
+  /**
+   * 剥离作者 CSS 中的远程子资源声明（@import、@font-face 远程源、普通 url(...) 降级为 none），
+   * 保留注释、local() 系统字体、data: 与 blob: 本地资源。
+   *
+   * @param {*} cssText
+   * @returns {string}
+   */
+  stripRemoteCssResources(cssText) {
+    if (!cssText || typeof cssText !== 'string') return '';
+    const comments = [];
+    let result = cssText.replace(/\/\*[\s\S]*?\*\//g, (c) => {
+      const idx = comments.length;
+      comments.push(c);
+      return `/*__REMOTE_CSS_CMT_${idx}__*/`;
+    });
+
+    result = result.replace(
+      /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))\s*\)|"([^"]*)"|'([^']*)')[^;]*;?/gi,
+      (full, u1, u2, u3, s1, s2) => {
+        const target = (u1 || u2 || u3 || s1 || s2 || '').trim();
+        return Utils.isRemoteResourceUrl(target) ? '' : full;
+      }
+    );
+
+    result = result.replace(/@font-face\s*\{([^}]*)\}/gi, (_full, body) => {
+      const decls = _splitCssTopLevel(body, ';');
+      const keptDecls = [];
+      let sawSrc = false;
+      let hasValidSrc = false;
+
+      for (const rawDecl of decls) {
+        const decl = rawDecl.trim();
+        if (!decl) continue;
+        const srcMatch = /^src\s*:\s*([\s\S]+)$/i.exec(decl);
+        if (!srcMatch) {
+          keptDecls.push(decl);
+          continue;
+        }
+        sawSrc = true;
+        const candidates = _splitCssTopLevel(srcMatch[1], ',');
+        const keptCandidates = [];
+        for (const rawCand of candidates) {
+          const cand = rawCand.trim();
+          if (!cand) continue;
+          let containsRemote = false;
+          cand.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))\s*\)/gi, (_, u1, u2, u3) => {
+            const ref = (u1 || u2 || u3 || '').trim();
+            if (Utils.isRemoteResourceUrl(ref)) containsRemote = true;
+          });
+          if (!containsRemote) keptCandidates.push(cand);
+        }
+        if (keptCandidates.length > 0) {
+          hasValidSrc = true;
+          keptDecls.push(`src: ${keptCandidates.join(', ')}`);
+        }
+      }
+
+      if (sawSrc && !hasValidSrc) return '';
+      if (keptDecls.length === 0) return '';
+      return `@font-face { ${keptDecls.join('; ')}; }`;
+    });
+
+    result = result.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))\s*\)/gi, (full, u1, u2, u3) => {
+      const ref = (u1 || u2 || u3 || '').trim();
+      return Utils.isRemoteResourceUrl(ref) ? 'none' : full;
+    });
+
+    return result.replace(/\/\*__REMOTE_CSS_CMT_(\d+)__\*\//g, (_, idxStr) => comments[Number(idxStr)] || '');
   }
 };
 

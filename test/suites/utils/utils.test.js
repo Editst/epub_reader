@@ -402,5 +402,38 @@ test.describe('安全与注入防护 (Utils)', () => {
     assert.equal(Utils.sanitizeColor(''), '#ffeb3b');
   });
 
+  test.it('isRemoteResourceUrl 与 stripRemoteCssResources 剥离远程 CSS 子资源并保留本地/data/local() 源', () => {
+    assert.equal(Utils.isRemoteResourceUrl('https://fastly.jsdelivr.net/gh/Sec-ant/weread-scraper/public/fonts/HYQiHei_50S.woff2'), true);
+    assert.equal(Utils.isRemoteResourceUrl('http://cdn.example.com/a.css'), true);
+    assert.equal(Utils.isRemoteResourceUrl('//cdn.example.com/a.woff2'), true);
+    assert.equal(Utils.isRemoteResourceUrl('ftp://files.example.com/a.ttf'), true);
+    assert.equal(Utils.isRemoteResourceUrl('/OEBPS/Styles/main.css'), false);
+    assert.equal(Utils.isRemoteResourceUrl('../Fonts/font.woff2'), false);
+    assert.equal(Utils.isRemoteResourceUrl('blob:chrome-extension://id/123'), false);
+    assert.equal(Utils.isRemoteResourceUrl('data:font/woff2;base64,AAA'), false);
+    assert.equal(Utils.isRemoteResourceUrl('#frag'), false);
+
+    const rawCss = [
+      '/* @import "https://example.com/commented.css"; */',
+      '@import url("https://cdn.example.com/remote.css");',
+      '@import "//cdn.example.com/proto.css" screen;',
+      '@font-face { font-family: "HYQiHei"; src: url("https://fastly.jsdelivr.net/gh/Sec-ant/weread-scraper/public/fonts/HYQiHei_50S.woff2") format("woff2"); font-weight: normal; }',
+      '@font-face { font-family: "MixedLocal"; src: local("PingFang SC"), url("https://cdn.example.com/pf.woff2") format("woff2"); }',
+      '@font-face { font-family: "MixedData"; src: url("data:font/woff2;base64,AAA;BBB,CCC") format("woff2"), url("//cdn.example.com/x.woff2"); }',
+      'body { background-image: url("https://tracker.example.com/px.png"); list-style-image: url(\'blob:mock/bullet.png\'); }'
+    ].join('\n');
+
+    const cleaned = Utils.stripRemoteCssResources(rawCss);
+    assert.ok(cleaned.includes('/* @import "https://example.com/commented.css"; */'), '注释内容应完整保留');
+    assert.ok(!cleaned.includes('cdn.example.com/remote.css'), '远程 @import 应被剥离');
+    assert.ok(!cleaned.includes('cdn.example.com/proto.css'), '协议相对 @import 应被剥离');
+    assert.ok(!cleaned.includes('HYQiHei_50S.woff2'), '纯远程 @font-face 应整块移除');
+    assert.ok(!cleaned.includes('HYQiHei'), '纯远程 @font-face 不应残留空壳声明');
+    assert.ok(cleaned.includes('local("PingFang SC")') && !cleaned.includes('pf.woff2'), '混合 @font-face 应保留 local() 并剥离远程源');
+    assert.ok(cleaned.includes('data:font/woff2;base64,AAA;BBB,CCC') && !cleaned.includes('x.woff2'), 'data URI 中的分号逗号不得破坏拆分');
+    assert.ok(cleaned.includes('background-image: none'), '远程背景图 url() 应降级为 none');
+    assert.ok(cleaned.includes('url(\'blob:mock/bullet.png\')'), '本地 blob: 资源应原样保留');
+  });
+
 });
 

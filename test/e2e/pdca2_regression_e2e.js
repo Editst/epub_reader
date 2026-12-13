@@ -97,13 +97,21 @@ function buildRegressionEpubBuffer() {
     '<li><a href="ch1.xhtml">第一章 正文测试</a></li>' +
     '<li><a href="ch2.xhtml">第二章 尾注区</a></li>' +
     '</ol></nav></body></html>';
-  // ch1 含不间断空格 \u00a0 与命名空间 epub:type="noteref" 脚注引用（指向含插图与公式的 ch2）
+  // ch1 含不间断空格 \u00a0、远程字体/CSS/图片污染（验证 CSP 零告警剥离）与命名空间 epub:type="noteref" 脚注引用
   const ch1Xhtml = '<?xml version="1.0" encoding="UTF-8"?>\n' +
     '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">' +
-    '<head><title/></head>' +
+    '<head><title/>' +
+    '<link rel="preload" as="font" href="https://fastly.jsdelivr.net/gh/Sec-ant/weread-scraper/public/fonts/HYQiHei_50S.woff2"/>' +
+    '<style>' +
+    '@import url("https://cdn.example.com/remote.css");' +
+    '@font-face { font-family: "HYQiHei"; src: url("https://fastly.jsdelivr.net/gh/Sec-ant/weread-scraper/public/fonts/HYQiHei_50S.woff2") format("woff2"); }' +
+    'p.remote-bg { background-image: url("https://cdn.example.com/bg.png"); }' +
+    '</style>' +
+    '</head>' +
     '<body>' +
     '<h1>第一章 正文测试</h1>' +
-    '<p>这里是一段包含 hello\u00a0world 词组以及注脚引用的文字<a epub:type="noteref" href="ch2.xhtml#fn1">[1]</a>。</p>' +
+    '<p class="remote-bg">这里是一段包含 hello\u00a0world 词组以及注脚引用的文字<a epub:type="noteref" href="ch2.xhtml#fn1">[1]</a>。</p>' +
+    '<img src="https://cdn.example.com/tracker.png" alt="远程图降级"/>' +
     '<p>下面还有一些填充文本以便分页和全文搜索校验。</p>' +
     '</body></html>';
   // ch2 故意包含未转义 `&` 以触发 XML -> HTML 回退并检验自闭合 <title/> 与 <a id="fn-mark"/> 展开
@@ -234,6 +242,7 @@ async function run() {
     pClient = await CDPClient.connect(targets.find((t) => t.type === 'page').webSocketDebuggerUrl);
     await pClient.send('Page.enable');
     await pClient.send('Runtime.enable');
+    await pClient.send('Log.enable');
 
     // 1. 打开 home.html：测伪造 ZIP 拦截 + 合规 EPUB 导入 + 备份导出/恢复往返
     await pClient.send('Page.navigate', { url: homeUrl });
@@ -386,6 +395,18 @@ async function run() {
 
     const uncaughtErrors = pClient.events.filter((e) => e.method === 'Runtime.exceptionThrown');
     assert.equal(uncaughtErrors.length, 0, `Chrome 执行期不得出现未捕获异常: ${JSON.stringify(uncaughtErrors)}`);
+
+    const cspOrConsoleErrors = pClient.events.filter((e) => {
+      if (e.method === 'Log.entryAdded') {
+        const entry = e.params?.entry;
+        return entry && (entry.source === 'security' || entry.level === 'error' || /Content Security Policy/i.test(entry.text || ''));
+      }
+      if (e.method === 'Runtime.consoleAPICalled' && e.params?.type === 'error') {
+        return true;
+      }
+      return false;
+    });
+    assert.equal(cspOrConsoleErrors.length, 0, `Chrome 执行期不得出现 CSP Violation 或 console error: ${JSON.stringify(cspOrConsoleErrors)}`);
 
     console.log(JSON.stringify({ ok: true, homeResult, footnoteResult, layoutCheck, searchCheck }, null, 2));
   } finally {

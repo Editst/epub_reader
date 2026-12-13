@@ -564,13 +564,23 @@
           comments.push(c);
           return `/*__CSS_CMT_${idx}__*/`;
         });
+        const isRemoteUrl = (ref) => (
+          typeof Utils !== 'undefined' && typeof Utils.isRemoteResourceUrl === 'function'
+            ? Utils.isRemoteResourceUrl(ref)
+            : /^(?:(?:https?|ftp|wss?):|\/\/)/i.test(String(ref || '').trim())
+        );
 
-        // 递归展开 @import（防循环依赖，跳过已屏蔽注释）
+        // 递归展开 @import（防循环依赖，跳过已屏蔽注释，并主动剥离远程 @import）
         const importRe = /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)'"\s]+))\s*\)|"([^"]+)"|'([^']+)')\s*([^;]*);/gi;
         const imports = [...result.matchAll(importRe)];
         for (const m of imports) {
           const rawTarget = (m[1] || m[2] || m[3] || m[4] || m[5] || '').trim();
-          if (!rawTarget || /^(data:|blob:|https?:)/i.test(rawTarget)) continue;
+          if (!rawTarget) continue;
+          if (isRemoteUrl(rawTarget)) {
+            result = result.replace(m[0], '');
+            continue;
+          }
+          if (/^(data:|blob:)/i.test(rawTarget)) continue;
           const targetPath = resolveHref(basePath, rawTarget).zipPath;
           const importedCss = await getRewrittenCss(targetPath, seenSet);
           if (destroyed) return '';
@@ -579,12 +589,12 @@
           result = result.replace(m[0], () => replacement);
         }
 
-        // 改写 url(...)（支持引号内括号如 fig (1).png，并保留外部片段 #id）
+        // 改写 url(...)（支持引号内括号如 fig (1).png，并保留外部片段 #id；跳过远程链接交由后置剥离）
         const urlRe = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)'"\s]+))\s*\)/gi;
         const matches = [...result.matchAll(urlRe)];
         for (const m of matches) {
           const rawRef = (m[1] || m[2] || m[3] || '').trim();
-          if (!rawRef || /^(data:|blob:|https?:|#)/i.test(rawRef)) continue;
+          if (!rawRef || /^(data:|blob:|#)/i.test(rawRef) || isRemoteUrl(rawRef)) continue;
           const resolvedRef = resolveHref(basePath, rawRef);
           const blobUrl = await getAssetBlobUrl(resolvedRef.zipPath);
           if (destroyed) return '';
@@ -594,7 +604,11 @@
           }
         }
 
-        return result.replace(/\/\*__CSS_CMT_(\d+)__\*\//g, (_, idxStr) => comments[Number(idxStr)] || '');
+        const restored = result.replace(/\/\*__CSS_CMT_(\d+)__\*\//g, (_, idxStr) => comments[Number(idxStr)] || '');
+        if (typeof Utils !== 'undefined' && typeof Utils.stripRemoteCssResources === 'function') {
+          return Utils.stripRemoteCssResources(restored);
+        }
+        return restored;
       }
 
       async function getRewrittenCss(cssPath, seenSet = new Set()) {

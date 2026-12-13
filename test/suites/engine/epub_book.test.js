@@ -408,6 +408,27 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
       assert.ok(css.includes('url("blob:css-'), '引号内含括号的文件名 fig (1).png 应被正确改写');
       assert.ok(css.includes('#blur")'), '外部 SVG 片段 url("fx.svg#blur") 应保留 #blur');
       book.destroy();
+
+      // 3. rewriteCssText 主动剥离远程 @import、远程 @font-face 与普通远程 url(...)，保留本地字体与 blob 资源
+      const remoteBookBytes = makeZip(new Map([
+        ['META-INF/container.xml', Buffer.from(`<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>`)],
+        ['OEBPS/content.opf', Buffer.from(`<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>RemoteStrip</dc:title></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="css" href="remote.css" media-type="text/css"/><item id="f" href="local.woff2" media-type="font/woff2"/></manifest><spine><itemref idref="c1"/></spine></package>`)],
+        ['OEBPS/ch1.xhtml', Buffer.from(`<html><body><p>正文</p></body></html>`)],
+        ['OEBPS/local.woff2', Buffer.from('woff2')],
+        ['OEBPS/remote.css', Buffer.from([
+          '@import url("https://cdn.example.com/base.css");',
+          '@font-face { font-family: "RemoteOnly"; src: url("https://fastly.jsdelivr.net/gh/Sec-ant/weread-scraper/public/fonts/HYQiHei_50S.woff2") format("woff2"); }',
+          '@font-face { font-family: "MixedFont"; src: url("local.woff2") format("woff2"), url("https://cdn.example.com/fallback.woff2") format("woff2"); }',
+          'p { background-image: url("//cdn.example.com/bg.png"); }'
+        ].join('\n'))]
+      ]));
+      const remoteBook = await EpubBook.open(remoteBookBytes);
+      const rewritten = await remoteBook.getRewrittenCss('OEBPS/remote.css');
+      assert.ok(!rewritten.includes('cdn.example.com') && !rewritten.includes('fastly.jsdelivr.net'), 'rewriteCssText 不得透传任何远程资源 URL');
+      assert.ok(!rewritten.includes('RemoteOnly'), '纯远程 @font-face 应被整块移除');
+      assert.ok(rewritten.includes('MixedFont') && rewritten.includes('url("blob:css-'), '混合 @font-face 应保留包内字体并转为 blob URL');
+      assert.ok(rewritten.includes('background-image: none'), '远程背景图应降级为 none');
+      remoteBook.destroy();
     } finally {
       global.DOMParser = origDOMParser;
       global.URL = origURL;
