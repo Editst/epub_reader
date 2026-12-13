@@ -671,7 +671,7 @@
         if (!this._isRecord(parsed)) return { replayed: 0, failed: 0 };
         map = parsed;
       } catch (_err) {
-        try { localStorage.removeItem(PENDING_FLUSH_KEY); } catch (_) {}
+        try { localStorage.removeItem(PENDING_FLUSH_KEY); } catch (_removeErr) { /* ignore storage cleanup error */ }
         return { replayed: 0, failed: 0 };
       }
 
@@ -834,24 +834,6 @@
     },
 
     // ── Files & Import & LRU ─────────────────────────────────────────────────
-
-    async _readRangeBytes(data, start, end) {
-      if (!data || start < 0 || end <= start) return null;
-      if (typeof data.slice === 'function') {
-        const sliced = data.slice(start, end);
-        if (typeof sliced.arrayBuffer === 'function') return new Uint8Array(await sliced.arrayBuffer());
-        if (sliced instanceof ArrayBuffer) return new Uint8Array(sliced);
-        if (ArrayBuffer.isView(sliced)) return new Uint8Array(sliced.buffer, sliced.byteOffset, sliced.byteLength);
-      }
-      if (typeof data.arrayBuffer === 'function') {
-        return new Uint8Array((await data.arrayBuffer()).slice(start, end));
-      }
-      if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(start, end));
-      if (ArrayBuffer.isView(data)) {
-        return new Uint8Array(data.buffer, data.byteOffset + start, Math.min(data.byteLength - start, end - start));
-      }
-      return null;
-    },
 
     async _readPrefixBytes(data, maxBytes) {
       if (!data) return null;

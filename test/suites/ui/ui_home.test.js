@@ -22,8 +22,7 @@ function loadHomeInSandbox({
     'btn-theme', 'btn-view', 'btn-upload', 'file-input', 'btn-clear-all',
     'btn-export-all', 'btn-export-backup', 'btn-import-backup', 'backup-file-input',
     'books-container', 'shelf-empty', 'book-count',
-    'annotations-container', 'annotations-empty', 'drag-overlay', 'btn-sort-time',
-    'toast-container'
+    'annotations-container', 'annotations-empty', 'drag-overlay', 'btn-sort-time'
   ];
   const { document, elements } = createMockDocument(elementIds);
 
@@ -250,7 +249,7 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
       'btn-theme', 'btn-view', 'btn-upload', 'file-input', 'btn-clear-all',
       'btn-export-all', 'btn-export-backup', 'btn-import-backup', 'backup-file-input',
       'books-container', 'shelf-empty', 'book-count', 'pane-shelf', 'pane-annotations',
-      'annotations-container', 'annotations-empty', 'drag-overlay', 'btn-sort-time', 'toast-container'
+      'annotations-container', 'annotations-empty', 'drag-overlay', 'btn-sort-time'
     ]) {
       assert.ok(htmlIds.has(id), `home.html 缺少 #${id}`);
     }

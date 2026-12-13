@@ -664,25 +664,6 @@ const Utils = {
     return parts.join('/');
   },
 
-  parseXhtmlDocument(rawHtml, preferXml = true) {
-    if (!rawHtml) return null;
-    if (typeof rawHtml === 'object' && typeof rawHtml.querySelector === 'function') return rawHtml;
-    if (typeof DOMParser === 'undefined') return null;
-    const source = String(rawHtml);
-    const parser = new DOMParser();
-    if (preferXml) {
-      try {
-        const xhtmlDoc = parser.parseFromString(source, 'application/xhtml+xml');
-        if (xhtmlDoc && !xhtmlDoc.querySelector?.('parsererror')) return xhtmlDoc;
-      } catch (_) { /* fallback to text/html */ }
-    }
-    const stripped = source.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
-    const expanded = typeof Utils.expandSelfClosingNonVoidTags === 'function'
-      ? Utils.expandSelfClosingNonVoidTags(stripped)
-      : stripped;
-    return parser.parseFromString(expanded, 'text/html');
-  },
-
   isTocHrefMatch(itemHref, currentHref) {
     if (!itemHref || !currentHref) return false;
     const normItem = Utils.normalizePath(itemHref);

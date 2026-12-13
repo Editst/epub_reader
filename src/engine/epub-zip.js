@@ -15,7 +15,7 @@
   const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
   const latin1Decoder = new TextDecoder('latin1');
   let gb18030Decoder = null;
-  try { gb18030Decoder = new TextDecoder('gb18030', { fatal: false }); } catch (_) {}
+  try { gb18030Decoder = new TextDecoder('gb18030', { fatal: false }); } catch (_err) { gb18030Decoder = null; }
 
   function _collapsePathSegments(rawPath) {
     const parts = [];
