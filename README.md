@@ -7,7 +7,7 @@ Chrome MV3 EPUB 阅读器扩展。无框架、无构建步骤，直接加载 `sr
 
 ## 核心功能
 
-- 本地书架：导入 `.epub`，管理最近阅读、封面、阅读时间、阅读进度及全量 JSON 备份导出/恢复。
+- 本地书架：导入 `.epub`（支持内容指纹跨文件名去重），管理最近阅读、封面、阅读时间、阅读进度及支持 `merge`/`replace` 模式的 JSON 备份导出/恢复。
 - 阅读体验：分页/滚动布局、目录、书签、全文搜索、主题、字号、行距和字体设置。
 - 标注笔记：多色高亮、纯笔记、全局标注管理和 Markdown 导出（基于浏览器原生 `CSS.highlights` 与 W3C 文本片段引用定位）。
 - 注释与图片：EPUB 脚注/尾注弹窗（`<dialog>`）、图片放大查看。
@@ -30,8 +30,8 @@ Chrome MV3 EPUB 阅读器扩展。无框架、无构建步骤，直接加载 `sr
 ```bash
 node test/run_tests.js
 node --test-name-pattern="ReaderPersistence" test/run_tests.js
-node test/e2e/run_e2e.js
-node test/bench/run_bench.js --chrome
+CHROME_PATH=/usr/bin/chromium node test/e2e/run_e2e.js
+node test/bench/run_bench.js          # 静态指标与空 catch 门禁（加 --chrome 运行真机基准）
 ```
 
 基于 Chrome CDP 的基准测试与 E2E 回归验证会直接加载 `src/` 与本地 EPUB 样本，覆盖首帧耗时、分页/滚动布局切换、千条高亮绘制、Blob URL 泄漏及全链路阅读交互与备份恢复。

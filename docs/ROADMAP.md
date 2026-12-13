@@ -30,9 +30,6 @@
 
 ## 活跃技术债
 
-- **M6：双可见标签页同书阅读时长重复累计**
-  - 触发条件：同一本书在两个可见标签页同时阅读。
-  - 影响：`bookMeta.time` 与速度样本偏大，ETA 偏乐观。
-  - 验收：引入单 Reader 计时 leader（心跳租约或 BroadcastChannel 协调），非 leader 暂停计时；双标签回归验证只累计一份。
+当前无未决 P0/P1 技术债。
 
-> 注：原 `M3`（滚动模式 relocated 热路径写放大）与 `M12`（统一导航锁）已随 v3.2.0 原生引擎、500 ms 尾沿防抖与 `navLock + navQueue` 收口解决，详情见 `CHANGELOG.md`。
+> 注：原 `M3`（滚动模式 relocated 热路径写放大）、`M12`（统一导航锁）已随 v3.2.0 收口；`M6`（双可见标签页同书阅读时长重复累计）已随 v3.3.1 通过 `navigator.locks` 单 Leader 锁收口并通过单测验证，详情见 `CHANGELOG.md`。
