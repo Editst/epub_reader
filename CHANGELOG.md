@@ -7,16 +7,19 @@
 ## [3.0.1] - 2026-12-13
 
 ### fix
-- **原生 EPUB 引擎与锚点定位修复 (`epub-zip.js`, `epub-anchor.js`, `epub-book.js`, `epub-renderer.js`)**：
-  - 修复 `EpubZip` 对 Stored (`method === 0`) 且带 Data Descriptor 条目的大小核对、2 字节压缩流边界及空归档处理；显式拒绝加密条目与越界 LFH 偏移，统一清理 `DecompressionStream` 流引用。
-  - 修复 `EpubAnchor` 对 `NaN` / 非数字坐标校验、元素边界点位向后代文本节点回落定位，以及 `\u00a0` / 跨空白场景下的 `findNthOccurrence` 与 `resolveWithQuote` 自愈匹配。
-  - 修复 `EpubBook` 纯文本提取对 XML 声明/注释/嵌套跳读标签的剥离一致性、URL 编码与大小写路径解析、`getAssetBlobUrl` 并发解压去重及 `ensureMetricsAndCorpus()` 失败后的重试恢复。
-  - 修复 `EpubRenderer` 点击命中矩形精确判定 (`_findHitRangeRect`)、划词多行主矩形选取 (`_pickSelectionRect`)、高亮点击在弹窗打开或 `collapsed` 失效时的误触防御、固定版式缩放与双栏奇数列尾页补白对齐、滚动窗口顶章回收偏移。
-- **IndexedDB 存储并发一致性与持久化边界 (`utils/storage.js`, `reader-persistence.js`)**：
-  - 消除 `removeBook`、`removeAllBooks`、跨标签广播、过期 `expectedEpoch` 封面写入及并发 `updateHighlights` / `updateBookmarks` 的单事务 ACID 与失配漏洞；收口 KV 热读短路径缓存，补全 `IDBOpenDBRequest` `blockedTimer` 超时保护与单事务原子会话刷盘 (`flushSessionBundle`)。
-- **UI 交互隔离、重排锁与 WCAG AA 对比度 (`reader-ui.js`, `highlights.js`, `annotations.js`, `image-viewer.js`, `bookmarks.js`, `toc.js`, `search.js`, `home.js`, `popup.js`, `themes.css`)**：
-  - 修正 `ReaderUi` `_beginReflow` / `_releaseReflow` 重排锁唯一所有权与 `_sharedSidebarPanels`（含 `#settings-panel`）互斥；原生 `<dialog>` 开启时统一拦截 TOC/Search/Shortcuts 穿透并修复外部偏好应用 (`skipSave`) 与自定义背景色对比度自动适配（≥ 4.5:1）。
-  - 修复高亮弹窗左侧 300 px 边界夹紧与 `.flip` 垂直防重叠、脚注 `<template>` 属性黑名单加固与纯 DOM Fragment 注入、`data-body-name` 笔记识别、图片双击 1x/2x 切换与 Pointer/Mouse 事件隔离、Home 全局拖放与 `_isImporting` 重入保护、LRU 淘汰条目标记及 WCAG AA 配色达标。
+- **原生 EPUB 引擎、定位与搜索修复 (`epub-zip.js`, `epub-anchor.js`, `epub-book.js`, `epub-renderer.js`, `reader-runtime.js`, `search.js`, `manifest.json`)**：
+  - 修复 `EpubZip` 对 Stored (`method === 0`) 且带 Data Descriptor 条目的大小核对、2 字节压缩流边界及 0 字节 `deflate` 流的异常吞吐；显式拒绝加密条目（`flags & 1`）与越界 LFH 偏移，统一清理 `DecompressionStream` 流引用，并以原始未裁剪名过滤 ZIP 目录伪条目、保留含 `#`/`?` 的真实路径键（`resolveCanonicalPath`）。
+  - 修复 `EpubAnchor` 对 `NaN` / 非数字坐标校验、元素边界点位向后代文本节点回落定位（`compareDocumentPosition` 位掩码修正）、`capturePageStart` 内容区首行探测与跨行二分单调性，以及 `\u00a0` / 跨空白场景下的 `findNthOccurrence` 与 `resolveWithQuote` 自愈匹配；补充与语料一致的不可见/跳读节点过滤。
+  - 修复 `EpubBook` 纯文本提取对 `<?xml?>`/`<!DOCTYPE>` 声明与嵌套跳读标签的剥离一致性、常用实体与 `&nbsp;` 归一化、URL 编码与大小写路径解析、`getAssetBlobUrl` 并发解压去重及 `ensureMetricsAndCorpus()` 失败后的重试恢复；收紧竖排（`vertical-rl`）检测。
+  - 修复进度条拖动丢失章内 `ratio` 问题（`displayPercentage()` 直传 `{ spineIndex, ratio }` 并在渲染建完文本索引后精准定位）；修复 `EpubRenderer` 滚动模式向上 `prepend` 导致 `chapterIndices` 插入序错乱、顶部回收漏算 `48px margin-bottom` 与短章无法填满视口死锁，以及分页双栏奇数列宽累计 1 px 劈字、`_scrollToOffsetInChapter` 漏减 `STAGE_PADDING_X`、`pre-paginated` 缩放、iframe `wheel` 走 `navQueue` 队列、双栏奇数列尾页 `.epub-tail-spacer` 补白、内联 `<style>` `rewriteCssText` 改写和图片异步解码重算总页数。
+  - 加固 `@layer epub-author` 隔离并剥离破坏性作者 `!important` 以保障用户主题与字号覆盖；修复高亮点击命中矩形精确判定（`_findHitRangeRect`）、划词多行主矩形选取（`_pickSelectionRect`）、弹窗开启或 `collapsed` 失效时的误触防御；强化 `meta[http-equiv="refresh" i]`、音视频/SVG 资源重写、CSP `media-src 'self' blob:` 限制及 `destroy()` 资源定时器全量释放；`search.js` 发起新搜索前清理旧 `search-hit` 并保留前后文以支持高亮跳转自愈兜底。
+- **IndexedDB 存储并发一致性、存量迁移与跨页同步 (`legacy-migration.js`, `utils/storage.js`, `reader-persistence.js`, `reader-runtime.js`, `reader.js`, `bookmarks.js`, `highlights.js`, `home.js`)**：
+  - 加固 `LegacyMigration`：事务内二次检查 `migrated_v5` 并发竞争、增加 `_migratedV5` 内存短路消除每次 `connect()` 重复 `kv` 查询；LRU 淘汰书不再全局阻塞锚点迁移，重导打开时按书即时补迁；修正 `parseLegacyCfiInfo` `stepHint` 与 `<script>/<style>` 剥离、主键碰撞去重并保护首次备份快照不被后续重跑覆盖。
+  - 将 `_updateBookChildRecords` 重构为单 `[books, storeName]` `readwrite` 事务原子读改写并消除 `updateHighlights` / `updateBookmarks` 跨事务 Lost Update；`touchBookOpened` 与 `flushSessionBundle` 刷新 `lastOpened`、解除 `speedSample`/`speedPatch` 互斥；补全 `IDBOpenDBRequest` `blockedTimer` 超时保护、`expectedEpoch` 封面串写拦截及单事务原子会话刷盘（`flushSessionBundle`），并将 `removeBook` / `removeAllBooks` 原子清空与 `BroadcastChannel` 跨页实时同步闭环（清空书架时 Reader 实时卸载，移除失效的 `chrome.storage.onChanged` 死监听）。
+  - 修复 `hasFile === false` 已淘汰书籍点击即时短路提示重导、`reader-persistence.js` 补充 `pagehide` 与 `unmount()` 聚合刷盘、阅读计时器仅按页面可见且聚焦累计活跃时间，以及纯图无字书（`totalUnits === 0`）速度显示 `'--'`。
+- **UI 交互隔离、重排锁、WCAG AA 对比度与文档契约 (`reader-ui.js`, `highlights.js`, `annotations.js`, `image-viewer.js`, `bookmarks.js`, `toc.js`, `home.js`, `popup.js`, `themes.css`, `docs/architecture.md`)**：
+  - 恢复 `ReaderUi` `_beginReflow` / `_releaseReflow` / `_reflowOwner` 唯一所有权与 `cancelReflow()` 消除快速滑块/切字体导致的 `isResizing` 死锁；将 `#settings-panel` 纳入右侧互斥面板列表、修复外部偏好同步（`skipSave`）与自定义背景色宿主变量同步；把 `state.isBookLoaded = true` 提前至首屏位置同步前修复首屏书签按钮不点亮；`<dialog open>` 期间统一拦截方向键/`S`/`T`/`F`/目录/搜索底层穿透。
+  - 修复高亮笔记弹窗左侧 `300 px` 边界夹紧与 `.flip` 垂直防重叠、移除多余 `#annotation-overlay` 与图片查看器双层遮罩；脚注 `<template>` 黑名单补全并以 `replaceChildren(template.content)` 消除二次解析 mXSS、透传 `data-body-name` 支持 FB2 笔记、切章置 `cancelled = true`；图片查看器补充双击 `1x`/`2x` 缩放切换与 Pointer/Mouse 事件隔离；`bookmarks.js` 侧栏删除书签复用 `isBookmarked()` ±0.5% 容差同步；`toc.js` 支持同章多 `#fragment` 精确匹配；修复 Home 拖放 `_isImporting` 重入保护、Popup/Home 淘汰书籍标识及 4 套预设主题与标注徽章全部达到 WCAG AA（≥ 4.5:1）对比度，并同步修正 `docs/architecture.md` 10 项文档与接口契约漂移。
 
 ### refactor
 - **代码精简与死分支清理 (`storage.js`, `annotations.js`, `reader.html`, `reader-ui.js`, `home.js`, `popup.js`)**：

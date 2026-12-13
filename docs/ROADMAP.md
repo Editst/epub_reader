@@ -17,8 +17,11 @@
 
 ## v3.1 — 存量迁移收尾（Post-3b，稳定使用一版后执行）
 
-- [ ] 清理仍保留在 `chrome.storage.local` 的 v2.6.x 历史兼容旧键（当前 v3.0.x 保留作回退安全网）。
-- [ ] 整文件删除 `src/utils/legacy-migration.js`，并从 `reader.html`、`home.html`、`popup.html` 与 `sys_integrity.test.js` 移除对应依赖。
+> 确保用户从 v2.6.x 平稳过渡并在 `v3.0.x` 稳定运行至少一个完整发布周期后，集中清除历史迁移载荷：
+
+- [ ] 清理仍保留在 `chrome.storage.local` 的 v2.6.x 历史兼容旧键（`preferences`、`recentBooks`、`bookMeta_*`、`highlights_*`、`bookmarks_*`、`deletedBook_*`，当前 `v3.0.x` 保留作回退安全网）。
+- [ ] 整文件移除 `src/utils/legacy-migration.js`（回收约 `22.7 KB` / `522 SLOC`），并从 `reader.html`、`home.html`、`popup.html` 移除对应 `<script>` 依赖。
+- [ ] 在 `EpubStorage.connect()` 移除旧库迁移调用与 `locations` 兼容表分支，同步更新 `test/suites/system/sys_integrity.test.js`、`docs/architecture.md` 与 `AGENTS.md`。
 
 ## 未来评估 — 大文件与阅读体验增强
 
