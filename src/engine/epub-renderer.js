@@ -397,7 +397,7 @@
           .epub-tail-spacer { break-before: column; height: 1px; width: 1px; visibility: hidden; }
           #epub-stage.is-positioning { visibility: hidden; }
           img, svg, video { max-width: 100% !important; max-height: calc(${vh - STAGE_PADDING_Y * 2}px) !important; width: auto; height: auto !important; object-fit: contain; break-inside: avoid; }
-          a.__epub-fn-ref { cursor: pointer !important; text-decoration: none !important; border-bottom: 1px dotted currentColor !important; }
+          a.__epub-fn-ref, a[role="doc-noteref"], a[epub\:type~="noteref"] { cursor: pointer; text-decoration: none; border-bottom: 1px dotted currentColor; }
           ::highlight(hl-yellow) { background-color: rgba(255, 235, 59, 0.45); }
           ::highlight(hl-green) { background-color: rgba(165, 214, 167, 0.45); }
           ::highlight(hl-blue) { background-color: rgba(144, 202, 249, 0.45); }

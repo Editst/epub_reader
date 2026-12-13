@@ -97,6 +97,7 @@ const _POPUP_BLOCKED_TAGS = new Set([
 ]);
 
 const _hookedSections = new WeakSet();
+const _docContextCache = new WeakMap();
 
 function _hasSup(link) {
   if (!link) return false;
@@ -565,46 +566,9 @@ const Annotations = {
         this.renderer.on('chapter-rendered', (payload) => {
           this._hookChapter(payload, mountCtx);
         }),
-        this.renderer.on('link-click', ({ element }) => {
-          const fnHref = element?.getAttribute?.(_FN_DATA_ATTR);
-          if (!fnHref || !this._isCurrentContext(mountCtx)) return;
-          const chapterEl = element.closest?.('.epub-chapter');
-          const spineIndex = _asSpineIndex(chapterEl?.dataset?.spineIndex);
-          const spineItem = _getSpineItemAt(this.book, spineIndex);
-          const doc = element.ownerDocument;
-          const sectionKey = chapterEl || doc;
-          const cancelToken = (sectionKey && this._chapterCancelTokens.get(sectionKey)) || { cancelled: false };
-          Promise.resolve(this.showFootnote(
-            fnHref,
-            {
-              doc,
-              document: doc,
-              sectionEl: chapterEl || null,
-              spineIndex,
-              zipPath: spineItem?.zipPath || spineItem?.href || ''
-            },
-            cancelToken,
-            mountCtx
-          )).then((shown) => {
-            if (shown || cancelToken?.cancelled || !this._isCurrentContext(mountCtx)) return;
-            const nav = this.navigate || ((t) => mountCtx.renderer?.display?.(t));
-            if (typeof nav !== 'function') return;
-            const parsed = _parseHref(fnHref);
-            let fallbackTarget = fnHref;
-            if (!parsed.sectionHref && parsed.fragmentId && spineIndex >= 0) {
-              fallbackTarget = { spineIndex, fragment: parsed.fragmentId };
-            } else if (spineItem?.zipPath && typeof this.book?.resolveHref === 'function') {
-              const resolved = this.book.resolveHref(spineItem.zipPath, fnHref);
-              if (resolved && resolved.spineIndex >= 0) {
-                fallbackTarget = { spineIndex: resolved.spineIndex, fragment: resolved.fragment || '' };
-              }
-            }
-            Promise.resolve(nav(fallbackTarget)).catch((err) => {
-              console.warn('[Annotations] footnote fallback navigation failed:', fnHref, err);
-            });
-          }).catch((err) => {
-            console.warn('[Annotations] showFootnote click failed:', fnHref, err);
-          });
+        this.renderer.on('link-click', (payload) => {
+          if (!payload || payload._handledByAnnotations) return;
+          this.tryHandleLinkClick(payload, mountCtx);
         })
       );
     }
@@ -1178,16 +1142,18 @@ const Annotations = {
         this._targetIdIndex.delete(targetId);
       }
 
-      // Method 4: brute-force scan with raw HTML string pre-filter before DOMParser
-      if (targetId && sectionHref && typeof activeBook.getSectionRawHtml === 'function') {
+      // Method 4: reverse-order scan (endnotes typically sit at back of book) via zip.readText to bypass sectionHtmlCache
+      if (targetId && sectionHref && (typeof activeBook.zip?.readText === 'function' || typeof activeBook.getSectionRawHtml === 'function')) {
         const count = _getSpineItemCount(activeBook);
-        for (let i = 0; i < count; i++) {
+        for (let i = count - 1; i >= 0; i--) {
           if (cancelToken?.cancelled || !this._isCurrentContext(context)) return null;
           const item = _getSpineItemAt(activeBook, i);
           if (!item) continue;
           const idx = _asSpineIndex(item.index) >= 0 ? item.index : i;
           try {
-            const rawHtml = await activeBook.getSectionRawHtml(idx);
+            const rawHtml = (typeof activeBook.zip?.readText === 'function' && item.zipPath)
+              ? await activeBook.zip.readText(item.zipPath)
+              : await activeBook.getSectionRawHtml(idx);
             if (cancelToken?.cancelled || !this._isCurrentContext(context)) return null;
             if (!rawHtml || (typeof rawHtml === 'string' && !rawHtml.includes(targetId))) continue;
             const cacheKey = item.zipPath || item.href || String(idx);
@@ -1286,44 +1252,92 @@ const Annotations = {
 
   // ── Chapter render hook ───────────────────────────────────────────────────
 
-  _hookChapter({ spineIndex, doc, sectionEl }, context = this._currentContext()) {
-    if (!this._isCurrentContext(context)) return;
-    const root = sectionEl || doc;
-    if (!root || typeof root.querySelectorAll !== 'function' || _hookedSections.has(root)) return;
-    _hookedSections.add(root);
-
-    const spineItem = _getSpineItemAt(context.book, spineIndex);
+  _getOrBuildDocContext(root, spineIndex, book) {
+    if (root && _docContextCache.has(root)) return _docContextCache.get(root);
+    const spineItem = _getSpineItemAt(book, spineIndex);
     const contents = {
       doc: root,
-      sectionEl: sectionEl || null,
+      sectionEl: root?.classList?.contains?.('epub-chapter') ? root : null,
       spineIndex,
       zipPath: spineItem?.zipPath || spineItem?.href || ''
     };
+    const ctx = this._buildDocContext(root, contents, book);
+    if (root) _docContextCache.set(root, ctx);
+    return ctx;
+  },
 
-    // Phase 0 ────────────────────────────────────────────────────────────────
-    const ctx = this._buildDocContext(root, contents, context.book);
-    if (ctx.isGlobalTocDoc) return;
+  /**
+   * Click-time footnote detection: preserves native <a href> accessibility
+   * and eliminates O(links) chapter-render DOM scans.
+   * Returns true if the link was claimed as a footnote reference.
+   */
+  tryHandleLinkClick(payload, mountCtx = this._currentContext()) {
+    const element = payload?.element;
+    if (!element || !this._isCurrentContext(mountCtx)) return false;
+    const preStampedHref = element.getAttribute?.(_FN_DATA_ATTR);
+    const rawHref = preStampedHref || payload?.href || element.getAttribute?.('href') || '';
+    if (!rawHref) return false;
 
-    // Stamp footnote reference links (read-before-write) ──────────────────────
-    const links = root.querySelectorAll('a[href]');
-    const footnoteTargets = [];
-    for (let i = 0; i < links.length; i++) {
-      const link = links[i];
-      if (this.isBackLink(link, ctx))      continue;
-      if (!this.isFootnoteLink(link, ctx)) continue;
-      footnoteTargets.push({ link, href: link.getAttribute('href') });
+    const chapterEl = element.closest?.('.epub-chapter');
+    const spineIndex = Number.isInteger(payload?.sourceSpineIndex)
+      ? payload.sourceSpineIndex
+      : _asSpineIndex(chapterEl?.dataset?.spineIndex);
+    const spineItem = _getSpineItemAt(mountCtx.book || this.book, spineIndex);
+    const doc = element.ownerDocument;
+    const root = chapterEl || doc;
+
+    if (!preStampedHref) {
+      if (!root) return false;
+      const ctx = this._getOrBuildDocContext(root, spineIndex, mountCtx.book || this.book);
+      if (ctx.isGlobalTocDoc) return false;
+      if (this.isBackLink(element, ctx)) return false;
+      if (!this.isFootnoteLink(element, ctx)) return false;
+      element.classList?.add?.(_FN_CSS_CLASS);
     }
 
-    for (let i = 0; i < footnoteTargets.length; i++) {
-      const { link, href } = footnoteTargets[i];
-      link.setAttribute(_FN_DATA_ATTR, href);
-      if (typeof link.removeAttribute === 'function') {
-        link.removeAttribute('href');
-      } else {
-        delete link.href;
+    if (payload && typeof payload === 'object') payload._handledByAnnotations = true;
+
+    const sectionKey = chapterEl || doc;
+    const cancelToken = (sectionKey && this._chapterCancelTokens.get(sectionKey)) || { cancelled: false };
+    Promise.resolve(this.showFootnote(
+      rawHref,
+      {
+        doc,
+        document: doc,
+        sectionEl: chapterEl || null,
+        spineIndex,
+        zipPath: spineItem?.zipPath || spineItem?.href || ''
+      },
+      cancelToken,
+      mountCtx
+    )).then((shown) => {
+      if (shown || cancelToken?.cancelled || !this._isCurrentContext(mountCtx)) return;
+      const nav = this.navigate || ((t) => mountCtx.renderer?.display?.(t));
+      if (typeof nav !== 'function') return;
+      const parsed = _parseHref(rawHref);
+      let fallbackTarget = rawHref;
+      if (!parsed.sectionHref && parsed.fragmentId && spineIndex >= 0) {
+        fallbackTarget = { spineIndex, fragment: parsed.fragmentId };
+      } else if (spineItem?.zipPath && typeof this.book?.resolveHref === 'function') {
+        const resolved = this.book.resolveHref(spineItem.zipPath, rawHref);
+        if (resolved && resolved.spineIndex >= 0) {
+          fallbackTarget = { spineIndex: resolved.spineIndex, fragment: resolved.fragment || '' };
+        }
       }
-      link.classList.add(_FN_CSS_CLASS);
-    }
+      Promise.resolve(nav(fallbackTarget)).catch((err) => {
+        console.warn('[Annotations] footnote fallback navigation failed:', rawHref, err);
+      });
+    }).catch((err) => {
+      console.warn('[Annotations] showFootnote click failed:', rawHref, err);
+    });
+    return true;
+  },
+
+  _hookChapter({ spineIndex, doc, sectionEl }, context = this._currentContext()) {
+    if (!this._isCurrentContext(context)) return;
+    const root = sectionEl || doc;
+    if (!root || _hookedSections.has(root)) return;
+    _hookedSections.add(root);
 
     const sectionKey = sectionEl || doc;
     for (const [trackedKey, trackedToken] of this._activeSectionTokens.entries()) {

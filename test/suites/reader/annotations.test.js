@@ -255,10 +255,17 @@ test.describe('Annotations 注释与脚注模块', () => {
     normalLink.textContent = 'Example';
     doc.body.children = [sup, normalLink];
     Annotations.book = { spine: [{ index: 0, zipPath: 'chapter1.xhtml', href: 'chapter1.xhtml' }] };
+    fnLink.ownerDocument = doc;
+    normalLink.ownerDocument = doc;
     Annotations._hookChapter({ spineIndex: 0, doc, sectionEl: doc.body });
-    assert.equal(fnLink.getAttribute('data-footnote-href'), '#note-1');
-    assert.equal(fnLink.getAttribute('href'), null);
+    // 点击态判定：渲染期不再移除 href 破坏键盘可达性
+    assert.equal(fnLink.getAttribute('href'), '#note-1');
+    assert.equal(fnLink.getAttribute('data-footnote-href'), null);
     assert.equal(normalLink.getAttribute('href'), 'https://example.com');
+    const handledFn = Annotations.tryHandleLinkClick({ href: '#note-1', element: fnLink, sourceSpineIndex: 0 });
+    const handledNormal = Annotations.tryHandleLinkClick({ href: 'https://example.com', element: normalLink, sourceSpineIndex: 0 });
+    assert.equal(handledFn, true, '点击态应识别脚注链接并接管');
+    assert.equal(handledNormal, false, '普通外链不应被脚注模块拦截');
 
     const anchor = {
       nodeType: 1, tagName: 'A', textContent: '', innerHTML: '',

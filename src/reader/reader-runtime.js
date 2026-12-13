@@ -408,7 +408,11 @@
 
       rendererOffs.push(
         renderer.on('relocated', (loc) => persistence.onRelocated(loc)),
-        renderer.on('link-click', ({ href, element, sourceSpineIndex }) => {
+        renderer.on('link-click', (payload) => {
+          const { href, element, sourceSpineIndex } = payload || {};
+          if (_hooks.tryHandleLinkClick?.(payload)) {
+            return;
+          }
           if (element && typeof element.hasAttribute === 'function' && element.hasAttribute('data-footnote-href')) {
             return;
           }

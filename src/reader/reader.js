@@ -69,7 +69,11 @@
       toggleSearch: () => typeof Search !== 'undefined' && Search.togglePanel?.(),
       closeSearch: () => typeof Search !== 'undefined' && Search.closePanel?.(),
       closeBookmarks: () => typeof Bookmarks !== 'undefined' && Bookmarks.closePanel?.(),
-      closeFloatingPanels: () => typeof Highlights !== 'undefined' && Highlights.closePanels?.()
+      closeFloatingPanels: () => typeof Highlights !== 'undefined' && Highlights.closePanels?.(),
+      tryHandleLinkClick: (payload) =>
+        typeof Annotations !== 'undefined' && Annotations.tryHandleLinkClick
+          ? Annotations.tryHandleLinkClick(payload)
+          : false
     };
 
     // ── 子层实例化（依赖注入，state 作为唯一数据总线） ─────────────────────────
