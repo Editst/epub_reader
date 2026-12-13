@@ -349,14 +349,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (renderSeq !== bookshelfRenderSeq || !coverBlob) return;
       const coverEl = card.querySelector('.book-cover');
       if (!coverEl) return;
-      coverObjectUrl = URL.createObjectURL(coverBlob);
-      card.dataset.coverUrl = coverObjectUrl;
-      const coverImg = document.createElement('img');
-      coverImg.className = 'cover-img';
-      coverImg.alt = 'Cover';
-      coverImg.addEventListener('load', () => releaseCoverObjectUrl(card), { once: true });
-      coverImg.addEventListener('error', () => releaseCoverObjectUrl(card), { once: true });
-      coverImg.src = coverObjectUrl;
+      const coverImg = Utils.createCoverImg(card, coverBlob);
+      coverObjectUrl = card.dataset.coverUrl || '';
       coverEl.querySelector('.placeholder')?.remove();
       coverEl.prepend(coverImg);
     } catch (err) {

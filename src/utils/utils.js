@@ -733,6 +733,25 @@ const Utils = {
     }
   },
 
+  /**
+   * 为书架卡片/弹窗条目创建封面 <img> 并托管临时 Blob URL，在加载完成或出错后自动释放。
+   * @param {HTMLElement} hostEl  承载 data-cover-url 的宿主元素
+   * @param {Blob} coverBlob
+   * @returns {HTMLImageElement}
+   */
+  createCoverImg(hostEl, coverBlob) {
+    const objectUrl = URL.createObjectURL(coverBlob);
+    if (hostEl && hostEl.dataset) hostEl.dataset.coverUrl = objectUrl;
+    const img = document.createElement('img');
+    img.className = 'cover-img';
+    img.alt = 'Cover';
+    const release = () => this.releaseElementCoverUrl(hostEl);
+    img.addEventListener('load', release, { once: true });
+    img.addEventListener('error', release, { once: true });
+    img.src = objectUrl;
+    return img;
+  },
+
   releaseCoverObjectUrl(url) {
     if (typeof url === 'string' && url.startsWith('blob:') && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
       try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ }

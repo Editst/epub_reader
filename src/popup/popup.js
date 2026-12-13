@@ -25,16 +25,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   function releaseCoverObjectUrl(item) {
-    if (typeof Utils !== 'undefined' && typeof Utils.releaseElementCoverUrl === 'function') {
-      Utils.releaseElementCoverUrl(item);
-      return;
-    }
-    const objectUrl = item?.dataset?.coverUrl;
-    if (!objectUrl) return;
-    delete item.dataset.coverUrl;
-    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-      URL.revokeObjectURL(objectUrl);
-    }
+    Utils.releaseElementCoverUrl(item);
   }
 
   function clearRenderedRecentItems() {
@@ -186,14 +177,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const coverBlob = await EpubStorage.getCover(book.id).catch(() => null);
       if (!coverBlob || renderSeq !== recentBooksRenderSeq) return;
       try {
-        const coverObjectUrl = URL.createObjectURL(coverBlob);
-        item.dataset.coverUrl = coverObjectUrl;
-        const img = document.createElement('img');
-        img.className = 'cover-img';
-        img.alt = 'Cover';
-        img.addEventListener('load', () => releaseCoverObjectUrl(item), { once: true });
-        img.addEventListener('error', () => releaseCoverObjectUrl(item), { once: true });
-        img.src = coverObjectUrl;
+        const img = Utils.createCoverImg(item, coverBlob);
         iconEl.textContent = '';
         iconEl.appendChild(img);
       } catch (coverErr) {

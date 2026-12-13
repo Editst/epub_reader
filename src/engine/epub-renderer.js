@@ -241,59 +241,30 @@
       _rewriteUrlAttribute(videoEl, 'poster', chapterZipPath, book, urlTasks);
     }
 
-    for (const svgImg of Array.from(srcDoc.querySelectorAll('image'))) {
-      const href = svgImg.getAttribute('href') || svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
-      if (!href) continue;
-      if (_isRemoteUrl(href)) {
-        svgImg.removeAttribute('href');
-        svgImg.removeAttribute('xlink:href');
-        if (typeof svgImg.removeAttributeNS === 'function') {
-          svgImg.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
-        }
-        continue;
+    const _stripSvgHref = (el, keepHref = false) => {
+      if (!keepHref) el.removeAttribute('href');
+      el.removeAttribute('xlink:href');
+      if (typeof el.removeAttributeNS === 'function') {
+        el.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
       }
-      if (/^(data:|blob:)/i.test(href)) continue;
+    };
+    const _rewriteSvgRef = (el, skipFragment) => {
+      const href = el.getAttribute('href') || el.getAttribute('xlink:href') || el.getAttributeNS?.('http://www.w3.org/1999/xlink', 'href') || '';
+      if (!href || (skipFragment && href.trim().startsWith('#'))) return;
+      if (_isRemoteUrl(href)) { _stripSvgHref(el, false); return; }
+      if (/^(data:|blob:)/i.test(href)) return;
       const resPath = book.resolveHref(chapterZipPath, href).zipPath;
       urlTasks.push((async () => {
         const url = await book.getAssetBlobUrl(resPath);
         if (url) {
-          svgImg.setAttribute('href', url);
-          svgImg.removeAttribute('xlink:href');
-          if (typeof svgImg.removeAttributeNS === 'function') {
-            svgImg.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
-          }
+          el.setAttribute('href', url);
+          _stripSvgHref(el, true);
         }
       })());
-    }
-
+    };
+    for (const svgImg of Array.from(srcDoc.querySelectorAll('image'))) _rewriteSvgRef(svgImg, false);
     // SVG 外联引用：<use> / <feImage> 的 href 同样可发起远程请求或泄露本地信息。
-    for (const svgRef of Array.from(srcDoc.querySelectorAll('use, feImage'))) {
-      const href = svgRef.getAttribute('href') || svgRef.getAttribute('xlink:href') || svgRef.getAttributeNS?.('http://www.w3.org/1999/xlink', 'href') || '';
-      if (!href || href.trim().startsWith('#')) continue;
-      const stripRef = () => {
-        svgRef.removeAttribute('href');
-        svgRef.removeAttribute('xlink:href');
-        if (typeof svgRef.removeAttributeNS === 'function') {
-          svgRef.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
-        }
-      };
-      if (_isRemoteUrl(href)) {
-        stripRef();
-        continue;
-      }
-      if (/^(data:|blob:)/i.test(href)) continue;
-      const resPath = book.resolveHref(chapterZipPath, href).zipPath;
-      urlTasks.push((async () => {
-        const url = await book.getAssetBlobUrl(resPath);
-        if (url) {
-          svgRef.setAttribute('href', url);
-          svgRef.removeAttribute('xlink:href');
-          if (typeof svgRef.removeAttributeNS === 'function') {
-            svgRef.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
-          }
-        }
-      })());
-    }
+    for (const svgRef of Array.from(srcDoc.querySelectorAll('use, feImage'))) _rewriteSvgRef(svgRef, true);
   }
 
   function _parseFixedViewportMeta(srcDoc) {
