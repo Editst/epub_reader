@@ -158,6 +158,7 @@
     let openPendingCount = 0;
     let appliedLayout = null;
     let rendererOffs = [];
+    let bookAbort = null;
     const lifecycleAbortWaiters = new Set();
 
     function _createAbortError(message) {
@@ -234,6 +235,10 @@
     function _destroyActiveBookResources() {
       if (typeof ui.cancelReflow === 'function') ui.cancelReflow();
       appliedLayout = null;
+      if (bookAbort) {
+        try { bookAbort.abort(); } catch (e) { console.warn('[Runtime] bookAbort failed:', e); }
+        bookAbort = null;
+      }
       _clearRendererSubscriptions();
       try {
         moduleLifecycle.unmount();
@@ -412,8 +417,11 @@
       });
       _assertOpenActive(openLifecycleSeq);
 
+      bookAbort = typeof AbortController === 'function' ? new AbortController() : null;
+      const bookSigOpt = bookAbort ? { signal: bookAbort.signal } : undefined;
+
       rendererOffs.push(
-        renderer.on('relocated', (loc) => persistence.onRelocated(loc)),
+        renderer.on('relocated', (loc) => persistence.onRelocated(loc), bookSigOpt),
         renderer.on('link-click', (payload) => {
           const { href, element, sourceSpineIndex } = payload || {};
           if (_hooks.tryHandleLinkClick?.(payload)) {
@@ -434,7 +442,7 @@
             }
           }
           navigateTo(href);
-        }),
+        }, bookSigOpt),
         renderer.on('keydown', (e) => {
           if (typeof document.querySelector === 'function' && document.querySelector('dialog[open]')) return;
           const key = String(e?.key || '').toLowerCase();
@@ -458,19 +466,19 @@
           if (state.prefs.layout === 'scrolled') return;
           if (deltaY > 0 || deltaX > 0) next();
           else prev();
-        }),
+        }, bookSigOpt),
         renderer.on('blank-click', () => {
           if (typeof ui.hasAnyPanelOpen === 'function' && ui.hasAnyPanelOpen()) {
             ui.closeAllPanels?.();
           }
-        }),
+        }, bookSigOpt),
         renderer.on('external-link-click', ({ href } = {}) => {
           if (typeof href !== 'string') return;
           const trimmed = href.trim();
           if (/^(?:https?:|mailto:)/i.test(trimmed) && typeof window !== 'undefined' && typeof window.open === 'function') {
             window.open(trimmed, '_blank', 'noopener,noreferrer');
           }
-        })
+        }, bookSigOpt)
       );
 
       moduleLifecycle.mount({
@@ -482,7 +490,8 @@
         initialHighlights: Array.isArray(preflightData?.initialHighlights) ? preflightData.initialHighlights : null,
         initialBookmarks: Array.isArray(preflightData?.initialBookmarks) ? preflightData.initialBookmarks : null,
         navigate: navigateTo,
-        panelController: ui
+        panelController: ui,
+        signal: bookAbort ? bookAbort.signal : null
       });
 
       const savedPos = meta && meta.pos ? meta.pos : null;

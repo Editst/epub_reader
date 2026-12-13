@@ -284,16 +284,25 @@
       }
     },
 
-    subscribeSync(callback) {
+    subscribeSync(callback, opts = null) {
       if (typeof callback !== 'function') return () => {};
+      const signal = opts && opts.signal;
+      if (signal && signal.aborted) return () => {};
       this._ensureSyncChannel();
       this._syncListeners.add(callback);
-      return () => {
+      const off = () => {
         this._syncListeners.delete(callback);
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', off);
+        }
       };
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', off, { once: true });
+      }
+      return off;
     },
 
-    subscribeBookDeletion(callback) {
+    subscribeBookDeletion(callback, opts = null) {
       if (typeof callback !== 'function') return () => {};
       return this.subscribeSync((msg) => {
         if (!msg) return;
@@ -302,7 +311,7 @@
         } else if (msg.type === 'shelf' && msg.cleared === true) {
           callback('*');
         }
-      });
+      }, opts);
     },
 
     // ── Preferences ──────────────────────────────────────────────────────────

@@ -1219,4 +1219,36 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       renderer.destroy();
     });
   });
+
+  test.it('renderer.on 与 EpubStorage.subscribeSync 支持 AbortSignal 自动退订', async () => {
+    const sb = createDomSandbox({ width: 768, height: 600 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const renderer = EpubRenderer.create(sb.container);
+      const book = createFakeBook([{ href: 'c0.xhtml', html: '<body><p>Hello</p></body>' }]);
+      await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+      const ac = new AbortController();
+      let calls = 0;
+      renderer.on('keydown', () => { calls++; }, { signal: ac.signal });
+      sb.iframeDoc.dispatchEvent('keydown', { key: 'a' });
+      assert.equal(calls, 1);
+      ac.abort();
+      sb.iframeDoc.dispatchEvent('keydown', { key: 'b' });
+      assert.equal(calls, 1, 'AbortSignal 触发后监听器应自动注销');
+      // 已 abort 的 signal 注册应被忽略
+      renderer.on('keydown', () => { calls++; }, { signal: ac.signal });
+      sb.iframeDoc.dispatchEvent('keydown', { key: 'c' });
+      assert.equal(calls, 1);
+      renderer.destroy();
+    });
+
+    const ac2 = new AbortController();
+    const beforeSize = EpubStorage._syncListeners.size;
+    EpubStorage.subscribeSync(() => {}, { signal: ac2.signal });
+    assert.equal(EpubStorage._syncListeners.size, beforeSize + 1);
+    ac2.abort();
+    assert.equal(EpubStorage._syncListeners.size, beforeSize, 'EpubStorage.subscribeSync 应在 AbortSignal 触发后自动退订');
+    // 已 abort 的 signal 不得再注册
+    EpubStorage.subscribeSync(() => {}, { signal: ac2.signal });
+    assert.equal(EpubStorage._syncListeners.size, beforeSize);
+  });
 });

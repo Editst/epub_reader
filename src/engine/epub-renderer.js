@@ -443,11 +443,22 @@
         }
       }
 
-      function on(ev, fn) {
+      function on(ev, fn, opts = null) {
         if (typeof fn !== 'function') return () => {};
+        const signal = opts && opts.signal;
+        if (signal && signal.aborted) return () => {};
         if (!listeners.has(ev)) listeners.set(ev, new Set());
         listeners.get(ev).add(fn);
-        return () => listeners.get(ev)?.delete(fn);
+        const off = () => {
+          listeners.get(ev)?.delete(fn);
+          if (signal && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', off);
+          }
+        };
+        if (signal && typeof signal.addEventListener === 'function') {
+          signal.addEventListener('abort', off, { once: true });
+        }
+        return off;
       }
 
       function _buildBaseCss() {
