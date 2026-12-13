@@ -163,6 +163,7 @@
     const searchId = ++currentSearchId;
     const activeBook = book;
     isSearching = true;
+    if (resultsList?.children?.length > 0) clearSearchHighlight();
     if (resultsList) resultsList.innerHTML = '';
     if (statusEl) {
       statusEl.textContent = '准备搜索...';
@@ -196,11 +197,15 @@
         let pos = -1;
         let occ = 0;
         while ((pos = ch.lower.indexOf(lowerQuery, pos + 1)) !== -1) {
+          const endPos = pos + query.length;
           hits.push({
             spineIndex: ch.spineIndex,
             href: ch.href,
             occurrenceIndex: occ++,
             query,
+            text: ch.text.slice(pos, endPos),
+            prefix: ch.text.slice(Math.max(0, pos - 32), pos),
+            suffix: ch.text.slice(endPos, Math.min(ch.text.length, endPos + 32)),
             excerpt: _buildExcerpt(ch.text, pos, query.length)
           });
           if (results.length + hits.length >= _SEARCH_MAX_RESULTS) break;
@@ -272,7 +277,10 @@
         navigateTo({
           spineIndex: res.spineIndex,
           searchQuery: res.query,
-          occurrenceIndex: res.occurrenceIndex
+          occurrenceIndex: res.occurrenceIndex,
+          text: res.text,
+          prefix: res.prefix,
+          suffix: res.suffix
         });
       });
 

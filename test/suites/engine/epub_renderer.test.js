@@ -25,7 +25,7 @@ test.describe('EpubRenderer 沙箱与样式静态/结构契约', () => {
 
   test.it('分级清洗剥离危险标签/属性/javascript URI 并支持 6 桶 CSS.highlights', () => {
     const src = fs.readFileSync(path.resolve('src/engine/epub-renderer.js'), 'utf8');
-    assert.ok(src.includes("script, base, meta[http-equiv=\"refresh\"], object, embed, iframe"));
+    assert.ok(src.includes("script, base, meta[http-equiv=\"refresh\" i], object, embed, iframe"));
     assert.ok(src.includes("'search-hit'"));
     assert.ok(src.includes("'hl-yellow'"));
     assert.ok(src.includes("'hl-note'"));
@@ -36,7 +36,7 @@ test.describe('EpubRenderer 沙箱与样式静态/结构契约', () => {
   test.it('滚动模式跳转重置 currentSpineIndex 与 scrollTop 并转发 fragment；图片查看器显式覆盖 dialog 默认尺寸以全屏居中', () => {
     const rendererSrc = fs.readFileSync(path.resolve('src/engine/epub-renderer.js'), 'utf8');
     assert.ok(rendererSrc.includes('function _applyChapterTarget('));
-    assert.ok(rendererSrc.includes('_ensureScrolledWindow(s, offset, fragment, searchSpec)'));
+    assert.ok(rendererSrc.includes('_ensureScrolledWindow(s, offset, fragment, searchSpec, ratio)'));
     assert.ok(rendererSrc.includes('currentSpineIndex = centerSpine'));
     assert.ok(rendererSrc.includes('stage.scrollTop = 0'));
     assert.ok(rendererSrc.includes('unresolved display target:'));

@@ -11,11 +11,11 @@
   const SIG_LFH = 0x04034b50;
   const TAIL_MAX_BYTES = 65557;
   const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
+  const latin1Decoder = new TextDecoder('latin1');
 
-  function normalizeZipPath(rawPath) {
-    const clean = String(rawPath || '').replace(/\\/g, '/').split('#')[0].split('?')[0];
+  function _collapsePathSegments(rawPath) {
     const parts = [];
-    for (const seg of clean.split('/')) {
+    for (const seg of String(rawPath || '').replace(/\\/g, '/').split('/')) {
       if (!seg || seg === '.') continue;
       if (seg === '..') {
         if (parts.length > 0) parts.pop();
@@ -24,6 +24,24 @@
       }
     }
     return parts.join('/');
+  }
+
+  function normalizeZipPath(rawPath) {
+    const clean = String(rawPath || '').replace(/\\/g, '/').split('#')[0].split('?')[0];
+    return _collapsePathSegments(clean);
+  }
+
+  function normalizeEntryPath(rawName) {
+    return _collapsePathSegments(rawName);
+  }
+
+  function _decodeZipName(nameBytes, flags) {
+    const decoded = utf8Decoder.decode(nameBytes);
+    if ((flags & 0x800) || !decoded.includes('\uFFFD')) {
+      return decoded;
+    }
+    console.warn('[EpubZip] non-UTF-8 ZIP entry name detected, falling back to latin1');
+    return latin1Decoder.decode(nameBytes);
   }
 
   async function sliceBytes(source, start, end) {
@@ -61,14 +79,20 @@
   }
 
   async function inflateRaw(bytes) {
+    if (!bytes || bytes.length === 0) return new Uint8Array(0);
     if (typeof DecompressionStream !== 'function') {
       throw new Error('DecompressionStream is not supported in this environment');
     }
     const ds = new DecompressionStream('deflate-raw');
     const writer = ds.writable.getWriter();
-    writer.write(bytes);
-    writer.close();
-    const buf = await new Response(ds.readable).arrayBuffer();
+    const writePromise = writer.write(bytes).catch((err) => {
+      throw err;
+    });
+    const closePromise = writer.close().catch((err) => {
+      throw err;
+    });
+    const readPromise = new Response(ds.readable).arrayBuffer();
+    const [, , buf] = await Promise.all([writePromise, closePromise, readPromise]);
     return new Uint8Array(buf);
   }
 
@@ -87,12 +111,17 @@
       let eocdPos = -1;
       for (let i = tailBytes.length - 22; i >= 0; i--) {
         if (tailDv.getUint32(i, true) === SIG_EOCD) {
-          eocdPos = i;
-          break;
+          const eocdCommentLen = tailDv.getUint16(i + 20, true);
+          if (i + 22 + eocdCommentLen === tailBytes.length) {
+            eocdPos = i;
+            break;
+          }
         }
       }
       if (eocdPos < 0) throw new Error('Invalid EPUB archive: EOCD not found');
 
+      const diskNum = tailDv.getUint16(eocdPos + 4, true);
+      const cdDisk = tailDv.getUint16(eocdPos + 6, true);
       const diskEntries = tailDv.getUint16(eocdPos + 8, true);
       const totalEntries = tailDv.getUint16(eocdPos + 10, true);
       const cdSize = tailDv.getUint32(eocdPos + 12, true);
@@ -106,6 +135,10 @@
         (eocdPos >= 20 && tailDv.getUint32(eocdPos - 20, true) === SIG_ZIP64_LOCATOR)
       ) {
         throw new Error('ZIP64 archive is not supported');
+      }
+
+      if (diskNum !== 0 || cdDisk !== 0 || diskEntries !== totalEntries) {
+        throw new Error('Multi-disk ZIP archive is not supported');
       }
 
       if (cdOffset + cdSize > totalSize) {
@@ -130,32 +163,45 @@
         const commentLen = cdDv.getUint16(p + 32, true);
         const lfhOffset = cdDv.getUint32(p + 42, true);
 
+        if (p + 46 + nameLen + extraLen + commentLen > cdBytes.length) {
+          throw new Error('Invalid EPUB archive: central directory entry out of bounds');
+        }
         if (compSize === 0xffffffff || uncompSize === 0xffffffff || lfhOffset === 0xffffffff) {
           throw new Error('ZIP64 archive is not supported');
         }
 
-        const rawName = utf8Decoder.decode(cdBytes.subarray(p + 46, p + 46 + nameLen));
-        const name = normalizeZipPath(rawName);
-        if (name && !name.endsWith('/')) {
-          const entry = { name, rawName, flags, method, compSize, uncompSize, lfhOffset };
-          entries.set(name, entry);
-          lowerIndex.set(name.toLowerCase(), entry);
+        const rawName = _decodeZipName(cdBytes.subarray(p + 46, p + 46 + nameLen), flags);
+        if (flags & 1) {
+          throw new Error('Encrypted EPUB entry is not supported: ' + rawName);
+        }
+        if (rawName && !rawName.endsWith('/') && !rawName.endsWith('\\')) {
+          const name = normalizeEntryPath(rawName);
+          if (name) {
+            const entry = { name, rawName, flags, method, compSize, uncompSize, lfhOffset };
+            entries.set(name, entry);
+            lowerIndex.set(name.toLowerCase(), entry);
+          }
         }
         p += 46 + nameLen + extraLen + commentLen;
       }
 
       function resolveEntry(path) {
-        const norm = normalizeZipPath(path);
+        const rawClean = String(path || '').replace(/\\/g, '/');
+        const directNorm = normalizeEntryPath(rawClean);
+        if (entries.has(directNorm)) return entries.get(directNorm);
+        const norm = normalizeZipPath(rawClean);
         if (entries.has(norm)) return entries.get(norm);
         try {
+          const decodedDirect = normalizeEntryPath(decodeURIComponent(rawClean));
+          if (entries.has(decodedDirect)) return entries.get(decodedDirect);
           const decoded = normalizeZipPath(decodeURIComponent(norm));
           if (entries.has(decoded)) return entries.get(decoded);
-          const lowDecoded = lowerIndex.get(decoded.toLowerCase());
+          const lowDecoded = lowerIndex.get(decoded.toLowerCase()) || lowerIndex.get(decodedDirect.toLowerCase());
           if (lowDecoded) return lowDecoded;
         } catch (err) {
           console.warn('[EpubZip] decodeURIComponent fallback failed:', path, err);
         }
-        return lowerIndex.get(norm.toLowerCase()) || null;
+        return lowerIndex.get(norm.toLowerCase()) || lowerIndex.get(directNorm.toLowerCase()) || null;
       }
 
       let closed = false;
@@ -166,11 +212,18 @@
         has(path) {
           return !closed && Boolean(resolveEntry(path));
         },
+        resolveCanonicalPath(path) {
+          if (closed) return '';
+          return resolveEntry(path)?.name || '';
+        },
         async readBytes(path) {
           if (closed || !activeSource) return null;
           const entry = resolveEntry(path);
           if (!entry) return null;
 
+          if (entry.lfhOffset + 30 > totalSize) {
+            throw new Error('Corrupt ZIP local file header out of bounds: ' + entry.name);
+          }
           const lfhHeader = await sliceBytes(activeSource, entry.lfhOffset, entry.lfhOffset + 30);
           if (lfhHeader.length < 30) throw new Error('Corrupt ZIP local file header: ' + entry.name);
           const lfhDv = new DataView(lfhHeader.buffer, lfhHeader.byteOffset, lfhHeader.byteLength);
@@ -181,6 +234,9 @@
           const lfhNameLen = lfhDv.getUint16(26, true);
           const lfhExtraLen = lfhDv.getUint16(28, true);
           const dataStart = entry.lfhOffset + 30 + lfhNameLen + lfhExtraLen;
+          if (dataStart + entry.compSize > totalSize) {
+            throw new Error('Corrupt ZIP entry data out of bounds: ' + entry.name);
+          }
           const compBytes = await sliceBytes(activeSource, dataStart, dataStart + entry.compSize);
 
           if (entry.method === 0) return compBytes;

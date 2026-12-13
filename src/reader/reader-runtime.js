@@ -104,10 +104,7 @@
     const b = _normalizePath(currentHref);
     if (!a || !b) return false;
     if (a === b) return true;
-    if (b.endsWith('/' + a) || a.endsWith('/' + b)) return true;
-    const baseA = a.split('/').pop();
-    const baseB = b.split('/').pop();
-    return !!baseA && baseA === baseB;
+    return b.endsWith('/' + a) || a.endsWith('/' + b);
   }
 
   function findTocItem(toc, currentHref) {
@@ -429,6 +426,11 @@
         renderer.on('keydown', (e) => {
           if (typeof ui.handleKeyNav === 'function') ui.handleKeyNav(e);
         }),
+        renderer.on('wheel', ({ deltaX = 0, deltaY = 0 } = {}) => {
+          if (state.prefs.layout === 'scrolled') return;
+          if (deltaY > 0 || deltaX > 0) next();
+          else prev();
+        }),
         renderer.on('blank-click', () => {
           if (typeof ui.hasAnyPanelOpen === 'function' && ui.hasAnyPanelOpen()) {
             ui.closeAllPanels?.();
@@ -687,6 +689,9 @@
       return _runSerializedNav('display percentage', { coalesce: true }, () => {
         const clamped = Math.min(100, Math.max(0, percent));
         const res = state.book.anchorFromProgress(clamped / 100);
+        if (res && Number.isInteger(res.s) && Number.isFinite(res.ratio)) {
+          return state.renderer.display({ spineIndex: res.s, ratio: res.ratio });
+        }
         const anchor = (res && res.anchor)
           ? res.anchor
           : (typeof EpubAnchor !== 'undefined' ? EpubAnchor.encodePoint(res?.s || 0, res?.o || 0) : `p:${res?.s || 0}:${res?.o || 0}`);

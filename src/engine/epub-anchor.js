@@ -6,6 +6,21 @@
   'use strict';
 
   const QUOTE_CONTEXT_LEN = 32;
+  const SKIP_TEXT_ANCESTOR_TAGS = new Set(['head', 'script', 'style', 'noscript', 'template', 'rt', 'rp']);
+
+  function _isSkippedTextNode(node, root) {
+    let cur = node?.parentNode || null;
+    while (cur && cur !== root) {
+      if (cur.nodeType === 1) {
+        const tag = String(cur.localName || cur.tagName || '').toLowerCase();
+        if (SKIP_TEXT_ANCESTOR_TAGS.has(tag)) return true;
+        if (typeof cur.hasAttribute === 'function' && cur.hasAttribute('hidden')) return true;
+        if (typeof cur.getAttribute === 'function' && cur.getAttribute('aria-hidden') === 'true') return true;
+      }
+      cur = cur.parentNode || null;
+    }
+    return false;
+  }
 
   function buildTextIndex(root) {
     const nodes = [];
@@ -24,7 +39,7 @@
     let node;
     while ((node = walker.nextNode())) {
       const val = node.data || '';
-      if (!val.length) continue;
+      if (!val.length || _isSkippedTextNode(node, root)) continue;
       nodes.push(node);
       starts.push(totalLength);
       parts.push(val);
@@ -80,13 +95,18 @@
       return index.starts[idx] + Math.max(0, Math.min(container.data.length, offset));
     }
     const targetChild = container.childNodes && container.childNodes[offset];
+    const refNode = targetChild || container;
+    const allowContained = Boolean(targetChild);
     for (let i = 0; i < index.nodes.length; i++) {
       const tn = index.nodes[i];
-      if (targetChild && typeof targetChild.contains === 'function' && targetChild.contains(tn)) {
+      if (targetChild && (targetChild === tn || (typeof targetChild.contains === 'function' && targetChild.contains(tn)))) {
         return index.starts[i];
       }
-      if (typeof container.compareDocumentPosition === 'function' && (container.compareDocumentPosition(tn) & 4 /* FOLLOWING */)) {
-        return index.starts[i];
+      if (typeof refNode.compareDocumentPosition === 'function') {
+        const pos = refNode.compareDocumentPosition(tn);
+        if ((pos & 4 /* FOLLOWING */) && (allowContained || !(pos & 16 /* CONTAINED_BY */))) {
+          return index.starts[i];
+        }
       }
     }
     return index.totalLength;
@@ -100,12 +120,19 @@
     return o <= e ? { o, e } : { o: e, e: o };
   }
 
+  function _safeInt(v) {
+    const num = Number(v);
+    return Number.isFinite(num) ? Math.max(0, Math.floor(num)) : 0;
+  }
+
   function encodePoint(s, o) {
-    return `p:${Math.max(0, Math.floor(s))}:${Math.max(0, Math.floor(o))}`;
+    return `p:${_safeInt(s)}:${_safeInt(o)}`;
   }
 
   function encodeRange(s, o, e) {
-    return `r:${Math.max(0, Math.floor(s))}:${Math.max(0, Math.floor(o))}:${Math.max(0, Math.floor(e))}`;
+    const start = _safeInt(o);
+    const end = Math.max(start, _safeInt(e));
+    return `r:${_safeInt(s)}:${start}:${end}`;
   }
 
   function parse(str) {
@@ -175,7 +202,7 @@
     if (!text) return null;
 
     let best = null;
-    let bestScore = -1;
+    let bestScore = -Infinity;
     let pos = -1;
     while ((pos = full.indexOf(text, pos + 1)) !== -1) {
       const end = pos + text.length;
@@ -188,21 +215,31 @@
     }
     if (best) return best;
 
-    // 空白归一化兜底匹配
+    // 空白归一化兜底匹配（遍历全部候选并按上下文消歧）
     const normQuery = text.replace(/\s+/g, ' ').trim();
     if (!normQuery) return null;
     const esc = normQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '\\s+');
-    const match = new RegExp(esc).exec(full);
-    if (match) {
-      return { o: match.index, e: match.index + match[0].length, repaired: true };
+    const re = new RegExp(esc, 'g');
+    let match;
+    let normBest = null;
+    let normBestScore = -Infinity;
+    while ((match = re.exec(full)) !== null) {
+      const end = match.index + match[0].length;
+      const score = _scoreContext(full, match.index, end, spec.prefix || '', spec.suffix || '') -
+        (Number.isFinite(o) ? Math.abs(match.index - o) * 1e-6 : 0);
+      if (score > normBestScore) {
+        normBestScore = score;
+        normBest = { o: match.index, e: end, repaired: true };
+      }
+      if (match[0].length === 0) re.lastIndex++;
     }
-    return null;
+    return normBest;
   }
 
   function findNthOccurrence(index, query, n = 0) {
     if (!index || !query) return null;
-    const lowerText = (index.text || '').toLowerCase();
-    const lowerQuery = String(query).toLowerCase();
+    const lowerText = (index.text || '').replace(/\u00a0/g, ' ').toLowerCase();
+    const lowerQuery = String(query).replace(/\u00a0/g, ' ').toLowerCase();
     if (!lowerQuery) return null;
 
     let pos = -1;
@@ -216,47 +253,67 @@
     return null;
   }
 
-  function _firstVisibleOffsetInTextNode(doc, node, isVisibleRect) {
+  function _firstVisibleOffsetInTextNode(doc, node, classifyRect) {
     const len = node.data ? node.data.length : 0;
     if (!len || typeof doc.createRange !== 'function') return 0;
     let lo = 0;
     let hi = len - 1;
     let ans = 0;
+    let foundVisible = false;
     const range = doc.createRange();
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
       range.setStart(node, mid);
       range.setEnd(node, Math.min(len, mid + 1));
       const rect = range.getBoundingClientRect();
-      if (rect && rect.width >= 0 && rect.height >= 0 && isVisibleRect(rect)) {
+      const pos = rect && rect.width >= 0 && rect.height >= 0 ? classifyRect(rect) : -1;
+      if (pos === 0) {
         ans = mid;
+        foundVisible = true;
         hi = mid - 1;
-      } else {
+      } else if (pos < 0) {
         lo = mid + 1;
+      } else {
+        hi = mid - 1;
       }
     }
-    return ans;
+    return foundVisible ? ans : 0;
   }
 
-  function capturePageStart(doc, containerEl, index, mode = 'paginated') {
+  function capturePageStart(doc, containerEl, index, mode = 'paginated', options = {}) {
     if (!doc || !containerEl || !index || !index.nodes.length) return 0;
     const rect = containerEl.getBoundingClientRect ? containerEl.getBoundingClientRect() : null;
     const vw = rect ? rect.width : (doc.defaultView?.innerWidth || 0);
     const vh = rect ? rect.height : (doc.defaultView?.innerHeight || 0);
+    const isVertical = Boolean(options?.isVertical);
+    const baseLeft = rect ? rect.left : 0;
+    const baseRight = rect ? rect.right : vw;
+    const baseTop = rect ? rect.top : 0;
+    const baseBottom = rect ? rect.bottom : vh;
 
-    // 1. 尝试 caretRangeFromPoint（左上方多点）
+    // 1. 尝试 caretRangeFromPoint（内容区起始角浅探测，避免跨行命中）
     if (typeof doc.caretRangeFromPoint === 'function' && vw > 0 && vh > 0) {
-      const baseLeft = rect ? rect.left : 0;
-      const baseTop = rect ? rect.top : 0;
-      const probes = [
-        [baseLeft + Math.min(80, vw * 0.12), baseTop + Math.min(60, vh * 0.1)],
-        [baseLeft + vw * 0.25, baseTop + vh * 0.2],
-        [baseLeft + vw * 0.5, baseTop + vh * 0.3]
-      ];
+      const padX = Math.min(48, vw * 0.1);
+      const padY = Math.min(32, vh * 0.1);
+      const probes = isVertical
+        ? [
+          [baseRight - padX - 8, baseTop + padY + 8],
+          [baseRight - padX - 24, baseTop + padY + 24],
+          [baseLeft + vw * 0.75, baseTop + vh * 0.2]
+        ]
+        : [
+          [baseLeft + padX + 8, baseTop + padY + 8],
+          [baseLeft + padX + 24, baseTop + padY + 24],
+          [baseLeft + vw * 0.2, baseTop + vh * 0.15]
+        ];
       for (const [px, py] of probes) {
         try {
           const r = doc.caretRangeFromPoint(px, py);
           if (r && r.startContainer && r.startContainer.nodeType === 3) {
+            const cr = typeof r.getBoundingClientRect === 'function' ? r.getBoundingClientRect() : null;
+            if (cr && (cr.right < baseLeft || cr.left > baseRight || cr.bottom < baseTop || cr.top > baseBottom)) {
+              continue;
+            }
             const off = rangeToOffset(index, r);
             if (off && Number.isFinite(off.o)) return off.o;
           }
@@ -266,10 +323,14 @@
       }
     }
 
-    // 2. 回退：遍历文本节点矩形 + 字符二分查找（CJK 长节点精准落位）
-    const isVisibleRect = mode === 'scrolled'
-      ? (r) => r.bottom > (rect ? rect.top + 2 : 2)
-      : (r) => r.right > (rect ? rect.left + 2 : 2) && r.left < (rect ? rect.right : vw);
+    // 2. 回退：遍历文本节点矩形 + 字符单调三分查找（CJK 长节点精准落位）
+    const classifyRect = mode === 'scrolled'
+      ? (isVertical
+        ? (r) => (r.left >= baseRight - 2 ? -1 : (r.right <= baseLeft + 2 ? 1 : 0))
+        : (r) => (r.bottom <= baseTop + 2 ? -1 : (r.top >= baseBottom - 2 ? 1 : 0)))
+      : (isVertical
+        ? (r) => (r.left >= baseRight - 2 ? -1 : (r.right <= baseLeft + 2 ? 1 : 0))
+        : (r) => (r.right <= baseLeft + 2 ? -1 : (r.left >= baseRight - 2 ? 1 : 0)));
 
     for (let i = 0; i < index.nodes.length; i++) {
       const node = index.nodes[i];
@@ -278,8 +339,8 @@
         const nr = doc.createRange();
         nr.selectNodeContents(node);
         const nRect = nr.getBoundingClientRect();
-        if (nRect && isVisibleRect(nRect)) {
-          const localOff = _firstVisibleOffsetInTextNode(doc, node, isVisibleRect);
+        if (nRect && classifyRect(nRect) === 0) {
+          const localOff = _firstVisibleOffsetInTextNode(doc, node, classifyRect);
           return index.starts[i] + localOff;
         }
       } catch (err) {
