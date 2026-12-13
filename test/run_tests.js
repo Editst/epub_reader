@@ -43,6 +43,33 @@ if (!global.crypto || !global.crypto.subtle) {
 }
 global.TextEncoder = class { encode(s) { return Buffer.from(s, 'utf8'); } };
 
+// Node 18/20 缺少原生 DecompressionStream('deflate-raw') 时，桥接 node:zlib 保持测试基座可用
+if (typeof global.DecompressionStream === 'function') {
+  let supportsDeflateRaw = true;
+  try { new global.DecompressionStream('deflate-raw'); } catch (_) { supportsDeflateRaw = false; }
+  if (!supportsDeflateRaw) {
+    const NativeDS = global.DecompressionStream;
+    const nodeZlib = require('node:zlib');
+    const { TransformStream } = require('node:stream/web');
+    global.DecompressionStream = class DecompressionStreamPolyfill {
+      constructor(format) {
+        if (format !== 'deflate-raw') return new NativeDS(format);
+        const chunks = [];
+        const ts = new TransformStream({
+          transform(chunk) { chunks.push(Buffer.from(chunk)); },
+          flush(controller) {
+            const out = nodeZlib.inflateRawSync(Buffer.concat(chunks));
+            controller.enqueue(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
+          }
+        });
+        this.readable = ts.readable;
+        this.writable = ts.writable;
+      }
+    };
+  }
+}
+
+
 // ── BroadcastChannel Mock ────────────────────────────────────────────────────
 const _bcRegistry = new Map();
 function _makeDomException(message, name) {

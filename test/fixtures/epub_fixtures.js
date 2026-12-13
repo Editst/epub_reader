@@ -649,7 +649,58 @@ function writeFixtureSet(targetDir) {
   return paths;
 }
 
+
+function buildBenchmarkEpub({ chapterCount = 40, paragraphsPerChapter = 40 } = {}) {
+  const samplePara = '她抬起眼睛望着窗外缓缓飘落的细雨，书页翻动间光线在桌面轻轻移动。在电子书阅读器的全生命周期中，按需解码、样式缓存与精确锚点定位决定了长篇阅读的流畅体验。';
+  const cssLines = [];
+  for (let i = 0; i < 120; i++) {
+    cssLines.push(`/* r${i} */ .bm-cls-${i} { margin: 0.4em 0; color: #222; background-image: url('../images/dot.png'); }`);
+  }
+  const entries = [
+    { name: 'mimetype', data: 'application/epub+zip', store: true },
+    { name: 'META-INF/container.xml', data: buildContainerXml('OEBPS/content.opf') },
+    { name: 'OEBPS/styles/main.css', data: cssLines.join('\n') },
+    { name: 'OEBPS/images/dot.png', data: TINY_PNG_BUF, store: true }
+  ];
+  const manifest = [
+    '<item id="css" href="styles/main.css" media-type="text/css"/>',
+    '<item id="img" href="images/dot.png" media-type="image/png"/>',
+    '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+  ];
+  const spine = [];
+  const nav = [];
+  for (let c = 0; c < chapterCount; c++) {
+    const id = `ch${String(c).padStart(3, '0')}`;
+    const href = `text/${id}.xhtml`;
+    manifest.push(`<item id="${id}" href="${href}" media-type="application/xhtml+xml"/>`);
+    spine.push(`<itemref idref="${id}"/>`);
+    nav.push(`<li><a href="${href}">第 ${c + 1} 章 基准章节</a></li>`);
+    const body = [`<h1>第 ${c + 1} 章 基准章节</h1>`];
+    for (let p = 0; p < paragraphsPerChapter; p++) {
+      const fn = (p % 10 === 0) ? `<sup><a id="fnref-${c}-${p}" href="#fn-${c}-${p}">[${p / 10 + 1}]</a></sup>` : '';
+      body.push(`<p id="p-${p}" class="bm-cls-${p % 40}">${samplePara}（章${c + 1}-段${p + 1}）${fn}</p>`);
+    }
+    for (let f = 0; f < Math.ceil(paragraphsPerChapter / 10); f++) {
+      body.push(`<aside id="fn-${c}-${f * 10}" class="footnote"><p><a href="#fnref-${c}-${f * 10}">${f + 1}</a> 第 ${c + 1} 章脚注 ${f + 1} 说明。</p></aside>`);
+    }
+    entries.push({
+      name: `OEBPS/${href}`,
+      data: `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>第 ${c + 1} 章</title><link rel="stylesheet" href="../styles/main.css"/></head><body>${body.join('\n')}</body></html>`
+    });
+  }
+  entries.push({
+    name: 'OEBPS/nav.xhtml',
+    data: `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>TOC</title></head><body><nav epub:type="toc"><ol>${nav.join('')}</ol></nav></body></html>`
+  });
+  entries.push({
+    name: 'OEBPS/content.opf',
+    data: `<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">synthetic-bench-epub</dc:identifier><dc:title>合成基准测试书</dc:title><dc:creator>Benchmark</dc:creator><dc:language>zh-CN</dc:language></metadata><manifest>${manifest.join('\n')}</manifest><spine>${spine.join('\n')}</spine></package>`
+  });
+  return buildZip(entries);
+}
+
 module.exports = {
+  buildBenchmarkEpub,
   TINY_PNG_BUF,
   crc32,
   buildZip,

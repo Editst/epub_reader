@@ -12,7 +12,8 @@ const {
   buildPrePaginatedEpub,
   buildMathMlEpub,
   buildEdgeCasesEpub,
-  buildMaliciousXssEpub
+  buildMaliciousXssEpub,
+  buildBenchmarkEpub
 } = require('../fixtures/epub_fixtures');
 const {
   REPO_ROOT,
@@ -25,10 +26,10 @@ const {
 const NINE_BOOK_PATH = path.join(REPO_ROOT, '九故事 - J.D.塞林格.epub');
 
 async function run() {
-  assert.ok(fs.existsSync(NINE_BOOK_PATH), '九故事 EPUB fixture not found');
+  const hasLocalNine = fs.existsSync(NINE_BOOK_PATH);
 
   const fixtures = [
-    { key: 'nine', name: '九故事.epub', base64: fs.readFileSync(NINE_BOOK_PATH).toString('base64') },
+    { key: 'nine', name: hasLocalNine ? '九故事.epub' : 'synthetic_bench.epub', base64: (hasLocalNine ? fs.readFileSync(NINE_BOOK_PATH) : buildBenchmarkEpub({ chapterCount: 12, paragraphsPerChapter: 25 })).toString('base64') },
     { key: 'pdca2', name: 'pdca2.epub', base64: buildRegressionEpub().toString('base64') },
     { key: 'imageLayout', name: 'fixture_image_layout.epub', base64: buildImageLayoutEpub().toString('base64') },
     { key: 'vertical', name: 'fixture_vertical.epub', base64: buildVerticalEpub().toString('base64') },
