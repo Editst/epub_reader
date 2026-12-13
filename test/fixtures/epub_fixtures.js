@@ -1,6 +1,6 @@
 /**
  * test/fixtures/epub_fixtures.js
- * 确定性合成特殊边界 EPUB 测试夹具（竖排 / 固定版式 / MathML / 边界排版 / 恶意 XSS）。
+ * 确定性 ZIP 与 EPUB 测试夹具工厂（全仓库唯一 ZIP/EPUB 构造基座）。
  */
 'use strict';
 
@@ -20,6 +20,11 @@ const CRC32_TABLE = (() => {
   return table;
 })();
 
+const TINY_PNG_BUF = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+  'base64'
+);
+
 function crc32(buf) {
   let c = 0xffffffff;
   for (let i = 0; i < buf.length; i++) {
@@ -29,95 +34,142 @@ function crc32(buf) {
 }
 
 /**
- * 构建标准 EPUB ZIP Buffer（mimetype STORED，其余 DEFLATE）。
- * @param {Array<{name: string, data: Buffer|string, store?: boolean}>} files
+ * 构建可高度定制的 ZIP Buffer（支持 STORED/DEFLATE、Data Descriptor、extra、comment、畸形边界覆盖）。
+ * @param {Array<object>} files
+ * @param {object} [options]
  * @returns {Buffer}
  */
-function buildZip(files) {
+function buildZip(files, options = {}) {
   const localParts = [];
   const cdParts = [];
   let offset = 0;
 
   for (const file of files) {
-    const nameBuf = Buffer.from(file.name, 'utf8');
-    const raw = Buffer.isBuffer(file.data) ? file.data : Buffer.from(String(file.data), 'utf8');
+    const encoding = file.encoding || 'utf8';
+    const nameBuf = Buffer.isBuffer(file.name) ? file.name : Buffer.from(String(file.name), encoding);
+    const raw = Buffer.isBuffer(file.data) ? file.data : Buffer.from(String(file.data ?? ''), 'utf8');
     const store = Boolean(file.store);
-    const method = store ? 0 : 8;
-    const comp = store ? raw : zlib.deflateRawSync(raw, { level: 6 });
-    const crc = crc32(raw);
+    const method = file.method !== undefined ? file.method : (store ? 0 : 8);
+    const comp = file.rawComp !== undefined
+      ? (Buffer.isBuffer(file.rawComp) ? file.rawComp : Buffer.from(file.rawComp))
+      : (method === 0 ? raw : zlib.deflateRawSync(raw, { level: 6 }));
+    const crc = file.crcOverride !== undefined ? file.crcOverride : crc32(raw);
+
+    const hasDD = Boolean(file.dataDescriptor);
+    let flags = file.flags !== undefined ? file.flags : (encoding === 'utf8' ? 0x0800 : 0);
+    if (hasDD && file.flags === undefined) flags |= 0x0008;
+
+    const lfhExtra = file.extra ? (Buffer.isBuffer(file.extra) ? file.extra : Buffer.from(file.extra)) : Buffer.alloc(0);
+    const cdExtra = file.cdExtra ? (Buffer.isBuffer(file.cdExtra) ? file.cdExtra : Buffer.from(file.cdExtra)) : Buffer.alloc(0);
+
+    const lfhCompSize = file.lfhCompSizeOverride !== undefined
+      ? file.lfhCompSizeOverride
+      : (hasDD ? 0 : comp.length);
+    const lfhUncompSize = file.lfhUncompSizeOverride !== undefined
+      ? file.lfhUncompSizeOverride
+      : (hasDD ? 0 : raw.length);
+    const lfhCrc = file.lfhCrcOverride !== undefined ? file.lfhCrcOverride : (hasDD ? 0 : crc);
 
     const lfh = Buffer.alloc(30);
-    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt32LE(file.lfhSignature !== undefined ? file.lfhSignature : 0x04034b50, 0);
     lfh.writeUInt16LE(20, 4);
-    lfh.writeUInt16LE(0x0800, 6); // UTF-8
+    lfh.writeUInt16LE(flags, 6);
     lfh.writeUInt16LE(method, 8);
     lfh.writeUInt16LE(0, 10);
     lfh.writeUInt16LE(0x5421, 12);
-    lfh.writeUInt32LE(crc, 14);
-    lfh.writeUInt32LE(comp.length, 18);
-    lfh.writeUInt32LE(raw.length, 22);
+    lfh.writeUInt32LE(lfhCrc >>> 0, 14);
+    lfh.writeUInt32LE(lfhCompSize >>> 0, 18);
+    lfh.writeUInt32LE(lfhUncompSize >>> 0, 22);
     lfh.writeUInt16LE(nameBuf.length, 26);
-    lfh.writeUInt16LE(0, 28);
+    lfh.writeUInt16LE(lfhExtra.length, 28);
 
-    localParts.push(lfh, nameBuf, comp);
+    const ddBuf = hasDD ? Buffer.alloc(16) : Buffer.alloc(0);
+    if (hasDD) {
+      ddBuf.writeUInt32LE(0x08074b50, 0);
+      ddBuf.writeUInt32LE(crc >>> 0, 4);
+      ddBuf.writeUInt32LE(comp.length >>> 0, 8);
+      ddBuf.writeUInt32LE(raw.length >>> 0, 12);
+    }
+
+    localParts.push(lfh, nameBuf, lfhExtra, comp, ddBuf);
+
+    const cdCompSize = file.compSizeOverride !== undefined ? file.compSizeOverride : comp.length;
+    const cdUncompSize = file.uncompSizeOverride !== undefined ? file.uncompSizeOverride : raw.length;
+    const cdOffset = file.lfhOffsetOverride !== undefined ? file.lfhOffsetOverride : offset;
 
     const cdh = Buffer.alloc(46);
-    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt32LE(file.cdSignature !== undefined ? file.cdSignature : 0x02014b50, 0);
     cdh.writeUInt16LE(20, 4);
     cdh.writeUInt16LE(20, 6);
-    cdh.writeUInt16LE(0x0800, 8);
+    cdh.writeUInt16LE(flags, 8);
     cdh.writeUInt16LE(method, 10);
     cdh.writeUInt16LE(0, 12);
     cdh.writeUInt16LE(0x5421, 14);
-    cdh.writeUInt32LE(crc, 16);
-    cdh.writeUInt32LE(comp.length, 20);
-    cdh.writeUInt32LE(raw.length, 24);
+    cdh.writeUInt32LE(crc >>> 0, 16);
+    cdh.writeUInt32LE(cdCompSize >>> 0, 20);
+    cdh.writeUInt32LE(cdUncompSize >>> 0, 24);
     cdh.writeUInt16LE(nameBuf.length, 28);
-    cdh.writeUInt16LE(0, 30);
+    cdh.writeUInt16LE(cdExtra.length, 30);
     cdh.writeUInt16LE(0, 32);
-    cdh.writeUInt16LE(0, 34);
+    cdh.writeUInt16LE(file.diskNumber || 0, 34);
     cdh.writeUInt16LE(0, 36);
     cdh.writeUInt32LE(0, 38);
-    cdh.writeUInt32LE(offset, 42);
+    cdh.writeUInt32LE(cdOffset >>> 0, 42);
 
-    cdParts.push(cdh, nameBuf);
-    offset += 30 + nameBuf.length + comp.length;
+    cdParts.push(cdh, nameBuf, cdExtra);
+    offset += lfh.length + nameBuf.length + lfhExtra.length + comp.length + ddBuf.length;
   }
 
   const cdBuf = Buffer.concat(cdParts);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(0, 4);
-  eocd.writeUInt16LE(0, 6);
-  eocd.writeUInt16LE(files.length, 8);
-  eocd.writeUInt16LE(files.length, 10);
-  eocd.writeUInt32LE(cdBuf.length, 12);
-  eocd.writeUInt32LE(offset, 16);
-  eocd.writeUInt16LE(0, 20);
+  const commentBuf = options.comment
+    ? (Buffer.isBuffer(options.comment) ? options.comment : Buffer.from(String(options.comment), 'utf8'))
+    : Buffer.alloc(0);
 
-  return Buffer.concat([...localParts, cdBuf, eocd]);
+  const eocd = Buffer.alloc(22 + commentBuf.length);
+  eocd.writeUInt32LE(options.eocdSignature !== undefined ? options.eocdSignature : 0x06054b50, 0);
+  eocd.writeUInt16LE(options.diskNumber || 0, 4);
+  eocd.writeUInt16LE(options.cdDiskNumber || 0, 6);
+  eocd.writeUInt16LE(options.eocdDiskEntriesOverride !== undefined ? options.eocdDiskEntriesOverride : files.length, 8);
+  eocd.writeUInt16LE(options.eocdTotalEntriesOverride !== undefined ? options.eocdTotalEntriesOverride : files.length, 10);
+  eocd.writeUInt32LE((options.eocdCdSizeOverride !== undefined ? options.eocdCdSizeOverride : cdBuf.length) >>> 0, 12);
+  eocd.writeUInt32LE((options.eocdOffsetOverride !== undefined ? options.eocdOffsetOverride : offset) >>> 0, 16);
+  eocd.writeUInt16LE(commentBuf.length, 20);
+  if (commentBuf.length > 0) {
+    commentBuf.copy(eocd, 22);
+  }
+
+  const prefix = options.prefix ? (Buffer.isBuffer(options.prefix) ? options.prefix : Buffer.from(options.prefix)) : Buffer.alloc(0);
+  const suffix = options.suffix ? (Buffer.isBuffer(options.suffix) ? options.suffix : Buffer.from(options.suffix)) : Buffer.alloc(0);
+  return Buffer.concat([prefix, ...localParts, cdBuf, eocd, suffix]);
 }
 
-function buildContainerXml() {
+function buildContainerXml(opfPath = 'OEBPS/content.opf') {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
   <rootfiles>
-    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+    <rootfile full-path="${opfPath}" media-type="application/oebps-package+xml"/>
   </rootfiles>
 </container>`;
 }
 
 function buildBasicEpub({
-  id,
-  title,
+  id = 'fixture-basic-01',
+  title = '测试书籍',
   author = 'Test Fixture',
   extraMeta = '',
   extraManifest = '',
-  chapters,
+  extraSpine = '',
+  extraOpfTail = '',
+  spineAttrs = 'toc="ncx"',
+  includeNav = true,
+  includeNcx = true,
+  navHtml = null,
+  ncxXml = null,
+  chapters = [],
   extraFiles = []
 }) {
   const manifestItems = chapters.map((ch, idx) =>
-    `<item id="ch${idx + 1}" href="${ch.href}" media-type="application/xhtml+xml"${ch.properties ? ` properties="${ch.properties}"` : ''}/>`
+    `<item id="ch${idx + 1}" href="${ch.href}" media-type="${ch.mediaType || 'application/xhtml+xml'}"${ch.properties ? ` properties="${ch.properties}"` : ''}/>`
   ).join('\n    ');
   const spineItems = chapters.map((ch, idx) =>
     `<itemref idref="ch${idx + 1}"${ch.spineProperties ? ` properties="${ch.spineProperties}"` : ''}/>`
@@ -142,17 +194,19 @@ function buildBasicEpub({
     ${extraMeta}
   </metadata>
   <manifest>
-    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
-    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    ${includeNav ? '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>' : ''}
+    ${includeNcx ? '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>' : ''}
     ${extraManifest}
     ${manifestItems}
   </manifest>
-  <spine toc="ncx">
+  <spine ${spineAttrs}>
+    ${extraSpine}
     ${spineItems}
   </spine>
+  ${extraOpfTail}
 </package>`;
 
-  const nav = `<?xml version="1.0" encoding="UTF-8"?>
+  const nav = navHtml || `<?xml version="1.0" encoding="UTF-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
 <head><title>目录</title></head>
 <body>
@@ -164,7 +218,7 @@ function buildBasicEpub({
 </body>
 </html>`;
 
-  const ncx = `<?xml version="1.0" encoding="UTF-8"?>
+  const ncx = ncxXml || `<?xml version="1.0" encoding="UTF-8"?>
 <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
   <head><meta name="dtb:uid" content="${id}"/></head>
   <docTitle><text>${title}</text></docTitle>
@@ -176,14 +230,264 @@ function buildBasicEpub({
   const files = [
     { name: 'mimetype', data: 'application/epub+zip', store: true },
     { name: 'META-INF/container.xml', data: buildContainerXml() },
-    { name: 'OEBPS/content.opf', data: opf },
-    { name: 'OEBPS/nav.xhtml', data: nav },
-    { name: 'OEBPS/toc.ncx', data: ncx },
-    ...chapters.map((ch) => ({ name: `OEBPS/${ch.href}`, data: ch.xhtml })),
-    ...extraFiles.map((f) => ({ name: `OEBPS/${f.href}`, data: f.data }))
+    { name: 'OEBPS/content.opf', data: opf }
   ];
+  if (includeNav) files.push({ name: 'OEBPS/nav.xhtml', data: nav });
+  if (includeNcx) files.push({ name: 'OEBPS/toc.ncx', data: ncx });
+  for (const ch of chapters) {
+    files.push({ name: `OEBPS/${ch.href}`, data: ch.xhtml });
+  }
+  for (const f of extraFiles) {
+    files.push({ name: `OEBPS/${f.href}`, data: f.data, store: f.store });
+  }
 
   return buildZip(files);
+}
+
+function buildCoverVariantsEpub(variant = 'cover-image') {
+  const chapter = {
+    href: 'ch1.xhtml',
+    title: '正文',
+    xhtml: '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><p>正文内容</p></body></html>'
+  };
+
+  if (variant === 'cover-image') {
+    return buildBasicEpub({
+      id: 'cover-prop',
+      title: 'Cover Property',
+      extraManifest: '<item id="img-cover" href="images/hero.png" media-type="image/png" properties="cover-image"/>',
+      extraFiles: [{ href: 'images/hero.png', data: TINY_PNG_BUF }],
+      chapters: [chapter]
+    });
+  }
+  if (variant === 'meta-cover') {
+    return buildBasicEpub({
+      id: 'cover-meta',
+      title: 'Meta Cover',
+      extraMeta: '<meta name="cover" content="my-cover-id"/>',
+      extraManifest: '<item id="my-cover-id" href="art/poster.png" media-type="image/png"/>',
+      extraFiles: [{ href: 'art/poster.png', data: TINY_PNG_BUF }],
+      chapters: [chapter]
+    });
+  }
+  if (variant === 'filename') {
+    return buildBasicEpub({
+      id: 'cover-filename',
+      title: 'Filename Cover',
+      extraManifest: '<item id="img1" href="images/book-cover-art.png" media-type="image/png"/>',
+      extraFiles: [{ href: 'images/book-cover-art.png', data: TINY_PNG_BUF }],
+      chapters: [chapter]
+    });
+  }
+  if (variant === 'guide-img') {
+    return buildBasicEpub({
+      id: 'cover-guide-img',
+      title: 'Guide Image Cover',
+      extraManifest: '<item id="gimg" href="images/front.png" media-type="image/png"/>',
+      extraOpfTail: '<guide><reference type="cover" title="Cover" href="images/front.png"/></guide>',
+      extraFiles: [{ href: 'images/front.png', data: TINY_PNG_BUF }],
+      chapters: [chapter]
+    });
+  }
+  if (variant === 'guide-xhtml') {
+    return buildBasicEpub({
+      id: 'cover-guide-xhtml',
+      title: 'Guide XHTML Cover',
+      extraManifest: '<item id="gpage" href="cover.xhtml" media-type="application/xhtml+xml"/><item id="gpic" href="images/jacket.png" media-type="image/png"/>',
+      extraOpfTail: '<guide><reference type="cover" title="Cover" href="cover.xhtml"/></guide>',
+      extraFiles: [
+        {
+          href: 'cover.xhtml',
+          data: '<html xmlns="http://www.w3.org/1999/xhtml"><body><div><img src="images/jacket.png" alt="Cover"/></div></body></html>'
+        },
+        { href: 'images/jacket.png', data: TINY_PNG_BUF }
+      ],
+      chapters: [chapter]
+    });
+  }
+  if (variant === 'first-chapter-img') {
+    return buildBasicEpub({
+      id: 'cover-ch1-img',
+      title: 'First Chapter Cover',
+      extraManifest: '<item id="chpic" href="images/ch1-pic.png" media-type="image/png"/>',
+      extraFiles: [{ href: 'images/ch1-pic.png', data: TINY_PNG_BUF }],
+      chapters: [{
+        href: 'ch1.xhtml',
+        title: '首章',
+        xhtml: '<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="https://evil.example/remote.png"/><img src="images/ch1-pic.png"/></body></html>'
+      }]
+    });
+  }
+  return buildBasicEpub({
+    id: 'cover-remote-only',
+    title: 'Remote Only',
+    extraManifest: '<item id="remote-c" href="https://cdn.example.com/cover.png" media-type="image/png" properties="cover-image"/>',
+    chapters: [{
+      href: 'ch1.xhtml',
+      title: '首章',
+      xhtml: '<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="https://cdn.example.com/pic.png"/><p>No local cover</p></body></html>'
+    }]
+  });
+}
+
+function buildTocFallbackEpub(variant = 'nested-4') {
+  const ch1 = {
+    href: 'ch1.xhtml',
+    title: '第一章',
+    xhtml: '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h1 id="sec1">第一章</h1><p>正文 1</p></body></html>'
+  };
+  const ch2 = {
+    href: 'ch2.xhtml',
+    title: '第二章',
+    xhtml: '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><h1 id="sec2">第二章</h1><p>正文 2</p></body></html>'
+  };
+
+  if (variant === 'nested-4') {
+    const navHtml = `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <nav epub:type="toc">
+    <ol>
+      <li><a href="ch1.xhtml">L0</a>
+        <ol><li><a href="ch1.xhtml#sec1">L1</a>
+          <ol><li><a href="ch2.xhtml">L2</a>
+            <ol><li><a href="ch2.xhtml#sec2">L3</a>
+              <ol><li><a href="ch2.xhtml#sec2">L4 深层</a></li></ol>
+            </li></ol>
+          </li></ol>
+        </li></ol>
+      </li>
+    </ol>
+  </nav>
+</body>
+</html>`;
+    return buildBasicEpub({ id: 'toc-nested', title: 'Nested TOC', navHtml, chapters: [ch1, ch2] });
+  }
+
+  if (variant === 'span-group') {
+    const navHtml = `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body>
+  <nav role="doc-toc">
+    <ol>
+      <li><span>第一卷（分组无链接）</span>
+        <ol><li><a href="ch1.xhtml">子章一</a></li></ol>
+      </li>
+    </ol>
+  </nav>
+</body>
+</html>`;
+    return buildBasicEpub({ id: 'toc-span', title: 'Span Group TOC', navHtml, includeNcx: false, spineAttrs: '', chapters: [ch1, ch2] });
+  }
+
+  const emptyNavHtml = `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body><nav epub:type="toc"><ol></ol></nav></body>
+</html>`;
+  const ncxXml = `<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="toc-ncx-fallback"/></head>
+  <docTitle><text>NCX Fallback</text></docTitle>
+  <navMap>
+    <navPoint id="np1" playOrder="1">
+      <navLabel><text>卷一</text></navLabel>
+      <content src="ch1.xhtml"/>
+      <navPoint id="np1-1" playOrder="2">
+        <navLabel><text>第二节</text></navLabel>
+        <content src="ch2.xhtml#sec2"/>
+      </navPoint>
+    </navPoint>
+  </navMap>
+</ncx>`;
+  return buildBasicEpub({ id: 'toc-ncx-fallback', title: 'NCX Fallback', navHtml: emptyNavHtml, ncxXml, chapters: [ch1, ch2] });
+}
+
+function buildImageLayoutEpub() {
+  const ch1Body = Array.from({ length: 14 }, (_, i) =>
+    `<p>第 ${i + 1} 段用于多栏分页与跨章回翻几何验证的填充文本，包含足够长度以跨越多个分栏页面并检验 scrollLeft 步进。</p>`
+  ).join('\n');
+  const ch2Body = Array.from({ length: 10 }, (_, i) =>
+    `<p>第二章第 ${i + 1} 段正文内容，包含内嵌图片与锚点目标，供跨章回翻定位末页使用。</p>`
+  ).join('\n');
+  return buildBasicEpub({
+    id: 'fixture-image-layout-01',
+    title: '图文多页排版样本',
+    extraManifest: '<item id="img-inline" href="images/dot.png" media-type="image/png"/>',
+    extraFiles: [{ href: 'images/dot.png', data: TINY_PNG_BUF }],
+    chapters: [
+      {
+        href: 'ch1.xhtml',
+        title: '第一章 图文正文',
+        xhtml: `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>第一章</title></head>
+<body>
+  <h1>第一章 图文正文</h1>
+  <figure><img src="images/dot.png" alt="内嵌图" width="320" height="240"/></figure>
+  ${ch1Body}
+</body>
+</html>`
+      },
+      {
+        href: 'ch2.xhtml',
+        title: '第二章 末页回翻',
+        xhtml: `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>第二章</title></head>
+<body>
+  <h1>第二章 末页回翻</h1>
+  ${ch2Body}
+  <p id="ch2-end">第二章结尾段落标记。</p>
+</body>
+</html>`
+      }
+    ]
+  });
+}
+
+function buildRegressionEpub() {
+  return buildBasicEpub({
+    id: 'fixture-pdca2-regression-01',
+    title: 'PDCA2 极其长的一个用于验证顶栏窄屏溢出截断效应的电子书标题名称测试卷',
+    author: '回归作者',
+    includeNcx: false,
+    spineAttrs: '',
+    chapters: [
+      {
+        href: 'ch1.xhtml',
+        title: '第一章 正文测试',
+        xhtml: '<?xml version="1.0" encoding="UTF-8"?>\n' +
+          '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">' +
+          '<head><title/>' +
+          '<link rel="preload" as="font" href="https://fastly.jsdelivr.net/gh/Sec-ant/weread-scraper/public/fonts/HYQiHei_50S.woff2"/>' +
+          '<style>' +
+          '@import url("https://cdn.example.com/remote.css");' +
+          '@font-face { font-family: "HYQiHei"; src: url("https://fastly.jsdelivr.net/gh/Sec-ant/weread-scraper/public/fonts/HYQiHei_50S.woff2") format("woff2"); }' +
+          'p.remote-bg { background-image: url("https://cdn.example.com/bg.png"); }' +
+          '</style>' +
+          '</head>' +
+          '<body>' +
+          '<h1>第一章 正文测试</h1>' +
+          '<p class="remote-bg">这里是一段包含 hello\u00a0world 词组以及注脚引用的文字<a epub:type="noteref" href="ch2.xhtml#fn1">[1]</a>。</p>' +
+          '<img src="https://cdn.example.com/tracker.png" alt="远程图降级"/>' +
+          '<p>下面还有一些填充文本以便分页和全文搜索校验。</p>' +
+          '</body></html>'
+      },
+      {
+        href: 'ch2.xhtml',
+        title: '第二章 尾注区',
+        xhtml: '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">' +
+          '<head><title/></head>' +
+          '<body>' +
+          '<a id="fn-mark"/><h2>第二章 尾注区</h2>' +
+          '<p>Tom & Jerry 参考注释。</p>' +
+          '<aside epub:type="footnote" id="fn1">' +
+          '<p><img src="fig.png" alt="fig"/> 公式说明 <math><mi>E</mi><mo>=</mo><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup></math></p>' +
+          '</aside>' +
+          '</body></html>'
+      }
+    ]
+  });
 }
 
 function buildVerticalEpub() {
@@ -346,6 +650,15 @@ function writeFixtureSet(targetDir) {
 }
 
 module.exports = {
+  TINY_PNG_BUF,
+  crc32,
+  buildZip,
+  buildContainerXml,
+  buildBasicEpub,
+  buildCoverVariantsEpub,
+  buildTocFallbackEpub,
+  buildImageLayoutEpub,
+  buildRegressionEpub,
   buildVerticalEpub,
   buildPrePaginatedEpub,
   buildMathMlEpub,

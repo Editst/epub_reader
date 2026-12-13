@@ -7,6 +7,131 @@ function loadWindowScript(filePath) {
   vm.runInThisContext(code, { filename: filePath });
 }
 
+function loadIsolatedWindowExport(filePath, exportName, overrides = {}) {
+  const code = fs.readFileSync(filePath, 'utf8');
+  const sandbox = {
+    result: null,
+    console,
+    URL: global.URL,
+    Blob: global.Blob,
+    TextEncoder: global.TextEncoder,
+    TextDecoder: global.TextDecoder,
+    DOMException: global.DOMException,
+    structuredClone: global.structuredClone,
+    AbortController: global.AbortController,
+    AbortSignal: global.AbortSignal,
+    setTimeout: global.setTimeout,
+    clearTimeout: global.clearTimeout,
+    setInterval: global.setInterval,
+    clearInterval: global.clearInterval,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    Utils: global.Utils,
+    EpubStorage: global.EpubStorage,
+    EpubAnchor: global.EpubAnchor,
+    ReaderRuntime: global.ReaderRuntime,
+    chrome: global.chrome,
+    ...overrides
+  };
+  sandbox.window = sandbox.window || sandbox;
+  sandbox.globalThis = sandbox.window;
+  vm.createContext(sandbox);
+  vm.runInContext(`${code}\n;result = window.${exportName};`, sandbox, { filename: filePath });
+  return sandbox.result;
+}
+
+async function flushAsync(ticks = 6) {
+  for (let i = 0; i < ticks; i++) {
+    await Promise.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+function createFakeClock(initialNow = 1000000) {
+  let now = initialNow;
+  let nextId = 1;
+  const timers = new Map();
+
+  function _schedule(fn, delay, interval) {
+    const id = nextId++;
+    const wait = Math.max(0, Number(delay) || 0);
+    timers.set(id, {
+      id,
+      fn,
+      at: now + wait,
+      interval: interval ? Math.max(1, wait) : 0
+    });
+    return id;
+  }
+
+  return {
+    now: () => now,
+    DateNow: () => now,
+    setTimeout: (fn, delay) => _schedule(fn, delay, false),
+    clearTimeout: (id) => { timers.delete(id); },
+    setInterval: (fn, delay) => _schedule(fn, delay, true),
+    clearInterval: (id) => { timers.delete(id); },
+    pendingCount: () => timers.size,
+    async advance(ms) {
+      const target = now + Math.max(0, Number(ms) || 0);
+      while (true) {
+        let nextTimer = null;
+        for (const t of timers.values()) {
+          if (t.at <= target && (!nextTimer || t.at < nextTimer.at || (t.at === nextTimer.at && t.id < nextTimer.id))) {
+            nextTimer = t;
+          }
+        }
+        if (!nextTimer) break;
+        now = nextTimer.at;
+        if (nextTimer.interval > 0) {
+          nextTimer.at = now + nextTimer.interval;
+        } else {
+          timers.delete(nextTimer.id);
+        }
+        if (typeof nextTimer.fn === 'function') {
+          await nextTimer.fn();
+        }
+        await Promise.resolve();
+      }
+      now = target;
+      await Promise.resolve();
+    },
+    async flushAll(limit = 50) {
+      let steps = 0;
+      while (timers.size > 0 && steps < limit) {
+        let earliest = null;
+        for (const t of timers.values()) {
+          if (!earliest || t.at < earliest.at || (t.at === earliest.at && t.id < earliest.id)) {
+            earliest = t;
+          }
+        }
+        if (!earliest || earliest.interval > 0) break;
+        await this.advance(Math.max(0, earliest.at - now));
+        steps++;
+      }
+    }
+  };
+}
+
+function _createStyleBag() {
+  const bag = {};
+  Object.defineProperties(bag, {
+    setProperty: {
+      value(k, v) { bag[k] = String(v ?? ''); },
+      enumerable: false
+    },
+    removeProperty: {
+      value(k) { delete bag[k]; },
+      enumerable: false
+    },
+    getPropertyValue: {
+      value(k) { return bag[k] || ''; },
+      enumerable: false
+    }
+  });
+  return bag;
+}
+
 function createClassList(initial = []) {
   const set = new Set(initial);
   return {
@@ -154,7 +279,7 @@ function createMockElement(id = '', tagName = 'DIV') {
     value: '',
     title: '',
     dataset: {},
-    style: {},
+    style: _createStyleBag(),
     files: [],
     classList: createClassList(),
     children: [],
@@ -408,8 +533,12 @@ function createMockDocument(elementIds = [], options = {}) {
     activeElement: null,
     documentElement: {
       attrs: {},
+      style: _createStyleBag(),
       setAttribute(name, value) {
         this.attrs[name] = value;
+      },
+      getAttribute(name) {
+        return this.attrs[name] !== undefined ? this.attrs[name] : null;
       }
     },
     body: createMockElement('body', 'BODY'),
@@ -518,6 +647,9 @@ function withPatchedGlobals(patches, fn) {
 
 module.exports = {
   loadWindowScript,
+  loadIsolatedWindowExport,
+  flushAsync,
+  createFakeClock,
   createMockDocument,
   createMockElement,
   createClassList,
