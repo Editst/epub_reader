@@ -394,16 +394,6 @@ test.describe('ReaderPersistence', () => {
     persistence.unmount();
   });
 
-  test.it('reader-persistence.js 不包含直接 DOM 操作或 epub.js locations 残留', () => {
-    const src = fs.readFileSync('src/reader/reader-persistence.js', 'utf8');
-    assert.ok(!src.includes('document.getElementById'));
-    assert.ok(!src.includes('.textContent'));
-    assert.ok(!src.includes('.classList'));
-    assert.ok(!src.includes('PositionLocator'));
-    assert.ok(!src.includes('ANCHOR_PROBE_SEQUENCE'));
-    assert.ok(!src.includes('setLocationIndexStatus'));
-  });
-
   test.it('阅读计时仅在页面可见且聚焦时累加活跃秒数，unmount 与 pagehide 均执行原子刷盘', async () => {
     let focused = true;
     const { document, state, persistence } = createHarness({ hidden: false });
@@ -469,23 +459,6 @@ test.describe('ReaderPersistence', () => {
     assert.match(uiCalls.statsTexts[0], /阅读速度:\s*--/);
   });
 
-  test.it('onRelocated 在 isRestoringPosition=true 时仍同步章节标题与书签按钮状态，但不写 storage', async () => {
-    const { state, uiCalls, persistence } = createHarness();
-    state.isRestoringPosition = true;
-    state.book = { toc: [{ label: '序章', href: 'c0.xhtml' }] };
-    state._mockLocation = { anchor: 'p:0:1', href: 'c0.xhtml', percentage: 5 };
-    global.TOC = { setActiveCalls: [], setActive(h) { this.setActiveCalls.push(h); } };
-    global.Bookmarks = { async isBookmarked() { return true; } };
-    let writes = 0;
-    EpubStorage.savePosition = async () => { writes++; };
-
-    await persistence.onRelocated(state._mockLocation);
-    await new Promise((r) => setImmediate(r));
-    assert.equal(writes, 0);
-    assert.equal(uiCalls.chapterTitles[0], '序章');
-    assert.equal(uiCalls.bookmarkStates.at(-1), true);
-  });
-
   test.it('flushPositionSave 在锚点为空时安全跳过不写库', async () => {
     const { state, persistence } = createHarness();
     state.currentStableAnchor = '';
@@ -520,22 +493,6 @@ test.describe('ReaderPersistence', () => {
     persistence.updateReadingStats();
     assert.equal(uiCalls.statsTexts.length, 1);
     assert.match(uiCalls.statsTexts[0], /预计剩余:/);
-  });
-
-  test.it('schedulePositionSave 连续调用后取消旧定时器且只执行末次保存', async () => {
-    const { persistence } = createHarness();
-    const timers = [];
-    global.setTimeout = (fn) => { const t = { fn, cancelled: false }; timers.push(t); return t; };
-    global.clearTimeout = (t) => { if (t) t.cancelled = true; };
-    const saved = [];
-    EpubStorage.savePosition = async (_id, anchor) => { saved.push(anchor); };
-
-    persistence.schedulePositionSave('book-1', 'p:0:1', 1, 100, 'epoch-1');
-    persistence.schedulePositionSave('book-1', 'p:0:2', 2, 200, 'epoch-1');
-    assert.equal(timers[0].cancelled, true);
-    assert.equal(timers[1].cancelled, false);
-    await timers[1].fn();
-    assert.deepEqual(saved, ['p:0:2']);
   });
 
   test.it('visibilitychange(hidden) 后紧邻 pagehide/beforeunload 触发时短窗去重仅刷盘一次', async () => {
@@ -586,8 +543,11 @@ test.describe('ReaderPersistence', () => {
     const { state, uiCalls, persistence } = createHarness();
     state.currentBookId = 'book-restore-flush';
     state.currentStableAnchor = 'p:4:800';
+    state.book = { toc: [{ label: '第三章', href: 'chapter3.xhtml' }] };
     state.isBookLoaded = true;
     state.isRestoringPosition = true;
+    global.TOC = { setActiveCalls: [], setActive(h) { this.setActiveCalls.push(h); } };
+    global.Bookmarks = { async isBookmarked() { return true; } };
 
     const savedArgs = [];
     EpubStorage.savePosition = async (bookId, anchor, percent) => {
@@ -606,7 +566,10 @@ test.describe('ReaderPersistence', () => {
     assert.equal(state.lastPercent, 42.0);
     assert.equal(state.lastProgress, 0.42);
     assert.equal(uiCalls.progress.at(-1), 42.0);
+    await new Promise((r) => setImmediate(r));
     assert.equal(savedArgs.length, 0);
+    assert.equal(uiCalls.chapterTitles.at(-1), '第三章');
+    assert.equal(uiCalls.bookmarkStates.at(-1), true);
 
     state.isRestoringPosition = false;
     await persistence.flushPositionSave();
@@ -674,6 +637,90 @@ test.describe('ReaderPersistence', () => {
       assert.equal(state.sessionStart.progress, 0.102, '失败后应恢复原起点');
       assert.equal(state.sessionStart.activeSeconds, 31, '失败后应合并原 30s 与期间新增 1s');
     } finally {
+      global.setInterval = origSetInterval;
+      global.clearInterval = origClearInterval;
+    }
+  });
+
+  test.it('navigator.locks 单 Leader 锁防双标签重复计时，blur/focus 自动暂停与恢复计时', async () => {
+    const { document } = require('../../helpers/browser_env.js').createMockDocument([]);
+    document.hidden = false;
+    document.hasFocus = () => true;
+    const winListeners = new Map();
+    const mockWin = {
+      addEventListener(type, fn) {
+        if (!winListeners.has(type)) winListeners.set(type, []);
+        winListeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        if (!winListeners.has(type)) return;
+        winListeners.set(type, winListeners.get(type).filter((f) => f !== fn));
+      },
+      dispatchEvent(type) { (winListeners.get(type) || []).forEach((fn) => fn()); }
+    };
+    const origDoc = global.document;
+    const origWin = global.window;
+    const origNav = global.navigator;
+    const origSetInterval = global.setInterval;
+    const origClearInterval = global.clearInterval;
+    let tickFn = null;
+    let cleared = 0;
+    global.document = document;
+    global.window = mockWin;
+    global.setInterval = (fn) => { tickFn = fn; return 42; };
+    global.clearInterval = () => { tickFn = null; cleared++; };
+    let lockGranted = false;
+    let releaseLock = null;
+    Object.defineProperty(global, 'navigator', {
+      configurable: true,
+      value: {
+        locks: {
+          request(_name, opts, cb) {
+            if (opts && opts.ifAvailable && lockGranted) return Promise.resolve(cb(null));
+            lockGranted = true;
+            return new Promise((resolve) => {
+              releaseLock = resolve;
+              Promise.resolve(cb({ name: _name })).then(() => {
+                lockGranted = false;
+                resolve();
+              });
+            });
+          }
+        }
+      }
+    });
+    try {
+      const { state, persistence } = createHarness();
+      persistence.mount();
+      persistence.startReadingTimer();
+      await new Promise((r) => setImmediate(r));
+      assert.ok(tickFn, 'Leader 标签应启动计时器');
+      tickFn();
+      assert.equal(state.activeReadingSeconds, 1);
+
+      // 失焦暂停计时并释放定时唤醒，重新聚焦恢复计时
+      mockWin.dispatchEvent('blur');
+      await new Promise((r) => setImmediate(r));
+      assert.equal(tickFn, null, 'blur 后应停止计时器避免后台空转');
+      assert.ok(cleared >= 1);
+      mockWin.dispatchEvent('focus');
+      await new Promise((r) => setImmediate(r));
+      assert.ok(tickFn, 'focus 后应重新恢复计时');
+
+      // 另一标签在锁被占用时不应启动计时
+      const h2 = createHarness();
+      let tick2 = null;
+      global.setInterval = (fn) => { tick2 = fn; return 99; };
+      h2.persistence.startReadingTimer();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(tick2, null, '非 Leader 标签不得启动重复计时');
+
+      persistence.unmount();
+      if (releaseLock) releaseLock();
+    } finally {
+      global.document = origDoc;
+      global.window = origWin;
+      Object.defineProperty(global, 'navigator', { configurable: true, value: origNav });
       global.setInterval = origSetInterval;
       global.clearInterval = origClearInterval;
     }

@@ -702,7 +702,6 @@ function buildBenchmarkEpub({ chapterCount = 40, paragraphsPerChapter = 40 } = {
 module.exports = {
   buildBenchmarkEpub,
   TINY_PNG_BUF,
-  crc32,
   buildZip,
   buildContainerXml,
   buildBasicEpub,

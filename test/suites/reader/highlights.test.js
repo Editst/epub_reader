@@ -475,4 +475,34 @@ test.describe('Highlights 高亮与笔记模块', () => {
     assert.equal(toolbar.classList.contains('flip'), true);
     assert.equal(parseFloat(toolbar.style.top), 286);
   });
+
+  test.it('mount 透传 initialHighlights 零 IDB 读水合、setBookEpoch 更新代数且单条自愈走 O(1) replaceHighlightId', async () => {
+    let getCalls = 0;
+    const replaced = [];
+    const { Highlights, EpubStorage } = createHighlightsHarness();
+    EpubStorage.getHighlights = async () => { getCalls++; return []; };
+    EpubStorage.replaceHighlightId = async (bookId, oldId, item, epoch) => {
+      replaced.push({ bookId, oldId, newId: item.id, epoch });
+      return true;
+    };
+    const renderer = createMockRenderer();
+    Highlights.init();
+    await Highlights.mount({
+      bookId: 'book-hyd',
+      renderer,
+      bookEpoch: 'ep-1',
+      initialHighlights: [
+        { id: 'r:0:10:20', s: 0, o: 10, e: 20, text: 'hello', color: '#ffeb3b', note: 'n1', timestamp: 1 }
+      ]
+    });
+    assert.equal(getCalls, 0, '提供 initialHighlights 时不应重复发 getHighlights IDB 读事务');
+
+    Highlights.setBookEpoch('ep-2', 'book-hyd');
+    renderer.emit('highlights-repaired', [
+      { oldId: 'r:0:10:20', newId: 'r:0:12:22', s: 0, o: 12, e: 22 }
+    ]);
+    await flushAsync();
+    assert.equal(replaced.length, 1, '单条无冲突自愈应走 O(1) replaceHighlightId');
+    assert.deepEqual(replaced[0], { bookId: 'book-hyd', oldId: 'r:0:10:20', newId: 'r:0:12:22', epoch: 'ep-2' });
+  });
 });

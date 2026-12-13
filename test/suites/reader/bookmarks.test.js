@@ -227,4 +227,34 @@ test.describe('Bookmarks 书签模块', () => {
     await flushAsync();
     assert.equal(panelController.bookmarkButtonStates.at(-1), false, '清空后按钮应灭灯');
   });
+
+  test.it('mount 透传 initialBookmarks 零 IDB 读水合，setBookEpoch 同步最新代数', async () => {
+    let getCalls = 0;
+    const putEpochs = [];
+    const { Bookmarks, EpubStorage, panelController } = createBookmarksHarness();
+    EpubStorage.getBookmarks = async () => { getCalls++; return []; };
+    EpubStorage.deleteBookmark = async () => true;
+    EpubStorage.putBookmark = async (_bookId, item, epoch) => {
+      putEpochs.push({ id: item.id, epoch });
+      EpubStorage._items.push(item);
+      return true;
+    };
+    const renderer = createMockRenderer();
+    Bookmarks.init();
+    Bookmarks.mount({
+      bookId: 'b-hyd',
+      book: { toc: [] },
+      renderer,
+      bookEpoch: 'ep-a',
+      initialBookmarks: [{ id: 'p:0:5', chapter: '序', progress: 1.0, timestamp: 1 }],
+      panelController
+    });
+    await flushAsync();
+    assert.equal(getCalls, 0, '提供 initialBookmarks 时不应重复发 getBookmarks IDB 读事务');
+    assert.equal(await Bookmarks.isBookmarked('p:0:5', '序', 0.01), true);
+
+    Bookmarks.setBookEpoch('ep-b', 'b-hyd');
+    await Bookmarks.toggle('p:1:20', '一', 0.25, 1, 20);
+    assert.equal(putEpochs.at(-1).epoch, 'ep-b');
+  });
 });

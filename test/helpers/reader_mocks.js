@@ -515,64 +515,6 @@ function createHighlightsHarness(overrides = {}) {
   };
 }
 
-function createAnnotationsCtx(overrides = {}) {
-  const { document, elements, ensureElement } = createMockDocument([
-    'annotation-popup', 'annotation-body', 'annotation-title', 'annotation-close'
-  ]);
-  const popup = ensureElement('annotation-popup');
-  popup.open = false;
-  popup.showModal = overrides.showModal || (() => { popup.open = true; });
-  popup.close = overrides.close || (() => { popup.open = false; });
-
-  const link = overrides.link || {
-    href: overrides.href ?? '#note-1',
-    attributes: {},
-    innerHTML: overrides.linkHtml ?? '<sup>1</sup>',
-    textContent: overrides.linkText ?? '1',
-    getAttribute(name) { return this.attributes[name] ?? null; },
-    getAttributeNS(ns, name) { return this.attributes[`${ns}:${name}`] ?? this.attributes[name] ?? null; },
-    hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name); },
-    closest: overrides.closest || (() => null),
-    querySelector: overrides.querySelector || (() => null)
-  };
-  if (overrides.attrs) {
-    Object.assign(link.attributes, overrides.attrs);
-  }
-
-  const targetEl = overrides.targetEl || null;
-  const doc = overrides.sourceDoc || {
-    URL: overrides.docUrl || 'https://example.invalid/OEBPS/ch1.xhtml',
-    getElementById: (id) => (targetEl && (id === targetEl.id || id === overrides.targetId) ? targetEl : null),
-    querySelector: (sel) => {
-      if (!targetEl) return null;
-      if (sel.includes(targetEl.id || overrides.targetId || '__none__')) return targetEl;
-      return null;
-    }
-  };
-  if (!link.ownerDocument) link.ownerDocument = doc;
-
-  const Annotations = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations', {
-    document,
-    window: overrides.window || createWindowMock(overrides.clock || null),
-    Utils: overrides.Utils || global.Utils,
-    ReaderRuntime: overrides.ReaderRuntime
-  });
-
-  return {
-    Annotations,
-    document,
-    elements,
-    ensureElement,
-    link,
-    sourceDoc: doc,
-    ctx: {
-      sourceDoc: doc,
-      sectionHref: overrides.sectionHref || 'OEBPS/ch1.xhtml',
-      spineIndex: overrides.spineIndex ?? 0
-    }
-  };
-}
-
 function makeSimpleTreeWalker(root, showMask = 0x04) {
   const nodes = [];
   const walk = (node) => {
@@ -668,7 +610,6 @@ module.exports = {
   createTocHarness,
   createImageViewerHarness,
   createHighlightsHarness,
-  createAnnotationsCtx,
   makeSimpleTreeWalker,
   createTreeElement,
   createTreeText

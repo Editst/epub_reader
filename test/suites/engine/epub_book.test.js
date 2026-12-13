@@ -333,6 +333,45 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
     });
   });
 
+
+  test.it('computeReadingUnitsOnly / hydrateCachedUnits / releaseSearchCorpus / releaseChapterAssets 全链路契约', async () => {
+    await withPatchedGlobals({ DOMParser: MiniDOMParser }, async () => {
+      const buf = buildBasicEpub({
+        id: 'units-cache-book',
+        title: 'Units Cache',
+        chapters: [
+          { href: 'c0.xhtml', title: 'Ch0', xhtml: '<html><body><p>第一章正文内容测试二十字</p></body></html>' },
+          { href: 'c1.xhtml', title: 'Ch1', xhtml: '<html><body><p>Second chapter English words here</p></body></html>' }
+        ]
+      });
+      const book1 = await EpubBook.open(new Uint8Array(buf));
+      const computed = await book1.computeReadingUnitsOnly();
+      assert.ok(computed.totalUnits > 0);
+      assert.equal(computed.chapterUnits.length, 2);
+      assert.equal(book1.spine[0].unitCount, computed.chapterUnits[0]);
+
+      // 另一实例热开直接 hydrateCachedUnits，零解压复用分章字数权重
+      const book2 = await EpubBook.open(new Uint8Array(buf));
+      assert.equal(book2.hydrateCachedUnits(computed.chapterUnits), true);
+      assert.equal(book2.spine[0].unitCount, computed.chapterUnits[0]);
+      assert.equal((await book2.computeReadingUnitsOnly()).totalUnits, computed.totalUnits);
+      assert.equal(book2.hydrateCachedUnits([1]), false, '章数不匹配应拒绝水合');
+
+      // 按需构建搜索语料后可释放，且释放后可按需重建
+      const corpus = await book2.ensureMetricsAndCorpus();
+      assert.equal(corpus.corpus.length, 2);
+      book2.releaseSearchCorpus();
+      const rebuilt = await book2.ensureMetricsAndCorpus();
+      assert.equal(rebuilt.corpus.length, 2);
+
+      // releaseChapterAssets 精准回收指定章资源
+      const released = book2.releaseChapterAssets(0);
+      assert.equal(typeof released, 'number');
+      book1.destroy();
+      book2.destroy();
+    });
+  });
+
   test.it('可选实书（九故事）resolveHref 目录与相对路径烟雾校验', async (t) => {
     const epubPath = path.resolve('九故事 - J.D.塞林格.epub');
     if (!fs.existsSync(epubPath)) {

@@ -1062,4 +1062,55 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       });
     });
   });
+
+  test.it('翻页热路径单次 capturePageStart 去重、isAtChapterStart() 与跨章 sanitizedCssCache 缓存复用', async () => {
+    const sb = createDomSandbox({ width: 768, height: 600 });
+    let stripCalls = 0;
+    const origStrip = global.Utils.stripRemoteCssResources;
+    let captureCalls = 0;
+    const origCapture = global.EpubAnchor.capturePageStart;
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      global.Utils.stripRemoteCssResources = (css) => {
+        stripCalls++;
+        return origStrip(css);
+      };
+      global.EpubAnchor.capturePageStart = (...args) => {
+        captureCalls++;
+        return origCapture(...args);
+      };
+      try {
+        const sharedCss = 'body { color: #222; }';
+        const book = createFakeBook([
+          { href: 'ch0.xhtml', html: '<html><head><link rel="stylesheet" href="common.css"/></head><body><p>Chapter 0</p></body></html>', css: { 'common.css': sharedCss } },
+          { href: 'ch1.xhtml', html: '<html><head><link rel="stylesheet" href="common.css"/></head><body><p>Chapter 1</p></body></html>', css: { 'common.css': sharedCss } }
+        ]);
+        const renderer = EpubRenderer.create(sb.container);
+        await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+        await renderer.display(0);
+        assert.equal(renderer.isAtChapterStart(), false, '首章第 1 页无前章可回退，isAtChapterStart 应为 false');
+        const stripBeforeCh1 = stripCalls;
+        await renderer.display({ spineIndex: 1 });
+        assert.equal(stripCalls, stripBeforeCh1, '跨章共享 common.css 应命中 sanitizedCssCache 不重复清洗');
+
+        const stage = sb.iframeDoc.getElementById('epub-stage');
+        stage.scrollWidth = 768 * 3;
+        renderer.resize();
+
+        assert.equal(renderer.isAtChapterStart(), true, '非首章第 1 页应判定为章首');
+        captureCalls = 0;
+        await renderer.next();
+        assert.equal(captureCalls, 1, '同章 next() 应仅调用 1 次 capturePageStart');
+        assert.equal(renderer.isAtChapterStart(), false, '第 2 页不应判定为章首');
+
+        captureCalls = 0;
+        await renderer.prev();
+        assert.equal(captureCalls, 1, '同章 prev() 应仅调用 1 次 capturePageStart');
+        assert.equal(renderer.isAtChapterStart(), true);
+        renderer.destroy();
+      } finally {
+        global.Utils.stripRemoteCssResources = origStrip;
+        global.EpubAnchor.capturePageStart = origCapture;
+      }
+    });
+  });
 });

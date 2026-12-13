@@ -25,6 +25,7 @@ function runReaderEntry(options = {}) {
   let showLoadErrorMsg = null;
 
   const makeMod = (name, extra = {}) => ({
+    ...extra,
     init() { logs.push(`${name}:init`); },
     mount(ctx) { logs.push(`${name}:mount`); if (extra.mount) return extra.mount(ctx); },
     unmount() { logs.push(`${name}:unmount`); if (extra.unmount) return extra.unmount(); }
@@ -41,6 +42,7 @@ function runReaderEntry(options = {}) {
   };
   const stateMock = { prefs: { theme: 'light' }, isBookLoaded: false };
   let capturedLifecycle = null;
+  let capturedFeatureHooks = null;
 
   const sandbox = {
     console: {
@@ -71,7 +73,8 @@ function runReaderEntry(options = {}) {
       }
     },
     ReaderUi: {
-      createReaderUi({ state }) {
+      createReaderUi({ state, featureHooks }) {
+      capturedFeatureHooks = featureHooks || capturedFeatureHooks;
         logs.push(`ui:create:${state.prefs.theme}`);
         return uiMock;
       }
@@ -116,6 +119,7 @@ function runReaderEntry(options = {}) {
     loadedBooks,
     stateMock,
     getLifecycle: () => capturedLifecycle,
+    getFeatureHooks: () => capturedFeatureHooks,
     getDeletionSubCalls: () => deletionSubCalls,
     getDeletionUnsubCalls: () => deletionUnsubCalls,
     emitDeletion: (id) => deletionCb && deletionCb(id),
@@ -228,5 +232,58 @@ test.describe('Reader 入口装配与生命周期集成', () => {
     assert.equal(env.getDeletionSubCalls(), 1);
     env.win.dispatchEvent('pageshow', { persisted: true });
     assert.equal(env.getDeletionSubCalls(), 2);
+  });
+
+  test.it('featureHooks 完整桥接 TOC / Bookmarks / Search / Highlights / Annotations 回调', async () => {
+    const called = [];
+    const env = runReaderEntry({
+      TOC: {
+        setActive: (h) => called.push(`toc:active:${h}`),
+        toggle: () => called.push('toc:toggle'),
+        close: () => called.push('toc:close')
+      },
+      Bookmarks: {
+        isBookmarked: (a) => { called.push(`bm:check:${a}`); return true; },
+        toggle: (a) => called.push(`bm:toggle:${a}`),
+        closePanel: () => called.push('bm:close')
+      },
+      Search: {
+        togglePanel: () => called.push('search:toggle'),
+        closePanel: () => called.push('search:close')
+      },
+      Highlights: {
+        closePanels: () => called.push('hl:close')
+      },
+      Annotations: {
+        tryHandleLinkClick: (p) => { called.push(`anno:${p.href}`); return true; }
+      }
+    });
+    env.document.dispatchEvent('DOMContentLoaded');
+    await flushAsync();
+
+    const hooks = env.getFeatureHooks();
+    assert.ok(hooks, '应向三层注入 featureHooks');
+    hooks.onChapterChange('ch1.xhtml');
+    assert.equal(hooks.isBookmarked('p:0:1', 'Ch1', 0.1), true);
+    hooks.toggleBookmark('p:0:1', 'Ch1', 0.1);
+    hooks.toggleToc();
+    hooks.closeToc();
+    hooks.toggleSearch();
+    hooks.closeSearch();
+    hooks.closeBookmarks();
+    hooks.closeFloatingPanels();
+    assert.equal(hooks.tryHandleLinkClick({ href: '#fn1' }), true);
+    assert.deepEqual(called, [
+      'toc:active:ch1.xhtml',
+      'bm:check:p:0:1',
+      'bm:toggle:p:0:1',
+      'toc:toggle',
+      'toc:close',
+      'search:toggle',
+      'search:close',
+      'bm:close',
+      'hl:close',
+      'anno:#fn1'
+    ]);
   });
 });
