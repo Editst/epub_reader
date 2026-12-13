@@ -668,52 +668,8 @@
     },
 
     async _hasContainerXmlInZip(file) {
-      const size = Number(file?.size);
-      if (!Number.isFinite(size) || size < 22) return false;
-      const tailLen = Math.min(size, 65557);
-      const tailStart = size - tailLen;
-      const tail = await this._readRangeBytes(file, tailStart, size);
-      if (!tail || tail.byteLength < 22) return false;
-
-      const tailView = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
-      let eocdOffset = -1;
-      for (let i = tail.byteLength - 22; i >= 0; i--) {
-        if (tailView.getUint32(i, true) === 0x06054b50) {
-          const commentLen = tailView.getUint16(i + 20, true);
-          if (i + 22 + commentLen <= tail.byteLength) {
-            eocdOffset = i;
-            break;
-          }
-        }
-      }
-      if (eocdOffset < 0) return false;
-
-      const cdSize = tailView.getUint32(eocdOffset + 12, true);
-      const cdOffset = tailView.getUint32(eocdOffset + 16, true);
-      if (cdSize === 0xffffffff || cdOffset === 0xffffffff || cdOffset + cdSize > size || cdSize === 0) {
-        return false;
-      }
-
-      const cdBytes = await this._readRangeBytes(file, cdOffset, cdOffset + cdSize);
-      if (!cdBytes || cdBytes.byteLength < 46) return false;
-
-      const cdView = new DataView(cdBytes.buffer, cdBytes.byteOffset, cdBytes.byteLength);
-      const dec = new TextDecoder('utf-8');
-      let pos = 0;
-      while (pos + 46 <= cdBytes.byteLength) {
-        if (cdView.getUint32(pos, true) !== 0x02014b50) return false;
-        const flags = cdView.getUint16(pos + 8, true);
-        const nameLen = cdView.getUint16(pos + 28, true);
-        const extraLen = cdView.getUint16(pos + 30, true);
-        const commentLen = cdView.getUint16(pos + 32, true);
-        if (pos + 46 + nameLen > cdBytes.byteLength) return false;
-        const nameSlice = cdBytes.subarray(pos + 46, pos + 46 + nameLen);
-        const entryName = dec.decode(nameSlice).replace(/^\/+/, '').toLowerCase();
-        if (entryName === 'meta-inf/container.xml') {
-          if (flags & 0x01) return false;
-          return true;
-        }
-        pos += 46 + nameLen + extraLen + commentLen;
+      if (typeof EpubZip !== 'undefined' && typeof EpubZip.validateEpubContainer === 'function') {
+        return EpubZip.validateEpubContainer(file);
       }
       return false;
     },

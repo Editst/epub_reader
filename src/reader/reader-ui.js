@@ -25,25 +25,13 @@
 
   // isolated 测试沙箱可能没有全局定时器；浏览器环境始终走 window.setTimeout。
   function _safeSetTimeout(fn, ms) {
-    if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
-      return window.setTimeout(fn, ms);
-    }
-    if (typeof setTimeout === 'function') {
-      return setTimeout(fn, ms);
-    }
-    if (typeof fn === 'function') fn();
-    return null;
+    if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') return window.setTimeout(fn, ms);
+    return Utils.safeSetTimeout(fn, ms);
   }
-
   function _safeClearTimeout(id) {
     if (id === null || id === undefined) return;
-    if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
-      window.clearTimeout(id);
-      return;
-    }
-    if (typeof clearTimeout === 'function') {
-      clearTimeout(id);
-    }
+    if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') window.clearTimeout(id);
+    else Utils.safeClearTimeout(id);
   }
 
   function createReaderUi({ state }) {

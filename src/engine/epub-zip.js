@@ -97,6 +97,19 @@
   }
 
   const EpubZip = {
+    async validateEpubContainer(source) {
+      try {
+        const archive = await EpubZip.open(source);
+        try {
+          return archive.has('META-INF/container.xml');
+        } finally {
+          archive.close();
+        }
+      } catch (_) {
+        return false;
+      }
+    },
+
     normalizePath: normalizeZipPath,
 
     async open(blobOrBuf) {

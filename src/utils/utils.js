@@ -650,7 +650,108 @@ const Utils = {
   },
 
   PREF_SCHEMA,
-  normalizePreferences
+  normalizePreferences,
+
+  normalizePath(rawHref) {
+    let clean = String(rawHref || '').trim().split('#')[0].split('?')[0].replace(/\\/g, '/');
+    try { clean = decodeURIComponent(clean); } catch (_) { /* keep raw */ }
+    const parts = [];
+    for (const seg of clean.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') parts.pop();
+      else parts.push(seg);
+    }
+    return parts.join('/');
+  },
+
+  parseXhtmlDocument(rawHtml, preferXml = true) {
+    if (!rawHtml) return null;
+    if (typeof rawHtml === 'object' && typeof rawHtml.querySelector === 'function') return rawHtml;
+    if (typeof DOMParser === 'undefined') return null;
+    const source = String(rawHtml);
+    const parser = new DOMParser();
+    if (preferXml) {
+      try {
+        const xhtmlDoc = parser.parseFromString(source, 'application/xhtml+xml');
+        if (xhtmlDoc && !xhtmlDoc.querySelector?.('parsererror')) return xhtmlDoc;
+      } catch (_) { /* fallback to text/html */ }
+    }
+    const stripped = source.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+    const expanded = typeof Utils.expandSelfClosingNonVoidTags === 'function'
+      ? Utils.expandSelfClosingNonVoidTags(stripped)
+      : stripped;
+    return parser.parseFromString(expanded, 'text/html');
+  },
+
+  isTocHrefMatch(itemHref, currentHref) {
+    if (!itemHref || !currentHref) return false;
+    const normItem = Utils.normalizePath(itemHref);
+    const normCur = Utils.normalizePath(currentHref);
+    if (!normItem || !normCur) return false;
+    return normItem === normCur || normCur.endsWith('/' + normItem) || normItem.endsWith('/' + normCur);
+  },
+
+  findTocItem(toc, currentHref) {
+    if (!Array.isArray(toc) || !currentHref) return null;
+    const curStr = String(currentHref);
+    const hashIdx = curStr.indexOf('#');
+    const curFrag = hashIdx >= 0 ? curStr.slice(hashIdx + 1) : '';
+    let baseMatch = null;
+    const walk = (items) => {
+      for (const item of (items || [])) {
+        if (item && item.href && Utils.isTocHrefMatch(item.href, curStr)) {
+          const itemHash = String(item.href).indexOf('#');
+          const itemFrag = itemHash >= 0 ? String(item.href).slice(itemHash + 1) : '';
+          if (curFrag && itemFrag === curFrag) return item;
+          if (!baseMatch) baseMatch = item;
+        }
+        if (item && Array.isArray(item.subitems) && item.subitems.length > 0) {
+          const found = walk(item.subitems);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+    return walk(toc) || baseMatch;
+  },
+
+  getTocItemLabel(item) {
+    if (!item) return '';
+    return String(item.label || '').replace(/\s+/g, ' ').trim();
+  },
+
+  safeNavigate(navigateFn, renderer, target, tag = 'Reader') {
+    const fn = typeof navigateFn === 'function'
+      ? navigateFn
+      : (t) => renderer?.display?.(t);
+    if (typeof fn !== 'function') return Promise.resolve();
+    return Promise.resolve().then(() => fn(target)).catch((err) => {
+      console.warn(`[${tag}] navigate failed:`, target, err);
+    });
+  },
+
+  safeSetTimeout(fn, ms) {
+    if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+      return window.setTimeout(fn, ms);
+    }
+    if (typeof setTimeout === 'function') return setTimeout(fn, ms);
+    return null;
+  },
+
+  safeClearTimeout(id) {
+    if (id === null || id === undefined) return;
+    if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+      window.clearTimeout(id);
+    } else if (typeof clearTimeout === 'function') {
+      clearTimeout(id);
+    }
+  },
+
+  releaseCoverObjectUrl(url) {
+    if (typeof url === 'string' && url.startsWith('blob:') && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ }
+    }
+  }
 };
 
 window.Utils = Utils;

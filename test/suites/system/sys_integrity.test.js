@@ -27,13 +27,14 @@ test.describe('项目工程完整性检查', () => {
       ],
       'src/home/home.html': [
         '../utils/utils.js',
+        '../engine/epub-zip.js',
         '../utils/storage.js',
         'home.js'
       ],
       'src/reader/reader.html': [
         '../utils/utils.js',
-        '../utils/storage.js',
         '../engine/epub-zip.js',
+        '../utils/storage.js',
         '../engine/epub-anchor.js',
         '../engine/epub-book.js',
         '../engine/epub-renderer.js',
@@ -146,5 +147,10 @@ test.describe('项目工程完整性检查', () => {
 
     const persistenceSrc = fs.readFileSync('src/reader/reader-persistence.js', 'utf8');
     assert.ok(persistenceSrc.includes('flushSessionBundle'), 'ReaderPersistence 必须导出 flushSessionBundle');
+  });
+
+  test.it('ZIP EOCD 解析唯一归属 epub-zip.js，storage.js 不得重复实现', () => {
+    const storageSrc = fs.readFileSync('src/utils/storage.js', 'utf8');
+    assert.ok(!storageSrc.includes('0x06054b50'), 'storage.js 不应包含手写 ZIP EOCD 解析');
   });
 });
