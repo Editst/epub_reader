@@ -602,9 +602,11 @@
       return updated;
     },
 
+    _pendingFlushSeq: 0,
+
     savePendingFlushSync(bookId, bundle = {}, expectedEpoch = undefined) {
-      if (!bookId || !this._isRecord(bundle)) return false;
-      if (typeof localStorage === 'undefined' || typeof localStorage.setItem !== 'function') return false;
+      if (!bookId || !this._isRecord(bundle)) return null;
+      if (typeof localStorage === 'undefined' || typeof localStorage.setItem !== 'function') return null;
       try {
         let map = {};
         const raw = typeof localStorage.getItem === 'function' ? localStorage.getItem(PENDING_FLUSH_KEY) : null;
@@ -616,9 +618,11 @@
         const prevBundle = prev && this._isRecord(prev.bundle) ? prev.bundle : {};
         const prevSec = Number.isFinite(prevBundle.readingSeconds) ? prevBundle.readingSeconds : 0;
         const nextSec = Number.isFinite(bundle.readingSeconds) ? bundle.readingSeconds : 0;
+        const token = `${Date.now()}_${++this._pendingFlushSeq}`;
         map[bookId] = {
           bookId,
           expectedEpoch,
+          token,
           savedAt: Date.now(),
           bundle: {
             pos: bundle.pos || prevBundle.pos || null,
@@ -627,19 +631,22 @@
           }
         };
         localStorage.setItem(PENDING_FLUSH_KEY, JSON.stringify(map));
-        return true;
+        return token;
       } catch (_err) {
-        return false;
+        return null;
       }
     },
 
-    clearPendingFlushSync(bookId) {
+    clearPendingFlushSync(bookId, expectedToken = null) {
       if (!bookId || typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function') return false;
       try {
         const raw = localStorage.getItem(PENDING_FLUSH_KEY);
         if (!raw) return false;
         const map = JSON.parse(raw);
         if (!this._isRecord(map) || !Object.prototype.hasOwnProperty.call(map, bookId)) return false;
+        if (expectedToken !== null && map[bookId]?.token && map[bookId].token !== expectedToken) {
+          return false;
+        }
         delete map[bookId];
         if (Object.keys(map).length === 0) {
           if (typeof localStorage.removeItem === 'function') localStorage.removeItem(PENDING_FLUSH_KEY);
@@ -1129,7 +1136,7 @@
     },
 
     async importBackupJson(rawBackup, options = {}) {
-      const mode = options?.mode === 'merge' ? 'merge' : 'replace';
+      const mode = options?.mode === 'replace' ? 'replace' : 'merge';
       let data = null;
       if (typeof rawBackup === 'string') {
         try {
@@ -1198,6 +1205,20 @@
                   normBook.fileSize = existing.fileSize;
                 }
                 if (existing.fileTs) normBook.fileTs = Math.max(existing.fileTs, normBook.fileTs || 0);
+                if (existing.speed) {
+                  const exSp = existing.speed;
+                  const inSp = normBook.speed || this._createDefaultSpeed();
+                  const keepExSamples = (exSp.sampledSeconds || 0) > (inSp.sampledSeconds || 0);
+                  normBook.speed = {
+                    sampledSeconds: keepExSamples ? exSp.sampledSeconds : inSp.sampledSeconds,
+                    sampledProgress: keepExSamples ? exSp.sampledProgress : inSp.sampledProgress,
+                    contentUnitCount: inSp.contentUnitCount ?? exSp.contentUnitCount ?? null,
+                    contentUnitVersion: Math.max(exSp.contentUnitVersion || 0, inSp.contentUnitVersion || 0),
+                    ...(Array.isArray(inSp.chapterUnits)
+                      ? { chapterUnits: inSp.chapterUnits }
+                      : (Array.isArray(exSp.chapterUnits) ? { chapterUnits: exSp.chapterUnits } : {}))
+                  };
+                }
               }
             }
             normBook.hasFile = fileCount > 0;
@@ -1232,6 +1253,12 @@
               normHl.color = typeof Utils !== 'undefined' && typeof Utils.sanitizeColor === 'function'
                 ? Utils.sanitizeColor(normHl.color)
                 : normHl.color;
+              if (mode === 'merge') {
+                const existingHl = await _reqToPromise(hlStore.get([normHl.bookId, normHl.id]));
+                if (existingHl && Number(existingHl.timestamp || 0) > Number(normHl.timestamp || 0)) {
+                  continue;
+                }
+              }
               hlStore.put(normHl);
               highlightsRestored++;
             }
@@ -1245,6 +1272,12 @@
             if (!this._isRecord(rawBm) || typeof rawBm.bookId !== 'string' || !rawBm.bookId) continue;
             const normBm = this._normalizeRecordWithKey(rawBm, rawBm.bookId);
             if (normBm) {
+              if (mode === 'merge') {
+                const existingBm = await _reqToPromise(bmStore.get([normBm.bookId, normBm.id]));
+                if (existingBm && Number(existingBm.timestamp || 0) > Number(normBm.timestamp || 0)) {
+                  continue;
+                }
+              }
               bmStore.put(normBm);
               bookmarksRestored++;
             }

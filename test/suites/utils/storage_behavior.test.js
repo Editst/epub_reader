@@ -452,12 +452,18 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       await EpubStorage.addRecentBook({ id: bookId, title: 'T', author: 'A', filename: 'a.epub' });
       const meta0 = await EpubStorage.getBookMeta(bookId);
 
-      const ok = EpubStorage.savePendingFlushSync(
+      const token1 = EpubStorage.savePendingFlushSync(
         bookId,
-        { pos: { anchor: 'epub:s=2:o=55', percentage: 66, observedAt: Date.now() }, readingSeconds: 25 },
+        { pos: { anchor: 'epub:s=2:o=55', percentage: 66, observedAt: Date.now() }, readingSeconds: 10 },
         meta0.epoch
       );
-      assert.equal(ok, true);
+      const token2 = EpubStorage.savePendingFlushSync(
+        bookId,
+        { readingSeconds: 15 },
+        meta0.epoch
+      );
+      assert.ok(typeof token1 === 'string' && typeof token2 === 'string' && token1 !== token2);
+      assert.equal(EpubStorage.clearPendingFlushSync(bookId, token1), false);
       assert.equal(store.size, 1);
 
       const res = await EpubStorage.replayPendingFlushes();
@@ -919,6 +925,21 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     assert.equal(bkMeta.title, '备份书');
     const bkHls = await EpubStorage.getHighlights('book_from_backup');
     assert.equal(bkHls.length, 1);
+
+    // 较旧的备份不得覆盖本地较新的同 ID 高亮笔记
+    await EpubStorage.putHighlight('book_from_backup', {
+      id: 'hl_bk', cfi: 'epub:s=0:o=5', text: '备份高亮', color: 'blue', note: '本地新笔记', timestamp: 999999
+    });
+    const olderBackup = JSON.stringify({
+      schema: 'epub-reader-backup-v5',
+      exportedAt: new Date().toISOString(),
+      books: [{ id: 'book_from_backup', title: '备份书', author: '作者', filename: 'bk.epub', lastOpened: 500, time: 10 }],
+      highlights: [{ bookId: 'book_from_backup', id: 'hl_bk', cfi: 'epub:s=0:o=5', text: '备份高亮', color: 'green', note: '旧笔记', timestamp: 100 }],
+      bookmarks: []
+    });
+    await EpubStorage.importBackupJson(olderBackup);
+    const mergedHls = await EpubStorage.getHighlights('book_from_backup');
+    assert.equal(mergedHls[0].note, '本地新笔记');
   });
 
   test.it('exportBackupJson 与 importBackupJson 支持字符串/对象往返、偏好合并、畸形条目跳过及同步广播', async () => {
@@ -1078,7 +1099,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
         books: [{ id: impB.bookId, title: '保留书 B', filename: 'keep_b.epub' }],
         highlights: [],
         bookmarks: [{ bookId: impB.bookId, id: 'bm-1', anchor: 'a1:0/10', progress: 10 }]
-      }));
+      }), { mode: 'replace' });
       await flushAsync(3);
 
       assert.equal(await EpubStorage.hasFile(impA.bookId), false, '孤儿 files 记录应被清理');

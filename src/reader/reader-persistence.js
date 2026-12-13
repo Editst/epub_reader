@@ -410,9 +410,36 @@
       );
     }
 
-    // ── Reading Timer ─────────────────────────────────────────────────────────
+    // ── Reading Timer (M6 single-leader lock + background idle pause) ─────────
 
-    function startReadingTimer() {
+    let _timerLockRelease = null;
+    let _timerLockBookId = null;
+    let _timerLockSeq = 0;
+    let _timerSyncUnsub = null;
+
+    function _releaseTimerLock(notifyPeers = true) {
+      _timerLockSeq++;
+      const prevBookId = _timerLockBookId;
+      _timerLockBookId = null;
+      if (_timerLockRelease) {
+        const rel = _timerLockRelease;
+        _timerLockRelease = null;
+        try { rel(); } catch (_) { /* ignore */ }
+        if (notifyPeers && prevBookId && typeof EpubStorage !== 'undefined' && typeof EpubStorage._broadcast === 'function') {
+          EpubStorage._broadcast({ type: 'timer-released', bookId: prevBookId });
+        }
+      }
+    }
+
+    function _stopReadingTimer(notifyPeers = true) {
+      if (state.readingTimer) {
+        clearInterval(state.readingTimer);
+        state.readingTimer = null;
+      }
+      _releaseTimerLock(notifyPeers);
+    }
+
+    function _startTimerInterval() {
       if (state.readingTimer) clearInterval(state.readingTimer);
       state.readingTimer = setInterval(() => {
         const hasFocus = typeof document.hasFocus !== 'function' || document.hasFocus();
@@ -433,6 +460,36 @@
       }, READING_TIMER_INTERVAL_MS);
     }
 
+    function startReadingTimer() {
+      _stopReadingTimer(false);
+      const hasFocus = typeof document.hasFocus !== 'function' || document.hasFocus();
+      if (document.hidden || !hasFocus) return;
+
+      const bookId = state.currentBookId;
+      if (
+        bookId &&
+        typeof navigator !== 'undefined' &&
+        navigator.locks &&
+        typeof navigator.locks.request === 'function'
+      ) {
+        const seq = ++_timerLockSeq;
+        navigator.locks.request(`epub-timer-${bookId}`, { ifAvailable: true }, (lock) => {
+          if (!lock || seq !== _timerLockSeq || document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus())) {
+            return;
+          }
+          _timerLockBookId = bookId;
+          _startTimerInterval();
+          return new Promise((resolve) => {
+            _timerLockRelease = resolve;
+          });
+        }).catch(() => {
+          if (seq === _timerLockSeq && !document.hidden) _startTimerInterval();
+        });
+        return;
+      }
+      _startTimerInterval();
+    }
+
     function flushSessionBundle(bookId = state.currentBookId, options = {}) {
       if (!bookId) return state.lastPositionSave || Promise.resolve();
       const expectedEpoch = state.bookEpoch || undefined;
@@ -450,15 +507,15 @@
         return state.lastPositionSave || Promise.resolve();
       }
 
-      const usedSyncFallback = Boolean(options?.syncFallback)
-        && typeof EpubStorage.savePendingFlushSync === 'function'
-        && EpubStorage.savePendingFlushSync(bookId, { pos, readingSeconds, speedSample }, expectedEpoch);
+      const syncFlushToken = (Boolean(options?.syncFallback) && typeof EpubStorage.savePendingFlushSync === 'function')
+        ? EpubStorage.savePendingFlushSync(bookId, { pos, readingSeconds, speedSample }, expectedEpoch)
+        : null;
 
       const write = Promise.resolve()
         .then(() => EpubStorage.flushSessionBundle(bookId, { pos, readingSeconds, speedSample }, expectedEpoch))
         .then((meta) => {
-          if (usedSyncFallback && typeof EpubStorage.clearPendingFlushSync === 'function') {
-            EpubStorage.clearPendingFlushSync(bookId);
+          if (syncFlushToken && typeof EpubStorage.clearPendingFlushSync === 'function') {
+            EpubStorage.clearPendingFlushSync(bookId, syncFlushToken);
           }
           if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && meta) {
             if (Number.isFinite(meta.time)) {
@@ -512,6 +569,7 @@
 
     function _onVisibilityChange() {
       if (document.hidden) {
+        _stopReadingTimer(true);
         _flushOnHideOrUnload();
       } else {
         _lastHideFlushAt = 0;
@@ -523,12 +581,26 @@
         ) {
           state.sessionStart = { progress: state.lastProgress, timestamp: Date.now(), activeSeconds: 0 };
         }
+        if (state.currentBookId && state.isBookLoaded) {
+          startReadingTimer();
+        }
+      }
+    }
+
+    function _onWindowBlur() {
+      _stopReadingTimer(true);
+    }
+
+    function _onWindowFocus() {
+      if (!document.hidden && state.currentBookId && state.isBookLoaded && !state.readingTimer) {
+        startReadingTimer();
       }
     }
 
     // ── Lifecycle ─────────────────────────────────────────────────────────────
 
     function _onBeforeUnload() {
+      _stopReadingTimer(true);
       _flushOnHideOrUnload();
     }
 
@@ -537,20 +609,35 @@
       if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('beforeunload', _onBeforeUnload);
         window.addEventListener('pagehide', _onBeforeUnload);
+        window.addEventListener('blur', _onWindowBlur);
+        window.addEventListener('focus', _onWindowFocus);
+      }
+      if (typeof EpubStorage !== 'undefined' && typeof EpubStorage.subscribeSync === 'function') {
+        if (_timerSyncUnsub) _timerSyncUnsub();
+        _timerSyncUnsub = EpubStorage.subscribeSync((msg) => {
+          if (msg && msg.type === 'timer-released' && msg.bookId && msg.bookId === state.currentBookId) {
+            if (!document.hidden && !state.readingTimer && state.isBookLoaded) {
+              startReadingTimer();
+            }
+          }
+        });
       }
     }
 
     function unmount() {
       _bookmarkStateSeq++;
       _resetTocCache();
-      if (state.readingTimer) {
-        clearInterval(state.readingTimer);
-        state.readingTimer = null;
+      _stopReadingTimer(true);
+      if (_timerSyncUnsub) {
+        _timerSyncUnsub();
+        _timerSyncUnsub = null;
       }
       document.removeEventListener('visibilitychange', _onVisibilityChange);
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
         window.removeEventListener('beforeunload', _onBeforeUnload);
         window.removeEventListener('pagehide', _onBeforeUnload);
+        window.removeEventListener('blur', _onWindowBlur);
+        window.removeEventListener('focus', _onWindowFocus);
       }
       if (state.currentBookId && state.isBookLoaded) {
         flushSessionBundle();

@@ -179,7 +179,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       } finally {
         _cachedRawHighlights = null;
         _cachedShelfBooks = null;
-        await loadBookshelfSafely();
+        if (typeof EpubStorage.replayPendingFlushes === 'function') {
+    await EpubStorage.replayPendingFlushes().catch((err) => {
+      console.warn('[Home] replayPendingFlushes failed:', err);
+    });
+  }
+  await loadBookshelfSafely();
         if (document.getElementById('pane-annotations')?.classList.contains('active')) {
           const activeFilter = document.querySelector('.filter-btn.active');
           await loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
