@@ -4,6 +4,13 @@
 
 ---
 
+## [3.3.2] - 2026-12-13
+
+### Changed (Ablation-Driven Optimization & Pruning)
+- **翻页热路径 `capturePageStart` 去重（3.50x → 1.00x，–71.4%）与 CSS 清洗缓存**：`EpubRenderer` 在 `next()` / `prev()` / `_renderSingleChapter` 中复用单次 `getCurrentLocation()` 并透传至 `_emitRelocated(loc)`，同时暴露 O(1) `isAtChapterStart()`；`ReaderPersistence.onRelocated` 直接透传 `location` 跳过二次定位；新增书籍级 `sanitizedCssCache` 避免跨章重复执行作者 CSS 清洗。
+- **开书 IDB 事务再减 2 次（8 → 6，–25.0%）与自愈 O(1) 接线**：`ReaderRuntime` 将 `getBookOpenBundle()` 已读取的 `highlights` / `bookmarks` 直接水合注入 `Highlights` 与 `Bookmarks`，消除开书阶段的 2 次重复 IDB 只读事务；`_persistRepairedHighlights` 单条无冲突自愈改用 O(1) `EpubStorage.replaceHighlightId` 替代全量 `updateHighlights`（200 条标注下耗时 –65.5%）。
+- **死代码/死 CSS 裁剪与静态门禁全绿**：移除零调用死函数 `Utils.parseXhtmlDocument`、`EpubStorage._readRangeBytes` 及废弃的 `.skeleton-*` / `.toast-container` CSS 与 DOM 占位（净减 65 LOC，第 3 阶段净删 108 行）；修复 `epub-zip.js` 与 `storage.js` 两处空 `catch` 块，恢复 `run_bench.js` 静态门禁全绿。
+
 ## [3.3.1] - 2026-12-13
 
 ### Fixed
