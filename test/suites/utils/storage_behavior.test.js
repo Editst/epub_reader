@@ -1013,7 +1013,8 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     await EpubStorage.putBookmark('b-o1', { id: 'p:0:20', chapter: '二', progress: 25, timestamp: 2 }, ep);
     assert.equal(await EpubStorage.deleteBookmark('b-o1', 'p:0:10', ep), true);
 
-    await EpubStorage.recordBookOpened('b-o1', { title: '新书名', writingMode: 'vertical-rl' }, ep);
+    const fakeSnap = { schemaVersion: 1, contentHash: 'h1', opfPath: 'OEBPS/content.opf', zipEntries: [['a', 0, 0, 1, 1]], spine: [{ zipPath: 'OEBPS/c1.xhtml', weight: 100 }] };
+    await EpubStorage.recordBookOpened('b-o1', { title: '新书名', writingMode: 'vertical-rl', structureSnapshot: fakeSnap }, ep);
     const bundle = await EpubStorage.getBookOpenBundle('b-o1');
     assert.equal(bundle.meta.title, '新书名');
     assert.equal(bundle.meta.writingMode, 'vertical-rl');
@@ -1021,6 +1022,9 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     assert.equal(bundle.highlights[0].id, 'r:0:2:6');
     assert.equal(bundle.bookmarks.length, 1);
     assert.equal(bundle.bookmarks[0].id, 'p:0:20');
+    assert.deepEqual(bundle.structureSnapshot, fakeSnap, 'getBookOpenBundle 应返回缓存的 structureSnapshot');
+    const exportedJson = await EpubStorage.exportBackupJson();
+    assert.ok(!exportedJson.includes('struct:b-o1') && !exportedJson.includes('zipEntries'), '备份导出不得泄漏内部结构快照');
 
     // 回归：updateHighlights 原地修改数组项字段（in-place mutator）必须正确触发 diff 写回 IDB
     await EpubStorage.updateHighlights('b-o1', (arr) => {
@@ -1031,6 +1035,10 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     const afterInPlace = await EpubStorage.getHighlights('b-o1');
     assert.equal(afterInPlace[0].color, '#a5d6a7');
     assert.equal(afterInPlace[0].note, '原地修改笔记');
+
+    await EpubStorage.removeBook('b-o1');
+    const afterRemove = await EpubStorage.getBookOpenBundle('b-o1');
+    assert.equal(afterRemove.structureSnapshot, null, 'removeBook 应清理 struct:<bookId> 快照');
   });
 
   test.it('importBackupJson 将恶意偏好与高亮颜色收敛到白名单默认值', async () => {

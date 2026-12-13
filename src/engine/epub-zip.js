@@ -130,10 +130,44 @@
 
     normalizePath: normalizeZipPath,
 
-    async open(blobOrBuf) {
+    async open(blobOrBuf, cachedEntries = null) {
       if (!blobOrBuf) throw new Error('Empty EPUB source');
       const totalSize = getSourceSize(blobOrBuf);
       if (totalSize < 22) throw new Error('Invalid EPUB archive: file too small');
+
+      const entries = new Map();
+      const lowerIndex = new Map();
+      let hydratedFromCache = false;
+      if (Array.isArray(cachedEntries) && cachedEntries.length > 0) {
+        let valid = true;
+        for (let i = 0; i < cachedEntries.length; i++) {
+          const row = cachedEntries[i];
+          if (!Array.isArray(row) || row.length < 6 || typeof row[0] !== 'string' || !Number.isFinite(row[4]) || row[4] < 0 || row[4] >= totalSize) {
+            valid = false;
+            break;
+          }
+          const entry = {
+            name: row[0],
+            rawName: row[0],
+            method: row[1],
+            compSize: row[2],
+            uncompSize: row[3],
+            lfhOffset: row[4],
+            nameLen: row[5],
+            flags: row[6] || 0
+          };
+          entries.set(entry.name, entry);
+          lowerIndex.set(entry.name.toLowerCase(), entry);
+        }
+        if (valid && entries.size > 0) {
+          hydratedFromCache = true;
+        } else {
+          entries.clear();
+          lowerIndex.clear();
+        }
+      }
+
+      if (!hydratedFromCache) {
 
       const tailStart = Math.max(0, totalSize - TAIL_MAX_BYTES);
       const tailBytes = await sliceBytes(blobOrBuf, tailStart, totalSize);
@@ -198,8 +232,7 @@
       const cdBytes = await sliceBytes(blobOrBuf, cdOffset, cdOffset + cdSize);
       const cdDv = new DataView(cdBytes.buffer, cdBytes.byteOffset, cdBytes.byteLength);
 
-      const entries = new Map();
-      const lowerIndex = new Map();
+
       let p = 0;
 
       while (p + 46 <= cdBytes.length) {
@@ -258,6 +291,8 @@
           }
         }
         p += 46 + nameLen + extraLen + commentLen;
+      }
+
       }
 
       function resolveEntry(path) {
@@ -339,6 +374,14 @@
         async readBlob(path, mime = 'application/octet-stream') {
           const bytes = await this.readBytes(path);
           return bytes ? new Blob([bytes], { type: mime }) : null;
+        },
+        exportDirectorySnapshot() {
+          if (closed) return [];
+          const out = [];
+          for (const e of entries.values()) {
+            out.push([e.name, e.method, e.compSize, e.uncompSize, e.lfhOffset, e.nameLen, e.flags]);
+          }
+          return out;
         },
         close() {
           closed = true;

@@ -131,7 +131,7 @@ test.describe('ReaderRuntime', () => {
       bookmarks: await EpubStorage.getBookmarks(bookId),
       highlights: await EpubStorage.getHighlights(bookId)
     });
-    EpubStorage.recordBookOpened = async (bookId, ident, _metaCache, epoch) => (
+    EpubStorage.recordBookOpened = async (bookId, ident, epoch) => (
       EpubStorage.saveBookIdentity(bookId, ident, epoch)
     );
     EpubStorage.getCover = async () => null;

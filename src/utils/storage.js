@@ -419,9 +419,11 @@
       if (!bookId) return { meta: null, prefs: {}, highlights: [], bookmarks: [] };
       const db = await this.connect();
       const tx = db.transaction([STORES.books, STORES.kv, STORES.highlights, STORES.bookmarks], 'readonly');
-      const [rawBook, rawPrefs, rawHl, rawBm] = await Promise.all([
+      const kvStore = tx.objectStore(STORES.kv);
+      const [rawBook, rawPrefs, rawStruct, rawHl, rawBm] = await Promise.all([
         _reqToPromise(tx.objectStore(STORES.books).get(bookId)),
-        _reqToPromise(tx.objectStore(STORES.kv).get('preferences')),
+        _reqToPromise(kvStore.get('preferences')),
+        _reqToPromise(kvStore.get(`struct:${bookId}`)),
         _reqToPromise(tx.objectStore(STORES.highlights).index('by_bookId').getAll(bookId)),
         _reqToPromise(tx.objectStore(STORES.bookmarks).index('by_bookId').getAll(bookId))
       ]);
@@ -436,7 +438,8 @@
         .map((r) => this._normalizeRecordWithKey(r, bookId))
         .filter(Boolean)
         .sort((a, b) => (Number(a.progress) || 0) - (Number(b.progress) || 0));
-      return { meta, prefs, highlights, bookmarks };
+      const structureSnapshot = (rawStruct && this._isRecord(rawStruct.value)) ? rawStruct.value : null;
+      return { meta, prefs, highlights, bookmarks, structureSnapshot };
     },
 
     async recordBookOpened(bookId, identityPatch = null, expectedEpoch = undefined) {
@@ -459,6 +462,15 @@
         }
         return current;
       });
+      if (updated && this._isRecord(identityPatch) && this._isRecord(identityPatch.structureSnapshot)) {
+        try {
+          await this._runReadWriteTx([STORES.kv], `saveBookStructure:${bookId}`, (tx) => {
+            tx.objectStore(STORES.kv).put({ key: `struct:${bookId}`, value: identityPatch.structureSnapshot });
+          });
+        } catch (err) {
+          console.warn('[Storage] save structure snapshot failed:', err);
+        }
+      }
       if (updated) this._broadcast({ type: 'shelf', bookId });
       return updated;
     },
@@ -1074,12 +1086,13 @@
 
     async removeBook(bookId) {
       if (!bookId) return;
-      const stores = [STORES.books, STORES.highlights, STORES.bookmarks, STORES.covers, STORES.files];
+      const stores = [STORES.books, STORES.highlights, STORES.bookmarks, STORES.covers, STORES.files, STORES.kv];
 
       await this._runReadWriteTx(stores, `removeBook:${bookId}`, async (tx) => {
         tx.objectStore(STORES.books).delete(bookId);
         tx.objectStore(STORES.covers).delete(bookId);
         tx.objectStore(STORES.files).delete(bookId);
+        tx.objectStore(STORES.kv).delete(`struct:${bookId}`);
 
         await this._deleteByBookIdIndex(tx.objectStore(STORES.highlights), bookId);
         await this._deleteByBookIdIndex(tx.objectStore(STORES.bookmarks), bookId);
@@ -1092,9 +1105,18 @@
     async removeAllBooks() {
       const stores = [STORES.books, STORES.highlights, STORES.bookmarks, STORES.covers, STORES.files];
 
-      await this._runReadWriteTx(stores, 'removeAllBooks', (tx) => {
+      await this._runReadWriteTx([...stores, STORES.kv], 'removeAllBooks', async (tx) => {
         for (const s of stores) {
           tx.objectStore(s).clear();
+        }
+        const kvStore = tx.objectStore(STORES.kv);
+        if (typeof kvStore.getAllKeys === 'function') {
+          const keys = await _reqToPromise(kvStore.getAllKeys());
+          if (Array.isArray(keys)) {
+            for (const k of keys) {
+              if (typeof k === 'string' && k.startsWith('struct:')) kvStore.delete(k);
+            }
+          }
         }
       });
       this._broadcast({ type: 'book-deleted', bookId: '*', cleared: true });

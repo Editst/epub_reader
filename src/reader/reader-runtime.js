@@ -364,13 +364,14 @@
       ui.setBookTitle(nativeBook.metadata?.title || state.currentFileName);
       const identity = {
         title: nativeBook.metadata?.title || '',
-        author: nativeBook.metadata?.author || ''
+        author: nativeBook.metadata?.author || '',
+        ...(nativeBook.metadata?.writingMode ? { writingMode: nativeBook.metadata.writingMode } : {}),
+        ...(!nativeBook.hydratedFromSnapshot && typeof nativeBook.exportStructureSnapshot === 'function'
+          ? { structureSnapshot: nativeBook.exportStructureSnapshot(meta?.contentHash || '') }
+          : {})
       };
-      const metaCache = nativeBook.metadata?.writingMode
-        ? { writingMode: nativeBook.metadata.writingMode }
-        : null;
       const recordOpenedPromise = typeof EpubStorage.recordBookOpened === 'function'
-        ? EpubStorage.recordBookOpened(bookId, identity, metaCache, state.bookEpoch || undefined)
+        ? EpubStorage.recordBookOpened(bookId, identity, state.bookEpoch || undefined)
         : (() => {
           if (typeof EpubStorage.touchBookOpened === 'function') {
             EpubStorage.touchBookOpened(bookId, state.bookEpoch || undefined).catch((err) => {
@@ -652,7 +653,15 @@
       const metaPromise = openBundlePromise
         ? openBundlePromise.then((b) => (b ? b.meta : _attemptStorage('load book metadata', () => EpubStorage.getBookMeta(bookId), null)))
         : _attemptStorage('load book metadata', () => EpubStorage.getBookMeta(bookId), null);
-      const rawOpenPromise = EpubBook.open(normalizeBookData(fileData));
+      const normalizedData = normalizeBookData(fileData);
+      const rawOpenPromise = openBundlePromise
+        ? openBundlePromise.then((b) => {
+          const cachedMeta = b && b.structureSnapshot
+            ? { contentHash: b.meta?.contentHash || '', structureSnapshot: b.structureSnapshot }
+            : null;
+          return cachedMeta ? EpubBook.open(normalizedData, cachedMeta) : EpubBook.open(normalizedData);
+        })
+        : EpubBook.open(normalizedData);
       const bookOpenPromise = Promise.resolve(rawOpenPromise).then((bk) => {
         if (bk && (!isMounted || openLifecycleSeq !== lifecycleSeq)) {
           try { bk.destroy?.(); } catch (err) { console.warn('[Runtime] destroy orphaned book failed:', err); }
