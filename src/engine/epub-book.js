@@ -270,7 +270,7 @@
   const EpubBook = {
     extractSectionPlainText,
 
-    async open(source) {
+    async open(source, cachedMeta = null) {
       const zip = await EpubZip.open(source);
       const containerXml = await zip.readText('META-INF/container.xml');
       if (!containerXml) {
@@ -494,8 +494,10 @@
       const sectionHtmlCache = new Map();
       const blobUrls = new Map();
       const pendingBlobUrls = new Map();
-      let metricsResult = null;
-      let metricsPromise = null;
+      let unitsResult = null;
+      let unitsPromise = null;
+      let corpusResult = null;
+      let corpusPromise = null;
       let destroyed = false;
 
       function _hasRootVerticalWritingMode(cssText) {
@@ -684,12 +686,33 @@
         return null;
       }
 
+      function hydrateCachedUnits(chapterUnits) {
+        if (!Array.isArray(chapterUnits) || chapterUnits.length !== spine.length || spine.length === 0) {
+          return false;
+        }
+        let totalUnits = 0;
+        const normalized = new Array(spine.length);
+        for (let i = 0; i < spine.length; i++) {
+          const u = Number.isFinite(chapterUnits[i]) && chapterUnits[i] >= 0 ? Math.floor(chapterUnits[i]) : 0;
+          spine[i].unitStart = totalUnits;
+          spine[i].unitCount = u;
+          totalUnits += u;
+          normalized[i] = u;
+        }
+        unitsResult = { totalUnits, chapterUnits: normalized };
+        return true;
+      }
+
+      if (cachedMeta && Array.isArray(cachedMeta.chapterUnits)) {
+        hydrateCachedUnits(cachedMeta.chapterUnits);
+      }
+
       function progressFromAnchor(s, o = 0, chapterLen = 0) {
         if (!spine.length) return 0;
         const idx = Math.max(0, Math.min(spine.length - 1, Number(s) || 0));
         const item = spine[idx];
-        const useUnits = metricsResult && metricsResult.totalUnits > 0;
-        const denom = useUnits ? metricsResult.totalUnits : totalWeight;
+        const useUnits = unitsResult && unitsResult.totalUnits > 0;
+        const denom = useUnits ? unitsResult.totalUnits : totalWeight;
         if (denom <= 0) return 0;
         const start = useUnits ? item.unitStart : item.byteStart;
         const span = useUnits ? item.unitCount : item.weight;
@@ -700,8 +723,8 @@
       function anchorFromProgress(pct) {
         if (!spine.length) return { s: 0, ratio: 0 };
         const clamped = Math.max(0, Math.min(1, Number(pct) || 0));
-        const useUnits = metricsResult && metricsResult.totalUnits > 0;
-        const denom = useUnits ? metricsResult.totalUnits : totalWeight;
+        const useUnits = unitsResult && unitsResult.totalUnits > 0;
+        const denom = useUnits ? unitsResult.totalUnits : totalWeight;
         if (denom <= 0) return { s: 0, ratio: 0 };
         const target = clamped * denom;
         for (let i = 0; i < spine.length; i++) {
@@ -716,12 +739,11 @@
         return { s: spine.length - 1, ratio: 1 };
       }
 
-      async function ensureMetricsAndCorpus() {
-        if (metricsResult) return metricsResult;
-        if (metricsPromise) return metricsPromise;
+      async function computeReadingUnitsOnly() {
+        if (unitsResult) return unitsResult;
+        if (unitsPromise) return unitsPromise;
 
-        metricsPromise = (async () => {
-          const corpus = [];
+        unitsPromise = (async () => {
           const chapterUnits = [];
           let totalUnits = 0;
           let lastYield = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -734,7 +756,9 @@
               lastYield = typeof performance !== 'undefined' ? performance.now() : Date.now();
               if (destroyed) return null;
             }
-            const rawHtml = await getSectionRawHtml(i);
+            const rawHtml = sectionHtmlCache.has(i)
+              ? sectionHtmlCache.get(i)
+              : await zip.readText(spine[i].zipPath);
             const text = extractSectionPlainText(rawHtml);
             const units = typeof Utils !== 'undefined' && typeof Utils.countReadingUnits === 'function'
               ? Utils.countReadingUnits(text)
@@ -743,6 +767,52 @@
             spine[i].unitCount = units;
             totalUnits += units;
             chapterUnits.push(units);
+          }
+
+          unitsResult = { totalUnits, chapterUnits };
+          return unitsResult;
+        })().catch((err) => {
+          unitsPromise = null;
+          throw err;
+        });
+
+        const res = await unitsPromise;
+        if (!res && unitsPromise) unitsPromise = null;
+        return res;
+      }
+
+      async function ensureSearchCorpus() {
+        if (corpusResult) return { ...(unitsResult || { totalUnits: 0, chapterUnits: [] }), corpus: corpusResult };
+        if (corpusPromise) return corpusPromise;
+
+        corpusPromise = (async () => {
+          const corpus = [];
+          const chapterUnits = [];
+          let totalUnits = 0;
+          const needUnits = !unitsResult;
+          let lastYield = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+          for (let i = 0; i < spine.length; i++) {
+            if (destroyed) return null;
+            const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+            if (now - lastYield >= SCAN_FRAME_BUDGET_MS) {
+              await new Promise((r) => setTimeout(r, 0));
+              lastYield = typeof performance !== 'undefined' ? performance.now() : Date.now();
+              if (destroyed) return null;
+            }
+            const rawHtml = sectionHtmlCache.has(i)
+              ? sectionHtmlCache.get(i)
+              : await zip.readText(spine[i].zipPath);
+            const text = extractSectionPlainText(rawHtml);
+            if (needUnits) {
+              const units = typeof Utils !== 'undefined' && typeof Utils.countReadingUnits === 'function'
+                ? Utils.countReadingUnits(text)
+                : text.length;
+              spine[i].unitStart = totalUnits;
+              spine[i].unitCount = units;
+              totalUnits += units;
+              chapterUnits.push(units);
+            }
             corpus.push({
               spineIndex: i,
               href: spine[i].zipPath,
@@ -751,16 +821,28 @@
             });
           }
 
-          metricsResult = { totalUnits, chapterUnits, corpus };
-          return metricsResult;
+          if (needUnits) {
+            unitsResult = { totalUnits, chapterUnits };
+          }
+          corpusResult = corpus;
+          return { ...(unitsResult || { totalUnits: 0, chapterUnits: [] }), corpus: corpusResult };
         })().catch((err) => {
-          metricsPromise = null;
+          corpusPromise = null;
           throw err;
         });
 
-        const res = await metricsPromise;
-        if (!res && metricsPromise) metricsPromise = null;
+        const res = await corpusPromise;
+        if (!res && corpusPromise) corpusPromise = null;
         return res;
+      }
+
+      function releaseSearchCorpus() {
+        corpusResult = null;
+        corpusPromise = null;
+      }
+
+      async function ensureMetricsAndCorpus() {
+        return ensureSearchCorpus();
       }
 
       // 异步检测前数章引用的 CSS 或 html/body 样式是否包含 vertical-rl（避免纯封面 spine[0] 掩盖正文竖排）
@@ -814,12 +896,18 @@
         getRewrittenCss,
         progressFromAnchor,
         anchorFromProgress,
+        hydrateCachedUnits,
+        computeReadingUnitsOnly,
+        ensureSearchCorpus,
+        releaseSearchCorpus,
         ensureMetricsAndCorpus,
         destroy() {
           destroyed = true;
           pendingBlobUrls.clear();
-          metricsPromise = null;
-          metricsResult = null;
+          unitsPromise = null;
+          unitsResult = null;
+          corpusPromise = null;
+          corpusResult = null;
           for (const url of blobUrls.values()) {
             try {
               URL.revokeObjectURL(url);

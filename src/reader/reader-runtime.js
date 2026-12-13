@@ -569,29 +569,47 @@
         }
       })();
 
-      if (typeof nativeBook.ensureMetricsAndCorpus === 'function') {
-        nativeBook.ensureMetricsAndCorpus().then((res) => {
-          if (!isMounted || state.book !== nativeBook || state.currentBookId !== bookId) return;
-          if (res && Number.isFinite(res.totalUnits) && res.totalUnits >= 0) {
-            state.contentUnitStatus = 'ready';
-            state.cachedSpeed = {
-              ...(state.cachedSpeed || {}),
-              contentUnitCount: res.totalUnits,
-              contentUnitVersion: CONTENT_UNIT_VERSION
-            };
-            EpubStorage.saveReadingSpeed(
-              bookId,
-              { contentUnitCount: res.totalUnits, contentUnitVersion: CONTENT_UNIT_VERSION },
-              state.bookEpoch || undefined
-            ).catch((err) => console.warn('[Runtime] saveReadingSpeed failed:', err));
+      const cachedUnits = state.cachedSpeed?.chapterUnits;
+      const hasValidCachedUnits = state.cachedSpeed?.contentUnitVersion === CONTENT_UNIT_VERSION &&
+        Array.isArray(cachedUnits) &&
+        Array.isArray(nativeBook.spine) &&
+        cachedUnits.length === nativeBook.spine.length &&
+        cachedUnits.length > 0;
+      if (hasValidCachedUnits && typeof nativeBook.hydrateCachedUnits === 'function' && nativeBook.hydrateCachedUnits(cachedUnits)) {
+        state.contentUnitStatus = 'ready';
+        persistence.updateReadingStats?.();
+      } else {
+        const computeUnitsFn = typeof nativeBook.computeReadingUnitsOnly === 'function'
+          ? () => nativeBook.computeReadingUnitsOnly()
+          : (typeof nativeBook.ensureMetricsAndCorpus === 'function' ? () => nativeBook.ensureMetricsAndCorpus() : null);
+        if (computeUnitsFn) {
+          computeUnitsFn().then((res) => {
+            if (!isMounted || state.book !== nativeBook || state.currentBookId !== bookId) return;
+            if (res && Number.isFinite(res.totalUnits) && res.totalUnits >= 0) {
+              state.contentUnitStatus = 'ready';
+              const speedPatch = {
+                contentUnitCount: res.totalUnits,
+                contentUnitVersion: CONTENT_UNIT_VERSION,
+                ...(Array.isArray(res.chapterUnits) ? { chapterUnits: res.chapterUnits } : {})
+              };
+              state.cachedSpeed = {
+                ...(state.cachedSpeed || {}),
+                ...speedPatch
+              };
+              EpubStorage.saveReadingSpeed(
+                bookId,
+                speedPatch,
+                state.bookEpoch || undefined
+              ).catch((err) => console.warn('[Runtime] saveReadingSpeed failed:', err));
+              persistence.updateReadingStats?.();
+            }
+          }).catch((err) => {
+            console.warn('[Runtime] computeReadingUnitsOnly failed:', err);
+            if (!isMounted || state.book !== nativeBook || state.currentBookId !== bookId) return;
+            state.contentUnitStatus = 'failed';
             persistence.updateReadingStats?.();
-          }
-        }).catch((err) => {
-          console.warn('[Runtime] ensureMetricsAndCorpus failed:', err);
-          if (!isMounted || state.book !== nativeBook || state.currentBookId !== bookId) return;
-          state.contentUnitStatus = 'failed';
-          persistence.updateReadingStats?.();
-        });
+          });
+        }
       }
     }
 

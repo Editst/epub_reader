@@ -451,11 +451,15 @@
       if (!bookId || !this._isRecord(speedPatch)) return;
       await this._mutateBookRecord(bookId, expectedEpoch, (current) => {
         const s = current.speed || this._createDefaultSpeed();
+        const nextUnits = Array.isArray(speedPatch.chapterUnits)
+          ? speedPatch.chapterUnits
+          : (Array.isArray(s.chapterUnits) ? s.chapterUnits : undefined);
         current.speed = {
           sampledSeconds:     speedPatch.sampledSeconds     ?? s.sampledSeconds,
           sampledProgress:    speedPatch.sampledProgress    ?? s.sampledProgress,
           contentUnitCount:   speedPatch.contentUnitCount   ?? s.contentUnitCount,
-          contentUnitVersion: speedPatch.contentUnitVersion ?? s.contentUnitVersion
+          contentUnitVersion: speedPatch.contentUnitVersion ?? s.contentUnitVersion,
+          ...(nextUnits ? { chapterUnits: nextUnits } : {})
         };
         return current;
       });
@@ -517,11 +521,15 @@
         }
         if (speedPatch && this._isRecord(speedPatch)) {
           const baseSpeed = current.speed || currentSpeed;
+          const nextUnits = Array.isArray(speedPatch.chapterUnits)
+            ? speedPatch.chapterUnits
+            : (Array.isArray(baseSpeed.chapterUnits) ? baseSpeed.chapterUnits : undefined);
           current.speed = {
             sampledSeconds:     speedPatch.sampledSeconds     ?? baseSpeed.sampledSeconds,
             sampledProgress:    speedPatch.sampledProgress    ?? baseSpeed.sampledProgress,
             contentUnitCount:   speedPatch.contentUnitCount   ?? baseSpeed.contentUnitCount,
-            contentUnitVersion: speedPatch.contentUnitVersion ?? baseSpeed.contentUnitVersion
+            contentUnitVersion: speedPatch.contentUnitVersion ?? baseSpeed.contentUnitVersion,
+            ...(nextUnits ? { chapterUnits: nextUnits } : {})
           };
         }
         return current;
@@ -1250,7 +1258,10 @@
             : null,
           contentUnitVersion: Number.isFinite(speed.contentUnitVersion)
             ? Math.max(0, Math.floor(speed.contentUnitVersion))
-            : 0
+            : 0,
+          ...(Array.isArray(speed.chapterUnits)
+            ? { chapterUnits: speed.chapterUnits.map((n) => (Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0)) }
+            : {})
         }
       };
     }
