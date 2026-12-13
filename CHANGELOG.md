@@ -4,6 +4,17 @@
 
 ---
 
+## [3.3.0] - 2026-12-13
+
+### Added
+- **IndexedDB v7 与内容指纹识别**：`EpubStorage` 升级至 `DB_VERSION = 7`，在 `books` 表新增 `by_contentHash` 索引并移除无用的 `highlights.by_timestamp` 索引；新增 `computeContentHash`（基于文件大小与首尾 64 KB 的 SHA-256 指纹）与 `findBookByContentHash`，重命名 EPUB 重新导入时自动复用原 `bookId`，保留阅读进度、高亮与书签。
+- **字节预算 LRU 缓存驱逐**：导入书籍时记录 `fileSize`，`enforceFileLRU` 支持 `{ maxBytes: 512 MB, minCount: 10, maxCount: 200 }` 字节预算模式（同时向后兼容数值上限参数），在不扫描 `files` 大表的前提下平衡小书缓存数量与大书空间占用。
+- **退出同步兜底与启动重放**：新增 `EpubStorage.savePendingFlushSync` / `clearPendingFlushSync` / `replayPendingFlushes`，在 `pagehide`/`beforeunload` 时同步写入 `localStorage` 快照并在下次启动自动重放，防止关页时异步 IDB 事务被浏览器截断。
+- **合并模式备份恢复与统一非阻塞 Toast**：`importBackupJson(raw, { mode: 'merge' | 'replace' })` 新增 `merge` 模式，保留本地既有书籍、缓存文件与标注并按时间戳合并进度；在 `Utils.showToast` 与 `themes.css` 新增主题适配的非阻塞 Toast 通知组件。
+
+### Tests
+- 全量单测扩充至 201 项（199 通过 / 0 失败 / 2 跳过），覆盖 IDB v7 升级、跨文件名指纹复用、字节预算 LRU、关页同步兜底重放及 `merge` 模式备份恢复。
+
 ## [3.2.0] - 2026-12-13
 
 ### Changed (Architecture & Performance)

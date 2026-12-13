@@ -1,6 +1,6 @@
 # EPUB Reader — 模块与架构参考
 
-版本：v3.2.0
+版本：v3.3.0
 
 更新：2026-12-13
 
@@ -47,11 +47,11 @@ flowchart TB
 
     subgraph FACADE["5. 存储门面与工具层 (Storage & Utils Facade)"]
         UTILS["Utils (utils.js)<br/>安全清洗 / 速度与 ETA 模型 / 列表原语 / 格式化"]
-        STORAGE["EpubStorage (storage.js)<br/>• 统一持久化门面 (单一 IndexedDB v6)<br/>• BroadcastChannel 跨标签同步<br/>• epoch 删后重导隔离"]
+        STORAGE["EpubStorage (storage.js)<br/>• 统一持久化门面 (单一 IndexedDB v7)<br/>• BroadcastChannel 跨标签同步<br/>• epoch 删后重导隔离"]
     end
 
     subgraph PHYSICAL_STORAGE["6. 物理存储介质 (Physical Storage Media)"]
-        IDB[("IndexedDB: EpubReaderDB (v6)<br/>• kv (preferences)<br/>• books (元数据 / pos / time / speed / epoch)<br/>• highlights (主键 [bookId, id])<br/>• bookmarks (主键 [bookId, id])<br/>• covers (封面 Blob)<br/>• files (EPUB 二进制原文件 Blob)")]
+        IDB[("IndexedDB: EpubReaderDB (v7)<br/>• kv (preferences)<br/>• books (元数据 / contentHash / fileSize / pos / time / speed / epoch)<br/>• highlights (主键 [bookId, id])<br/>• bookmarks (主键 [bookId, id])<br/>• covers (封面 Blob)<br/>• files (EPUB 二进制原文件 Blob)")]
     end
 
     %% 连接关系
@@ -88,8 +88,8 @@ flowchart TB
 | 交互路径 | 通信方式 | 并发控制机制 | 异常降级策略 |
 |---|---|---|---|
 | **页面跳转路由** | URL 查询参数（`?bookId=<id>`、`?target=<anchor>`） | 无状态跳转 | 参数缺失或非法回退欢迎屏 |
-| **偏好设置同步** | IDB v6 `kv.preferences` + `BroadcastChannel('epub-reader-sync')` + `visibilitychange` 校对 | IDB 单表事务串行隔离 | 读取失败使用内置默认配置 |
-| **最近书籍管理** | IDB v6 `books` + `getShelfSnapshot()` | IDB 事务串行隔离 + `epoch` 校验 | 单本损坏局部降级过滤 |
+| **偏好设置同步** | IDB v7 `kv.preferences` + `BroadcastChannel('epub-reader-sync')` + `visibilitychange` 校对 | IDB 单表事务串行隔离 | 读取失败使用内置默认配置 |
+| **最近书籍管理** | IDB v7 `books` + `getShelfSnapshot()` | IDB 事务串行隔离 + `epoch` 校验 | 单本损坏局部降级过滤 |
 | **阅读进度与统计** | `flushSessionBundle` 单事务原子写入 IDB `books` | `expectedEpoch` + `observedAt` 条件写 | 增量暂存，下次重试累加 |
 | **文件导入与存储** | File Blob 切片哈希 → IDB `files` + `books` 同事务提交 | `epoch` 保留未读新书 `fileTs` + LRU 隔离执行 | 导入失败事务回滚并清理半写入状态 |
 | **删除与防重写回流** | `removeBook` 单事务原子清空 6 表 + `BroadcastChannel` 广播 | 新导生成新 `epoch`，旧标签写入因 `epoch` 不匹配静默拦截 | `files` 仅受 LRU 淘汰，保留进度与标注 |

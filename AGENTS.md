@@ -29,10 +29,10 @@ node --test-name-pattern="ReaderPersistence" test/run_tests.js  # 按名称过�
 - **`reader-persistence.js`**（位置 / 时长 / 速度持久化）：严禁持有 DOM 引用，一律委托 `ui.*`；`onRelocated` 500ms 尾沿防抖 + 30s 定期刷盘；位置写入携带 `observedAt` 与 `bookEpoch`；计时仅在可见且聚焦时累计；退出 / 休眠 / 切书统一走 `flushSessionBundle(bookId, bundle)` 单事务原子刷盘。
 - **`reader-ui.js`**（唯一 DOM 操作入口）：集中管理面板互斥与共享遮罩；显隐一律用 CSS class（`is-hidden` / `is-visible`，仅图片 transform 与弹窗定位例外）；字号/行距滑块 `input` 立即视觉更新 + 200ms 防抖重排，`change` 立即 flush 并持久化；重排锁由 `_reflowOwner` 唯一持有（旧回调禁释新锁），布局切换 / 切书 / 渲染器销毁前必调 `cancelReflow()`。
 
-## 3. 存储架构（`EpubStorage` / IndexedDB v6）
+## 3. 存储架构（`EpubStorage` / IndexedDB v7）
 
 - **唯一入口**：业务代码严禁直接调用 `indexedDB`（扩展仅保留 `"unlimitedStorage"` 权限，不再申请 `"storage"`）。
-- **分区（`EpubReaderDB`, v6）**：
+- **分区（`EpubReaderDB`, v7）**：
   - `kv`（key 主键）：`preferences`（v6 `onupgradeneeded` 自动清理历史 `locations` 表与旧版迁移/备份键）。
   - `books`（id 主键）：元数据、`hasFile`、`fileTs`、`epoch`、`pos`（`anchor` / `cfi` / `percentage` / `observedAt`）、`time`、`speed`。
   - `highlights`（`[bookId, id]`）、`bookmarks`（`[bookId, id]`）、`covers`（`bookId`）、`files`（`bookId`，仅存 EPUB Blob，书架与 LRU 严禁扫描此表）。
