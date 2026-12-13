@@ -10,9 +10,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 test.describe('Manifest 配置检查', () => {
-  test.it('manifest 版本升级到 3.3.2 且声明 minimum_chrome_version 为 120 与最小权限集', () => {
+  test.it('manifest 版本升级到 3.4.0 且声明 minimum_chrome_version 为 120 与最小权限集', () => {
     const manifest = JSON.parse(fs.readFileSync(path.join('src', 'manifest.json'), 'utf8'));
-    assert.strictEqual(manifest.version, '3.3.2');
+    assert.strictEqual(manifest.version, '3.4.0');
     assert.strictEqual(manifest.minimum_chrome_version, '120');
     assert.deepStrictEqual(manifest.permissions, ['unlimitedStorage']);
   });

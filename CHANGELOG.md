@@ -4,6 +4,22 @@
 
 ---
 
+## [3.4.0] - 2026-12-13
+
+### Performance
+- **同章翻页延迟锚点采集（A1）**：`EpubRenderer.next()` / `prev()` 同章翻页改为 O(1) `_getLightLocation()`（`anchorDeferred: true`），翻页热路径零 `capturePageStart` DOM 布局遍历；`ReaderPersistence` 引入 `_anchorDirty` 守卫，在 500 ms 尾沿防抖及任何立即刷盘（`flushPositionSave` / `flushSessionBundle` / `pagehide` / `visibilitychange`）前同步补采精确 DOM 偏移，异步晚到图片重排前亦自动惰性补采，位置精度零回退。
+- **EPUB 结构与 ZIP 目录快照热开缓存（A2）**：在不升级 IDB v7 schema 的前提下，于 `kv` 分区以 `struct:<bookId>`（`schemaVersion: 1` + `contentHash` 强校验）持久化 ZIP Central Directory 与 OPF/TOC/Spine 结构快照；`getBookOpenBundle` 同事务读取，`EpubBook.open()` 热开零 `DOMParser` / 零 EOCD 切片直接水合（实测 Chromium 60 章 EPUB 热开 `18.5 ms → 0.2 ms`，**92.5× 提速**）；`exportBackupJson` 不泄漏内部快照，`removeBook` / `removeAllBooks` 原子清理。
+- **静态预挂载沙箱 `<iframe>` 复用（A3）**：`reader.html` 预置静态 `<iframe id="epub-frame" class="epub-native-frame" sandbox="allow-same-origin">`，`EpubRenderer` 自动复用已就绪宿主文档（容器无静态帧时无缝回退动态创建），通过 `AbortController` 自动解绑帧内监听并在 `loadBook()` / `destroy()` 执行确定性 `_resetHostDocument()`（跨竖排 / 固定版式 / 横排切书零残留；实测 `renderer.loadBook` `23.3 ms → 2.2 ms`，**10.6× 提速**）。
+- **单槽下一章 HTML/CSS 空闲预取（A4）**：`EpubRenderer` 以 `setTimeout(150ms)` + `requestIdleCallback` 预解析并清洗 `currentSpineIndex + 1` 的 HTML 与作者 CSS（严格不预分配图片 Blob URL，不干扰 `releaseChapterAssets()`），任何导航/切布局/销毁即刻取消（实测预取命中跳章 `18.1 ms → 2.4 ms`，**7.5× 提速**）。
+- **5 路并发章节解压（A5）**：`EpubBook.computeReadingUnitsOnly()` 与 `ensureMetricsAndCorpus()` 改为 5 路并发池 `_mapWithConcurrency`（严格保持 spine 顺序、`destroyed` 取消守卫与帧预算让步；60 章语料构建 `72.3 ms → 44.9–51.8 ms`）。
+
+### Refactored & Security
+- **书籍级 `AbortSignal` 生命周期治理（B1）**：`EpubRenderer.on(ev, fn, { signal })` 与 `EpubStorage.subscribeSync(fn, { signal })` 原生支持 `AbortSignal` 自动退订；`ReaderRuntime` 为每本书创建独立 `bookAbort` 并透传至 `moduleLifecycle.mount({ ..., signal })`，切书/销毁一键回收书级监听（页面级 `init()` 监听保持不动）。
+- **统一 DOM 清洗单一安全边界（B2）**：在 `Utils.sanitizeSubtree(root, profile)` 收敛 `'chapter'` 与 `'footnote'`（默认最严格）两档 DOM 清洗逻辑，`epub-renderer.js` 与 `annotations.js` 共同委托（完整保留 `annotations.js` 24 条脚注启发式）。
+
+### Verification
+- 全量单元测试 **210 项（208 通过 / 0 失败 / 2 跳过）**；静态门禁 `vendorBytes: 0`、`emptyCatchViolations: []`；真实 Chromium E2E **10/10 场景全绿**。
+
 ## [3.3.2] - 2026-12-13
 
 ### Changed (Ablation-Driven Optimization & Pruning)

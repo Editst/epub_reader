@@ -1,6 +1,6 @@
 # EPUB Reader — 模块与架构参考
 
-版本：v3.3.2
+版本：v3.4.0
 
 更新：2026-12-13
 
@@ -51,7 +51,7 @@ flowchart TB
     end
 
     subgraph PHYSICAL_STORAGE["6. 物理存储介质 (Physical Storage Media)"]
-        IDB[("IndexedDB: EpubReaderDB (v7)<br/>• kv (preferences)<br/>• books (元数据 / contentHash / fileSize / pos / time / speed / epoch)<br/>• highlights (主键 [bookId, id])<br/>• bookmarks (主键 [bookId, id])<br/>• covers (封面 Blob)<br/>• files (EPUB 二进制原文件 Blob)")]
+        IDB[("IndexedDB: EpubReaderDB (v7)<br/>• kv (preferences / struct:<bookId> 结构快照)<br/>• books (元数据 / contentHash / fileSize / pos / time / speed / epoch)<br/>• highlights (主键 [bookId, id])<br/>• bookmarks (主键 [bookId, id])<br/>• covers (封面 Blob)<br/>• files (EPUB 二进制原文件 Blob)")]
     end
 
     %% 连接关系

@@ -33,7 +33,7 @@ node --test-name-pattern="ReaderPersistence" test/run_tests.js  # 按名称过�
 
 - **唯一入口**：业务代码严禁直接调用 `indexedDB`（扩展仅保留 `"unlimitedStorage"` 权限，不再申请 `"storage"`）。
 - **分区（`EpubReaderDB`, v7）**：
-  - `kv`（key 主键）：`preferences`（v7 `onupgradeneeded` 补齐 `books.by_contentHash`、移除冗余 `highlights.by_timestamp` 并自动清理历史 `locations` 表与旧版迁移/备份键）。
+  - `kv`（key 主键）：`preferences` 与书籍结构/ZIP 目录快照 `struct:<bookId>`（`schemaVersion: 1` + `contentHash` 校验，备份导出不泄漏，删书同步清理；v7 `onupgradeneeded` 补齐 `books.by_contentHash`、移除冗余 `highlights.by_timestamp` 并自动清理历史 `locations` 表与旧版迁移/备份键）。
   - `books`（id 主键）：元数据、`hasFile`、`fileTs`、`epoch`、`pos`（`anchor` / `cfi` / `percentage` / `observedAt`）、`time`、`speed`。
   - `highlights`（`[bookId, id]`）、`bookmarks`（`[bookId, id]`）、`covers`（`bookId`）、`files`（`bookId`，仅存 EPUB Blob，书架与 LRU 严禁扫描此表）。
 - **并发与不变量**：
@@ -46,12 +46,12 @@ node --test-name-pattern="ReaderPersistence" test/run_tests.js  # 按名称过�
 ## 4. 原生引擎与位置恢复
 
 - **权威坐标**：以渲染 DOM `TreeWalker(SHOW_TEXT)` 为唯一坐标；位置/书签 `"p:s:o"`，高亮/笔记 `"r:s:o:e"` 配 W3C `prefix`/`text`/`suffix`（各 ≤ 32 字）失配自愈。
-- **沙箱渲染（`EpubRenderer`）**：单持久化 `sandbox="allow-same-origin"`（禁 `allow-scripts`）`<iframe>`；书内 CSS 包裹 `@layer epub-author`；渲染前主动剥离书内 CSS/DOM 所有远程子资源（`http:`/`https:`/`ftp:`/`//`），仅放行 `<a href>` 点击外跳；章节定位与跨章回翻末页前等待图片解码就绪，并按原目标意图处理超慢图晚到重排；6 桶 `CSS.highlights` 渲染高亮与搜索；支持书籍级 `sanitizedCssCache`、翻页单次 `capturePageStart` 去重、`isAtChapterStart()` O(1) 判定、16 MB 窗口化 Blob URL LRU 及分页与 1~3 章滚动滑动窗口就地切换。
+- **沙箱渲染（`EpubRenderer`）**：单持久化 `sandbox="allow-same-origin"`（禁 `allow-scripts`）`<iframe>`；书内 CSS 包裹 `@layer epub-author`；渲染前主动剥离书内 CSS/DOM 所有远程子资源（`http:`/`https:`/`ftp:`/`//`），仅放行 `<a href>` 点击外跳；章节定位与跨章回翻末页前等待图片解码就绪，并按原目标意图处理超慢图晚到重排；6 桶 `CSS.highlights` 渲染高亮与搜索；支持书籍级 `sanitizedCssCache`、静态预挂载 `#epub-frame` 复用与 `_resetHostDocument()` 确定性复位、同章翻页延迟采集锚点（`anchorDeferred` + `_anchorDirty` 守卫）、单槽下一章 HTML/CSS 空闲预取（不预分配图片 Blob URL）、`isAtChapterStart()` O(1) 判定、`EpubRenderer.on` / `EpubStorage.subscribeSync` 原生 `AbortSignal` 退订、5 路并发章节解压、16 MB 窗口化 Blob URL LRU 及分页与 1~3 章滚动滑动窗口就地切换。
 - **恢复与重排锁**：`openBook()` 恢复期间 `state.isRestoringPosition = true`，中间 `relocated` 不写 storage；切书与失败回滚重置标志并调 `destroy()` 释放章节 Blob URL；resize / 字号 / 行距 / 字体变更共享 reflow 代次与 `isResizing` 锁，完成后恢复原锚点。
 
 ## 5. 功能模块防回归约束
 
-- **`annotations.js`**：跨章 DOM LRU 上限 5（`_FOOTNOTE_SECTION_CACHE_LIMIT`）；`_targetIdIndex` 缓存映射；完整保留 24 条脚注启发式（含 `body[name="notes"/"comments"]`、`<dd>`/`<dt>`/`<figure>`/`<figcaption>`）；点击态经 `tryHandleLinkClick` 实时判定（移除渲染期全量 `a[href]` 扫描）；Method 4 在 `book.getSectionRawHtml` 预筛唯一章节后再单章 `DOMParser`；弹窗内容经 `<template>` 逐属性清洗入原生 `<dialog>`。
+- **`annotations.js`**：跨章 DOM LRU 上限 5（`_FOOTNOTE_SECTION_CACHE_LIMIT`）；`_targetIdIndex` 缓存映射；完整保留 24 条脚注启发式（含 `body[name="notes"/"comments"]`、`<dd>`/`<dt>`/`<figure>`/`<figcaption>`）；点击态经 `tryHandleLinkClick` 实时判定（移除渲染期全量 `a[href]` 扫描）；Method 4 在 `book.getSectionRawHtml` 预筛唯一章节后再单章 `DOMParser`；弹窗与章节正文统一经 `Utils.sanitizeSubtree(root, profile)`（`'chapter'` / `'footnote'` 双档位单一安全边界）清洗入沙箱与原生 `<dialog>`。
 - **`search.js`**：`_SEARCH_MAX_RESULTS = 1000`（每章按余量裁剪）、`_SEARCH_TIME_BUDGET_MS = 16` 帧让步；复用 `book.ensureMetricsAndCorpus()` 与 `EpubAnchor.findNthOccurrence`。
 - **`highlights.js`**：6 桶 `CSS.highlights`；仅显式 `color === 'transparent'` 视为纯笔记，非法或缺失颜色回退默认可见色；支持 `initialHighlights` 零 IDB 读水合及 O(1) `putHighlight` / `deleteHighlight` / `replaceHighlightId` 写入。
 - **`bookmarks.js` / `toc.js`**：UI 更新委托 `panelController`；书签精确 `anchor` 优先（支持 `initialBookmarks` 零 IDB 读水合与 O(1) `putBookmark` / `deleteBookmark`），同章 + 进度 ±0.5% 兜底；跳转统一走注入的 `navigate` / `Utils.safeNavigate`（禁止反向引用 `ReaderRuntime`）。
