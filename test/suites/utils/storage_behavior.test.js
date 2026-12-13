@@ -892,6 +892,35 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     }
   });
 
+  test.it('importBackupJson 支持 merge 合并模式：保留本地既有书籍、缓存 Blob 与标注并合并备份数据', async () => {
+    const localRes = await EpubStorage.importBookFile(makeMinimalEpubZip(201, 'local_only.epub'), { skipLRU: true });
+    await EpubStorage.putHighlight(localRes.bookId, { id: 'hl_local', cfi: 'epub:s=0:o=10', text: '本地高亮', color: 'yellow' });
+
+    const backupPayload = JSON.stringify({
+      schema: 'epub-reader-backup-v5',
+      exportedAt: new Date().toISOString(),
+      preferences: { fontSize: 22 },
+      books: [{ id: 'book_from_backup', title: '备份书', author: '作者', filename: 'bk.epub', lastOpened: 1000, time: 60 }],
+      highlights: [{ bookId: 'book_from_backup', id: 'hl_bk', cfi: 'epub:s=0:o=5', text: '备份高亮', color: 'green' }],
+      bookmarks: [{ bookId: 'book_from_backup', id: 'bm_bk', cfi: 'epub:s=0:o=5', label: '第一章' }]
+    });
+
+    const summary = await EpubStorage.importBackupJson(backupPayload, { mode: 'merge' });
+    assert.equal(summary.mode, 'merge');
+    assert.equal(summary.booksRestored, 1);
+
+    // 本地书籍、文件 Blob 与标注均未被清空
+    assert.equal(await EpubStorage.hasFile(localRes.bookId), true);
+    const localHls = await EpubStorage.getHighlights(localRes.bookId);
+    assert.equal(localHls.length, 1);
+
+    // 备份书籍与标注已合并写入
+    const bkMeta = await EpubStorage.getBookMeta('book_from_backup');
+    assert.equal(bkMeta.title, '备份书');
+    const bkHls = await EpubStorage.getHighlights('book_from_backup');
+    assert.equal(bkHls.length, 1);
+  });
+
   test.it('exportBackupJson 与 importBackupJson 支持字符串/对象往返、偏好合并、畸形条目跳过及同步广播', async () => {
     const f = makeMinimalEpubZip(88, 'cached.epub');
     const { bookId: cachedId } = await EpubStorage.importBookFile(f, { skipLRU: true });

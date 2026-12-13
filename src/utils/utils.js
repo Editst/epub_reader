@@ -756,6 +756,49 @@ const Utils = {
     if (typeof url === 'string' && url.startsWith('blob:') && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
       try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ }
     }
+  },
+
+  /**
+   * 统一非阻塞 Toast 提示（自动复用容器、按时长自动销毁）
+   * @param {string} message
+   * @param {'info'|'success'|'warn'|'error'} [type='info']
+   * @param {number} [durationMs=2600]
+   */
+  showToast(message, type = 'info', durationMs = 2600) {
+    const text = String(message ?? '').trim();
+    if (!text || typeof document === 'undefined' || !document.body) return null;
+    const safeType = (type === 'success' || type === 'warn' || type === 'error') ? type : 'info';
+    let container = typeof document.getElementById === 'function'
+      ? document.getElementById('app-toast-container')
+      : null;
+    if (!container) {
+      container = document.createElement('div');
+      container.id = 'app-toast-container';
+      container.className = 'app-toast-container';
+      if (typeof container.setAttribute === 'function') {
+        container.setAttribute('role', 'status');
+        container.setAttribute('aria-live', 'polite');
+      }
+      document.body.appendChild(container);
+    }
+    const toast = document.createElement('div');
+    toast.className = `app-toast app-toast--${safeType}`;
+    toast.textContent = text;
+    container.appendChild(toast);
+
+    const ttl = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 2600;
+    this.safeSetTimeout(() => {
+      if (toast.classList && typeof toast.classList.add === 'function') {
+        toast.classList.add('is-leaving');
+      }
+      this.safeSetTimeout(() => {
+        if (typeof toast.remove === 'function') toast.remove();
+        else if (toast.parentNode && typeof toast.parentNode.removeChild === 'function') {
+          toast.parentNode.removeChild(toast);
+        }
+      }, 220);
+    }, ttl);
+    return toast;
   }
 };
 

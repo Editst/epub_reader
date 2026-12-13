@@ -1128,7 +1128,8 @@
       return JSON.stringify(payload, null, 2);
     },
 
-    async importBackupJson(rawBackup) {
+    async importBackupJson(rawBackup, options = {}) {
+      const mode = options?.mode === 'merge' ? 'merge' : 'replace';
       let data = null;
       if (typeof rawBackup === 'string') {
         try {
@@ -1173,34 +1174,57 @@
 
           let booksRestored = 0;
           const restoredBookIds = new Set();
-          booksStore.clear();
+          if (mode === 'replace') {
+            booksStore.clear();
+          }
           for (const rawBook of data.books) {
             if (!this._isRecord(rawBook) || typeof rawBook.id !== 'string' || !rawBook.id.trim()) continue;
             const bookId = rawBook.id.trim();
             restoredBookIds.add(bookId);
             const fileCount = await _reqToPromise(filesStore.count(bookId));
             const normBook = this._normalizeBookRecord(rawBook, bookId, { ensureEpoch: true });
+            if (mode === 'merge') {
+              const existingRaw = await _reqToPromise(booksStore.get(bookId));
+              const existing = this._normalizeBookRecord(existingRaw, bookId);
+              if (existing) {
+                const existingTs = Number(existing.pos?.observedAt ?? existing.pos?.timestamp ?? 0);
+                const incomingTs = Number(normBook.pos?.observedAt ?? normBook.pos?.timestamp ?? 0);
+                normBook.pos = existingTs > incomingTs ? existing.pos : (normBook.pos || existing.pos);
+                normBook.time = Math.max(existing.time || 0, normBook.time || 0);
+                normBook.lastOpened = Math.max(existing.lastOpened || 0, normBook.lastOpened || 0);
+                if (existing.epoch) normBook.epoch = existing.epoch;
+                if (existing.contentHash && !normBook.contentHash) normBook.contentHash = existing.contentHash;
+                if (Number.isFinite(existing.fileSize) && !Number.isFinite(normBook.fileSize)) {
+                  normBook.fileSize = existing.fileSize;
+                }
+                if (existing.fileTs) normBook.fileTs = Math.max(existing.fileTs, normBook.fileTs || 0);
+              }
+            }
             normBook.hasFile = fileCount > 0;
             booksStore.put(normBook);
             booksRestored++;
           }
 
-          // 清理不在恢复书架中的孤儿 files 与 covers Blob（零 Blob 读取，且不引入嵌套 async 微任务）
-          if (typeof filesStore.getAllKeys === 'function') {
-            const fileKeys = await _reqToPromise(filesStore.getAllKeys());
-            for (const key of (Array.isArray(fileKeys) ? fileKeys : [])) {
-              if (!restoredBookIds.has(key)) filesStore.delete(key);
+          // replace 模式清理不在恢复书架中的孤儿 files 与 covers Blob（零 Blob 读取，且不引入嵌套 async 微任务）
+          if (mode === 'replace') {
+            if (typeof filesStore.getAllKeys === 'function') {
+              const fileKeys = await _reqToPromise(filesStore.getAllKeys());
+              for (const key of (Array.isArray(fileKeys) ? fileKeys : [])) {
+                if (!restoredBookIds.has(key)) filesStore.delete(key);
+              }
             }
-          }
-          if (typeof coversStore.getAllKeys === 'function') {
-            const coverKeys = await _reqToPromise(coversStore.getAllKeys());
-            for (const key of (Array.isArray(coverKeys) ? coverKeys : [])) {
-              if (!restoredBookIds.has(key)) coversStore.delete(key);
+            if (typeof coversStore.getAllKeys === 'function') {
+              const coverKeys = await _reqToPromise(coversStore.getAllKeys());
+              for (const key of (Array.isArray(coverKeys) ? coverKeys : [])) {
+                if (!restoredBookIds.has(key)) coversStore.delete(key);
+              }
             }
           }
 
           let highlightsRestored = 0;
-          hlStore.clear();
+          if (mode === 'replace') {
+            hlStore.clear();
+          }
           for (const rawHl of rawHighlights) {
             if (!this._isRecord(rawHl) || typeof rawHl.bookId !== 'string' || !rawHl.bookId) continue;
             const normHl = this._normalizeRecordWithKey(rawHl, rawHl.bookId);
@@ -1214,7 +1238,9 @@
           }
 
           let bookmarksRestored = 0;
-          bmStore.clear();
+          if (mode === 'replace') {
+            bmStore.clear();
+          }
           for (const rawBm of rawBookmarks) {
             if (!this._isRecord(rawBm) || typeof rawBm.bookId !== 'string' || !rawBm.bookId) continue;
             const normBm = this._normalizeRecordWithKey(rawBm, rawBm.bookId);
@@ -1224,7 +1250,7 @@
             }
           }
 
-          return { booksRestored, highlightsRestored, bookmarksRestored };
+          return { mode, booksRestored, highlightsRestored, bookmarksRestored };
         }
       );
 
