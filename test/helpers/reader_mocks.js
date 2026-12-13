@@ -41,10 +41,21 @@ function createMockRenderer(initial = {}) {
     clearSelectionCalls: 0,
     resizeCalls: 0,
     destroyed: false,
-    on(event, fn) {
+    on(event, fn, opts = null) {
+      const signal = opts && opts.signal;
+      if (signal && signal.aborted) return () => {};
       if (!listeners.has(event)) listeners.set(event, new Set());
       listeners.get(event).add(fn);
-      return () => this.off(event, fn);
+      const off = () => {
+        this.off(event, fn);
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', off);
+        }
+      };
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', off, { once: true });
+      }
+      return off;
     },
     off(event, fn) {
       const set = listeners.get(event);
@@ -357,9 +368,15 @@ function createBookmarksHarness(overrides = {}) {
       await this.saveBookmarks(bookId, updated);
       return updated;
     },
-    subscribeSync(fn) {
+    subscribeSync(fn, opts = null) {
+      const signal = opts && opts.signal;
+      if (signal && signal.aborted) return () => {};
       syncListeners.add(fn);
-      return () => syncListeners.delete(fn);
+      const off = () => syncListeners.delete(fn);
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', off, { once: true });
+      }
+      return off;
     }
   };
   const Bookmarks = loadIsolatedWindowExport('src/reader/bookmarks.js', 'Bookmarks', {
@@ -478,9 +495,15 @@ function createHighlightsHarness(overrides = {}) {
       await this.saveHighlights(bookId, updated);
       return updated;
     },
-    subscribeSync(fn) {
+    subscribeSync(fn, opts = null) {
+      const signal = opts && opts.signal;
+      if (signal && signal.aborted) return () => {};
       syncListeners.add(fn);
-      return () => syncListeners.delete(fn);
+      const off = () => syncListeners.delete(fn);
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', off, { once: true });
+      }
+      return off;
     }
   };
   const win = overrides.window || createWindowMock(overrides.clock || null);

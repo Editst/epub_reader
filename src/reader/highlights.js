@@ -19,8 +19,7 @@
   let _boundDocument = null;
   let _isMouseDownBound = false;
   let _contextSeq = 0;
-  let _rendererUnsubs = [];
-  let _syncUnsub = null;
+  let _mountAbort = null;
   const _itemWriteSeq = new Map();
 
   let toolbar = null;
@@ -42,9 +41,11 @@
     return hl && hl.color === 'transparent';
   }
 
-  function _clearRendererSubscriptions() {
-    for (const unsub of _rendererUnsubs) unsub();
-    _rendererUnsubs = [];
+  function _abortMount() {
+    if (_mountAbort) {
+      _mountAbort.abort();
+      _mountAbort = null;
+    }
   }
 
   function _beginItemWrite(hlId) {
@@ -504,8 +505,8 @@
     if (contextSeq !== _contextSeq) return;
   }
 
-  async function setBookDetails(bookId, renderer, bookEpoch = '', initialHighlights = null) {
-    _clearRendererSubscriptions();
+  async function setBookDetails(bookId, renderer, bookEpoch = '', initialHighlights = null, signal = null) {
+    if (!signal) _abortMount();
     _itemWriteSeq.clear();
     const contextSeq = ++_contextSeq;
     _bookId = bookId || '';
@@ -520,30 +521,34 @@
 
     // 先绑定选区与弹层订阅，避免 getHighlights 加载空窗期划词无响应。
     if (typeof renderer.on === 'function') {
-      _rendererUnsubs.push(
-        renderer.on('selected', (sel) => {
-          if (isCurrentContext(contextSeq, bookId, renderer)) handleSelection(sel);
-        }),
-        renderer.on('highlight-click', (payload) => {
-          if (isCurrentContext(contextSeq, bookId, renderer)) handleHighlightClick(payload);
-        }),
-        renderer.on('blank-click', () => {
-          if (isCurrentContext(contextSeq, bookId, renderer)) closePanels();
-        }),
-        renderer.on('relocated', () => {
-          if (isCurrentContext(contextSeq, bookId, renderer)) closePanels();
-        }),
-        renderer.on('scroll-activity', () => {
-          if (isCurrentContext(contextSeq, bookId, renderer)) closePanels();
-        }),
-        renderer.on('highlights-repaired', (repairs) => {
-          if (isCurrentContext(contextSeq, bookId, renderer)) {
-            _persistRepairedHighlights(bookId, repairs).catch((err) => {
-              console.warn('[Highlights] repaired highlight sync failed:', err);
-            });
-          }
-        })
-      );
+      let activeSignal = signal;
+      if (!activeSignal && typeof AbortController === 'function') {
+        _mountAbort = new AbortController();
+        activeSignal = _mountAbort.signal;
+      }
+      const sigOpt = activeSignal ? { signal: activeSignal } : undefined;
+      renderer.on('selected', (sel) => {
+        if (isCurrentContext(contextSeq, bookId, renderer)) handleSelection(sel);
+      }, sigOpt);
+      renderer.on('highlight-click', (payload) => {
+        if (isCurrentContext(contextSeq, bookId, renderer)) handleHighlightClick(payload);
+      }, sigOpt);
+      renderer.on('blank-click', () => {
+        if (isCurrentContext(contextSeq, bookId, renderer)) closePanels();
+      }, sigOpt);
+      renderer.on('relocated', () => {
+        if (isCurrentContext(contextSeq, bookId, renderer)) closePanels();
+      }, sigOpt);
+      renderer.on('scroll-activity', () => {
+        if (isCurrentContext(contextSeq, bookId, renderer)) closePanels();
+      }, sigOpt);
+      renderer.on('highlights-repaired', (repairs) => {
+        if (isCurrentContext(contextSeq, bookId, renderer)) {
+          _persistRepairedHighlights(bookId, repairs).catch((err) => {
+            console.warn('[Highlights] repaired highlight sync failed:', err);
+          });
+        }
+      }, sigOpt);
     }
 
     let loaded = [];
@@ -579,22 +584,20 @@
 
   function mount(context) {
     init();
-    if (_syncUnsub) {
-      _syncUnsub();
-      _syncUnsub = null;
-    }
+    _abortMount();
     if (!context) return;
     _getBookEpoch = typeof context.getBookEpoch === 'function' ? context.getBookEpoch : null;
     const initialEpoch = context.bookEpoch || (_getBookEpoch ? _getBookEpoch() : '') || '';
-    setBookDetails(context.bookId, context.renderer, initialEpoch, context.initialHighlights);
+    const activeSignal = context.signal || (typeof AbortController === 'function' ? (_mountAbort = new AbortController()).signal : null);
+    setBookDetails(context.bookId, context.renderer, initialEpoch, context.initialHighlights, activeSignal);
     if (typeof EpubStorage !== 'undefined' && typeof EpubStorage.subscribeSync === 'function') {
-      _syncUnsub = EpubStorage.subscribeSync((msg) => {
+      EpubStorage.subscribeSync((msg) => {
         if (msg && msg.type === 'highlights' && msg.bookId && msg.bookId === _bookId) {
           _reloadHighlightsFromStorage().catch((err) => {
             console.warn('[Highlights] cross-tab sync failed:', err);
           });
         }
-      });
+      }, activeSignal ? { signal: activeSignal } : undefined);
     }
   }
 
@@ -615,11 +618,7 @@
   function unmount() {
     _contextSeq++;
     _itemWriteSeq.clear();
-    if (_syncUnsub) {
-      _syncUnsub();
-      _syncUnsub = null;
-    }
-    _clearRendererSubscriptions();
+    _abortMount();
     _bookId = '';
     _bookEpoch = '';
     _getBookEpoch = null;

@@ -478,7 +478,7 @@ const Annotations = {
   _contextSeq: 0,
   _sectionDocCache: new Map(),
   _targetIdIndex: new Map(),
-  _rendererOffs: [],
+  _mountAbort: null,
   _chapterCancelTokens: new WeakMap(),
   _activeSectionTokens: new Map(),
 
@@ -513,7 +513,7 @@ const Annotations = {
 
   mount(context) {
     if (!context) return;
-    this._clearRendererListeners();
+    if (this._mountAbort) { this._mountAbort.abort(); this._mountAbort = null; }
     this.navigate = typeof context.navigate === 'function' ? context.navigate : null;
     this._bindGlobalEvents();
     this.setBook(context.book);
@@ -521,22 +521,22 @@ const Annotations = {
 
     if (this.renderer && typeof this.renderer.on === 'function') {
       const mountCtx = this._currentContext();
-      this._rendererOffs.push(
-        this.renderer.on('chapter-rendered', (payload) => {
-          this._hookChapter(payload, mountCtx);
-        }),
-        this.renderer.on('link-click', (payload) => {
-          if (!payload || payload._handledByAnnotations) return;
-          this.tryHandleLinkClick(payload, mountCtx);
-        })
-      );
+      const activeSignal = context.signal || (typeof AbortController === 'function' ? (this._mountAbort = new AbortController()).signal : null);
+      const sigOpt = activeSignal ? { signal: activeSignal } : undefined;
+      this.renderer.on('chapter-rendered', (payload) => {
+        this._hookChapter(payload, mountCtx);
+      }, sigOpt);
+      this.renderer.on('link-click', (payload) => {
+        if (!payload || payload._handledByAnnotations) return;
+        this.tryHandleLinkClick(payload, mountCtx);
+      }, sigOpt);
     }
   },
 
   unmount() {
     this._contextSeq++;
     this._cancelAllSectionTokens();
-    this._clearRendererListeners();
+    if (this._mountAbort) { this._mountAbort.abort(); this._mountAbort = null; }
     this.book = null;
     this.renderer = null;
     this.navigate = null;
@@ -546,17 +546,6 @@ const Annotations = {
     if (this._onKeyDown) {
       document.removeEventListener('keydown', this._onKeyDown);
       this._isKeyDownBound = false;
-    }
-  },
-
-  _clearRendererListeners() {
-    while (this._rendererOffs.length > 0) {
-      const off = this._rendererOffs.pop();
-      try {
-        if (typeof off === 'function') off();
-      } catch (err) {
-        console.warn('[Annotations] renderer off failed:', err);
-      }
     }
   },
 

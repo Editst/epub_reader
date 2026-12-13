@@ -34,7 +34,7 @@ test.describe('Annotations 注释与脚注模块', () => {
     assert.equal(count(document.getElementById('annotation-popup'), 'click'), 1);
 
     let unsubCount = 0;
-    const r1 = { on: () => () => { unsubCount++; } };
+    const r1 = { on: (_ev, _fn, opts) => { const off = () => { unsubCount++; }; opts?.signal?.addEventListener('abort', off, { once: true }); return off; } };
     const r2 = createMockRenderer();
     Annotations.mount({ book: { spine: [] }, renderer: r1 });
     Annotations.mount({ book: { spine: [] }, renderer: r2 });

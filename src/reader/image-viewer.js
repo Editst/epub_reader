@@ -207,22 +207,17 @@
 
     mount(context) {
       this.init();
-      if (this._rendererUnsub) {
-        this._rendererUnsub();
-        this._rendererUnsub = null;
-      }
+      if (this._mountAbort) { this._mountAbort.abort(); this._mountAbort = null; }
       if (context?.renderer && typeof context.renderer.on === 'function') {
-        this._rendererUnsub = context.renderer.on('image-click', (payload) => {
+        const activeSignal = context.signal || (typeof AbortController === 'function' ? (this._mountAbort = new AbortController()).signal : null);
+        context.renderer.on('image-click', (payload) => {
           if (payload?.src) this.open(payload.src);
-        });
+        }, activeSignal ? { signal: activeSignal } : undefined);
       }
     },
 
     unmount() {
-      if (this._rendererUnsub) {
-        this._rendererUnsub();
-        this._rendererUnsub = null;
-      }
+      if (this._mountAbort) { this._mountAbort.abort(); this._mountAbort = null; }
       if (this._keydownHandler && this._isKeyDownBound) {
         document.removeEventListener('keydown', this._keydownHandler);
         this._isKeyDownBound = false;
