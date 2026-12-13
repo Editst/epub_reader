@@ -4005,6 +4005,98 @@ test.describe('Reader 模块基础行为', () => {
     container.dispatch('dblclick');
     assert.equal(ImageViewer.scale, 1);
   });
+
+  test.it('Annotations 兼容 XML 命名空间 epub:type 属性并优先以 application/xhtml+xml 解析章节', async () => {
+    const { document } = createMockDocument(['annotation-popup', 'annotation-body', 'annotation-title', 'annotation-close']);
+    const Annotations = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations', {
+      document,
+      Utils: global.Utils
+    });
+    const fnAnchor = {
+      getAttribute(name) { return name === 'href' ? '#ref1' : null; },
+      textContent: '↩'
+    };
+    const asideFootnote = {
+      tagName: 'ASIDE',
+      getAttribute(name) { return name === 'epub:type' ? null : null; },
+      getAttributeNS(ns, local) {
+        return (ns === 'http://www.idpf.org/2007/ops' && local === 'type') ? 'footnote' : null;
+      },
+      querySelectorAll(sel) {
+        return String(sel).includes('a[href]') ? [fnAnchor] : [];
+      }
+    };
+    const navToc = {
+      tagName: 'NAV',
+      getAttribute() { return null; },
+      getAttributeNS(ns, local) {
+        return (ns === 'http://www.idpf.org/2007/ops' && local === 'type') ? 'toc' : null;
+      }
+    };
+
+    const docRoot = {
+      tagName: 'SECTION',
+      querySelector(sel) {
+        if (String(sel).includes('epub')) return null; // 模拟浏览器下 [epub\:type] 对 XML 命名空间属性失配
+        return null;
+      },
+      querySelectorAll(sel) {
+        const s = String(sel);
+        if (s.includes('nav')) return [navToc];
+        if (s === '*' || s.includes('aside')) return [asideFootnote];
+        return [];
+      }
+    };
+    const ctxToc = Annotations._buildDocContext(docRoot, { doc: docRoot, sectionEl: docRoot, zipPath: 'nav.xhtml' }, { spine: [] });
+    assert.equal(ctxToc.isGlobalTocDoc, true, 'XML 命名空间 nav[epub:type="toc"] 应被识别为全局目录');
+
+    const docFnRoot = {
+      tagName: 'SECTION',
+      querySelector() { return null; },
+      querySelectorAll(sel) {
+        const s = String(sel);
+        if (s === '*') return [asideFootnote];
+        return [];
+      }
+    };
+    const ctxFn = Annotations._buildDocContext(docFnRoot, { doc: docFnRoot, sectionEl: docFnRoot, zipPath: 'ch1.xhtml' }, { spine: [] });
+    assert.equal(ctxFn.hasFootnoteSections, true, 'XML 命名空间 aside[epub:type="footnote"] 应被识别为脚注区');
+    assert.equal(ctxFn.footnoteSectionNodes.has(fnAnchor), true);
+
+    // 验证 _loadSectionDocument 优先 XHTML，回退 HTML 前展开自闭合 <title/> / <a id="fn1"/>
+    const parsedModes = [];
+    const AnnotationsWithParser = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations', {
+      document,
+      Utils: global.Utils,
+      DOMParser: class {
+        parseFromString(str, mode) {
+          parsedModes.push({ mode, str });
+          if (mode === 'application/xhtml+xml' && str.includes('& ')) {
+            return { querySelector: (s) => (s === 'parsererror' ? {} : null) };
+          }
+          return { querySelector: () => null, parsedStr: str };
+        }
+      }
+    });
+    const fakeBook = {
+      spine: [{ index: 0, href: 'notes.xhtml', zipPath: 'notes.xhtml' }],
+      async getSectionRawHtml() {
+        return '<head><title/></head><body><p>Tom & Jerry</p><a id="fn1"/>注</body>';
+      }
+    };
+    AnnotationsWithParser.mount({ book: fakeBook, renderer: null });
+    const parsedDoc = await AnnotationsWithParser._loadSectionDocument(
+      fakeBook,
+      fakeBook.spine[0],
+      'notes.xhtml',
+      { cancelled: false },
+      AnnotationsWithParser._currentContext()
+    );
+    assert.equal(parsedModes[0].mode, 'application/xhtml+xml');
+    assert.equal(parsedModes[1].mode, 'text/html');
+    assert.ok(parsedDoc.parsedStr.includes('<title></title>'));
+    assert.ok(parsedDoc.parsedStr.includes('<a id="fn1"></a>'));
+  });
 });
 
 

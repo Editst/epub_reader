@@ -55,7 +55,36 @@
     if (!cssText) return '';
     return String(cssText)
       .replace(/@charset\s+[^;]+;/gi, '')
+      .replace(/<!\[CDATA\[|\]\]>/g, '')
       .replace(/\s*!important\b/gi, '');
+  }
+
+  function _extractHoistedCssRules(cssText) {
+    const namespaces = [];
+    const fontFaces = [];
+    const scoped = String(cssText || '')
+      .replace(/@namespace\s+[^;]+;/gi, (m) => {
+        namespaces.push(m);
+        return '';
+      })
+      .replace(/@font-face\s*\{[^}]*\}/gi, (m) => {
+        fontFaces.push(m);
+        return '';
+      });
+    return {
+      namespaces,
+      fontFaces,
+      body: scoped.trim()
+    };
+  }
+
+  function _isDarkBackground(hex) {
+    const s = String(hex || '').trim().replace(/^#/, '');
+    if (!/^[0-9a-f]{6}$/i.test(s)) return false;
+    const r = Number.parseInt(s.slice(0, 2), 16);
+    const g = Number.parseInt(s.slice(2, 4), 16);
+    const b = Number.parseInt(s.slice(4, 6), 16);
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 < 0.25;
   }
 
   function _rewriteUrlAttribute(el, attrName, chapterZipPath, book, pendingTasks) {
@@ -92,7 +121,11 @@
     const parser = new DOMParser();
     let srcDoc = parser.parseFromString(rawHtml || '', 'application/xhtml+xml');
     if (srcDoc.querySelector('parsererror')) {
-      srcDoc = parser.parseFromString(rawHtml || '', 'text/html');
+      const stripped = String(rawHtml || '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+      const fallbackHtml = typeof Utils !== 'undefined' && typeof Utils.expandSelfClosingNonVoidTags === 'function'
+        ? Utils.expandSelfClosingNonVoidTags(stripped)
+        : stripped;
+      srcDoc = parser.parseFromString(fallbackHtml, 'text/html');
     }
 
     // 剥离 iframe 内潜在劫持/逃逸元素（保留 MathML 命名空间）
@@ -203,6 +236,7 @@
       let scrollAdjusting = false;
       let scrollTimer = null;
       let selectionTimer = null;
+      let isDraggingSelection = false;
       let renderSeq = 0;
       let destroyed = false;
 
@@ -256,14 +290,14 @@
           #epub-stage { ${stageLayoutCss} ${isVertical ? 'writing-mode: vertical-rl;' : ''} }
           .epub-chapter { margin-bottom: ${isPaginated ? '0' : '48px'}; }
           .epub-tail-spacer { break-before: column; height: 1px; width: 1px; visibility: hidden; }
-          img, svg, video { max-width: 100% !important; max-height: calc(${vh - STAGE_PADDING_Y * 2}px) !important; height: auto !important; break-inside: avoid; }
+          img, svg, video { max-width: 100% !important; max-height: calc(${vh - STAGE_PADDING_Y * 2}px) !important; width: auto; height: auto !important; object-fit: contain; break-inside: avoid; }
           a.__epub-fn-ref { cursor: pointer !important; text-decoration: none !important; border-bottom: 1px dotted currentColor !important; }
           ::highlight(hl-yellow) { background-color: rgba(255, 235, 59, 0.45); }
           ::highlight(hl-green) { background-color: rgba(165, 214, 167, 0.45); }
           ::highlight(hl-blue) { background-color: rgba(144, 202, 249, 0.45); }
           ::highlight(hl-red) { background-color: rgba(239, 154, 154, 0.45); }
           ::highlight(hl-note) { text-decoration: underline wavy #64748b 2px; background-color: rgba(148, 163, 184, 0.14); }
-          ::highlight(search-hit) { background-color: rgba(255, 193, 7, 0.7); }
+          ::highlight(search-hit) { background-color: rgba(255, 193, 7, 0.85); color: #111827 !important; }
         `;
       }
 
@@ -271,11 +305,13 @@
         const font = typography.fontFamily || "'Noto Serif SC', 'Source Han Serif CN', 'SimSun', serif";
         const indent = typography.paragraphIndent !== false ? '2em' : '0';
         const isFixed = book?.metadata?.layout === 'pre-paginated';
+        const isDark = _isDarkBackground(themeVars.bg);
         if (isFixed) {
           return `html, body { background-color: ${themeVars.bg} !important; color: ${themeVars.color} !important; }`;
         }
         return `
           html, body {
+            ${isDark ? 'color-scheme: dark;' : ''}
             background-color: ${themeVars.bg} !important;
             color: ${themeVars.color} !important;
             font-size: ${typography.fontSize}px !important;
@@ -283,9 +319,22 @@
             font-family: ${font} !important;
             -webkit-font-smoothing: antialiased;
           }
-          body, p, div, span, li, td, th, dd, dt, blockquote, section, article, aside, figcaption {
+          body, p, div, span, li, td, th, dd, dt, blockquote, section, article, aside, figcaption, pre, code, kbd, samp, table, tr {
             color: ${themeVars.color} !important;
             background-color: transparent !important;
+          }
+          pre, code, kbd, samp {
+            ${isDark ? 'background-color: rgba(255, 255, 255, 0.06) !important;' : ''}
+            max-width: 100% !important;
+            box-sizing: border-box;
+          }
+          pre {
+            white-space: pre-wrap;
+            overflow-x: auto;
+          }
+          table, tr {
+            max-width: 100% !important;
+            box-sizing: border-box;
           }
           body, p, div, li, blockquote, dd, dt {
             font-size: ${typography.fontSize}px !important;
@@ -347,7 +396,11 @@
 
           const colorKey = _normalizeColorKey(hl.color);
           const bucketName = HIGHLIGHT_BUCKETS[colorKey];
-          if (!bucketSets.has(bucketName)) bucketSets.set(bucketName, new win.Highlight());
+          if (!bucketSets.has(bucketName)) {
+            const hlInstance = new win.Highlight();
+            hlInstance.priority = colorKey === 'transparent' ? 1 : 5;
+            bucketSets.set(bucketName, hlInstance);
+          }
           bucketSets.get(bucketName).add(range);
           renderedHighlightRanges.push({ hl, range });
         }
@@ -367,12 +420,18 @@
         const range = EpubAnchor.offsetToRange(doc, entry.textIndex, searchHighlightSpec.o, searchHighlightSpec.e);
         if (!range) return;
         const hl = new win.Highlight();
+        hl.priority = 10;
         hl.add(range);
         win.CSS.highlights.set('search-hit', hl);
       }
 
       function _isVerticalMode() {
         return book?.metadata?.writingMode === 'vertical-rl';
+      }
+
+      function _verticalPageStep() {
+        const vw = stage?.clientWidth || containerEl.clientWidth || 800;
+        return Math.max(240, vw - STAGE_PADDING_X * 2);
       }
 
       function _recalcPagination() {
@@ -382,8 +441,9 @@
           return;
         }
         if (_isVerticalMode()) {
-          const step = Math.max(1, stage.clientWidth || containerEl.clientWidth || 800);
-          totalPages = Math.max(1, Math.ceil(stage.scrollWidth / step));
+          const step = _verticalPageStep();
+          const contentW = Math.max(0, (stage.scrollWidth || 0) - STAGE_PADDING_X * 2);
+          totalPages = Math.max(1, Math.ceil(contentW / step));
           currentPage = Math.max(1, Math.min(totalPages, Math.floor(Math.abs(stage.scrollLeft) / step) + 1));
           return;
         }
@@ -402,12 +462,8 @@
         currentPage = Math.max(1, Math.min(totalPages, Math.floor(stage.scrollLeft / step) + 1));
       }
 
-      function _scrollToOffsetInChapter(s, o) {
-        const entry = chapterIndices.get(s);
-        if (!entry || !stage) return;
-        const range = EpubAnchor.offsetToRange(doc, entry.textIndex, o, Math.min(entry.textIndex.totalLength, o + 1));
-        if (!range) return;
-        const rect = range.getBoundingClientRect();
+      function _scrollToRectInChapter(rect) {
+        if (!rect || !stage) return;
         const stageRect = stage.getBoundingClientRect();
         if (layout === 'scrolled') {
           if (_isVerticalMode()) {
@@ -416,17 +472,37 @@
             stage.scrollTop += (rect.top - stageRect.top) - STAGE_PADDING_Y;
           }
         } else if (_isVerticalMode()) {
-          const step = Math.max(1, stage.clientWidth || 800);
+          const step = _verticalPageStep();
           const distFromStart = Math.max(0, (stageRect.right - STAGE_PADDING_X - rect.right) + Math.abs(stage.scrollLeft));
           const targetPageIdx = Math.max(0, Math.min(totalPages - 1, Math.floor(distFromStart / step)));
           stage.scrollLeft = -(targetPageIdx * step);
           currentPage = Math.min(totalPages, targetPageIdx + 1);
         } else {
           const relLeft = Math.max(0, (rect.left - stageRect.left) - STAGE_PADDING_X + stage.scrollLeft);
-          const targetPageIdx = Math.max(0, Math.floor(relLeft / Math.max(1, columnStepPx)));
+          const targetPageIdx = Math.max(0, Math.min(Math.max(0, totalPages - 1), Math.floor(relLeft / Math.max(1, columnStepPx))));
           stage.scrollLeft = targetPageIdx * columnStepPx;
           currentPage = Math.min(totalPages, targetPageIdx + 1);
         }
+      }
+
+      function _scrollToOffsetInChapter(s, o) {
+        const entry = chapterIndices.get(s);
+        if (!entry || !stage) return;
+        let targetO = Math.max(0, Math.min(entry.textIndex.totalLength, Number(o) || 0));
+        let range = EpubAnchor.offsetToRange(doc, entry.textIndex, targetO, Math.min(entry.textIndex.totalLength, targetO + 1));
+        if (!range) return;
+        let rect = range.getBoundingClientRect();
+        if (rect && rect.width === 0 && rect.height === 0 && rect.left === 0 && rect.top === 0) {
+          const visibleO = typeof EpubAnchor.findFirstVisibleOffset === 'function'
+            ? EpubAnchor.findFirstVisibleOffset(entry.textIndex, targetO)
+            : targetO;
+          if (visibleO !== targetO) {
+            targetO = visibleO;
+            range = EpubAnchor.offsetToRange(doc, entry.textIndex, targetO, Math.min(entry.textIndex.totalLength, targetO + 1));
+            if (range) rect = range.getBoundingClientRect();
+          }
+        }
+        _scrollToRectInChapter(rect);
       }
 
       function getCurrentLocation() {
@@ -576,19 +652,27 @@
           } catch (err) {
             console.warn('[EpubRenderer] decodeURIComponent fragment failed:', targetFragment, err);
           }
-          let fragEl = sectionEl.querySelector(`[id="${CSS.escape(targetFragment)}"]`) ||
+          const escRaw = CSS.escape(targetFragment);
+          let fragEl = sectionEl.querySelector(`[id="${escRaw}"], [name="${escRaw}"]`) ||
             doc.getElementById(targetFragment);
           if (!fragEl && decodedFrag !== targetFragment) {
-            fragEl = sectionEl.querySelector(`[id="${CSS.escape(decodedFrag)}"]`) ||
+            const escDec = CSS.escape(decodedFrag);
+            fragEl = sectionEl.querySelector(`[id="${escDec}"], [name="${escDec}"]`) ||
               doc.getElementById(decodedFrag);
           }
           if (fragEl) {
             const range = doc.createRange();
             range.selectNodeContents(fragEl);
             const off = EpubAnchor.rangeToOffset(textIndex, range);
-            if (off) _scrollToOffsetInChapter(s, off.o);
-            else if (layout === 'scrolled' && typeof fragEl.scrollIntoView === 'function') {
+            if (off) {
+              const visibleOff = typeof EpubAnchor.findFirstVisibleOffset === 'function'
+                ? EpubAnchor.findFirstVisibleOffset(textIndex, off.o, off.e)
+                : off.o;
+              _scrollToOffsetInChapter(s, visibleOff);
+            } else if (layout === 'scrolled' && typeof fragEl.scrollIntoView === 'function') {
               fragEl.scrollIntoView({ block: 'start' });
+            } else if (layout !== 'scrolled' && typeof fragEl.getBoundingClientRect === 'function') {
+              _scrollToRectInChapter(fragEl.getBoundingClientRect());
             }
           }
           return;
@@ -613,6 +697,7 @@
             if (prevLoc && prevLoc.spineIndex === Number(sectionEl.dataset.spineIndex)) {
               _scrollToOffsetInChapter(prevLoc.spineIndex, prevLoc.offset);
             }
+            _emitRelocated();
           };
           img.addEventListener('load', onReady, { once: true });
           img.addEventListener('error', onReady, { once: true });
@@ -627,7 +712,12 @@
         const { sectionEl, combinedCss } = await _buildChapterSection(s);
         if (destroyed || seq !== renderSeq) return;
 
-        authorSheet.replaceSync(combinedCss ? `@layer epub-author {\n${combinedCss}\n}` : '');
+        const hoisted = _extractHoistedCssRules(combinedCss);
+        const sheetParts = [];
+        if (hoisted.namespaces.length) sheetParts.push(hoisted.namespaces.join('\n'));
+        if (hoisted.fontFaces.length) sheetParts.push(hoisted.fontFaces.join('\n'));
+        if (hoisted.body) sheetParts.push(`@layer epub-author {\n${hoisted.body}\n}`);
+        authorSheet.replaceSync(sheetParts.join('\n'));
         stage.replaceChildren(sectionEl);
         stage.scrollLeft = 0;
         stage.scrollTop = 0;
@@ -653,12 +743,23 @@
       }
 
       function _rebuildScrolledAuthorSheet(scopeCssMap) {
+        const allNamespaces = [];
+        const allFontFaces = [];
         const blocks = [];
         for (const [s, cssText] of scopeCssMap.entries()) {
           if (!cssText) continue;
-          blocks.push(`@scope (.epub-chapter[data-spine-index="${s}"]) {\n${cssText}\n}`);
+          const hoisted = _extractHoistedCssRules(cssText);
+          allNamespaces.push(...hoisted.namespaces);
+          allFontFaces.push(...hoisted.fontFaces);
+          if (hoisted.body) {
+            blocks.push(`@scope (.epub-chapter[data-spine-index="${s}"]) {\n${hoisted.body}\n}`);
+          }
         }
-        authorSheet.replaceSync(blocks.length ? `@layer epub-author {\n${blocks.join('\n')}\n}` : '');
+        const sheetParts = [];
+        if (allNamespaces.length) sheetParts.push(allNamespaces.join('\n'));
+        if (allFontFaces.length) sheetParts.push(allFontFaces.join('\n'));
+        if (blocks.length) sheetParts.push(`@layer epub-author {\n${blocks.join('\n')}\n}`);
+        authorSheet.replaceSync(sheetParts.join('\n'));
       }
 
       const scrolledCssMap = new Map();
@@ -730,10 +831,13 @@
               const oldEl = chapterIndices.get(oldestS)?.sectionEl;
               let removedH = 0;
               if (oldEl) {
-                const mb = win?.getComputedStyle ? parseFloat(win.getComputedStyle(oldEl).marginBottom || '48') : 48;
-                removedH = _isVerticalMode()
-                  ? (oldEl.offsetWidth + (Number.isFinite(mb) ? mb : 0))
-                  : (oldEl.offsetHeight + (Number.isFinite(mb) ? mb : 48));
+                if (_isVerticalMode()) {
+                  const ml = win?.getComputedStyle ? parseFloat(win.getComputedStyle(oldEl).marginLeft || '0') : 0;
+                  removedH = oldEl.offsetWidth + (Number.isFinite(ml) ? ml : 0);
+                } else {
+                  const mb = win?.getComputedStyle ? parseFloat(win.getComputedStyle(oldEl).marginBottom || '48') : 48;
+                  removedH = oldEl.offsetHeight + (Number.isFinite(mb) ? mb : 48);
+                }
               }
               oldEl?.remove();
               chapterIndices.delete(oldestS);
@@ -743,6 +847,7 @@
                 else stage.scrollTop = Math.max(0, stage.scrollTop - removedH);
               }
             }
+            _rebuildScrolledAuthorSheet(scrolledCssMap);
           } else {
             const prevS = loaded[0] - 1;
             if (prevS < 0) return;
@@ -752,20 +857,21 @@
             const prevSpan = _isVerticalMode() ? stage.scrollWidth : stage.scrollHeight;
             stage.prepend(sectionEl);
             chapterIndices.set(prevS, { sectionEl, textIndex: EpubAnchor.buildTextIndex(sectionEl) });
-            emit('chapter-rendered', { spineIndex: prevS, doc, sectionEl, window: win });
-            const deltaSpan = (_isVerticalMode() ? stage.scrollWidth : stage.scrollHeight) - prevSpan;
-            if (deltaSpan > 0) {
-              if (_isVerticalMode()) stage.scrollLeft -= deltaSpan;
-              else stage.scrollTop += deltaSpan;
-            }
             if (chapterIndices.size > MAX_SCROLLED_CHAPTERS) {
               const tailS = loaded[loaded.length - 1];
               chapterIndices.get(tailS)?.sectionEl?.remove();
               chapterIndices.delete(tailS);
               scrolledCssMap.delete(tailS);
             }
+            // 先注入新章 @scope CSS 再测高度差值，避免二次跳动
+            _rebuildScrolledAuthorSheet(scrolledCssMap);
+            emit('chapter-rendered', { spineIndex: prevS, doc, sectionEl, window: win });
+            const deltaSpan = (_isVerticalMode() ? stage.scrollWidth : stage.scrollHeight) - prevSpan;
+            if (deltaSpan > 0) {
+              if (_isVerticalMode()) stage.scrollLeft -= deltaSpan;
+              else stage.scrollTop += deltaSpan;
+            }
           }
-          _rebuildScrolledAuthorSheet(scrolledCssMap);
           _reapplyHighlights();
         } finally {
           scrollAdjusting = false;
@@ -803,17 +909,6 @@
 
       function _bindIframeEvents() {
         doc.addEventListener('click', (e) => {
-          const imgEl = e.target?.closest?.('img, image');
-          if (imgEl) {
-            e.preventDefault();
-            e.stopPropagation();
-            const src = imgEl.tagName.toLowerCase() === 'img'
-              ? imgEl.src
-              : (imgEl.getAttribute('href') || imgEl.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || '');
-            if (src) emit('image-click', { src, element: imgEl });
-            return;
-          }
-
           const linkEl = e.target?.closest?.('a');
           if (linkEl) {
             const href = linkEl.getAttribute('href') ||
@@ -826,37 +921,64 @@
                 emit('external-link-click', { href, element: linkEl, originalEvent: e });
                 return;
               }
-              emit('link-click', { href, element: linkEl, originalEvent: e });
+              const chapterEl = linkEl.closest?.('.epub-chapter');
+              const rawSpine = chapterEl?.dataset?.spineIndex;
+              const sourceSpineIndex = rawSpine !== undefined ? Number(rawSpine) : undefined;
+              emit('link-click', {
+                href,
+                element: linkEl,
+                sourceSpineIndex: Number.isInteger(sourceSpineIndex) ? sourceSpineIndex : undefined,
+                originalEvent: e
+              });
               return;
             }
+          }
+
+          const imgEl = e.target?.closest?.('img, image');
+          if (imgEl) {
+            e.preventDefault();
+            e.stopPropagation();
+            const src = imgEl.tagName.toLowerCase() === 'img'
+              ? imgEl.src
+              : (imgEl.getAttribute('href') || imgEl.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || '');
+            if (src) emit('image-click', { src, element: imgEl });
+            return;
           }
 
           const sel = win.getSelection();
           if (sel && !sel.isCollapsed) return;
 
-          // 高亮命中检测：caretRangeFromPoint + comparePoint + getClientRects 包含校验
+          // 高亮命中检测：优先命中内层最短区间，同长度后建优先
           if (renderedHighlightRanges.length > 0 && typeof doc.caretRangeFromPoint === 'function') {
             try {
               const caret = doc.caretRangeFromPoint(e.clientX, e.clientY);
               if (caret && caret.startContainer) {
-                for (const { hl, range } of renderedHighlightRanges) {
+                const hits = [];
+                for (let idx = 0; idx < renderedHighlightRanges.length; idx++) {
+                  const { hl, range } = renderedHighlightRanges[idx];
                   const hitRect = range.comparePoint(caret.startContainer, caret.startOffset) === 0
                     ? _findHitRangeRect(range, e.clientX, e.clientY)
                     : null;
                   if (hitRect) {
-                    const iframeRect = iframe.getBoundingClientRect();
-                    emit('highlight-click', {
-                      highlight: hl,
-                      rect: {
-                        top: iframeRect.top + hitRect.top,
-                        bottom: iframeRect.top + hitRect.bottom,
-                        left: iframeRect.left + hitRect.left,
-                        width: hitRect.width,
-                        height: hitRect.height
-                      }
-                    });
-                    return;
+                    const spanLen = Math.max(0, (Number(hl.e) || 0) - (Number(hl.o) || 0));
+                    hits.push({ hl, hitRect, spanLen, idx });
                   }
+                }
+                if (hits.length > 0) {
+                  hits.sort((a, b) => (a.spanLen - b.spanLen) || (b.idx - a.idx));
+                  const best = hits[0];
+                  const iframeRect = iframe.getBoundingClientRect();
+                  emit('highlight-click', {
+                    highlight: best.hl,
+                    rect: {
+                      top: iframeRect.top + best.hitRect.top,
+                      bottom: iframeRect.top + best.hitRect.bottom,
+                      left: iframeRect.left + best.hitRect.left,
+                      width: best.hitRect.width,
+                      height: best.hitRect.height
+                    }
+                  });
+                  return;
                 }
               }
             } catch (err) {
@@ -872,9 +994,10 @@
         });
 
         const checkSelection = () => {
+          if (isDraggingSelection) return;
           clearTimeout(selectionTimer);
           selectionTimer = setTimeout(() => {
-            if (destroyed || !win) return;
+            if (destroyed || !win || isDraggingSelection) return;
             const sel = win.getSelection();
             if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
             const range = sel.getRangeAt(0);
@@ -901,7 +1024,12 @@
           }, 30);
         };
 
-        doc.addEventListener('mouseup', checkSelection);
+        doc.addEventListener('mousedown', () => { isDraggingSelection = true; });
+        doc.addEventListener('mouseup', () => {
+          isDraggingSelection = false;
+          checkSelection();
+        });
+        doc.addEventListener('dragend', () => { isDraggingSelection = false; });
         doc.addEventListener('selectionchange', checkSelection);
         doc.addEventListener('wheel', (e) => {
           if (layout === 'scrolled') return;
@@ -913,6 +1041,7 @@
       function _bindStageScroll() {
         stage.addEventListener('scroll', () => {
           if (layout !== 'scrolled' || scrollAdjusting) return;
+          emit('scroll-activity', {});
           if (_isVerticalMode()) {
             const scrolledDist = Math.abs(stage.scrollLeft);
             const maxDist = Math.max(0, stage.scrollWidth - stage.clientWidth);
@@ -976,6 +1105,7 @@
           if (Number.isInteger(target.spineIndex)) s = target.spineIndex;
           if (Number.isFinite(target.offset)) offset = target.offset;
           if (Number.isFinite(target.ratio)) ratio = target.ratio;
+          if (typeof target.fragment === 'string') fragment = target.fragment;
           if (target.searchQuery) {
             searchSpec = {
               query: target.searchQuery,
@@ -995,7 +1125,7 @@
             const resolved = book.resolveHref(baseZip, target);
             if (resolved.spineIndex < 0) {
               console.warn('[EpubRenderer] unresolved display target:', target);
-              return;
+              return false;
             }
             s = resolved.spineIndex;
             fragment = resolved.fragment;
@@ -1008,11 +1138,12 @@
         } else {
           await _renderSingleChapter(s, offset, fragment, searchSpec, ratio);
         }
+        return true;
       }
 
       function _applyPageScroll(pageNum) {
         if (_isVerticalMode()) {
-          const step = Math.max(1, stage.clientWidth || 800);
+          const step = _verticalPageStep();
           stage.scrollLeft = -((pageNum - 1) * step);
         } else {
           stage.scrollLeft = (pageNum - 1) * columnStepPx;

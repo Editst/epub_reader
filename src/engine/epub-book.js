@@ -19,7 +19,12 @@
     lsquo: '\u2018', rsquo: '\u2019', ldquo: '\u201C', rdquo: '\u201D',
     copy: '\u00A9', reg: '\u00AE', trade: '\u2122',
     times: '\u00D7', divide: '\u00F7', middot: '\u00B7', bull: '\u2022',
-    laquo: '\u00AB', raquo: '\u00BB'
+    laquo: '\u00AB', raquo: '\u00BB',
+    eacute: '\u00E9', egrave: '\u00E8', ecirc: '\u00EA', agrave: '\u00E0',
+    uuml: '\u00FC', ouml: '\u00F6', ccedil: '\u00E7', ntilde: '\u00F1',
+    euro: '\u20AC', pound: '\u00A3', yen: '\u00A5', cent: '\u00A2',
+    deg: '\u00B0', plusmn: '\u00B1', sect: '\u00A7', para: '\u00B6',
+    iexcl: '\u00A1', iquest: '\u00BF'
   });
 
   function _guessMime(path) {
@@ -60,11 +65,18 @@
     return { zipPath: EpubZip.normalizePath(joined), fragment };
   }
 
+  function _expandHtmlFallback(rawText) {
+    const str = String(rawText || '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+    return typeof Utils !== 'undefined' && typeof Utils.expandSelfClosingNonVoidTags === 'function'
+      ? Utils.expandSelfClosingNonVoidTags(str)
+      : str;
+  }
+
   function _parseXml(xmlText) {
     const parser = new DOMParser();
     let doc = parser.parseFromString(xmlText || '', 'application/xml');
     if (doc.querySelector('parsererror')) {
-      doc = parser.parseFromString(xmlText || '', 'text/html');
+      doc = parser.parseFromString(_expandHtmlFallback(xmlText), 'text/html');
     }
     return doc;
   }
@@ -139,9 +151,10 @@
         continue;
       }
 
+      const attrsWithoutQuotes = attrs.replace(/"[^"]*"|'[^']*'/g, '');
       const isHidden = !selfClose && (
         SKIP_TAGS.has(tag) ||
-        /\bhidden(?:\s*=|\s|$)/i.test(attrs) ||
+        /(?:^|\s)hidden(?:\s*=|\s|$)/i.test(attrsWithoutQuotes) ||
         /\baria-hidden\s*=\s*["']true["']/i.test(attrs)
       );
       if (isHidden) {
@@ -158,7 +171,7 @@
   function _parseNavToc(navHtml, navZipPath, resolveHrefFn) {
     const doc = new DOMParser().parseFromString(navHtml || '', 'application/xhtml+xml');
     const cleanDoc = doc.querySelector('parsererror')
-      ? new DOMParser().parseFromString(navHtml || '', 'text/html')
+      ? new DOMParser().parseFromString(_expandHtmlFallback(navHtml), 'text/html')
       : doc;
 
     const navs = _byLocalName(cleanDoc, 'nav');
@@ -383,6 +396,11 @@
         }
       }
 
+      if (spine.length === 0) {
+        zip.close();
+        throw new Error('EPUB has no readable chapters in spine');
+      }
+
       function _matchExistingZipPath(candidate) {
         if (!candidate) return '';
         const decoded = _tryDecodeUriComponent(candidate);
@@ -540,35 +558,43 @@
 
       async function rewriteCssText(cssText, basePath, seenSet = new Set()) {
         if (destroyed || !cssText) return '';
-        let result = String(cssText);
+        const comments = [];
+        let result = String(cssText).replace(/\/\*[\s\S]*?\*\//g, (c) => {
+          const idx = comments.length;
+          comments.push(c);
+          return `/*__CSS_CMT_${idx}__*/`;
+        });
 
-        // 递归展开 @import（防循环依赖）
-        const importRe = /@import\s+(?:url\(\s*(['"]?)([^)'"]+?)\1\s*\)|(['"])([^'"]+?)\3)\s*([^;]*);/gi;
+        // 递归展开 @import（防循环依赖，跳过已屏蔽注释）
+        const importRe = /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)'"\s]+))\s*\)|"([^"]+)"|'([^']+)')\s*([^;]*);/gi;
         const imports = [...result.matchAll(importRe)];
         for (const m of imports) {
-          const rawTarget = (m[2] || m[4] || '').trim();
+          const rawTarget = (m[1] || m[2] || m[3] || m[4] || m[5] || '').trim();
           if (!rawTarget || /^(data:|blob:|https?:)/i.test(rawTarget)) continue;
           const targetPath = resolveHref(basePath, rawTarget).zipPath;
           const importedCss = await getRewrittenCss(targetPath, seenSet);
           if (destroyed) return '';
-          const media = (m[5] || '').trim();
+          const media = (m[6] || '').trim();
           const replacement = media && importedCss ? `@media ${media} {\n${importedCss}\n}` : importedCss;
           result = result.replace(m[0], () => replacement);
         }
 
-        // 改写 url(...)
-        const urlRe = /url\(\s*(['"]?)([^)'"]+?)\1\s*\)/gi;
+        // 改写 url(...)（支持引号内括号如 fig (1).png，并保留外部片段 #id）
+        const urlRe = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)'"\s]+))\s*\)/gi;
         const matches = [...result.matchAll(urlRe)];
         for (const m of matches) {
-          const rawRef = (m[2] || '').trim();
+          const rawRef = (m[1] || m[2] || m[3] || '').trim();
           if (!rawRef || /^(data:|blob:|https?:|#)/i.test(rawRef)) continue;
-          const assetPath = resolveHref(basePath, rawRef).zipPath;
-          const blobUrl = await getAssetBlobUrl(assetPath);
+          const resolvedRef = resolveHref(basePath, rawRef);
+          const blobUrl = await getAssetBlobUrl(resolvedRef.zipPath);
           if (destroyed) return '';
-          if (blobUrl) result = result.replace(m[0], () => `url("${blobUrl}")`);
+          if (blobUrl) {
+            const outUrl = resolvedRef.fragment ? `${blobUrl}#${resolvedRef.fragment}` : blobUrl;
+            result = result.replace(m[0], () => `url("${outUrl}")`);
+          }
         }
 
-        return result;
+        return result.replace(/\/\*__CSS_CMT_(\d+)__\*\//g, (_, idxStr) => comments[Number(idxStr)] || '');
       }
 
       async function getRewrittenCss(cssPath, seenSet = new Set()) {
@@ -723,21 +749,24 @@
         return res;
       }
 
-      // 异步检测首章引用的 CSS 或 html/body 样式是否包含 vertical-rl
+      // 异步检测前数章引用的 CSS 或 html/body 样式是否包含 vertical-rl（避免纯封面 spine[0] 掩盖正文竖排）
       if (writingMode === 'horizontal-tb' && spine.length > 0) {
-        const firstHtmlSample = await getSectionRawHtml(0);
-        if (
-          /<(?:html|body)\b[^>]*\bstyle\s*=\s*["'][^"']*writing-mode\s*:\s*vertical-rl/i.test(firstHtmlSample) ||
-          _hasRootVerticalWritingMode(firstHtmlSample)
-        ) {
-          writingMode = 'vertical-rl';
-        } else {
-          const firstDoc = _parseXml(firstHtmlSample);
-          for (const link of _byLocalName(firstDoc, 'link')) {
+        const scanCount = Math.min(3, spine.length);
+        for (let si = 0; si < scanCount && writingMode === 'horizontal-tb'; si++) {
+          const htmlSample = await getSectionRawHtml(si);
+          if (
+            /<(?:html|body)\b[^>]*\bstyle\s*=\s*["'][^"']*writing-mode\s*:\s*vertical-rl/i.test(htmlSample) ||
+            _hasRootVerticalWritingMode(htmlSample)
+          ) {
+            writingMode = 'vertical-rl';
+            break;
+          }
+          const sampleDoc = _parseXml(htmlSample);
+          for (const link of _byLocalName(sampleDoc, 'link')) {
             const href = link.getAttribute('href') || '';
             const rel = (link.getAttribute('rel') || '').toLowerCase();
             if (!href || (rel && !rel.includes('stylesheet') && !href.toLowerCase().endsWith('.css'))) continue;
-            const cssTarget = resolveHref(spine[0].zipPath, href).zipPath;
+            const cssTarget = resolveHref(spine[si].zipPath, href).zipPath;
             if (!cssTarget) continue;
             const cssSample = await zip.readText(cssTarget);
             if (_hasRootVerticalWritingMode(cssSample)) {

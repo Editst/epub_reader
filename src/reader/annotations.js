@@ -351,6 +351,27 @@ function _checkFootnoteTextSignals(link, ctx, signals) {
   return null;
 }
 
+const _EPUB_OPS_NS = 'http://www.idpf.org/2007/ops';
+
+function _getEpubTypeTokens(el) {
+  if (!el) return '';
+  return (el.getAttributeNS?.(_EPUB_OPS_NS, 'type') || el.getAttribute?.('epub:type') || '').trim();
+}
+
+function _hasEpubTypeToken(el, tokenRe) {
+  const tokens = _getEpubTypeTokens(el);
+  return !!tokens && tokenRe.test(tokens);
+}
+
+function _isInEpubTypeContainer(el, tokenRe) {
+  let cur = el;
+  while (cur) {
+    if (_hasEpubTypeToken(cur, tokenRe)) return true;
+    cur = cur.parentElement || (cur.parentNode?.nodeType === 1 ? cur.parentNode : null);
+  }
+  return false;
+}
+
 function _checkFootnoteStructuralSignals(link, ctx, signals) {
   const { href, sameDocTarget } = signals;
 
@@ -367,12 +388,11 @@ function _checkFootnoteStructuralSignals(link, ctx, signals) {
   // caller; headings are navigation anchors, while note containers are strong.
   if (href.startsWith('#') && sameDocTarget) {
     if (/^H[1-6]$/.test(sameDocTarget.tagName)) return false;
-    const targetType = sameDocTarget.getAttributeNS?.('http://www.idpf.org/2007/ops', 'type') ||
-      sameDocTarget.getAttribute?.('epub:type') || '';
+    const targetType = _getEpubTypeTokens(sameDocTarget);
     if (_RE.noteContainer.test(targetType)) return true;
     if (_RE.noteCls.test(sameDocTarget.className || '')) return true;
-    if (sameDocTarget.closest?.(
-      '.footnotes, .endnotes, [epub\\:type~="footnotes"], [epub\\:type~="endnotes"], ' +
+    if (_isInEpubTypeContainer(sameDocTarget, /\b(?:footnotes|endnotes)\b/i) || sameDocTarget.closest?.(
+      '.footnotes, .endnotes, ' +
       'body[name="notes"], body[name="comments"], ' +
       '[data-body-name="notes"], [data-body-name="comments"], ' +
       'section[data-body-name="notes"], section[data-body-name="comments"]'
@@ -422,8 +442,18 @@ function _parseSectionHtml(rawHtml) {
   if (!rawHtml) return null;
   if (typeof rawHtml === 'object' && typeof rawHtml.querySelector === 'function') return rawHtml;
   if (typeof DOMParser === 'undefined') return null;
+  const source = String(rawHtml);
   try {
-    return new DOMParser().parseFromString(String(rawHtml), 'text/html');
+    const parser = new DOMParser();
+    const xhtmlDoc = parser.parseFromString(source, 'application/xhtml+xml');
+    if (xhtmlDoc && !xhtmlDoc.querySelector?.('parsererror')) {
+      return xhtmlDoc;
+    }
+    const stripped = source.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+    const fallbackHtml = typeof Utils !== 'undefined' && typeof Utils.expandSelfClosingNonVoidTags === 'function'
+      ? Utils.expandSelfClosingNonVoidTags(stripped)
+      : stripped;
+    return parser.parseFromString(fallbackHtml, 'text/html');
   } catch (err) {
     console.warn('[Annotations] _parseSectionHtml failed:', err);
     return null;
@@ -671,14 +701,17 @@ const Annotations = {
     _indexSpineContext(ctx, book, contents);
     if (!queryRoot || typeof queryRoot.querySelectorAll !== 'function') return ctx;
 
+    const allNavs = queryRoot.querySelectorAll('nav');
+    const hasEpubNavToc = Array.from(allNavs || []).some((nav) => _hasEpubTypeToken(nav, /\b(?:toc|landmarks)\b/i));
     ctx.isGlobalTocDoc =
+      hasEpubNavToc ||
       !!queryRoot.querySelector?.('nav[epub\\:type~="toc"], nav[epub\\:type~="landmarks"]') ||
       _RE.navCls.test(root?.id || '') ||
       _RE.navCls.test(root?.className || '');
 
     if (ctx.isGlobalTocDoc) return ctx;
 
-    ctx.hasNavBlocks = !!queryRoot.querySelector?.('nav');
+    ctx.hasNavBlocks = (allNavs && allNavs.length > 0) || !!queryRoot.querySelector?.('nav');
 
     // Index links inside TOC-like lists so per-link checks are O(1)
     queryRoot.querySelectorAll('ol, ul').forEach((list) => {
@@ -694,17 +727,24 @@ const Annotations = {
     // Only present in well-formed EPUB3 books; Calibre books won't populate this.
     // The structural heuristics in isBackLink/isFootnoteLink cover the Calibre case.
     try {
-      const fnSections = queryRoot.querySelectorAll(
-        '[epub\\:type~="footnotes"], [epub\\:type~="endnotes"], ' +
-        '.footnotes, .endnotes, aside[epub\\:type~="footnote"], ' +
+      const fnSectionList = Array.from(queryRoot.querySelectorAll(
+        '.footnotes, .endnotes, ' +
         'body[name="notes"], body[name="comments"], ' +
         'body[name="notes"] section, body[name="comments"] section, ' +
         '[data-body-name="notes"], [data-body-name="comments"], ' +
         '[data-body-name="notes"] section, [data-body-name="comments"] section, ' +
         'section[data-body-name="notes"], section[data-body-name="comments"]'
-      );
-      for (let i = 0; i < fnSections.length; i++) {
-        const anchors = fnSections[i].querySelectorAll('a[href]');
+      ) || []);
+      const nsTokenRe = /\b(?:footnotes|endnotes|footnote)\b/i;
+      const allEls = queryRoot.querySelectorAll('*') || [];
+      for (let i = 0; i < allEls.length; i++) {
+        const el = allEls[i];
+        if (_hasEpubTypeToken(el, nsTokenRe)) {
+          fnSectionList.push(el);
+        }
+      }
+      for (let i = 0; i < fnSectionList.length; i++) {
+        const anchors = fnSectionList[i].querySelectorAll('a[href]');
         for (let j = 0; j < anchors.length; j++) {
           ctx.footnoteSectionNodes.add(anchors[j]);
           ctx.hasFootnoteSections = true;

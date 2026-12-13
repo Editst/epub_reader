@@ -245,7 +245,16 @@
         },
         async readText(path) {
           const bytes = await this.readBytes(path);
-          return bytes ? utf8Decoder.decode(bytes) : '';
+          if (!bytes) return '';
+          if (bytes.length >= 2) {
+            if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+              return new TextDecoder('utf-16le').decode(bytes);
+            }
+            if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+              return new TextDecoder('utf-16be').decode(bytes);
+            }
+          }
+          return utf8Decoder.decode(bytes);
         },
         async readBlob(path, mime = 'application/octet-stream') {
           const bytes = await this.readBytes(path);

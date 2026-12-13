@@ -91,8 +91,18 @@
     if (!index || !index.nodes.length || !container) return null;
     if (container.nodeType === 3) {
       const idx = index.nodes.indexOf(container);
-      if (idx < 0) return null;
-      return index.starts[idx] + Math.max(0, Math.min(container.data.length, offset));
+      if (idx >= 0) {
+        return index.starts[idx] + Math.max(0, Math.min(container.data.length, offset));
+      }
+      // 若落在被过滤节点（如 <rt>、aria-hidden="true"）内部，回退至紧邻其后的有效文本起点
+      if (typeof container.compareDocumentPosition === 'function') {
+        for (let i = 0; i < index.nodes.length; i++) {
+          if (container.compareDocumentPosition(index.nodes[i]) & 4 /* FOLLOWING */) {
+            return index.starts[i];
+          }
+        }
+      }
+      return index.totalLength;
     }
     const targetChild = container.childNodes && container.childNodes[offset];
     const refNode = targetChild || container;
@@ -110,6 +120,16 @@
       }
     }
     return index.totalLength;
+  }
+
+  function findFirstVisibleOffset(index, startOffset = 0, endOffset = index?.totalLength) {
+    if (!index || typeof index.text !== 'string' || !index.totalLength) return 0;
+    const start = Math.max(0, Math.min(index.totalLength, Number(startOffset) || 0));
+    const end = Math.max(start, Math.min(index.totalLength, Number(endOffset ?? index.totalLength)));
+    for (let i = start; i < end; i++) {
+      if (!/\s/.test(index.text[i])) return i;
+    }
+    return start;
   }
 
   function rangeToOffset(index, range) {
@@ -354,6 +374,7 @@
     buildTextIndex,
     offsetToRange,
     rangeToOffset,
+    findFirstVisibleOffset,
     encodePoint,
     encodeRange,
     parse,

@@ -11,6 +11,10 @@ const READING_SPEED_MIN_SAMPLED_SECONDS = 120;
 const READING_CONTENT_UNIT_VERSION = 1;
 const CJK_CHAR_TEST_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const NON_CJK_WORD_CHAR_PATTERN = /[\p{L}\p{N}\p{M}]/u;
+const HTML5_VOID_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+  'link', 'meta', 'param', 'source', 'track', 'wbr'
+]);
 
 function _classifyReadingCodePoint(cp) {
   // 0 = other, 1 = CJK char, 2 = non-CJK word char, 3 = apostrophe (' or ’)
@@ -411,6 +415,25 @@ const Utils = {
     };
     root.addEventListener(eventType, listener, options);
     return () => root.removeEventListener(eventType, listener, options);
+  },
+
+  /**
+   * 回退 text/html 解析前，将非 Void 自闭合标签（如 <title/>、<a id="fn1"/>、<content/>）展开为显式闭合标签，避免吞噬后续正文。
+   * @param {string} raw
+   * @returns {string}
+   */
+  expandSelfClosingNonVoidTags(raw) {
+    if (!raw || typeof raw !== 'string' || !raw.includes('/>')) return String(raw || '');
+    return raw.replace(
+      /(<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<script\b(?![^>]*\/>)[^>]*>[\s\S]*?<\/script>|<style\b(?![^>]*\/>)[^>]*>[\s\S]*?<\/style>)|<([a-zA-Z][a-zA-Z0-9:-]*)((?:\s+(?:[^>"'\s/]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)|\s+)*?)\s*\/>/g,
+      (full, special, tagName, attrs = '') => {
+        if (special) return special;
+        const lower = tagName.toLowerCase();
+        const local = lower.includes(':') ? lower.split(':').pop() : lower;
+        if (HTML5_VOID_TAGS.has(local)) return full;
+        return `<${tagName}${attrs}></${tagName}>`;
+      }
+    );
   }
 };
 

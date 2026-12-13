@@ -229,4 +229,49 @@ test.describe('EpubAnchor DOM 唯一坐标与 W3C 自愈契约', () => {
     assert.ok(healed && healed.repaired === true);
     assert.ok(healed.o > 10);
   });
+
+  test.it('findFirstVisibleOffset 跳过块首折叠空白，且划词落入跳过节点 <rt> 时回退邻近有效偏移', () => {
+    const makeEl = (tag, attrs = {}, children = []) => {
+      const el = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        childNodes: [],
+        children: [],
+        parentNode: null,
+        getAttribute(n) { return attrs[n] ?? null; },
+        hasAttribute(n) { return Object.prototype.hasOwnProperty.call(attrs, n); },
+        appendChild(c) { c.parentNode = el; el.childNodes.push(c); el.children.push(c); }
+      };
+      for (const c of children) el.appendChild(c);
+      return el;
+    };
+    const makeTxt = (data) => ({ nodeType: 3, data, textContent: data, parentNode: null });
+    const tLead = makeTxt('\n  ');
+    const tWord1 = makeTxt('汉字');
+    const tRt = makeTxt('かんじ');
+    const tWord2 = makeTxt('正文');
+    const rtEl = makeEl('rt', {}, [tRt]);
+    const sec = makeEl('section', {}, [tLead, tWord1, rtEl, tWord2]);
+    const index = {
+      nodes: [tLead, tWord1, tWord2],
+      starts: [0, 3, 5],
+      totalLength: 7,
+      text: '\n  汉字正文'
+    };
+    const order = [sec, tLead, tWord1, rtEl, tRt, tWord2];
+    const addCmp = (node) => {
+      node.compareDocumentPosition = (other) => (order.indexOf(node) < order.indexOf(other) ? 4 : 2);
+    };
+    [rtEl, tRt].forEach(addCmp);
+
+    assert.equal(EpubAnchor.findFirstVisibleOffset(index, 0, 7), 3, '应跳过块首折叠空白 \\n  ');
+    const rangeInRt = {
+      startContainer: tWord1,
+      startOffset: 0,
+      endContainer: tRt,
+      endOffset: 2
+    };
+    const res = EpubAnchor.rangeToOffset(index, rangeInRt);
+    assert.deepEqual(res, { o: 3, e: 5 }, '终点在 <rt> 内时应回落至紧随其后的有效正文起点而非 null');
+  });
 });

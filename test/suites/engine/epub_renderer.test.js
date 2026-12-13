@@ -7,6 +7,7 @@ const path = require('node:path');
 
 const { loadWindowScript } = require('../../helpers/browser_env');
 
+loadWindowScript('src/utils/utils.js');
 loadWindowScript('src/engine/epub-anchor.js');
 loadWindowScript('src/engine/epub-renderer.js');
 
@@ -188,10 +189,15 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
     scrollIntoView() {}
 
     closest(sel) {
-      const wanted = String(sel || '').split(',').map((s) => s.trim().toLowerCase());
+      const wanted = String(sel || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
       let cur = this;
       while (cur && cur.nodeType === 1) {
-        if (wanted.includes(cur.tagName.toLowerCase())) return cur;
+        const matched = wanted.some((w) => {
+          if (w.startsWith('.')) return cur.classList.contains(w.slice(1));
+          if (w.startsWith('#')) return cur.id.toLowerCase() === w.slice(1);
+          return cur.tagName.toLowerCase() === w;
+        });
+        if (matched) return cur;
         cur = cur.parentNode;
       }
       return null;
@@ -781,6 +787,95 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
     assert.ok(sb.iframeDoc.adoptedStyleSheets[0].text.includes('writing-mode: vertical-rl;'));
     const loc = renderer.getCurrentLocation();
     assert.equal(loc.spineIndex, 0);
+    renderer.destroy();
+  });
+
+  test.it('运行态: XHTML 回退展开自闭合标签、重叠高亮优先命中内层、@font-face 提层与暗黑代码表格可读性', async () => {
+    const sb = createDomSandbox({
+      width: 800,
+      height: 600,
+      caretMatch: (doc) => {
+        const tn = doc.createTreeWalker(doc.body).nextNode();
+        return tn ? { startContainer: tn, startOffset: 6 } : null;
+      }
+    });
+    global.document = sb.hostDoc;
+    const parserModes = [];
+    global.DOMParser = class {
+      parseFromString(str, mode) {
+        parserModes.push({ mode, str });
+        if (mode === 'application/xhtml+xml' && str.includes('Tom & Jerry')) {
+          const errDoc = sb.hostDoc.createElement('doc');
+          errDoc.querySelector = (s) => (s === 'parsererror' ? {} : null);
+          return errDoc;
+        }
+        return new sb.MockDOMParser().parseFromString(str);
+      }
+    };
+
+    const renderer = EpubRenderer.create(sb.container);
+    const clicks = [];
+    const links = [];
+    const imgs = [];
+    renderer.on('highlight-click', (p) => clicks.push(p.highlight.id));
+    renderer.on('link-click', (p) => links.push(p));
+    renderer.on('image-click', (p) => imgs.push(p));
+
+    const book = createFakeBook([
+      {
+        href: 'ch0.xhtml',
+        html: `<head><title/><style>@font-face { font-family: CustomF; src: url(f.woff2); }</style></head><body><p>Tom & Jerry overlap inner word test</p></body>`
+      },
+      {
+        href: 'ch1.xhtml',
+        html: `<body><p>Chapter one</p></body>`
+      }
+    ]);
+    await renderer.loadBook(book, {
+      layout: 'scrolled',
+      themeVars: { bg: '#1a1a1a', color: '#d4d0c8', accent: '#ff6b81' }
+    });
+    await renderer.display(0);
+
+    // 1. 回退 text/html 前展开 <title/>
+    assert.equal(parserModes[0].mode, 'application/xhtml+xml');
+    assert.equal(parserModes[1].mode, 'text/html');
+    assert.ok(parserModes[1].str.includes('<title></title>'));
+
+    // 2. @font-face 应提取到 @scope 外层且暗黑样式覆盖 pre/code/table & search-hit 文字色 & 图片宽高比
+    const authorCss = sb.iframeDoc.adoptedStyleSheets[1].text;
+    const fontFaceIdx = authorCss.indexOf('@font-face');
+    const scopeIdx = authorCss.indexOf('@scope');
+    assert.ok(fontFaceIdx >= 0 && (scopeIdx < 0 || fontFaceIdx < scopeIdx), '@font-face 应位于 @scope 之外');
+
+    const baseCss = sb.iframeDoc.adoptedStyleSheets[0].text;
+    assert.ok(baseCss.includes('::highlight(search-hit)') && baseCss.includes('color:'), 'search-hit 应显式设定高对比度文字色');
+    assert.ok(baseCss.includes('width: auto') && baseCss.includes('object-fit: contain'), '高竖图应保持宽高比防压扁');
+    const userCss = sb.iframeDoc.adoptedStyleSheets[2].text;
+    assert.ok(userCss.includes('pre') && userCss.includes('code') && userCss.includes('table'), '主题样式应覆盖 pre/code/table');
+
+    // 3. 重叠高亮命中内层最短区间
+    renderer.setHighlights([
+      { id: 'r:0:0:20', s: 0, o: 0, e: 20, color: '#ffeb3b' },
+      { id: 'r:0:5:10', s: 0, o: 5, e: 10, color: 'transparent', note: 'inner' }
+    ]);
+    sb.iframeDoc.dispatchEvent('click', { clientX: 50, clientY: 50 });
+    assert.equal(clicks[0], 'r:0:5:10', '嵌套高亮点击应优先命中内层较短区间');
+
+    // 4. link-click 携带 sourceSpineIndex，且 <a> 内包裹 <img> 时优先触发 link-click 而非 image-click
+    const stage = sb.iframeDoc.getElementById('epub-stage');
+    const sec0 = stage.querySelector('.epub-chapter');
+    const wrappedAnchor = sb.iframeDoc.createElement('a');
+    wrappedAnchor.setAttribute('href', '#sec3');
+    const innerImg = sb.iframeDoc.createElement('img');
+    innerImg.setAttribute('src', 'blob:mock/icon.png');
+    wrappedAnchor.appendChild(innerImg);
+    sec0.appendChild(wrappedAnchor);
+    sb.iframeDoc.dispatchEvent('click', { target: innerImg, clientX: 10, clientY: 10 });
+    assert.equal(links.length, 1);
+    assert.equal(links[0].sourceSpineIndex, 0);
+    assert.equal(imgs.length, 0, '<a> 内包裹的 <img> 点击不应被 ImageViewer 截胡');
+
     renderer.destroy();
   });
 });

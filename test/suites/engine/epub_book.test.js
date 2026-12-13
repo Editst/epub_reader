@@ -334,4 +334,83 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
       global.URL = origURL;
     }
   });
+
+  test.it('extractSectionPlainText 不误杀 aria-hidden="false" / data-hidden="false" 与含 hidden 的属性值', () => {
+    const xhtml = `<html><body>
+      <div aria-hidden="false"><p>可见秘密A</p></div>
+      <div data-hidden="false"><p>可见秘密B</p></div>
+      <div title="the hidden city"><p>可见秘密C</p></div>
+      <div hidden><p>真隐藏D</p></div>
+      <div aria-hidden="true"><p>真隐藏E</p></div>
+    </body></html>`;
+    const plain = EpubBook.extractSectionPlainText(xhtml);
+    assert.ok(plain.includes('可见秘密A'));
+    assert.ok(plain.includes('可见秘密B'));
+    assert.ok(plain.includes('可见秘密C'));
+    assert.ok(!plain.includes('真隐藏D'));
+    assert.ok(!plain.includes('真隐藏E'));
+  });
+
+  test.it('空 spine 显式报错；rewriteCssText 跳过注释内 @import 并保留含括号 url 与外部片段；竖排检测不因封面 spine[0] 漏判', async () => {
+    const origDOMParser = global.DOMParser;
+    const origURL = global.URL;
+    let urlSeq = 0;
+    global.URL = { createObjectURL: () => `blob:css-${++urlSeq}`, revokeObjectURL() {} };
+
+    const makeZip = (entriesMap) => {
+      const crc32 = (b) => { let c = 0xffffffff; for (const x of b) { c ^= x; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)); } return (c ^ 0xffffffff) >>> 0; };
+      const lfhList = [], cdList = []; let off = 0;
+      for (const [n, data] of entriesMap.entries()) {
+        const nb = Buffer.from(n, 'utf8'), crc = crc32(data);
+        const lfh = Buffer.alloc(30 + nb.length);
+        lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt16LE(0x800, 6);
+        lfh.writeUInt32LE(crc, 14); lfh.writeUInt32LE(data.length, 18); lfh.writeUInt32LE(data.length, 22);
+        lfh.writeUInt16LE(nb.length, 26); nb.copy(lfh, 30);
+        lfhList.push(lfh, data);
+        const cd = Buffer.alloc(46 + nb.length);
+        cd.writeUInt32LE(0x02014b50, 0); cd.writeUInt16LE(20, 4); cd.writeUInt16LE(20, 6); cd.writeUInt16LE(0x800, 8);
+        cd.writeUInt32LE(crc, 16); cd.writeUInt32LE(data.length, 20); cd.writeUInt32LE(data.length, 24);
+        cd.writeUInt16LE(nb.length, 28); cd.writeUInt32LE(off, 42); nb.copy(cd, 46);
+        cdList.push(cd); off += lfh.length + data.length;
+      }
+      const cdBuf = Buffer.concat(cdList);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(entriesMap.size, 8); eocd.writeUInt16LE(entriesMap.size, 10);
+      eocd.writeUInt32LE(cdBuf.length, 12); eocd.writeUInt32LE(off, 16);
+      return new Uint8Array(Buffer.concat([...lfhList, cdBuf, eocd]));
+    };
+
+    try {
+      global.DOMParser = MiniDOMParser;
+
+      // 1. Empty spine rejected
+      const emptyOpf = makeZip(new Map([
+        ['META-INF/container.xml', Buffer.from(`<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>`)],
+        ['OEBPS/content.opf', Buffer.from(`<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Empty</dc:title></metadata><manifest></manifest><spine></spine></package>`)]
+      ]));
+      await assert.rejects(() => EpubBook.open(emptyOpf), /no readable chapters|spine/i);
+
+      // 2. Cover spine[0] + vertical CSS on spine[1] + rewriteCssText comment/paren/fragment
+      const bookBytes = makeZip(new Map([
+        ['META-INF/container.xml', Buffer.from(`<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>`)],
+        ['OEBPS/content.opf', Buffer.from(`<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Vert2</dc:title></metadata><manifest><item id="cov" href="cover.xhtml" media-type="application/xhtml+xml"/><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="css" href="main.css" media-type="text/css"/><item id="bad" href="never.css" media-type="text/css"/><item id="fig" href="fig (1).png" media-type="image/png"/><item id="svgfx" href="fx.svg" media-type="image/svg+xml"/></manifest><spine><itemref idref="cov"/><itemref idref="c1"/></spine></package>`)],
+        ['OEBPS/cover.xhtml', Buffer.from(`<html><body><img src="fig (1).png"/></body></html>`)],
+        ['OEBPS/ch1.xhtml', Buffer.from(`<html><head><link rel="stylesheet" href="main.css"/></head><body><p>竖排正文</p></body></html>`)],
+        ['OEBPS/main.css', Buffer.from(`/* @import "never.css"; */\nbody { writing-mode: vertical-rl; background: url("fig (1).png"); filter: url("fx.svg#blur"); }`)],
+        ['OEBPS/never.css', Buffer.from(`.should-not-import { color: red; }`)],
+        ['OEBPS/fig (1).png', Buffer.from('pngdata')],
+        ['OEBPS/fx.svg', Buffer.from('<svg></svg>')]
+      ]));
+      const book = await EpubBook.open(bookBytes);
+      assert.equal(book.metadata.writingMode, 'vertical-rl', 'spine[0] 为封面时应继续扫描 spine[1] 检测竖排');
+      const css = await book.getRewrittenCss('OEBPS/main.css');
+      assert.ok(!css.includes('.should-not-import'), '/* @import */ 注释不应被误展开');
+      assert.ok(css.includes('url("blob:css-'), '引号内含括号的文件名 fig (1).png 应被正确改写');
+      assert.ok(css.includes('#blur")'), '外部 SVG 片段 url("fx.svg#blur") 应保留 #blur');
+      book.destroy();
+    } finally {
+      global.DOMParser = origDOMParser;
+      global.URL = origURL;
+    }
+  });
 });

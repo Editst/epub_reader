@@ -181,4 +181,44 @@ test.describe('EpubZip 零依赖 ZIP 解析契约', () => {
     await assert.rejects(() => zBadBounds.readBytes('a.txt'), /Corrupt|bounds|truncated/i);
     zBadBounds.close();
   });
+
+  test.it('readText 自动识别 UTF-16LE 与 UTF-16BE BOM 解码文本', async () => {
+    const str = '<p>你好</p>';
+    const utf16lePayload = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(str, 'utf16le')]);
+    const leSwap = Buffer.from(str, 'utf16le');
+    for (let i = 0; i + 1 < leSwap.length; i += 2) {
+      const t = leSwap[i];
+      leSwap[i] = leSwap[i + 1];
+      leSwap[i + 1] = t;
+    }
+    const utf16bePayload = Buffer.concat([Buffer.from([0xfe, 0xff]), leSwap]);
+
+    const buildTwo = () => {
+      const entries = [['le.txt', utf16lePayload], ['be.txt', utf16bePayload]];
+      const lfhList = [], cdList = []; let off = 0;
+      for (const [name, data] of entries) {
+        const nb = Buffer.from(name, 'utf8');
+        const lfh = Buffer.alloc(30 + nb.length);
+        lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt16LE(0x800, 6);
+        lfh.writeUInt32LE(data.length, 18); lfh.writeUInt32LE(data.length, 22);
+        lfh.writeUInt16LE(nb.length, 26); nb.copy(lfh, 30);
+        lfhList.push(lfh, data);
+        const cd = Buffer.alloc(46 + nb.length);
+        cd.writeUInt32LE(0x02014b50, 0); cd.writeUInt16LE(20, 4); cd.writeUInt16LE(20, 6); cd.writeUInt16LE(0x800, 8);
+        cd.writeUInt32LE(data.length, 20); cd.writeUInt32LE(data.length, 24);
+        cd.writeUInt16LE(nb.length, 28); cd.writeUInt32LE(off, 42); nb.copy(cd, 46);
+        cdList.push(cd); off += lfh.length + data.length;
+      }
+      const cdBuf = Buffer.concat(cdList);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(entries.length, 8); eocd.writeUInt16LE(entries.length, 10);
+      eocd.writeUInt32LE(cdBuf.length, 12); eocd.writeUInt32LE(off, 16);
+      return new Uint8Array(Buffer.concat([...lfhList, cdBuf, eocd]));
+    };
+
+    const zip = await EpubZip.open(buildTwo());
+    assert.equal(await zip.readText('le.txt'), str);
+    assert.equal(await zip.readText('be.txt'), str);
+    zip.close();
+  });
 });

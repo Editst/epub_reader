@@ -446,11 +446,22 @@
 
       rendererOffs.push(
         renderer.on('relocated', (loc) => persistence.onRelocated(loc)),
-        renderer.on('link-click', ({ href, element }) => {
+        renderer.on('link-click', ({ href, element, sourceSpineIndex }) => {
           if (element && typeof element.hasAttribute === 'function' && element.hasAttribute('data-footnote-href')) {
             return;
           }
-          if (href) navigateTo(href);
+          if (!href) return;
+          const baseZip = Number.isInteger(sourceSpineIndex) && state.book?.spine?.[sourceSpineIndex]?.zipPath
+            ? state.book.spine[sourceSpineIndex].zipPath
+            : '';
+          if (baseZip && typeof state.book?.resolveHref === 'function') {
+            const resolved = state.book.resolveHref(baseZip, href);
+            if (resolved && resolved.spineIndex >= 0) {
+              navigateTo({ spineIndex: resolved.spineIndex, fragment: resolved.fragment });
+              return;
+            }
+          }
+          navigateTo(href);
         }),
         renderer.on('keydown', (e) => {
           if (typeof document.querySelector === 'function' && document.querySelector('dialog[open]')) return;
