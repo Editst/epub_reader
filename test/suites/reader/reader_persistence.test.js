@@ -725,4 +725,28 @@ test.describe('ReaderPersistence', () => {
       global.clearInterval = origClearInterval;
     }
   });
+
+  test.it('anchorDeferred 翻页不跳过进度更新，未满 500ms 立即刷盘时通过 anchorDirty 同步补采精确锚点', async () => {
+    const { state, uiCalls, persistence } = createHarness();
+    state.currentStableAnchor = 'p:1:0';
+    state.renderer.getCurrentLocation = () => ({ anchor: 'p:1:420', href: 'ch1.xhtml', percentage: 22.5, page: 3, total: 10 });
+    const saved = [];
+    EpubStorage.savePosition = async (_id, anchor, percent) => { saved.push({ anchor, percent }); };
+
+    persistence.onRelocated({
+      anchor: null,
+      anchorDeferred: true,
+      spineIndex: 1,
+      offset: 400,
+      href: 'ch1.xhtml',
+      percentage: 22.5,
+      page: 3,
+      total: 10
+    });
+    assert.equal(uiCalls.progress.at(-1), 22.5, '延迟锚点翻页仍须立即更新进度条');
+    assert.equal(saved.length, 0, '防抖期尚未到期不应写盘');
+
+    await persistence.flushPositionSave();
+    assert.deepEqual(saved, [{ anchor: 'p:1:420', percent: 22.5 }], 'anchorDirty 须强制同步补采精确锚点落盘');
+  });
 });

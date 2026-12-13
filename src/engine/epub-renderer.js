@@ -908,8 +908,11 @@
           imageReflowTimer = setTimeout(() => {
             imageReflowTimer = null;
             if (destroyed || seq !== renderSeq || layout === 'scrolled') return;
-            _recalcPagination();
             const target = activeChapterTarget && activeChapterTarget.seq === seq ? activeChapterTarget : null;
+            if (target && target.userNavigated && target.stableOffset === null) {
+              target.stableOffset = getCurrentLocation()?.offset || 0;
+            }
+            _recalcPagination();
             if (target) {
               if (!target.userNavigated) {
                 if (target.toEnd) {
@@ -1495,6 +1498,27 @@
         return true;
       }
 
+      function _getLightLocation() {
+        if (!book) return null;
+        const spineItem = book.spine[currentSpineIndex];
+        const total = Math.max(1, totalPages);
+        const page = Math.max(1, Math.min(total, currentPage));
+        const ratio = total > 1 ? (page - 1) / total : 0;
+        const chapterLen = chapterIndices.get(currentSpineIndex)?.textIndex?.totalLength || 0;
+        const approxOffset = Math.floor(ratio * chapterLen);
+        const pct = book.progressFromAnchor(currentSpineIndex, approxOffset, chapterLen) * 100;
+        return {
+          anchor: null,
+          anchorDeferred: true,
+          spineIndex: currentSpineIndex,
+          offset: approxOffset,
+          href: spineItem?.href || '',
+          percentage: Math.round(pct * 10) / 10,
+          page,
+          total
+        };
+      }
+
       function _applyPageScroll(pageNum) {
         if (_isVerticalMode()) {
           const step = _verticalPageStep();
@@ -1524,7 +1548,7 @@
         if (currentPage < totalPages) {
           currentPage++;
           _applyPageScroll(currentPage);
-          const loc = getCurrentLocation();
+          const loc = _getLightLocation();
           _markManualStableOffset(loc);
           _emitRelocated(loc);
           return true;
@@ -1539,7 +1563,7 @@
       function _markManualStableOffset(loc) {
         if (activeChapterTarget && activeChapterTarget.seq === renderSeq && loc) {
           activeChapterTarget.userNavigated = true;
-          activeChapterTarget.stableOffset = loc.offset || 0;
+          activeChapterTarget.stableOffset = loc.anchorDeferred ? null : (loc.offset || 0);
         }
       }
 
@@ -1561,7 +1585,7 @@
         if (currentPage > 1) {
           currentPage--;
           _applyPageScroll(currentPage);
-          const loc = getCurrentLocation();
+          const loc = _getLightLocation();
           _markManualStableOffset(loc);
           _emitRelocated(loc);
           return true;

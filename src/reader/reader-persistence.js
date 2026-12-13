@@ -29,6 +29,7 @@
     const _hooks = featureHooks || {};
     let _bookmarkStateSeq = 0;
     let _pendingPositionSave = null;
+    let _anchorDirty = false;
     let _lastTocBookId = '';
     let _lastTocHref = '';
 
@@ -111,11 +112,21 @@
         if (!pending) return;
         if (state.currentBookId && pending.bookId !== state.currentBookId) return;
         if ((pending.expectedEpoch || undefined) !== (state.bookEpoch || undefined)) return;
+        let anchorToSave = pending.anchor;
+        let percentToSave = pending.percent;
+        let observedToSave = pending.observedAt;
+        if (!anchorToSave || _anchorDirty) {
+          _refreshStablePositionFromRenderer();
+          anchorToSave = state.currentStableAnchor;
+          percentToSave = state.lastPercent;
+          observedToSave = state.currentStableObservedAt || observedToSave;
+        }
+        if (!anchorToSave) return;
         _savePositionSafely(
           pending.bookId,
-          pending.anchor,
-          pending.percent,
-          pending.observedAt,
+          anchorToSave,
+          percentToSave,
+          observedToSave,
           pending.expectedEpoch
         );
       }, POSITION_SAVE_DEBOUNCE_MS);
@@ -129,6 +140,7 @@
       const percent = Number.isFinite(loc.percentage) ? Math.round(loc.percentage * 10) / 10 : state.lastPercent;
       const changed = _isPositionChanged(loc.anchor, state.currentStableAnchor);
       state.currentStableAnchor = loc.anchor;
+      _anchorDirty = false;
       if (changed || !Number.isFinite(state.currentStableObservedAt) || state.currentStableObservedAt <= 0) {
         state.currentStableObservedAt = Date.now();
       }
@@ -140,7 +152,7 @@
       clearTimeout(state.posTimer);
       state.posTimer = null;
       _pendingPositionSave = null;
-      if (!hasPendingPositionSave) {
+      if (!hasPendingPositionSave || _anchorDirty || !state.currentStableAnchor) {
         _refreshStablePositionFromRenderer();
       }
       if (state.currentStableAnchor) {
@@ -273,7 +285,8 @@
     function onRelocated(location) {
       if (state.isResizing || !location) return;
       const anchor = location.anchor || null;
-      if (!anchor) return;
+      const isDeferred = Boolean(location.anchorDeferred && !anchor);
+      if (!anchor && !isDeferred) return;
 
       const progress = _extractProgressFromLocation(location);
       let percent = Number.isFinite(location.percentage)
@@ -321,22 +334,36 @@
       }
 
       if (!state.isRestoringPosition) {
-        const anchorChanged = _isPositionChanged(anchor, state.currentStableAnchor);
-        const percentChanged = _isPercentChanged(percent, state.lastPercent);
-
-        if (anchorChanged || percentChanged) {
-          state.currentStableAnchor = anchor;
-          state.currentStableObservedAt = Date.now();
+        if (isDeferred) {
+          _anchorDirty = true;
+          const now = Date.now();
           if (percent !== null) state.lastPercent = percent;
           schedulePositionSave(
             state.currentBookId,
-            state.currentStableAnchor,
+            null,
             state.lastPercent,
-            state.currentStableObservedAt,
+            now,
             state.bookEpoch || undefined
           );
-        } else if (percent !== null) {
-          state.lastPercent = percent;
+        } else {
+          _anchorDirty = false;
+          const anchorChanged = _isPositionChanged(anchor, state.currentStableAnchor);
+          const percentChanged = _isPercentChanged(percent, state.lastPercent);
+
+          if (anchorChanged || percentChanged) {
+            state.currentStableAnchor = anchor;
+            state.currentStableObservedAt = Date.now();
+            if (percent !== null) state.lastPercent = percent;
+            schedulePositionSave(
+              state.currentBookId,
+              state.currentStableAnchor,
+              state.lastPercent,
+              state.currentStableObservedAt,
+              state.bookEpoch || undefined
+            );
+          } else if (percent !== null) {
+            state.lastPercent = percent;
+          }
         }
       } else if (percent !== null) {
         state.lastPercent = percent;
@@ -348,7 +375,7 @@
     async function _updateBookmarkButtonState(locOverride = null) {
       if (!state.renderer || !state.isBookLoaded) return;
       const loc = locOverride || state.renderer.getCurrentLocation?.();
-      if (!loc || !loc.anchor) return;
+      if (!loc || (!loc.anchor && !loc.anchorDeferred)) return;
       const bookmarkSeq = ++_bookmarkStateSeq;
       const bookId = state.currentBookId;
       const expectedEpoch = state.bookEpoch || undefined;
@@ -358,7 +385,7 @@
       const chapterName = getLabelFn ? getLabelFn(tocItem) : '';
       const progress = _extractProgressFromLocation(loc);
       try {
-        const isBookmarked = await _hooks.isBookmarked?.(loc.anchor, chapterName, progress);
+        const isBookmarked = await _hooks.isBookmarked?.(loc.anchor || '', chapterName, progress);
         if (bookmarkSeq !== _bookmarkStateSeq || bookId !== state.currentBookId || expectedEpoch !== (state.bookEpoch || undefined)) return;
         ui.updateBookmarkButtonState(isBookmarked);
       } catch (e) {

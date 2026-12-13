@@ -1099,12 +1099,12 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
         assert.equal(renderer.isAtChapterStart(), true, '非首章第 1 页应判定为章首');
         captureCalls = 0;
         await renderer.next();
-        assert.equal(captureCalls, 1, '同章 next() 应仅调用 1 次 capturePageStart');
+        assert.equal(captureCalls, 0, '同章 next() 延迟采集锚点，零 capturePageStart 调用');
         assert.equal(renderer.isAtChapterStart(), false, '第 2 页不应判定为章首');
 
         captureCalls = 0;
         await renderer.prev();
-        assert.equal(captureCalls, 1, '同章 prev() 应仅调用 1 次 capturePageStart');
+        assert.equal(captureCalls, 0, '同章 prev() 延迟采集锚点，零 capturePageStart 调用');
         assert.equal(renderer.isAtChapterStart(), true);
         renderer.destroy();
       } finally {
