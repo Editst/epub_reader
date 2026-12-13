@@ -183,11 +183,19 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
       return { left: 0, top: 0, width, height, right: width, bottom: height };
     }
 
-    addEventListener(type, fn) {
+    addEventListener(type, fn, opts) {
+      if (opts && opts.signal && opts.signal.aborted) return;
       if (!listeners.has(this)) listeners.set(this, new Map());
       const m = listeners.get(this);
       if (!m.has(type)) m.set(type, []);
-      m.get(type).push(fn);
+      const list = m.get(type);
+      list.push(fn);
+      if (opts && opts.signal && typeof opts.signal.addEventListener === 'function') {
+        opts.signal.addEventListener('abort', () => {
+          const idx = list.indexOf(fn);
+          if (idx >= 0) list.splice(idx, 1);
+        }, { once: true });
+      }
     }
 
     dispatchEvent(type, ev = {}) {
@@ -1111,6 +1119,65 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
         global.Utils.stripRemoteCssResources = origStrip;
         global.EpubAnchor.capturePageStart = origCapture;
       }
+    });
+  });
+
+  test.it('复用静态预挂载 #epub-frame、destroy 不重复叠加监听且跨书竖排/固定/横排切书零残留', async () => {
+    const sb = createDomSandbox({ width: 800, height: 600 });
+    let srcdocSets = 0;
+    const origFrame = sb.iframe;
+    origFrame.id = 'epub-frame';
+    origFrame.className = 'epub-native-frame';
+    origFrame.setAttribute('sandbox', 'allow-same-origin');
+    sb.container.appendChild(origFrame);
+    // 预挂载态：模拟浏览器解析 reader.html 时已完成静态 iframe srcdoc 加载
+    const stageEl = sb.iframeDoc.createElement('div');
+    stageEl.id = 'epub-stage';
+    sb.iframeDoc.body.replaceChildren(stageEl);
+    sb.iframeDoc.readyState = 'complete';
+    Object.defineProperty(origFrame, 'srcdoc', {
+      configurable: true,
+      get() { return '<!DOCTYPE html>'; },
+      set() { srcdocSets++; }
+    });
+    sb.container.querySelector = (sel) => (sel.includes('#epub-frame') ? origFrame : null);
+
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const verticalBook = createFakeBook([{ href: 'v.xhtml', html: '<body><p>竖排书内容</p></body>' }], { writingMode: 'vertical-rl' });
+      const fixedBook = createFakeBook([{ href: 'f.xhtml', html: '<head><meta name="viewport" content="width=600, height=800"/></head><body><p>固定版式</p></body>' }], { layout: 'pre-paginated' });
+      const horizBook = createFakeBook([{ href: 'h.xhtml', html: '<body><p>横排书内容</p></body>' }], { writingMode: 'horizontal-tb' });
+
+      const r1 = EpubRenderer.create(sb.container);
+      assert.equal(r1.iframe, origFrame, '应直接复用静态 #epub-frame');
+      await r1.loadBook(verticalBook, { layout: 'paginated', spread: 'none' });
+      await r1.display(0);
+      assert.equal(srcdocSets, 0, '已就绪静态 iframe 不应重新赋值 srcdoc');
+      assert.match(sb.iframeDoc.adoptedStyleSheets[0].text, /writing-mode:\s*vertical-rl/);
+
+      // 切换固定版式再切横排
+      await r1.loadBook(fixedBook, { layout: 'paginated', spread: 'none' });
+      await r1.display(0);
+      assert.ok(!sb.iframeDoc.adoptedStyleSheets[0].text.includes('vertical-rl'), '切书后不应残留竖排样式');
+      await r1.loadBook(horizBook, { layout: 'paginated', spread: 'none' });
+      await r1.display(0);
+      assert.equal(stageEl.scrollLeft, 0);
+      assert.equal(stageEl.scrollTop, 0);
+
+      let keyCalls = 0;
+      r1.on('keydown', () => { keyCalls++; });
+      r1.destroy();
+      assert.equal(origFrame.parentNode, sb.container, '复用静态 iframe destroy 后仍保留在容器内');
+      assert.equal(stageEl.childNodes.length, 0, 'destroy 后应清空 stage DOM');
+
+      // 第二次创建新 renderer 复用同一静态 iframe，旧监听器已被 abort，不应触发
+      const r2 = EpubRenderer.create(sb.container);
+      await r2.loadBook(horizBook, { layout: 'paginated', spread: 'none' });
+      let keyCalls2 = 0;
+      r2.on('keydown', () => { keyCalls2++; });
+      sb.iframeDoc.dispatchEvent('keydown', { key: 'ArrowRight' });
+      assert.equal(keyCalls, 0, '旧 renderer 的 iframe 监听必须已注销');
+      assert.equal(keyCalls2, 1, '新 renderer 仅触发一次监听');
+      r2.destroy();
     });
   });
 });

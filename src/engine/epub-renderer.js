@@ -304,10 +304,17 @@
     create(containerEl) {
       if (!containerEl) throw new Error('EpubRenderer requires containerEl');
 
-      const iframe = document.createElement('iframe');
-      iframe.setAttribute('sandbox', 'allow-same-origin');
-      iframe.className = 'epub-native-frame';
+      const existingFrame = typeof containerEl.querySelector === 'function'
+        ? containerEl.querySelector('iframe#epub-frame.epub-native-frame')
+        : null;
+      const reusedStaticFrame = Boolean(existingFrame && existingFrame.getAttribute('sandbox') === 'allow-same-origin');
+      const iframe = reusedStaticFrame ? existingFrame : document.createElement('iframe');
+      if (!reusedStaticFrame) {
+        iframe.setAttribute('sandbox', 'allow-same-origin');
+        iframe.className = 'epub-native-frame';
+      }
       iframe.style.cssText = 'width:100%;height:100%;border:0;display:block;background:transparent;';
+      const iframeAbort = typeof AbortController === 'function' ? new AbortController() : null;
 
       const listeners = new Map();
       let doc = null;
@@ -1248,6 +1255,7 @@
       }
 
       function _bindIframeEvents() {
+        const sigOpt = iframeAbort ? { signal: iframeAbort.signal } : undefined;
         doc.addEventListener('click', (e) => {
           const linkEl = e.target?.closest?.('a');
           if (linkEl) {
@@ -1327,11 +1335,11 @@
           }
 
           emit('blank-click', { originalEvent: e });
-        });
+        }, sigOpt);
 
         doc.addEventListener('keydown', (e) => {
           emit('keydown', e);
-        });
+        }, sigOpt);
 
         const checkSelection = () => {
           if (isDraggingSelection) return;
@@ -1364,18 +1372,18 @@
           }, 30);
         };
 
-        doc.addEventListener('mousedown', () => { isDraggingSelection = true; });
+        doc.addEventListener('mousedown', () => { isDraggingSelection = true; }, sigOpt);
         doc.addEventListener('mouseup', () => {
           isDraggingSelection = false;
           checkSelection();
-        });
-        doc.addEventListener('dragend', () => { isDraggingSelection = false; });
-        doc.addEventListener('selectionchange', checkSelection);
+        }, sigOpt);
+        doc.addEventListener('dragend', () => { isDraggingSelection = false; }, sigOpt);
+        doc.addEventListener('selectionchange', checkSelection, sigOpt);
         doc.addEventListener('wheel', (e) => {
           if (layout === 'scrolled') return;
           e.preventDefault();
           emit('wheel', { deltaX: e.deltaX, deltaY: e.deltaY });
-        }, { passive: false });
+        }, iframeAbort ? { passive: false, signal: iframeAbort.signal } : { passive: false });
       }
 
       function _bindStageScroll() {
@@ -1399,7 +1407,39 @@
           }
           clearTimeout(scrollTimer);
           scrollTimer = setTimeout(() => _emitRelocated(), RELOCATED_DEBOUNCE_MS);
-        }, { passive: true });
+        }, iframeAbort ? { passive: true, signal: iframeAbort.signal } : { passive: true });
+      }
+
+      function _resetHostDocument() {
+        if (stage) {
+          stage.replaceChildren();
+          stage.className = '';
+          if (typeof stage.removeAttribute === 'function') stage.removeAttribute('style');
+          stage.scrollLeft = 0;
+          stage.scrollTop = 0;
+        }
+        if (doc) {
+          if (typeof doc.documentElement?.removeAttribute === 'function') {
+            doc.documentElement.removeAttribute('style');
+            doc.documentElement.removeAttribute('dir');
+          }
+          if (typeof doc.body?.removeAttribute === 'function') {
+            doc.body.removeAttribute('style');
+          }
+        }
+        try {
+          win?.CSS?.highlights?.clear?.();
+        } catch (err) {
+          console.warn('[EpubRenderer] CSS.highlights.clear failed:', err);
+        }
+        lastAuthorCssText = '';
+        lastBaseCssText = '';
+        lastUserSheetFixed = null;
+        try { authorSheet?.replaceSync?.(''); } catch (err) { console.warn('[EpubRenderer] reset authorSheet failed:', err); }
+        chapterIndices.clear();
+        sanitizedCssCache.clear();
+        scrolledCssMap.clear();
+        renderedHighlightRanges = [];
       }
 
       async function mount() {
@@ -1409,15 +1449,23 @@
         if (doc) return;
         if (pendingMountPromise) return pendingMountPromise;
         pendingMountPromise = (async () => {
-          containerEl.replaceChildren(iframe);
-          await new Promise((resolve, reject) => {
-            rejectPendingMount = reject;
-            iframe.onload = () => {
-              rejectPendingMount = null;
-              resolve();
-            };
-            iframe.srcdoc = '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><div id="epub-stage"></div></body></html>';
-          });
+          const alreadyLoaded = reusedStaticFrame &&
+            iframe.contentDocument &&
+            iframe.contentDocument.readyState !== 'loading' &&
+            Boolean(iframe.contentDocument.getElementById('epub-stage'));
+          if (!alreadyLoaded) {
+            if (!reusedStaticFrame) {
+              containerEl.replaceChildren(iframe);
+            }
+            await new Promise((resolve, reject) => {
+              rejectPendingMount = reject;
+              iframe.onload = () => {
+                rejectPendingMount = null;
+                resolve();
+              };
+              iframe.srcdoc = '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><div id="epub-stage"></div></body></html>';
+            });
+          }
           if (destroyed) {
             throw new DOMException('Renderer destroyed during mount', 'AbortError');
           }
@@ -1428,6 +1476,7 @@
           authorSheet = new win.CSSStyleSheet();
           userSheet = new win.CSSStyleSheet();
           doc.adoptedStyleSheets = [baseSheet, authorSheet, userSheet];
+          if (reusedStaticFrame) _resetHostDocument();
           _bindIframeEvents();
           _bindStageScroll();
         })().finally(() => {
@@ -1439,6 +1488,7 @@
 
       async function loadBook(nextBook, opts = {}) {
         await mount();
+        _resetHostDocument();
         book = nextBook;
         layout = opts.layout || layout;
         spread = opts.spread || spread;
@@ -1694,21 +1744,21 @@
             : Object.assign(new Error('Renderer destroyed during mount'), { name: 'AbortError' });
           reject(err);
         }
-        try {
-          win?.CSS?.highlights?.clear?.();
-        } catch (err) {
-          console.warn('[EpubRenderer] CSS.highlights.clear failed:', err);
+        if (iframeAbort) {
+          try { iframeAbort.abort(); } catch (err) { console.warn('[EpubRenderer] iframeAbort failed:', err); }
+        }
+        _resetHostDocument();
+        if (doc) {
+          try { doc.adoptedStyleSheets = []; } catch (err) { console.warn('[EpubRenderer] clear adoptedStyleSheets failed:', err); }
         }
         listeners.clear();
-        chapterIndices.clear();
-        sanitizedCssCache.clear();
-        scrolledCssMap.clear();
-        renderedHighlightRanges = [];
         book = null;
         doc = null;
         win = null;
         stage = null;
-        iframe.remove();
+        if (!reusedStaticFrame) {
+          iframe.remove();
+        }
       }
 
       return {
