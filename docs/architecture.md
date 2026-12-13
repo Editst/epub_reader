@@ -1,6 +1,6 @@
 # EPUB Reader — 模块与架构参考
 
-版本：v3.1.0
+版本：v3.1.1
 
 更新：2026-12-13
 
@@ -281,7 +281,7 @@ interface IEpubStorage {
 - **`EpubZip` (`src/engine/epub-zip.js`)**：`EpubZip.open(blobOrBuf)` → `{ entries, has, readBytes, readText, readBlob, close }`；`Blob.slice` 仅读取 EOCD/CD 与按需条目，原生 `DecompressionStream('deflate-raw')` 解压，`readText` 自动识别 UTF-16LE/BE BOM，显式拒绝 ZIP64 与加密条目。
 - **`EpubAnchor` (`src/engine/epub-anchor.js`)**：基于渲染后 DOM `TreeWalker(SHOW_TEXT)` 的唯一权威文本索引；编码 `"p:s:o"` / `"r:s:o:e"`；支持 W3C `prefix`/`text`/`suffix` 自愈重定位、跳过节点的 `findFirstVisibleOffset` / 邻近有效偏移回落与章内第 `n` 次搜索匹配（含 `\u00a0` 归一化）。
 - **`EpubBook` (`src/engine/epub-book.js`)**：`EpubBook.open(source)` → EPUB2/3 OPF/NAV/NCX 解析（含 XHTML 自闭合标签展开后 `text/html` 回退）、4 级封面提取、章节按需资源 Blob URL 改写与 `destroy()` 全量释放、`t=0` 字节权重进度估算、后台单遍无 DOM 字词统计；`resolveHref` 支持章节相对路径、ZIP 根路径与 OPF 相对路径多级匹配及 URI 编码兼容。
-- **`EpubRenderer` (`src/engine/epub-renderer.js`)**：`EpubRenderer.create(containerEl)` → 单持久化 `sandbox="allow-same-origin"` `<iframe>`，支持 `@namespace`/`@font-face` 提层与 `@layer epub-author` 隔离、CSS Multi-Column 分页与 1–3 章滚动滑动窗口就地切换（共享 `_applyChapterTarget` 处理片段锚点/搜索/偏移定位）、6 桶 `CSS.highlights`、分级安全清洗、`destroy()` 对未完成 `mount()` 立即 `AbortError` 解锁与键盘/点击/选区事件桥接。
+- **`EpubRenderer` (`src/engine/epub-renderer.js`)**：`EpubRenderer.create(containerEl)` → 单持久化 `sandbox="allow-same-origin"` `<iframe>`，支持 `@namespace`/`@font-face` 提层与 `@layer epub-author` 隔离、渲染前剥离书内 CSS/DOM 远程子资源（`http:`/`https:`/`ftp:`/`//`，仅放行 `<a href>` 点击外跳）、分页/滚动定位及跨章回翻末页前等待图片布局就绪（`400ms` 上限）并按原目标意图处理慢图重排、CSS Multi-Column 分页与 1–3 章滚动滑动窗口就地切换（共享 `_applyChapterTarget` 处理片段锚点/搜索/偏移定位）、6 桶 `CSS.highlights`、分级安全清洗、`destroy()` 对未完成 `mount()` 立即 `AbortError` 解锁与键盘/点击/选区事件桥接。
 
 ### 3.3 Utils (`src/utils/utils.js`)
 
@@ -314,6 +314,9 @@ Utils.estimateRemainingMinutes(params: {
   source: 'history' | 'session' | 'insufficient' | 'done';
 }
 Utils.releaseElementCoverUrl(element: HTMLElement | null, attrName?: string): void
+Utils.expandSelfClosingNonVoidTags(raw: string): string
+Utils.isRemoteResourceUrl(rawUrl: any): boolean
+Utils.stripRemoteCssResources(cssText: any): string
 ```
 
 ---

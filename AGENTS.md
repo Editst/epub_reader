@@ -46,7 +46,7 @@ node --test-name-pattern="ReaderPersistence" test/run_tests.js  # 按名称过�
 ## 4. 原生引擎与位置恢复
 
 - **权威坐标**：以渲染 DOM `TreeWalker(SHOW_TEXT)` 为唯一坐标；位置/书签 `"p:s:o"`，高亮/笔记 `"r:s:o:e"` 配 W3C `prefix`/`text`/`suffix`（各 ≤ 32 字）失配自愈。
-- **沙箱渲染（`EpubRenderer`）**：单持久化 `sandbox="allow-same-origin"`（禁 `allow-scripts`）`<iframe>`；书内 CSS 包裹 `@layer epub-author`；6 桶 `CSS.highlights` 渲染高亮与搜索；支持分页与 1~3 章滚动滑动窗口就地切换。
+- **沙箱渲染（`EpubRenderer`）**：单持久化 `sandbox="allow-same-origin"`（禁 `allow-scripts`）`<iframe>`；书内 CSS 包裹 `@layer epub-author`；渲染前主动剥离书内 CSS/DOM 所有远程子资源（`http:`/`https:`/`ftp:`/`//`），仅放行 `<a href>` 点击外跳；章节定位与跨章回翻末页前等待图片解码就绪，并按原目标意图处理超慢图晚到重排；6 桶 `CSS.highlights` 渲染高亮与搜索；支持分页与 1~3 章滚动滑动窗口就地切换。
 - **恢复与重排锁**：`openBook()` 恢复期间 `state.isRestoringPosition = true`，中间 `relocated` 不写 storage；切书与失败回滚重置标志并调 `destroy()` 释放章节 Blob URL；resize / 字号 / 行距 / 字体变更共享 reflow 代次与 `isResizing` 锁，完成后恢复原锚点。
 
 ## 5. 功能模块防回归约束

@@ -4,6 +4,23 @@
 
 ---
 
+## [3.1.1] - 2026-12-13
+
+### fix
+- **主动剥离书内远程子资源以消除 CSP Violation (`utils.js`, `epub-book.js`, `epub-renderer.js`)**：
+  - 新增 `Utils.isRemoteResourceUrl` 与 `Utils.stripRemoteCssResources`（按顶层分隔切分兼容 `data:` URI 中的分号与逗号），识别并拦截 `http:`、`https:`、`ftp:`、`ws:`、`wss:` 与协议相对 `//` 远程引用，同时保留本地相对路径、单斜杠 ZIP 根路径、`blob:`、`data:` 与 `local()` 系统字体。
+  - 在 `EpubBook.rewriteCssText` 与 `EpubRenderer` 渲染前纵深剥离远程 `@import`、`@font-face` 远程候选源（无剩余有效源时整块丢弃）、普通 CSS 远程 `url(...)`（降级为 `none`）、内联 `style` 外链、`img[src/srcset]`、`audio/video/source[src]`、`video[poster]`、SVG `<image>` 与 `<link rel="preload">` 等预加载外链，同时完整保留 `<a href>` 点击外跳。
+- **修复图文密集章节跨章小节跳转偏移与跨章回翻未落至末页 (`epub-renderer.js`)**：
+  - 新增 `_waitForChapterImages`（`400ms` 上限，仅等待带有效 `src`/`srcset` 的未就绪 `<img>`）与 `#epub-stage.is-positioning` 定位过渡隐藏；`_renderSingleChapter`、`_ensureScrolledWindow` 与 `_extendScrolledWindow('prev')` 在图片解码就绪后再计算分页和高度补偿。
+  - `prev()` 跨章回翻直接传 `toEnd = true` 步进至真实末页并仅触发一次 `relocated`；重写 `_watchAsyncChapterImages` 基于 `activeChapterTarget` 原目标意图（或手动翻页/排版调整时 `_markManualStableOffset` 记录的稳定偏移）合并重排，根治超慢图晚到引发的位置漂移。
+
+### test
+- **远程资源隔离与异步图片重排覆盖 (`utils.test.js`, `epub_book.test.js`, `epub_renderer.test.js`, `pdca2_regression_e2e.js`, `sys_manifest.test.js`)**：
+  - 补齐 `Utils.isRemoteResourceUrl` / `stripRemoteCssResources`、`EpubBook.rewriteCssText` 与 `EpubRenderer` 远程子资源剥离、跨章 `#fragment` 跳转及 `prev()` 跨章回翻遇异步图片解码的运行态单测（全量 322 项通过）。
+  - 在真实 Chrome 159 `pdca2_regression_e2e.js` 嵌入远程 `@font-face`、`@import`、`preload` 与外链图片并接入 CDP `Log.enable` 校验 0 CSP Violation / 0 console error；同步更新 `sys_manifest.test.js` 版本断言至 `3.1.1`。
+
+---
+
 ## [3.1.0] - 2026-12-13
 
 ### refactor
