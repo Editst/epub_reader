@@ -267,6 +267,33 @@
     return walkNavPoints(navMap);
   }
 
+  const DECOMPRESS_CONCURRENCY = 5;
+
+  async function _mapWithConcurrency(count, limit, worker, isCancelled) {
+    const results = new Array(count);
+    const workers = Math.max(1, Math.min(limit, count));
+    let nextIdx = 0;
+    let lastYield = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+    async function runWorker() {
+      while (true) {
+        if (isCancelled && isCancelled()) return;
+        const i = nextIdx++;
+        if (i >= count) return;
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (now - lastYield >= SCAN_FRAME_BUDGET_MS) {
+          lastYield = now;
+          await new Promise((r) => setTimeout(r, 0));
+          if (isCancelled && isCancelled()) return;
+        }
+        results[i] = await worker(i);
+      }
+    }
+
+    await Promise.all(Array.from({ length: workers }, () => runWorker()));
+    return (isCancelled && isCancelled()) ? null : results;
+  }
+
   const EpubBook = {
     extractSectionPlainText,
 
@@ -867,32 +894,31 @@
         if (unitsPromise) return unitsPromise;
 
         unitsPromise = (async () => {
-          const chapterUnits = [];
-          let totalUnits = 0;
-          let lastYield = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          const perChapterUnits = await _mapWithConcurrency(
+            spine.length,
+            DECOMPRESS_CONCURRENCY,
+            async (i) => {
+              const rawHtml = sectionHtmlCache.has(i)
+                ? sectionHtmlCache.get(i)
+                : await zip.readText(spine[i].zipPath);
+              const text = extractSectionPlainText(rawHtml);
+              return typeof Utils !== 'undefined' && typeof Utils.countReadingUnits === 'function'
+                ? Utils.countReadingUnits(text)
+                : text.length;
+            },
+            () => destroyed
+          );
+          if (!perChapterUnits || destroyed) return null;
 
+          let totalUnits = 0;
           for (let i = 0; i < spine.length; i++) {
-            if (destroyed) return null;
-            const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-            if (now - lastYield >= SCAN_FRAME_BUDGET_MS) {
-              await new Promise((r) => setTimeout(r, 0));
-              lastYield = typeof performance !== 'undefined' ? performance.now() : Date.now();
-              if (destroyed) return null;
-            }
-            const rawHtml = sectionHtmlCache.has(i)
-              ? sectionHtmlCache.get(i)
-              : await zip.readText(spine[i].zipPath);
-            const text = extractSectionPlainText(rawHtml);
-            const units = typeof Utils !== 'undefined' && typeof Utils.countReadingUnits === 'function'
-              ? Utils.countReadingUnits(text)
-              : text.length;
+            const units = perChapterUnits[i] || 0;
             spine[i].unitStart = totalUnits;
             spine[i].unitCount = units;
             totalUnits += units;
-            chapterUnits.push(units);
           }
 
-          unitsResult = { totalUnits, chapterUnits };
+          unitsResult = { totalUnits, chapterUnits: perChapterUnits };
           return unitsResult;
         })().catch((err) => {
           unitsPromise = null;
@@ -909,39 +935,49 @@
         if (corpusPromise) return corpusPromise;
 
         corpusPromise = (async () => {
-          const corpus = [];
-          const chapterUnits = [];
-          let totalUnits = 0;
           const needUnits = !unitsResult;
-          let lastYield = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          const entries = await _mapWithConcurrency(
+            spine.length,
+            DECOMPRESS_CONCURRENCY,
+            async (i) => {
+              const rawHtml = sectionHtmlCache.has(i)
+                ? sectionHtmlCache.get(i)
+                : await zip.readText(spine[i].zipPath);
+              const text = extractSectionPlainText(rawHtml);
+              const units = needUnits
+                ? (typeof Utils !== 'undefined' && typeof Utils.countReadingUnits === 'function'
+                  ? Utils.countReadingUnits(text)
+                  : text.length)
+                : 0;
+              return {
+                spineIndex: i,
+                href: spine[i].zipPath,
+                text,
+                lower: text.toLowerCase(),
+                units
+              };
+            },
+            () => destroyed
+          );
+          if (!entries || destroyed) return null;
 
+          const corpus = new Array(spine.length);
+          const chapterUnits = needUnits ? new Array(spine.length) : null;
+          let totalUnits = 0;
           for (let i = 0; i < spine.length; i++) {
-            if (destroyed) return null;
-            const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-            if (now - lastYield >= SCAN_FRAME_BUDGET_MS) {
-              await new Promise((r) => setTimeout(r, 0));
-              lastYield = typeof performance !== 'undefined' ? performance.now() : Date.now();
-              if (destroyed) return null;
-            }
-            const rawHtml = sectionHtmlCache.has(i)
-              ? sectionHtmlCache.get(i)
-              : await zip.readText(spine[i].zipPath);
-            const text = extractSectionPlainText(rawHtml);
+            const entry = entries[i];
             if (needUnits) {
-              const units = typeof Utils !== 'undefined' && typeof Utils.countReadingUnits === 'function'
-                ? Utils.countReadingUnits(text)
-                : text.length;
               spine[i].unitStart = totalUnits;
-              spine[i].unitCount = units;
-              totalUnits += units;
-              chapterUnits.push(units);
+              spine[i].unitCount = entry.units;
+              totalUnits += entry.units;
+              chapterUnits[i] = entry.units;
             }
-            corpus.push({
-              spineIndex: i,
-              href: spine[i].zipPath,
-              text,
-              lower: text.toLowerCase()
-            });
+            corpus[i] = {
+              spineIndex: entry.spineIndex,
+              href: entry.href,
+              text: entry.text,
+              lower: entry.lower
+            };
           }
 
           if (needUnits) {
@@ -969,7 +1005,9 @@
       }
 
       // 快速竖排检测：若已持久化 cachedMeta.writingMode 则 0ms 复用；否则仅扫 <head> 正则提取去重 CSS（免 3 次 DOMParser）
-      if (cachedMeta && (cachedMeta.writingMode === 'vertical-rl' || cachedMeta.writingMode === 'horizontal-tb')) {
+      if (hydratedFromSnapshot && (snap.writingMode === 'vertical-rl' || snap.writingMode === 'horizontal-tb')) {
+        writingMode = snap.writingMode;
+      } else if (cachedMeta && (cachedMeta.writingMode === 'vertical-rl' || cachedMeta.writingMode === 'horizontal-tb')) {
         writingMode = cachedMeta.writingMode;
       } else if (writingMode === 'horizontal-tb' && spine.length > 0) {
         const scanCount = Math.min(3, spine.length);
