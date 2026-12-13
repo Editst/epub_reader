@@ -460,4 +460,40 @@ test.describe('Highlights 核心行为', () => {
     assert.equal(stored[0].id, 'r:0:40:55');
     assert.equal(stored[0].color, '#81c784');
   });
+
+  test.it('笔记弹窗在左侧边缘自动夹紧 (300px 宽)，点击已有高亮工具条加 flip 类避开正文且不重叠顶栏', async () => {
+    const { Highlights, elements, renderer } = loadHighlights([
+      { id: 'r:0:0:5', cfi: 'r:0:0:5', s: 0, o: 0, e: 5, text: 'edge', color: '#ffeb3b', note: 'existing note' }
+    ]);
+    await Highlights.setBookDetails('book-1', renderer);
+
+    const toolbar = elements.get('selection-toolbar');
+    const notePopup = elements.get('note-popup');
+
+    // 1. 选区位于靠左靠上边缘 (left=10, top=40)
+    renderer.emit('selected', {
+      anchor: 'r:0:0:5',
+      s: 0,
+      o: 0,
+      e: 5,
+      text: 'edge',
+      rect: { top: 40, bottom: 60, left: 10, width: 20 }
+    });
+    assert.equal(toolbar.classList.contains('flip'), true, '顶部空间不足应翻转至选区下方');
+    assert.ok(parseFloat(toolbar.style.left) >= 122, '工具条左侧应夹紧避免溢出屏幕');
+
+    // 2. 从工具条点击添加笔记 -> notePopup center left 应 >= 162 (半宽 150 + 12px 边距)
+    toolbar.getBoundingClientRect = () => ({ top: 60, bottom: 110, left: 10, width: 220 });
+    await elements.get('btn-add-note').dispatch('click');
+    assert.ok(parseFloat(notePopup.style.left) >= 162, `笔记弹窗 left=${notePopup.style.left} 不应被左侧裁切`);
+    assert.equal(notePopup.classList.contains('flip'), true, '靠顶工具条触发笔记弹窗应向下翻转');
+
+    // 3. 点击已有高亮 -> preferBelow=true 触发 .flip 置于 rect.bottom 下方
+    renderer.emit('highlight-click', {
+      highlight: { id: 'r:0:0:5', color: '#ffeb3b', note: '' },
+      rect: { top: 260, bottom: 286, left: 300, width: 80 }
+    });
+    assert.equal(toolbar.classList.contains('flip'), true);
+    assert.equal(parseFloat(toolbar.style.top), 286);
+  });
 });

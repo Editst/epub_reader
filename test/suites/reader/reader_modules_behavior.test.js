@@ -3733,6 +3733,278 @@ test.describe('Reader 模块基础行为', () => {
     assert.notEqual(resultWithoutTarget, null);
     assert.ok(resultWithoutTarget.html.includes('Whole Chapter Body Content'));
   });
+
+  test.it('ReaderUi _reflowOwner 保护: 滑块防抖期内切字体不发生 isResizing 死锁且重排后恢复同步位置', async () => {
+    const { document } = createMockDocument(['font-size-slider', 'font-size-value', 'font-family-select']);
+    const timers = [];
+    const applied = [];
+    const relocated = [];
+    const renderer = {
+      getCurrentLocation() { return { anchor: 'p:0:12', spineIndex: 0, offset: 12, percentage: 12.5 }; },
+      setTypography(patch) { applied.push(patch); }
+    };
+    const state = {
+      prefs: { fontSize: 18, lineHeight: 1.8, theme: 'light', fontFamily: '', paragraphIndent: true },
+      renderer,
+      isBookLoaded: true,
+      isResizing: false,
+      isRestoringPosition: false
+    };
+    const windowMock = {
+      document,
+      focus() {},
+      addEventListener() {},
+      setTimeout(fn, ms) { const id = { fn, ms }; timers.push(id); return id; },
+      clearTimeout(id) { const idx = timers.indexOf(id); if (idx !== -1) timers.splice(idx, 1); }
+    };
+    const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
+      document,
+      window: windowMock,
+      EpubStorage: { async savePreferences() {} }
+    });
+    const ui = ReaderUi.createReaderUi({ state });
+    await ui.bindRuntime({}, { onRelocated(loc) { relocated.push(loc); } });
+
+    const slider = document.getElementById('font-size-slider');
+    const fontSelect = document.getElementById('font-family-select');
+    slider.value = '22';
+    slider.dispatch('input');
+    assert.equal(state.isResizing, true);
+    assert.equal(timers.length, 1);
+
+    // 40ms 后在防抖定时器未触发前直接切换字体
+    fontSelect.value = 'serif';
+    fontSelect.dispatch('change');
+    assert.equal(timers.length, 0, '切字体应取消未触发的滑块防抖定时器');
+    assert.equal(state.isResizing, false, '字体重排完成后应立即释放重排锁');
+    assert.equal(applied.at(-1).fontFamily, 'serif');
+    assert.equal(applied.at(-1).fontSize, 22);
+    assert.equal(relocated.length, 1);
+  });
+
+  test.it('ReaderUi 设置面板纳入右侧互斥队列，与搜索面板互斥且统一维护共享遮罩', async () => {
+    const { document } = createMockDocument([
+      'settings-panel',
+      'search-panel',
+      'toc-sidebar',
+      'bookmarks-panel',
+      'sidebar-overlay',
+      'btn-settings',
+      'btn-settings-close'
+    ]);
+    const state = { prefs: { theme: 'light' }, isBookLoaded: true };
+    const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
+      document,
+      window: { document, addEventListener() {}, removeEventListener() {}, focus() {} },
+      EpubStorage: { async savePreferences() {} }
+    });
+    const ui = ReaderUi.createReaderUi({ state });
+    await ui.bindRuntime({}, {});
+
+    const searchPanel = document.getElementById('search-panel');
+    const settingsPanel = document.getElementById('settings-panel');
+    const overlay = document.getElementById('sidebar-overlay');
+
+    ui.openExclusivePanel(searchPanel);
+    assert.equal(searchPanel.classList.contains('open'), true);
+    assert.equal(overlay.classList.contains('visible'), true);
+
+    document.getElementById('btn-settings').dispatch('click');
+    assert.equal(settingsPanel.classList.contains('open'), true);
+    assert.equal(searchPanel.classList.contains('open'), false, '打开设置应互斥关闭已打开的搜索面板');
+    assert.equal(overlay.classList.contains('visible'), true);
+
+    document.getElementById('btn-settings-close').dispatch('click');
+    assert.equal(settingsPanel.classList.contains('open'), false);
+    assert.equal(overlay.classList.contains('visible'), false);
+  });
+
+  test.it('<dialog open> 打开期间 ReaderUi / TOC / Search 拦截快捷键，关闭后恢复', async () => {
+    const { document } = createMockDocument(['toc-sidebar', 'toc-list', 'search-panel', 'search-input', 'settings-panel']);
+    let openDialog = { tagName: 'DIALOG' };
+    document.querySelector = (sel) => (String(sel) === 'dialog[open]' ? openDialog : null);
+
+    let nextCalls = 0;
+    const state = { prefs: { theme: 'light' }, isBookLoaded: true };
+    const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
+      document,
+      window: { document, addEventListener() {}, removeEventListener() {}, focus() {} },
+      EpubStorage: { async savePreferences() {} }
+    });
+    const ui = ReaderUi.createReaderUi({ state });
+    await ui.bindRuntime({ next() { nextCalls++; }, prev() {} }, {});
+
+    const TOC = loadIsolatedWindowExport('src/reader/toc.js', 'TOC', { document });
+    TOC.mount({ book: { toc: [] }, renderer: {} });
+    const Search = loadIsolatedWindowExport('src/reader/search.js', 'Search', { document });
+    Search.mount({ book: { spine: [] }, renderer: {} });
+
+    document.dispatchEvent('keydown', { key: 'ArrowRight', preventDefault() {}, stopImmediatePropagation() {} });
+    document.dispatchEvent('keydown', { key: 't', preventDefault() {} });
+    document.dispatchEvent('keydown', { key: 'f', preventDefault() {} });
+    assert.equal(nextCalls, 0);
+    assert.equal(document.getElementById('toc-sidebar').classList.contains('open'), false);
+    assert.equal(document.getElementById('search-panel').classList.contains('open'), false);
+
+    openDialog = null;
+    document.dispatchEvent('keydown', { key: 'ArrowRight', preventDefault() {}, stopImmediatePropagation() {} });
+    assert.equal(nextCalls, 1);
+  });
+
+  test.it('TOC 同章多 #fragment 目录项分别精确匹配高亮，不再误停留首项', () => {
+    const { document } = createMockDocument(['toc-sidebar', 'toc-list']);
+    const items = [];
+    document.createElement = (tag) => {
+      const el = {
+        tagName: tag.toUpperCase(),
+        className: '',
+        textContent: '',
+        dataset: {},
+        classList: {
+          _s: new Set(),
+          add(c) { this._s.add(c); },
+          remove(c) { this._s.delete(c); },
+          contains(c) { return this._s.has(c); }
+        },
+        scrollIntoView() {}
+      };
+      items.push(el);
+      return el;
+    };
+    const listEl = document.getElementById('toc-list');
+    listEl.replaceChildren = (...nodes) => { listEl._nodes = nodes; };
+    listEl.querySelectorAll = () => items;
+
+    const TOC = loadIsolatedWindowExport('src/reader/toc.js', 'TOC', { document });
+    TOC.init();
+    TOC.build([
+      { label: '第一节', href: 'ch1.xhtml#sec1', zipPath: 'OEBPS/ch1.xhtml' },
+      { label: '第二节', href: 'ch1.xhtml#sec2', zipPath: 'OEBPS/ch1.xhtml' }
+    ]);
+
+    TOC.setActive('OEBPS/ch1.xhtml#sec2');
+    assert.equal(items[0].classList.contains('active'), false);
+    assert.equal(items[1].classList.contains('active'), true);
+  });
+
+  test.it('Bookmarks 侧栏删书签调用 isBookmarked 按同章容差同步工具栏按钮状态', async () => {
+    const { document } = createMockDocument(['bookmarks-panel', 'bookmarks-list']);
+    const btnStates = [];
+    let currentBms = [
+      { id: 'p:0:10', cfi: 'p:0:10', chapter: '第一章', progress: 10.0, timestamp: 1 },
+      { id: 'p:0:20', cfi: 'p:0:20', chapter: '第一章', progress: 10.2, timestamp: 2 }
+    ];
+    const delegates = new Map();
+    const Bookmarks = loadIsolatedWindowExport('src/reader/bookmarks.js', 'Bookmarks', {
+      document,
+      ReaderRuntime: {
+        findTocItem: () => ({ label: '第一章', href: 'ch1.xhtml' }),
+        getTocItemLabel: (it) => it?.label || ''
+      },
+      Utils: {
+        delegate(_el, _ev, sel, fn) { delegates.set(sel, fn); },
+        renderList() {},
+        formatDate() { return '2026'; },
+        safeWrite: (p) => Promise.resolve(p)
+      },
+      EpubStorage: {
+        async getBookmarks() { return currentBms; },
+        async updateBookmarks(_id, mutator) { currentBms = mutator(currentBms); return currentBms; },
+        subscribeSync() { return () => {}; }
+      }
+    });
+    Bookmarks.mount({
+      bookId: 'b1',
+      book: { toc: [{ href: 'ch1.xhtml', label: '第一章' }] },
+      renderer: {
+        on() { return () => {}; },
+        getCurrentLocation() { return { anchor: 'p:0:99', href: 'ch1.xhtml', percentage: 10.1 }; }
+      },
+      panelController: { updateBookmarkButtonState(v) { btnStates.push(v); }, closePanelWithOverlayCheck() {} }
+    });
+
+    await delegates.get('.bookmark-item-remove')(
+      { stopPropagation() {} },
+      { closest: () => ({ dataset: { bmId: 'p:0:10' } }) }
+    );
+    assert.equal(btnStates.at(-1), true, '删除 p:0:10 后同章 ±0.5% 容差内仍有 p:0:20，按钮应保持激活');
+
+    await delegates.get('.bookmark-item-remove')(
+      { stopPropagation() {} },
+      { closest: () => ({ dataset: { bmId: 'p:0:20' } }) }
+    );
+    assert.equal(btnStates.at(-1), false, '同章容差内书签清空后按钮应灭灯');
+  });
+
+  test.it('Annotations 支持 data-body-name="notes" 识别、阻塞 title/noscript 标签并在切章时置旧 cancelToken', () => {
+    const { document } = createMockDocument(['annotation-popup', 'annotation-body', 'annotation-title', 'annotation-close']);
+    const Annotations = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations', { document });
+    Annotations.init();
+    Annotations.mount({ book: { spine: [{ index: 0, zipPath: 'c1.xhtml' }, { index: 1, zipPath: 'c2.xhtml' }] }, renderer: null });
+
+    const sec1 = {
+      tagName: 'SECTION',
+      dataset: { bodyName: 'notes' },
+      querySelectorAll() { return []; },
+      getElementById() { return null; }
+    };
+    Annotations._hookChapter({ spineIndex: 0, doc: null, sectionEl: sec1 });
+    const token1 = Annotations._chapterCancelTokens.get(sec1);
+    assert.equal(token1.cancelled, false);
+
+    const sec2 = {
+      tagName: 'SECTION',
+      querySelectorAll() { return []; },
+      getElementById() { return null; }
+    };
+    Annotations._hookChapter({ spineIndex: 1, doc: null, sectionEl: sec2 });
+    assert.equal(token1.cancelled, true, '切换到新章节时旧章节 cancelToken 应置 cancelled=true');
+
+    // data-body-name="notes" 结构判定: _buildDocContext 与 _checkFootnoteStructuralSignals 均可识别
+    const fnAnchor = {
+      getAttribute(name) { return name === 'href' ? 'c1.xhtml#ref1' : null; },
+      textContent: '↩'
+    };
+    const bodyNotesRoot = {
+      tagName: 'SECTION',
+      dataset: { bodyName: 'notes' },
+      querySelector() { return null; },
+      querySelectorAll(sel) {
+        if (String(sel).includes('data-body-name="notes"')) {
+          return [{ querySelectorAll: () => [fnAnchor] }];
+        }
+        return [];
+      }
+    };
+    const ctx = Annotations._buildDocContext(bodyNotesRoot, { doc: bodyNotesRoot, sectionEl: bodyNotesRoot, zipPath: 'c2.xhtml' }, { spine: [] });
+    assert.equal(ctx.hasFootnoteSections, true, '位于 data-body-name="notes" 容器内的脚注区块应被 _buildDocContext 识别');
+    assert.equal(ctx.footnoteSectionNodes.has(fnAnchor), true);
+  });
+
+  test.it('ImageViewer 支持 dblclick 1x/2x 缩放切换', () => {
+    const { document } = createMockDocument([
+      'image-viewer',
+      'image-viewer-img',
+      'image-viewer-container',
+      'image-viewer-close',
+      'img-zoom-in',
+      'img-zoom-out',
+      'img-zoom-reset'
+    ]);
+    const ImageViewer = loadIsolatedWindowExport('src/reader/image-viewer.js', 'ImageViewer', {
+      document,
+      window: global
+    });
+    ImageViewer.init();
+    ImageViewer.open('pic.png');
+    assert.equal(ImageViewer.scale, 1);
+
+    const container = document.getElementById('image-viewer-container');
+    container.dispatch('dblclick');
+    assert.equal(ImageViewer.scale, 2);
+    container.dispatch('dblclick');
+    assert.equal(ImageViewer.scale, 1);
+  });
 });
 
 

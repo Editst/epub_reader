@@ -201,4 +201,20 @@ test.describe('Popup 弹出页 UI 交互行为测试', () => {
     assert.equal(emptyState.classList.contains('is-hidden'), false, '删除最后单本后应刷新并展示空状态');
   });
 
+  test.it('LRU 淘汰书籍 (hasFile=false) 在 Popup 列表展示 is-evicted 与 需重导 标识', async () => {
+    const mockStorage = {
+      async getShelfSnapshot() {
+        return [{ id: 'ev-pop', title: 'Evicted Novel', author: 'Author', hasFile: false, lastOpened: Date.now() }];
+      }
+    };
+    const { recentList, dispatchReady } = loadPopupInSandbox({ mockStorage });
+    await dispatchReady();
+
+    const item = recentList.querySelector('.recent-item');
+    assert.ok(item);
+    assert.equal(item.classList.contains('is-evicted'), true);
+    assert.equal(item.dataset.evicted, 'true');
+    assert.ok(item.textContent.includes('需重导'));
+  });
+
 });

@@ -358,5 +358,297 @@ test.describe('ReaderRuntime', () => {
     assert.equal(runtime.discardDeletedBook('other-book'), false);
     assert.equal(runtime.discardDeletedBook('active-book'), true);
     assert.equal(state.currentBookId, '');
+    assert.equal(runtime.discardDeletedBook('*'), false);
+    state.currentBookId = 'book-wildcard';
+    assert.equal(runtime.discardDeletedBook('*'), true);
+  });
+
+  test.it('openBook 并发串行执行、首本失败不阻塞后续打开，且延迟封面写入携带 expectedEpoch', async () => {
+    const coverCalls = [];
+    const origSaveCover = EpubStorage.saveCover;
+    const origGetBookMeta = EpubStorage.getBookMeta;
+    const origGetPrefs = EpubStorage.getPreferences;
+    const origTouch = EpubStorage.touchBookOpened;
+    EpubStorage.getPreferences = async () => ({ theme: 'light', layout: 'paginated', spread: 'auto' });
+    EpubStorage.getBookMeta = async () => ({ epoch: 'epoch-open-1', pos: null });
+    EpubStorage.touchBookOpened = async () => {};
+    EpubStorage.saveCover = async (bookId, blob, epoch) => { coverCalls.push({ bookId, blob, epoch }); };
+
+    let callIdx = 0;
+    const renderers = [];
+    global.EpubBook = {
+      async open() {
+        callIdx++;
+        if (callIdx === 1) throw new Error('corrupt book 1');
+        return {
+          metadata: { title: 'Second Book', layout: 'reflowable', direction: 'ltr' },
+          spine: [{ index: 0, zipPath: 'c1.xhtml' }],
+          async getCoverBlob() { return new Blob(['img']); },
+          async ensureMetricsAndCorpus() { return { totalUnits: 50, corpus: [] }; },
+          destroy() {}
+        };
+      }
+    };
+    global.EpubRenderer = {
+      create() {
+        const r = createFakeRenderer();
+        renderers.push(r);
+        return r;
+      }
+    };
+
+    try {
+      const { state, runtime } = createHarness();
+      const p1 = runtime.openBook(new Uint8Array([1]), 'bad-book', 'bad.epub');
+      const p2 = runtime.openBook(new Uint8Array([2]), 'good-book', 'good.epub');
+      await assert.rejects(() => p1, /corrupt book 1/);
+      await p2;
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(state.currentBookId, 'good-book');
+      assert.equal(state.isBookLoaded, true);
+      assert.ok(coverCalls.some((c) => c.bookId === 'good-book' && c.epoch === 'epoch-open-1'));
+      assert.equal(renderers.at(-1).destroyed, false);
+    } finally {
+      EpubStorage.saveCover = origSaveCover;
+      EpubStorage.getBookMeta = origGetBookMeta;
+      EpubStorage.getPreferences = origGetPrefs;
+      EpubStorage.touchBookOpened = origTouch;
+    }
+  });
+
+  test.it('openBook 首屏在 persistence.onRelocated 前已置 isBookLoaded=true，并转发 iframe T/F 键与 setSpread 串行', async () => {
+    let sawLoadedAtInitialRelocate = false;
+    const savedPrefs = [];
+    let spreadCount = 0;
+    const origSavePrefs = EpubStorage.savePreferences;
+    const origGetBookMeta = EpubStorage.getBookMeta;
+    const origGetPrefs = EpubStorage.getPreferences;
+    const origTouch = EpubStorage.touchBookOpened;
+    EpubStorage.savePreferences = async (p) => { savedPrefs.push(p); };
+    EpubStorage.getBookMeta = async () => ({ epoch: 'ep', pos: null });
+    EpubStorage.getPreferences = async () => ({ theme: 'light', layout: 'paginated', spread: 'auto' });
+    EpubStorage.touchBookOpened = async () => {};
+
+    const renderer = createFakeRenderer();
+    renderer.setSpread = async () => { spreadCount++; };
+    global.EpubBook = {
+      async open() {
+        return {
+          metadata: { title: 'Interactive Book' },
+          spine: [{ index: 0, zipPath: 'c1.xhtml' }],
+          async getCoverBlob() { return null; },
+          async ensureMetricsAndCorpus() { return { totalUnits: 0, corpus: [] }; },
+          destroy() {}
+        };
+      }
+    };
+    global.EpubRenderer = { create() { return renderer; } };
+
+    let tocToggled = 0;
+    let searchToggled = 0;
+    const origToc = global.TOC;
+    const origSearch = global.Search;
+    global.TOC = { toggle() { tocToggled++; } };
+    global.Search = { togglePanel() { searchToggled++; } };
+
+    try {
+      const { state, runtime } = createHarness({
+        persistence: {
+          onRelocated() {
+            if (state.isBookLoaded) sawLoadedAtInitialRelocate = true;
+          }
+        }
+      });
+      await runtime.openBook(new Uint8Array([1]), 'interactive-book', 'i.epub');
+      assert.equal(sawLoadedAtInitialRelocate, true, '首屏 onRelocated 时 isBookLoaded 应已为 true 以点亮书签按钮');
+
+      renderer.emit('keydown', { key: 't', preventDefault() {} });
+      renderer.emit('keydown', { key: 'f', preventDefault() {} });
+      assert.equal(tocToggled, 1);
+      assert.equal(searchToggled, 1);
+
+      await runtime.setSpread('none', { skipSave: true });
+      assert.equal(spreadCount, 1);
+      assert.equal(savedPrefs.length, 0, 'skipSave=true 不得回写 preference 广播回声');
+    } finally {
+      EpubStorage.savePreferences = origSavePrefs;
+      EpubStorage.getBookMeta = origGetBookMeta;
+      EpubStorage.getPreferences = origGetPrefs;
+      EpubStorage.touchBookOpened = origTouch;
+      global.TOC = origToc;
+      global.Search = origSearch;
+    }
+  });
+
+  test.it('loadFileByBookId 对 hasFile=false 秒级短路不空转 1s 重试，isTocHrefMatch 不误跨目录同名匹配', async () => {
+    let getFileCalls = 0;
+    const origGetMeta = EpubStorage.getBookMeta;
+    const origGetFile = EpubStorage.getFile;
+    EpubStorage.getBookMeta = async () => ({ id: 'evicted-id', hasFile: false });
+    EpubStorage.getFile = async () => { getFileCalls++; return null; };
+    try {
+      const { ui, runtime } = createHarness();
+      await runtime.loadFileByBookId('evicted-id');
+      assert.equal(getFileCalls, 1, '已淘汰书只查 1 次 getFile 后立即按 hasFile=false 短路，不再执行 5 次 200ms 退避重试');
+      assert.match(ui.error, /本地缓存已被自动清理/);
+      assert.equal(ReaderRuntime.isTocHrefMatch('part1/intro.xhtml', 'part2/intro.xhtml'), false);
+      assert.equal(ReaderRuntime.isTocHrefMatch('part1/intro.xhtml#s1', 'part1/intro.xhtml#s1'), true);
+    } finally {
+      EpubStorage.getBookMeta = origGetMeta;
+      EpubStorage.getFile = origGetFile;
+    }
+  });
+
+  test.it('findTocItem / getTocItemLabel 支持嵌套子目录精准查找与默认标签回退', () => {
+    const toc = [
+      {
+        label: 'Part 1',
+        href: 'part1.xhtml',
+        subitems: [{ label: '  Chapter 1.1  ', href: 'ch1_1.xhtml#top', zipPath: 'OEBPS/ch1_1.xhtml' }]
+      }
+    ];
+    const hit = ReaderRuntime.findTocItem(toc, 'OEBPS/ch1_1.xhtml#sec');
+    assert.ok(hit);
+    assert.equal(ReaderRuntime.getTocItemLabel(hit), 'Chapter 1.1');
+    assert.equal(ReaderRuntime.getTocItemLabel(null), '');
+  });
+
+  test.it('openBook 在 renderer.display 异常时仍通过 finally 重置 isRestoringPosition 并解除 navLock', async () => {
+    const origGetMeta = EpubStorage.getBookMeta;
+    const origGetPrefs = EpubStorage.getPreferences;
+    const origTouch = EpubStorage.touchBookOpened;
+    EpubStorage.getPreferences = async () => ({ theme: 'light', layout: 'paginated', spread: 'auto' });
+    EpubStorage.getBookMeta = async () => ({ epoch: 'ep', pos: null });
+    EpubStorage.touchBookOpened = async () => {};
+    global.EpubBook = {
+      async open() {
+        return {
+          metadata: { title: 'ErrDisplay' },
+          spine: [{ index: 0, zipPath: 'c0.xhtml' }],
+          destroy() {}
+        };
+      }
+    };
+    global.EpubRenderer = {
+      create() {
+        return createFakeRenderer({
+          async onDisplay() { throw new Error('render boom'); }
+        });
+      }
+    };
+    try {
+      const { state, runtime } = createHarness();
+      await assert.rejects(() => runtime.openBook(new Uint8Array([1]), 'b-err', 'b.epub'), /render boom/);
+      assert.equal(state.isRestoringPosition, false);
+      assert.equal(state.navLock, false);
+    } finally {
+      EpubStorage.getBookMeta = origGetMeta;
+      EpubStorage.getPreferences = origGetPrefs;
+      EpubStorage.touchBookOpened = origTouch;
+    }
+  });
+
+  test.it('openBook 面对遗留 epubcfi 位置时结合 savedPos.percentage 按比例近似恢复', async () => {
+    const origGetMeta = EpubStorage.getBookMeta;
+    const origGetPrefs = EpubStorage.getPreferences;
+    const origGetBms = EpubStorage.getBookmarks;
+    const origTouch = EpubStorage.touchBookOpened;
+    EpubStorage.getPreferences = async () => ({ theme: 'light', layout: 'paginated', spread: 'auto' });
+    EpubStorage.getBookMeta = async () => ({
+      epoch: 'ep-leg',
+      pos: { cfi: 'epubcfi(/6/4!/4/2:0)', percentage: 50 }
+    });
+    EpubStorage.getBookmarks = async () => [{ id: 'p:1:0', cfi: 'p:1:0', legacyCfi: 'epubcfi(/6/4!/4/2:0)' }];
+    EpubStorage.touchBookOpened = async () => {};
+    const renderer = createFakeRenderer();
+    global.EpubBook = {
+      async open() {
+        return {
+          metadata: { title: 'Legacy' },
+          spine: [{ index: 0, zipPath: 'c0.xhtml' }, { index: 1, zipPath: 'c1.xhtml' }],
+          anchorFromProgress(p) { return { s: 1, ratio: p }; },
+          async getCoverBlob() { return null; },
+          async ensureMetricsAndCorpus() { return { totalUnits: 100, corpus: [] }; },
+          destroy() {}
+        };
+      }
+    };
+    global.EpubRenderer = { create() { return renderer; } };
+    try {
+      const { runtime } = createHarness();
+      await runtime.openBook(new Uint8Array([1]), 'b-leg', 'b.epub');
+      assert.equal(typeof renderer.displays[0], 'object');
+      assert.equal(renderer.displays[0].spineIndex, 1);
+    } finally {
+      EpubStorage.getBookMeta = origGetMeta;
+      EpubStorage.getPreferences = origGetPrefs;
+      EpubStorage.getBookmarks = origGetBms;
+      EpubStorage.touchBookOpened = origTouch;
+    }
+  });
+
+  test.it('setLayout 对已生效布局短路不重排，unmount 卸载渲染器并清理模块状态', async () => {
+    const origGetMeta = EpubStorage.getBookMeta;
+    const origGetPrefs = EpubStorage.getPreferences;
+    const origTouch = EpubStorage.touchBookOpened;
+    EpubStorage.getPreferences = async () => ({ theme: 'light', layout: 'paginated', spread: 'auto' });
+    EpubStorage.getBookMeta = async () => ({ epoch: 'ep', pos: null });
+    EpubStorage.touchBookOpened = async () => {};
+    const renderer = createFakeRenderer();
+    global.EpubBook = {
+      async open() {
+        return {
+          metadata: { title: 'UnmountBook' },
+          spine: [{ index: 0, zipPath: 'c0.xhtml' }],
+          async getCoverBlob() { return null; },
+          destroy() {}
+        };
+      }
+    };
+    global.EpubRenderer = { create() { return renderer; } };
+    try {
+      const { state, moduleLifecycle, runtime } = createHarness();
+      await runtime.openBook(new Uint8Array([1]), 'b-u', 'u.epub');
+      assert.equal(await runtime.setLayout('paginated'), true);
+      assert.deepEqual(renderer.layouts, []);
+
+      runtime.unmount();
+      assert.equal(renderer.destroyed, true);
+      assert.equal(state.isBookLoaded, false);
+      assert.ok(moduleLifecycle.unmounts >= 1);
+    } finally {
+      EpubStorage.getBookMeta = origGetMeta;
+      EpubStorage.getPreferences = origGetPrefs;
+      EpubStorage.touchBookOpened = origTouch;
+    }
+  });
+
+  test.it('display 导航异常时释放 navLock 与 navQueue，不阻塞后续翻页', async () => {
+    let shouldFail = true;
+    const renderer = createFakeRenderer({
+      async onDisplay() {
+        if (shouldFail) throw new Error('bad chapter');
+      }
+    });
+    const { state, runtime } = createHarness();
+    state.renderer = renderer;
+    state.book = { spine: [{ index: 0, zipPath: 'c0.xhtml' }] };
+    state.isBookLoaded = true;
+
+    const rFail = await ReaderRuntime.safeNavigate(null, renderer, 'bad.xhtml', 'test');
+    assert.ok(!rFail);
+    assert.equal(state.navLock, false);
+
+    shouldFail = false;
+    const rOk = await ReaderRuntime.safeNavigate(null, renderer, 'good.xhtml', 'test');
+    assert.ok(rOk);
+  });
+
+  test.it('reader-runtime.js createReaderState 默认值符合契约 (navLock=false, layout=paginated)', () => {
+    const s = ReaderRuntime.createReaderState();
+    assert.equal(s.prefs.layout, 'paginated');
+    assert.equal(s.navLock, false);
+    assert.equal(s.isLayoutStable, false);
+    assert.equal(s.isResizing, false);
   });
 });

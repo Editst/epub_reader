@@ -353,4 +353,138 @@ test.describe('ReaderPersistence', () => {
     assert.ok(!src.includes('ANCHOR_PROBE_SEQUENCE'));
     assert.ok(!src.includes('setLocationIndexStatus'));
   });
+
+  test.it('阅读计时仅在页面可见且聚焦时累加活跃秒数，unmount 与 pagehide 均执行原子刷盘', async () => {
+    let focused = true;
+    const { document, state, persistence } = createHarness({ hidden: false });
+    document.hasFocus = () => focused;
+    global.document = document;
+    const winHandlers = {};
+    global.window = {
+      addEventListener(ev, fn) { winHandlers[ev] = fn; },
+      removeEventListener(ev) { delete winHandlers[ev]; }
+    };
+
+    const intervalFns = [];
+    global.setInterval = (fn) => { intervalFns.push(fn); return intervalFns.length; };
+    global.clearInterval = () => {};
+
+    const bundles = [];
+    EpubStorage.flushSessionBundle = async (bookId, bundle, epoch) => {
+      bundles.push({ bookId, bundle, epoch });
+      return {};
+    };
+
+    persistence.mount();
+    persistence.startReadingTimer();
+    assert.equal(intervalFns.length, 1);
+
+    // 1. 可见且聚焦 -> 累加 2 秒
+    intervalFns[0]();
+    intervalFns[0]();
+    assert.equal(state.pendingReadingSeconds, 2);
+
+    // 2. 窗口失焦挂机 -> 不累加
+    focused = false;
+    intervalFns[0]();
+    intervalFns[0]();
+    assert.equal(state.pendingReadingSeconds, 2);
+
+    // 3. pagehide 与 unmount 刷盘
+    state.currentStableAnchor = 'p:0:5';
+    state.bookEpoch = '';
+    winHandlers.pagehide();
+    await state.lastPositionSave;
+    assert.equal(bundles.length, 1);
+    assert.equal(bundles[0].epoch, undefined, '空 epoch 应规范化为 undefined');
+
+    state.pendingReadingSeconds = 3;
+    persistence.unmount();
+    await state.lastPositionSave;
+    assert.equal(bundles.length, 2);
+  });
+
+  test.it('totalUnits === 0 的纯图无字书在 updateReadingStats 显示速度 -- 而非永久估算中', () => {
+    const { state, uiCalls, persistence } = createHarness();
+    state.cachedTime = 60;
+    state.cachedSpeed = {
+      sampledSeconds: 60,
+      sampledProgress: 0.2,
+      contentUnitCount: 0,
+      contentUnitVersion: 1
+    };
+    state.lastProgress = 0.2;
+    persistence.updateReadingStats();
+    assert.equal(uiCalls.statsTexts.length, 1);
+    assert.match(uiCalls.statsTexts[0], /阅读速度:\s*--/);
+  });
+
+  test.it('onRelocated 在 isRestoringPosition=true 时仍同步章节标题与书签按钮状态，但不写 storage', async () => {
+    const { state, uiCalls, persistence } = createHarness();
+    state.isRestoringPosition = true;
+    state.book = { toc: [{ label: '序章', href: 'c0.xhtml' }] };
+    state._mockLocation = { anchor: 'p:0:1', href: 'c0.xhtml', percentage: 5 };
+    global.TOC = { setActiveCalls: [], setActive(h) { this.setActiveCalls.push(h); } };
+    global.Bookmarks = { async isBookmarked() { return true; } };
+    let writes = 0;
+    EpubStorage.savePosition = async () => { writes++; };
+
+    await persistence.onRelocated(state._mockLocation);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(writes, 0);
+    assert.equal(uiCalls.chapterTitles[0], '序章');
+    assert.equal(uiCalls.bookmarkStates.at(-1), true);
+  });
+
+  test.it('flushPositionSave 在锚点为空时安全跳过不写库', async () => {
+    const { state, persistence } = createHarness();
+    state.currentStableAnchor = '';
+    let writes = 0;
+    EpubStorage.savePosition = async () => { writes++; };
+    await persistence.flushPositionSave();
+    assert.equal(writes, 0);
+  });
+
+  test.it('clearAnchorCache 与 ReaderRuntime.resetReadingSession 重置会话状态防止串书', () => {
+    const { state, persistence } = createHarness();
+    state.pendingReadingSeconds = 99;
+    state.sessionStart = { progress: 0.5, timestamp: Date.now() };
+    state.currentStableAnchor = 'p:3:9';
+    persistence.clearAnchorCache();
+    ReaderRuntime.resetReadingSession(state);
+    assert.equal(state.pendingReadingSeconds, 0);
+    assert.equal(state.sessionStart, null);
+    assert.equal(state.currentStableAnchor, null);
+  });
+
+  test.it('updateReadingStats 在有正字速与总进度时格式输出预计剩余时间', () => {
+    const { state, uiCalls, persistence } = createHarness();
+    state.cachedTime = 300;
+    state.lastProgress = 0.5;
+    state.cachedSpeed = {
+      sampledSeconds: 300,
+      sampledProgress: 0.5,
+      contentUnitCount: 3000,
+      contentUnitVersion: 1
+    };
+    persistence.updateReadingStats();
+    assert.equal(uiCalls.statsTexts.length, 1);
+    assert.match(uiCalls.statsTexts[0], /预计剩余:/);
+  });
+
+  test.it('schedulePositionSave 连续调用后取消旧定时器且只执行末次保存', async () => {
+    const { persistence } = createHarness();
+    const timers = [];
+    global.setTimeout = (fn) => { const t = { fn, cancelled: false }; timers.push(t); return t; };
+    global.clearTimeout = (t) => { if (t) t.cancelled = true; };
+    const saved = [];
+    EpubStorage.savePosition = async (_id, anchor) => { saved.push(anchor); };
+
+    persistence.schedulePositionSave('book-1', 'p:0:1', 1, 100, 'epoch-1');
+    persistence.schedulePositionSave('book-1', 'p:0:2', 2, 200, 'epoch-1');
+    assert.equal(timers[0].cancelled, true);
+    assert.equal(timers[1].cancelled, false);
+    await timers[1].fn();
+    assert.deepEqual(saved, ['p:0:2']);
+  });
 });

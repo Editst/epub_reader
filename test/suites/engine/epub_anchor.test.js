@@ -106,4 +106,127 @@ test.describe('EpubAnchor DOM 唯一坐标与 W3C 自愈契约', () => {
     assert.equal(index.text.slice(occ1.o, occ1.e), 'c++');
     assert.equal(EpubAnchor.findNthOccurrence(index, 'C++', 3), null);
   });
+
+  test.it('buildTextIndex 过滤 script/style/noscript/template/rt/rp 及 hidden/aria-hidden 不可见节点', () => {
+    const makeEl = (tag, attrs = {}, children = []) => {
+      const el = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        childNodes: [],
+        children: [],
+        parentNode: null,
+        getAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null; },
+        hasAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name); },
+        appendChild(c) { c.parentNode = el; el.childNodes.push(c); el.children.push(c); }
+      };
+      for (const c of children) el.appendChild(c);
+      return el;
+    };
+    const makeTxt = (data) => ({ nodeType: 3, data, textContent: data, parentNode: null });
+    const root = makeEl('div');
+    const p1 = makeEl('p', {}, [makeTxt('可见正文')]);
+    const ruby = makeEl('ruby', {}, [makeTxt('汉字'), makeEl('rt', {}, [makeTxt('拼音注音')])]);
+    const hiddenEl = makeEl('div', { hidden: '' }, [makeTxt('隐藏段落')]);
+    const ariaHidden = makeEl('span', { 'aria-hidden': 'true' }, [makeTxt('读屏隐藏')]);
+    const scriptEl = makeEl('script', {}, [makeTxt('window.evil=1')]);
+    root.appendChild(p1);
+    root.appendChild(ruby);
+    root.appendChild(hiddenEl);
+    root.appendChild(ariaHidden);
+    root.appendChild(scriptEl);
+    root.ownerDocument = {
+      createTreeWalker(target, _what, filter) {
+        const list = [];
+        const walk = (n) => {
+          if (n.nodeType === 3) {
+            if (!filter || filter.acceptNode(n) === 1) list.push(n);
+            return;
+          }
+          if (n.nodeType === 1 && filter && filter.acceptNode(n) === 2) return;
+          for (const c of n.childNodes) walk(c);
+        };
+        walk(target);
+        let i = -1;
+        return {
+          currentNode: null,
+          nextNode() { i++; this.currentNode = list[i] || null; return this.currentNode; }
+        };
+      }
+    };
+
+    const index = EpubAnchor.buildTextIndex(root);
+    assert.equal(index.text, '可见正文汉字');
+  });
+
+  test.it('encodePoint / encodeRange 拒绝 NaN 并对齐整数坐标，不产出 p:NaN:0', () => {
+    assert.equal(EpubAnchor.encodePoint(NaN, -5), 'p:0:0');
+    assert.equal(EpubAnchor.encodeRange(Number('bad'), 3.9, 1.2), 'r:0:3:3');
+  });
+
+  test.it('_resolvePointToOffset 元素边界点位命中后代文本节点而非误归零', () => {
+    const makeEl = (tag, children = []) => {
+      const el = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        childNodes: [],
+        children: [],
+        parentNode: null,
+        getAttribute() { return null; },
+        hasAttribute() { return false; },
+        appendChild(c) { c.parentNode = el; el.childNodes.push(c); el.children.push(c); },
+        contains(target) {
+          let cur = target;
+          while (cur) {
+            if (cur === el) return true;
+            cur = cur.parentNode;
+          }
+          return false;
+        }
+      };
+      for (const c of children) el.appendChild(c);
+      return el;
+    };
+    const makeTxt = (data) => ({ nodeType: 3, data, textContent: data, parentNode: null });
+    const t1 = makeTxt('第一段');
+    const t2 = makeTxt('第二段');
+    const p1 = makeEl('p', [t1]);
+    const p2 = makeEl('p', [t2]);
+    const sec = makeEl('section', [p1, p2]);
+    const root = makeEl('div', [sec]);
+
+    const order = [root, sec, p1, t1, p2, t2];
+    const index = {
+      nodes: [t1, t2],
+      starts: [0, 3],
+      totalLength: 6,
+      text: '第一段第二段'
+    };
+    p1.compareDocumentPosition = (other) => (p1.contains(other) ? 20 : (order.indexOf(p1) < order.indexOf(other) ? 4 : 2));
+    p2.compareDocumentPosition = (other) => (p2.contains(other) ? 20 : (order.indexOf(p2) < order.indexOf(other) ? 4 : 2));
+    const range = {
+      startContainer: sec,
+      startOffset: 0,
+      endContainer: p2,
+      endOffset: 1
+    };
+    const res = EpubAnchor.rangeToOffset(index, range);
+    assert.deepEqual(res, { o: 0, e: 6 });
+  });
+
+  test.it('findNthOccurrence 支持 \\u00a0 不间断空格归一化与 resolveWithQuote 跨空白自愈', () => {
+    const { root } = makeTextTree(['Hello\u00a0world, say   hello  world!']);
+    const index = EpubAnchor.buildTextIndex(root);
+    const occ0 = EpubAnchor.findNthOccurrence(index, 'hello world', 0);
+    assert.ok(occ0);
+    assert.equal(occ0.o, 0);
+    const healed = EpubAnchor.resolveWithQuote(index, {
+      o: 999,
+      e: 1005,
+      text: 'hello world',
+      prefix: 'say ',
+      suffix: '!'
+    });
+    assert.ok(healed && healed.repaired === true);
+    assert.ok(healed.o > 10);
+  });
 });

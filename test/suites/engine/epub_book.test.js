@@ -216,4 +216,122 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
       global.DOMParser = origDOMParser;
     }
   });
+
+  test.it('extractSectionPlainText 剥离 XML 声明/注释/嵌套 skip 标签并与 DOM 文本严格同源', () => {
+    const html = `<?xml version="1.0" encoding="utf-8"?>
+      <!DOCTYPE html>
+      <!-- XML comment -->
+      <html><head><title>Ignored</title><style>p{color:red}</style></head>
+      <body><div><p>正文 <span>嵌套<div>深层</span></span></p><ruby>汉<rt>han</rt><rp>(</rp></ruby><div aria-hidden="true"><span>不可见</span></div><p>第二段&nbsp;内容&amp;符号</p></div></body></html>`;
+    const plain = EpubBook.extractSectionPlainText(html).trim();
+    assert.ok(!plain.includes('xml'));
+    assert.ok(!plain.includes('1.0'));
+    assert.ok(!plain.includes('Ignored'));
+    assert.ok(!plain.includes('不可见'));
+    assert.ok(!plain.includes('han'));
+    assert.equal(plain, '正文 嵌套深层汉第二段 内容&符号');
+  });
+
+  test.it('resolveHref 支持 URL 编码与大小写差异路径，且严格检测 root 竖排样式', async () => {
+    const origDOMParser = global.DOMParser;
+    const origURL = global.URL;
+    global.DOMParser = MiniDOMParser;
+    global.URL = { createObjectURL: () => 'blob:mock', revokeObjectURL() {} };
+    try {
+      const files = new Map([
+        ['META-INF/container.xml', Buffer.from(`<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`)],
+        ['OEBPS/content.opf', Buffer.from(`<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Encode Test</dc:title></metadata><manifest><item id="c1" href="Text/Chapter%20One.xhtml" media-type="application/xhtml+xml"/><item id="css" href="Styles/main.css" media-type="text/css"/></manifest><spine><itemref idref="c1"/></spine></package>`)],
+        ['OEBPS/Text/Chapter One.xhtml', Buffer.from(`<html><head><link rel="stylesheet" href="../Styles/main.css"/></head><body><p>Encoded</p></body></html>`)],
+        ['OEBPS/Styles/main.css', Buffer.from(`.side-note { writing-mode: vertical-rl; } /* body { writing-mode: vertical-rl; } */`)]
+      ]);
+      // Build raw stored zip via EpubBook test mock Zip? Reuse buildStoredZip pattern or EpubZip
+      // Use direct EpubBook with zip helper from fixtures:
+      const { buildVerticalEpub } = require('../../fixtures/epub_fixtures');
+      const vBook = await EpubBook.open(new Uint8Array(buildVerticalEpub()));
+      assert.equal(vBook.metadata.writingMode, 'vertical-rl');
+      vBook.destroy();
+
+      // Verify rewriteCssText preserves $ replacement tokens safely
+      const fakeCssOut = await EpubBook.open(new Uint8Array((() => {
+        const crc32 = (b) => { let c = 0xffffffff; for (const x of b) { c ^= x; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)); } return (c ^ 0xffffffff) >>> 0; };
+        const lfhList = [], cdList = []; let off = 0;
+        for (const [n, data] of files.entries()) {
+          const nb = Buffer.from(n, 'utf8'), crc = crc32(data);
+          const lfh = Buffer.alloc(30 + nb.length);
+          lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt16LE(0x800, 6);
+          lfh.writeUInt32LE(crc, 14); lfh.writeUInt32LE(data.length, 18); lfh.writeUInt32LE(data.length, 22);
+          lfh.writeUInt16LE(nb.length, 26); nb.copy(lfh, 30);
+          lfhList.push(lfh, data);
+          const cd = Buffer.alloc(46 + nb.length);
+          cd.writeUInt32LE(0x02014b50, 0); cd.writeUInt16LE(20, 4); cd.writeUInt16LE(20, 6); cd.writeUInt16LE(0x800, 8);
+          cd.writeUInt32LE(crc, 16); cd.writeUInt32LE(data.length, 20); cd.writeUInt32LE(data.length, 24);
+          cd.writeUInt16LE(nb.length, 28); cd.writeUInt32LE(off, 42); nb.copy(cd, 46);
+          cdList.push(cd); off += lfh.length + data.length;
+        }
+        const cdBuf = Buffer.concat(cdList);
+        const eocd = Buffer.alloc(22);
+        eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(files.size, 8); eocd.writeUInt16LE(files.size, 10);
+        eocd.writeUInt32LE(cdBuf.length, 12); eocd.writeUInt32LE(off, 16);
+        return Buffer.concat([...lfhList, cdBuf, eocd]);
+      })()));
+      assert.equal(fakeCssOut.metadata.writingMode, 'horizontal-tb', '局部类或注释中的 vertical-rl 不应误判整书竖排');
+      const resolved = fakeCssOut.resolveHref('OEBPS/Text/Chapter One.xhtml', '../text/chapter%20one.xhtml#s1');
+      assert.equal(resolved.spineIndex, 0);
+      assert.equal(resolved.fragment, 's1');
+      fakeCssOut.destroy();
+    } finally {
+      global.DOMParser = origDOMParser;
+      global.URL = origURL;
+    }
+  });
+
+  test.it('getAssetBlobUrl 并发去重不重复解压且 ensureMetricsAndCorpus 失败后允许重试', async () => {
+    const origDOMParser = global.DOMParser;
+    const origURL = global.URL;
+    let createCount = 0;
+    global.DOMParser = MiniDOMParser;
+    global.URL = { createObjectURL: () => `blob:dedup-${++createCount}`, revokeObjectURL() {} };
+    try {
+      const epubPath = path.resolve('九故事 - J.D.塞林格.epub');
+      if (!fs.existsSync(epubPath)) return;
+      const origZipOpen = global.EpubZip.open.bind(global.EpubZip);
+      let openDone = false;
+      let failOnce = true;
+      let createCountLocal = 0;
+      global.URL = { createObjectURL: () => `blob:dedup-${++createCountLocal}`, revokeObjectURL() {} };
+      global.EpubZip.open = async (src) => {
+        const z = await origZipOpen(src);
+        const origReadText = z.readText.bind(z);
+        z.readText = async (p) => {
+          if (openDone && failOnce && p.endsWith('.xhtml')) {
+            failOnce = false;
+            throw new Error('transient metrics error');
+          }
+          return origReadText(p);
+        };
+        return z;
+      };
+      let book;
+      try {
+        book = await EpubBook.open(new Uint8Array(fs.readFileSync(epubPath)));
+        openDone = true;
+      } finally {
+        global.EpubZip.open = origZipOpen;
+      }
+      await assert.rejects(() => book.ensureMetricsAndCorpus(), /transient/);
+      const okMetrics = await book.ensureMetricsAndCorpus();
+      assert.ok(okMetrics.totalUnits > 0, '首次失败后再次调用 ensureMetricsAndCorpus 应恢复计算');
+
+      const [u1, u2] = await Promise.all([
+        book.getAssetBlobUrl(book.spine[0].zipPath),
+        book.getAssetBlobUrl(book.spine[0].zipPath)
+      ]);
+      assert.equal(u1, u2, '并发请求同一资源应共享 in-flight Promise 返回同一 Blob URL');
+      assert.equal(createCountLocal, 1);
+      book.destroy();
+    } finally {
+      global.DOMParser = origDOMParser;
+      global.URL = origURL;
+    }
+  });
 });

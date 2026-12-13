@@ -198,10 +198,51 @@ test.describe('LegacyMigration v4 → v5 迁移器', () => {
 
       const res2 = await LegacyMigration.migrateAnchorsIfNeeded(EpubStorage);
       assert.equal(res2.skipped, true);
+
+      // 重新导回 book-evicted 后按书即时补迁，保留 legacyCfi 且不丢失原笔记
+      await EpubStorage.saveHighlights('book-evicted', [
+        { id: 'h2-ev', cfi: 'epubcfi(/6/2!/4/2:0)', text: 'Target text', color: 'transparent', note: '纯笔记', timestamp: now }
+      ]);
+      await LegacyMigration.migrateBookAnchorsIfNeeded(EpubStorage, 'book-evicted', {
+        spine: [{ index: 0, zipPath: 'ch1.xhtml' }],
+        async getSectionRawHtml() { return '<p>Intro prefix Target text suffix end.</p>'; },
+        anchorFromProgress() { return { s: 0, o: 0, ratio: 0 }; }
+      });
+      const healed = await EpubStorage.getHighlights('book-evicted');
+      assert.equal(healed.length, 1);
+      assert.match(healed[0].id, /^r:0:/);
+      assert.equal(healed[0].legacyCfi, 'epubcfi(/6/2!/4/2:0)');
     } finally {
       global.DOMParser = origDOMParser;
       EpubBook.open = origOpen;
       EpubAnchor.buildTextIndex = origBuildTextIndex;
     }
+  });
+
+  test.it('ensureMigrated 首次迁移后命中 _migratedV5 内存短路，不再重复读取 kv 表', async () => {
+    LegacyMigration.resetState();
+    let getKvCount = 0;
+    const fakeStorage = {
+      async _connectRaw() {
+        return {
+          transaction() {
+            const tx = { oncomplete: null, onerror: null };
+            setImmediate(() => tx.oncomplete?.());
+            return {
+              ...tx,
+              objectStore: () => ({})
+            };
+          }
+        };
+      },
+      _kvGet() {
+        getKvCount++;
+        return true;
+      }
+    };
+    await LegacyMigration.ensureMigrated(fakeStorage);
+    await LegacyMigration.ensureMigrated(fakeStorage);
+    await LegacyMigration.ensureMigrated(fakeStorage);
+    assert.equal(getKvCount, 1, '确认 migrated_v5=true 后应内存短路跳过后续 kv 检查');
   });
 });

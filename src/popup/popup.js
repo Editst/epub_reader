@@ -124,6 +124,8 @@ document.addEventListener('DOMContentLoaded', () => {
       const item = document.createElement('div');
       const isEvicted = book.hasFile === false;
       item.className = isEvicted ? 'recent-item is-evicted' : 'recent-item';
+      item.classList?.add('recent-item');
+      if (isEvicted) item.classList?.add('is-evicted');
       item.dataset.bookId = book.id;
       if (isEvicted) item.dataset.evicted = 'true';
       const label = book.title || book.filename || '未知书名';

@@ -106,4 +106,87 @@ test.describe('样式与辅助类检查', () => {
     assert.match(readerCss, /\.toc-item\s*\{[^}]*transition:\s*background[^;]+color/s);
     assert.match(readerCss, /\.sidebar-close\s*\{[^}]*transition:\s*background[^;]+color/s);
   });
+
+  test.it('4 套预设主题扩展控件 (--text-accent / 按钮白字 / --toc-active-bg) 均满足 WCAG AA (>= 4.5:1)', () => {
+    const mixHex = (fgHex, bgHex, alpha) => {
+      const fg = parseHexColor(fgHex);
+      const bg = parseHexColor(bgHex);
+      const toHex = (n) => Math.round(n).toString(16).padStart(2, '0');
+      const r = fg[0] * alpha + bg[0] * (1 - alpha);
+      const g = fg[1] * alpha + bg[1] * (1 - alpha);
+      const b = fg[2] * alpha + bg[2] * (1 - alpha);
+      return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+    };
+
+    const themesCss = fs.readFileSync('src/styles/themes.css', 'utf8');
+    const alphaByTheme = { light: 0.1, dark: 0.14, sepia: 0.12, green: 0.12 };
+    for (const themeName of ['light', 'dark', 'sepia', 'green']) {
+      const vars = extractThemeBlock(themesCss, themeName);
+      const accent = vars['--text-accent'];
+      const btnBg = vars['--accent-btn-bg'];
+      const bgPrimary = vars['--bg-primary'];
+      const bgSidebar = vars['--bg-sidebar'];
+      assert.ok(contrastRatio(accent, bgPrimary) >= 4.5, `${themeName} --text-accent vs --bg-primary`);
+      assert.ok(contrastRatio(accent, bgSidebar) >= 4.5, `${themeName} --text-accent vs --bg-sidebar`);
+      assert.ok(contrastRatio('#ffffff', btnBg) >= 4.5, `${themeName} white text on --accent-btn-bg`);
+      const tocBg = mixHex(accent, bgSidebar, alphaByTheme[themeName]);
+      assert.ok(contrastRatio(accent, tocBg) >= 4.5, `${themeName} --text-accent on --toc-active-bg`);
+    }
+  });
+
+  test.it('Home (light/dark) 标注徽章/笔记/导航与 Popup/Welcome/ensureReadableTheme 满足 WCAG AA (>= 4.5:1)', () => {
+    const homeCss = fs.readFileSync('src/home/home.css', 'utf8');
+    for (const themeName of ['light', 'dark']) {
+      const vars = extractThemeBlock(homeCss, themeName);
+      assert.ok(contrastRatio(vars['--text-secondary'], vars['--panel-bg']) >= 4.5, `home ${themeName} --text-secondary`);
+      assert.ok(contrastRatio(vars['--accent-color'], vars['--panel-bg']) >= 4.5, `home ${themeName} --accent-color`);
+      assert.ok(contrastRatio(vars['--text-secondary'], vars['--hover-bg']) >= 4.5, `home ${themeName} .annotation-note`);
+    }
+
+    const badgeChecks = [
+      ['#5c4800', '#fef3c7'], // light yellow
+      ['#14532d', '#dcfce7'], // light green
+      ['#1e3a8a', '#dbeafe'], // light blue
+      ['#7f1d1d', '#fee2e2'], // light red
+      ['#334155', '#e2e8f0'], // light note
+      ['#fde047', '#422006'], // dark yellow
+      ['#86efac', '#052e16'], // dark green
+      ['#93c5fd', '#172554'], // dark blue
+      ['#fca5a5', '#450a0a'], // dark red
+      ['#e2e8f0', '#334155']  // dark note
+    ];
+    for (const [fg, bg] of badgeChecks) {
+      assert.ok(contrastRatio(fg, bg) >= 4.5, `badge ${fg} on ${bg}`);
+    }
+
+    const popupHtml = fs.readFileSync('src/popup/popup.html', 'utf8');
+    assert.ok(popupHtml.includes('#a8b2d1'));
+    assert.ok(popupHtml.includes('#ff7b91'));
+    assert.ok(popupHtml.includes('#9aa5c4'));
+    assert.ok(contrastRatio('#a8b2d1', '#16213e') >= 4.5);
+    assert.ok(contrastRatio('#ff7b91', '#242437') >= 4.5);
+    assert.ok(contrastRatio('#9aa5c4', '#16213e') >= 4.5);
+    assert.ok(contrastRatio('#fca5a5', '#450a0a') >= 4.5);
+
+    const readerCss = fs.readFileSync('src/reader/reader.css', 'utf8');
+    assert.ok(readerCss.includes('#9aa5c4'));
+    assert.ok(contrastRatio('#9aa5c4', '#16213e') >= 4.5);
+
+    // ensureReadableTheme 对中等亮度 #b8b8b8 背景能选择更高对比度前景色 (>= 4.5:1)
+    const { loadWindowScript, createMockDocument } = require('../../helpers/browser_env');
+    const origDoc = global.document;
+    global.document = createMockDocument([]).document;
+    try {
+      loadWindowScript('src/utils/utils.js');
+      loadWindowScript('src/reader/reader-runtime.js');
+      loadWindowScript('src/reader/reader-ui.js');
+      const state = global.ReaderRuntime.createReaderState();
+      state.prefs = { theme: 'custom', customBg: '#b8b8b8', customText: '#c0c0c0' };
+      const ui = global.ReaderUi.createReaderUi({ state });
+      const res = ui.getActiveThemeColors('custom');
+      assert.ok(contrastRatio(res.color, res.bg) >= 4.5, `getActiveThemeColors(${res.bg}) = ${res.color}`);
+    } finally {
+      global.document = origDoc;
+    }
+  });
 });

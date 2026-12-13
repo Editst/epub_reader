@@ -120,4 +120,65 @@ test.describe('EpubZip 零依赖 ZIP 解析契约', () => {
 
     await assert.rejects(() => EpubZip.open(new Uint8Array(eocd64)), /ZIP64/);
   });
+
+  test.it('目录项 (trailing /) 被正确过滤，真实含 #/? 文件名经 resolveCanonicalPath 精确保留', async () => {
+    const entries = [
+      ['OEBPS/', Buffer.alloc(0)],
+      ['OEBPS/file#1?v=2.xhtml', Buffer.from('<p>sharp</p>', 'utf8')]
+    ];
+    const lfhList = [], cdList = []; let off = 0;
+    for (const [name, data] of entries) {
+      const nb = Buffer.from(name, 'utf8');
+      const lfh = Buffer.alloc(30 + nb.length);
+      lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt16LE(0x800, 6);
+      lfh.writeUInt32LE(data.length, 18); lfh.writeUInt32LE(data.length, 22);
+      lfh.writeUInt16LE(nb.length, 26); nb.copy(lfh, 30);
+      lfhList.push(lfh, data);
+      const cd = Buffer.alloc(46 + nb.length);
+      cd.writeUInt32LE(0x02014b50, 0); cd.writeUInt16LE(20, 4); cd.writeUInt16LE(20, 6); cd.writeUInt16LE(0x800, 8);
+      cd.writeUInt32LE(data.length, 20); cd.writeUInt32LE(data.length, 24);
+      cd.writeUInt16LE(nb.length, 28); cd.writeUInt32LE(off, 42); nb.copy(cd, 46);
+      cdList.push(cd); off += lfh.length + data.length;
+    }
+    const cdBuf = Buffer.concat(cdList);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(entries.length, 8); eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(cdBuf.length, 12); eocd.writeUInt32LE(off, 16);
+
+    const zip = await EpubZip.open(new Uint8Array(Buffer.concat([...lfhList, cdBuf, eocd])));
+    assert.equal(zip.has('OEBPS'), false, '目录项不应混入文件表');
+    assert.equal(zip.resolveCanonicalPath('OEBPS/file#1?v=2.xhtml'), 'OEBPS/file#1?v=2.xhtml');
+    assert.equal(await zip.readText('OEBPS/file#1?v=2.xhtml'), '<p>sharp</p>');
+    zip.close();
+  });
+
+  test.it('显式拒绝加密条目 (flags & 1) 与越界 LFH 偏移，0 字节 deflate 条目安全返回空文本', async () => {
+    const buildSingle = (flags, method, payload, tamperCompSize = null) => {
+      const nb = Buffer.from('a.txt', 'utf8');
+      const lfh = Buffer.alloc(30 + nb.length);
+      lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt16LE(flags, 6);
+      lfh.writeUInt16LE(method, 8);
+      lfh.writeUInt32LE(tamperCompSize ?? payload.length, 18); lfh.writeUInt32LE(payload.length, 22);
+      lfh.writeUInt16LE(nb.length, 26); nb.copy(lfh, 30);
+      const cd = Buffer.alloc(46 + nb.length);
+      cd.writeUInt32LE(0x02014b50, 0); cd.writeUInt16LE(20, 4); cd.writeUInt16LE(20, 6); cd.writeUInt16LE(flags, 8);
+      cd.writeUInt16LE(method, 10);
+      cd.writeUInt32LE(tamperCompSize ?? payload.length, 20); cd.writeUInt32LE(payload.length, 24);
+      cd.writeUInt16LE(nb.length, 28); cd.writeUInt32LE(0, 42); nb.copy(cd, 46);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(1, 8); eocd.writeUInt16LE(1, 10);
+      eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(lfh.length + payload.length, 16);
+      return new Uint8Array(Buffer.concat([lfh, payload, cd, eocd]));
+    };
+
+    const zZero = await EpubZip.open(buildSingle(0x800, 8, Buffer.alloc(0)));
+    assert.equal(await zZero.readText('a.txt'), '');
+    zZero.close();
+
+    await assert.rejects(() => EpubZip.open(buildSingle(0x801, 0, Buffer.from('secret'))), /Encrypted/);
+
+    const zBadBounds = await EpubZip.open(buildSingle(0x800, 0, Buffer.from('hi'), 9999));
+    await assert.rejects(() => zBadBounds.readBytes('a.txt'), /Corrupt|bounds|truncated/i);
+    zBadBounds.close();
+  });
 });

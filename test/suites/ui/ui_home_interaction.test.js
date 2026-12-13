@@ -544,6 +544,62 @@ test.describe('Home 书架页 UI 交互行为测试', () => {
     assert.ok(annotationsLoadedCount > initialLoadCount, '删除书籍后处于标注面板应重新拉取标注数据');
   });
 
+  test.it('导入锁防止并发拖放覆写导入态，混合文件保留跳过非 EPUB 提示', async () => {
+    let releaseImport;
+    let importCalls = 0;
+    const mockStorage = {
+      async getShelfSnapshot() { return []; },
+      async importEpubFiles(files) {
+        importCalls++;
+        if (importCalls === 1) {
+          await new Promise((r) => { releaseImport = r; });
+        }
+        return { imported: files.map((f) => ({ filename: f.name })), failed: [] };
+      }
+    };
+    const { document, dispatchReady } = loadHomeInSandbox({ mockStorage });
+    await dispatchReady();
+
+    document.dispatchEvent('drop', {
+      preventDefault() {},
+      dataTransfer: { files: [{ name: 'first.epub', size: 10 }, { name: 'readme.txt', size: 5 }] }
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    // 导入进行中再拖入一批，应被 _isImporting 拦截并弹出等待提示
+    document.dispatchEvent('drop', {
+      preventDefault() {},
+      dataTransfer: { files: [{ name: 'second.epub', size: 10 }] }
+    });
+    assert.equal(importCalls, 1);
+    assert.ok((document.getElementById('toast-container')?.textContent || '').includes('正在导入'));
+
+    releaseImport();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok((document.getElementById('toast-container')?.textContent || '').includes('已跳过 1 个非 EPUB 文件'));
+  });
+
+  test.it('Home 标注卡片对已淘汰书籍展示 需重导 徽章并使用语义高亮胶囊类', async () => {
+    const mockStorage = {
+      async getShelfSnapshot() {
+        return [{ id: 'ev1', title: 'Old Book', filename: 'old.epub', hasFile: false }];
+      },
+      async getAllHighlights() {
+        return {
+          ev1: [{ id: 'r:0:1:5', cfi: 'r:0:1:5', text: 'quoted', color: '#a5d6a7', note: '', timestamp: 1700000000000 }]
+        };
+      }
+    };
+    const { document, dispatchReady } = loadHomeInSandbox({ mockStorage });
+    await dispatchReady();
+    document.querySelector('.nav-btn[data-tab="annotations"]')?.click();
+    await new Promise((r) => setTimeout(r, 40));
+
+    const item = document.getElementById('annotations-container').querySelector('.annotation-item');
+    assert.ok(item);
+    assert.ok(item.innerHTML.includes('annotation-evicted-badge'));
+    assert.ok(item.innerHTML.includes('badge-green'));
+  });
+
 });
 
 
