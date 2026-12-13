@@ -1,6 +1,6 @@
 # EPUB Reader — Roadmap
 
-> 更新：2026-12-13（v3.1.1）
+> 更新：2026-12-13（v3.2.0）
 
 本文件只记录未来方向和仍需评估的工作。已完成版本、修复细节与历史演进统一归档到 `CHANGELOG.md`；架构约束与设计决策统一维护在 `docs/architecture.md`。
 
@@ -35,4 +35,4 @@
   - 影响：`bookMeta.time` 与速度样本偏大，ETA 偏乐观。
   - 验收：引入单 Reader 计时 leader（心跳租约或 BroadcastChannel 协调），非 leader 暂停计时；双标签回归验证只累计一份。
 
-> 注：原 `M3`（滚动模式 relocated 热路径写放大）与 `M12`（统一导航锁）已随 v3.0.0 原生引擎、500 ms 尾沿防抖与 `navLock + navQueue` 收口解决，详情见 `CHANGELOG.md`。
+> 注：原 `M3`（滚动模式 relocated 热路径写放大）与 `M12`（统一导航锁）已随 v3.2.0 原生引擎、500 ms 尾沿防抖与 `navLock + navQueue` 收口解决，详情见 `CHANGELOG.md`。

@@ -4,6 +4,16 @@
 
 ---
 
+## [3.2.0] - 2026-12-13
+
+### Changed (Architecture & Performance)
+- **核心工具收敛与单一 ZIP 解析器**：`Utils` 收敛路径/XHTML/TOC/导航原语，`EpubZip.validateEpubContainer` 取代 `storage.js` 重复解析。
+- **单向依赖注入与面板注册表**：`reader.js` 通过 `FeatureHooks` 注入业务能力，三层内核零反向引用；支持 `vertical-rl` 竖排方向键自动反转。
+- **点击态脚注判定**：移除渲染期全量 `a[href]` 扫描与 `removeAttribute('href')`，保留键盘 Tab 可达性，章渲染钩子耗时 `2.1 ms → 0.1 ms`；Method 4 倒序直读 ZIP 绕过章缓存。
+- **字数持久化与按需搜索语料**：`computeReadingUnitsOnly` 持久化 `books.speed.chapterUnits`，热开 0 ms 复用；搜索面板关闭自动释放语料内存，杜绝 `sectionHtmlCache` 污染。
+- **ZIP/CSS/渲染全链路提速**：单次切片读取 LFH+正文，支持 GB18030 文件名与 ZIP64；`getRewrittenCss` 缓存将 50 章重复改写从 `285.7 ms` 降至 `0.1 ms`；CSS 变量化 `userSheet` 与无 DOM 重排双栏尾页；同章翻页 `5.45 ms → 1.63 ms`；16 MB 窗口化 Blob URL LRU。
+- **存储层 O(1) 增量写入与聚合事务**：`updateHighlights`/`updateBookmarks` 改为差量写入，新增 `putHighlight`/`deleteHighlight`/`replaceHighlightId`/`putBookmark`/`deleteBookmark` 与 `getBookOpenBundle`/`recordBookOpened`。
+
 ## [3.1.2] - 2026-12-13
 
 ### fix
