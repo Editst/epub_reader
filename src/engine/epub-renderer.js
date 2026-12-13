@@ -315,6 +315,7 @@
       let stage = null;
       let baseSheet = null;
       let authorSheet = null;
+      let lastAuthorCssText = '';
       let userSheet = null;
 
       let book = null;
@@ -940,7 +941,11 @@
         if (hoisted.namespaces.length) sheetParts.push(hoisted.namespaces.join('\n'));
         if (hoisted.fontFaces.length) sheetParts.push(hoisted.fontFaces.join('\n'));
         if (hoisted.body) sheetParts.push(`@layer epub-author {\n${hoisted.body}\n}`);
-        authorSheet.replaceSync(sheetParts.join('\n'));
+        const nextAuthorCss = sheetParts.join('\n');
+        if (nextAuthorCss !== lastAuthorCssText) {
+          authorSheet.replaceSync(nextAuthorCss);
+          lastAuthorCssText = nextAuthorCss;
+        }
         if (stage?.classList) {
           if (needsReposition) stage.classList.add('is-positioning');
           else stage.classList.remove('is-positioning');
@@ -1012,7 +1017,11 @@
         if (allNamespaces.length) sheetParts.push(allNamespaces.join('\n'));
         if (allFontFaces.length) sheetParts.push(allFontFaces.join('\n'));
         if (blocks.length) sheetParts.push(`@layer epub-author {\n${blocks.join('\n')}\n}`);
-        authorSheet.replaceSync(sheetParts.join('\n'));
+        const nextAuthorCss = sheetParts.join('\n');
+        if (nextAuthorCss !== lastAuthorCssText) {
+          authorSheet.replaceSync(nextAuthorCss);
+          lastAuthorCssText = nextAuthorCss;
+        }
       }
 
       const scrolledCssMap = new Map();

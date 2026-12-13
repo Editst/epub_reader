@@ -494,6 +494,8 @@
       const sectionHtmlCache = new Map();
       const blobUrls = new Map();
       const pendingBlobUrls = new Map();
+      const rewrittenCssCache = new Map();
+      const pendingCssMap = new Map();
       let unitsResult = null;
       let unitsPromise = null;
       let corpusResult = null;
@@ -613,16 +615,31 @@
         return restored;
       }
 
-      async function getRewrittenCss(cssPath, seenSet = new Set()) {
+      async function getRewrittenCss(cssPath, seenSet = null) {
         if (destroyed || !cssPath) return '';
         const norm = (typeof zip.resolveCanonicalPath === 'function' ? zip.resolveCanonicalPath(cssPath) : '') ||
           EpubZip.normalizePath(cssPath);
-        if (seenSet.has(norm)) return '';
-        seenSet.add(norm);
+        const isTopLevel = !seenSet;
+        if (isTopLevel) {
+          if (rewrittenCssCache.has(norm)) return rewrittenCssCache.get(norm);
+          if (pendingCssMap.has(norm)) return pendingCssMap.get(norm);
+        }
+        const activeSeen = seenSet || new Set();
+        if (activeSeen.has(norm)) return '';
+        activeSeen.add(norm);
 
-        const cssText = await zip.readText(norm);
-        if (!cssText) return '';
-        return rewriteCssText(cssText, norm, seenSet);
+        const run = (async () => {
+          const cssText = await zip.readText(norm);
+          if (!cssText || destroyed) return '';
+          const rewritten = await rewriteCssText(cssText, norm, activeSeen);
+          if (isTopLevel && !destroyed) rewrittenCssCache.set(norm, rewritten);
+          return rewritten;
+        })().finally(() => {
+          if (isTopLevel && pendingCssMap.get(norm) === run) pendingCssMap.delete(norm);
+        });
+
+        if (isTopLevel) pendingCssMap.set(norm, run);
+        return run;
       }
 
       async function getCoverBlob() {
@@ -845,25 +862,38 @@
         return ensureSearchCorpus();
       }
 
-      // 异步检测前数章引用的 CSS 或 html/body 样式是否包含 vertical-rl（避免纯封面 spine[0] 掩盖正文竖排）
-      if (writingMode === 'horizontal-tb' && spine.length > 0) {
+      // 快速竖排检测：若已持久化 cachedMeta.writingMode 则 0ms 复用；否则仅扫 <head> 正则提取去重 CSS（免 3 次 DOMParser）
+      if (cachedMeta && (cachedMeta.writingMode === 'vertical-rl' || cachedMeta.writingMode === 'horizontal-tb')) {
+        writingMode = cachedMeta.writingMode;
+      } else if (writingMode === 'horizontal-tb' && spine.length > 0) {
         const scanCount = Math.min(3, spine.length);
+        const checkedCssPaths = new Set();
         for (let si = 0; si < scanCount && writingMode === 'horizontal-tb'; si++) {
           const htmlSample = await getSectionRawHtml(si);
+          const headEnd = htmlSample.search(/<\/head>/i);
+          const headSlice = headEnd >= 0 ? htmlSample.slice(0, headEnd + 7) : htmlSample.slice(0, 4096);
+          const bodyTagMatch = htmlSample.match(/<(?:html|body)\b[^>]*>/gi);
+          const inlineRoot = bodyTagMatch ? bodyTagMatch.join(' ') : '';
           if (
-            /<(?:html|body)\b[^>]*\bstyle\s*=\s*["'][^"']*writing-mode\s*:\s*vertical-rl/i.test(htmlSample) ||
-            _hasRootVerticalWritingMode(htmlSample)
+            /writing-mode\s*:\s*vertical-rl/i.test(inlineRoot) ||
+            _hasRootVerticalWritingMode(headSlice)
           ) {
             writingMode = 'vertical-rl';
             break;
           }
-          const sampleDoc = _parseXml(htmlSample);
-          for (const link of _byLocalName(sampleDoc, 'link')) {
-            const href = link.getAttribute('href') || '';
-            const rel = (link.getAttribute('rel') || '').toLowerCase();
-            if (!href || (rel && !rel.includes('stylesheet') && !href.toLowerCase().endsWith('.css'))) continue;
+          const linkRe = /<link\b([^>]*?)>/gi;
+          let lm;
+          while ((lm = linkRe.exec(headSlice)) !== null) {
+            const attrs = lm[1] || '';
+            const hrefM = attrs.match(/\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+            const href = hrefM ? (hrefM[1] || hrefM[2] || '') : '';
+            if (!href) continue;
+            const relM = attrs.match(/\brel\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+            const rel = (relM ? (relM[1] || relM[2] || '') : '').toLowerCase();
+            if (rel && !rel.includes('stylesheet') && !href.toLowerCase().endsWith('.css')) continue;
             const cssTarget = resolveHref(spine[si].zipPath, href).zipPath;
-            if (!cssTarget) continue;
+            if (!cssTarget || checkedCssPaths.has(cssTarget)) continue;
+            checkedCssPaths.add(cssTarget);
             const cssSample = await zip.readText(cssTarget);
             if (_hasRootVerticalWritingMode(cssSample)) {
               writingMode = 'vertical-rl';
@@ -916,6 +946,8 @@
             }
           }
           blobUrls.clear();
+          rewrittenCssCache.clear();
+          pendingCssMap.clear();
           sectionHtmlCache.clear();
           zip.close();
         }

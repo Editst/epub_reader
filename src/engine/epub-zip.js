@@ -6,12 +6,16 @@
   'use strict';
 
   const SIG_EOCD = 0x06054b50;
+  const SIG_ZIP64_EOCD = 0x06064b50;
   const SIG_ZIP64_LOCATOR = 0x07064b50;
   const SIG_CD = 0x02014b50;
   const SIG_LFH = 0x04034b50;
   const TAIL_MAX_BYTES = 65557;
+  const LFH_PREFETCH_EXTRA = 256;
   const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
   const latin1Decoder = new TextDecoder('latin1');
+  let gb18030Decoder = null;
+  try { gb18030Decoder = new TextDecoder('gb18030', { fatal: false }); } catch (_) {}
 
   function _collapsePathSegments(rawPath) {
     const parts = [];
@@ -40,8 +44,22 @@
     if ((flags & 0x800) || !decoded.includes('\uFFFD')) {
       return decoded;
     }
+    if (gb18030Decoder) {
+      const gbDecoded = gb18030Decoder.decode(nameBytes);
+      if (gbDecoded && !gbDecoded.includes('\uFFFD')) {
+        return gbDecoded;
+      }
+    }
     console.warn('[EpubZip] non-UTF-8 ZIP entry name detected, falling back to latin1');
     return latin1Decoder.decode(nameBytes);
+  }
+
+  function _readUint64Safe(dv, offset) {
+    const lo = dv.getUint32(offset, true);
+    const hi = dv.getUint32(offset + 4, true);
+    const val = hi * 4294967296 + lo;
+    if (!Number.isSafeInteger(val)) throw new Error('ZIP64 value exceeds safe integer range');
+    return val;
   }
 
   async function sliceBytes(source, start, end) {
@@ -133,21 +151,40 @@
       }
       if (eocdPos < 0) throw new Error('Invalid EPUB archive: EOCD not found');
 
-      const diskNum = tailDv.getUint16(eocdPos + 4, true);
-      const cdDisk = tailDv.getUint16(eocdPos + 6, true);
-      const diskEntries = tailDv.getUint16(eocdPos + 8, true);
-      const totalEntries = tailDv.getUint16(eocdPos + 10, true);
-      const cdSize = tailDv.getUint32(eocdPos + 12, true);
-      const cdOffset = tailDv.getUint32(eocdPos + 16, true);
+      let diskNum = tailDv.getUint16(eocdPos + 4, true);
+      let cdDisk = tailDv.getUint16(eocdPos + 6, true);
+      let diskEntries = tailDv.getUint16(eocdPos + 8, true);
+      let totalEntries = tailDv.getUint16(eocdPos + 10, true);
+      let cdSize = tailDv.getUint32(eocdPos + 12, true);
+      let cdOffset = tailDv.getUint32(eocdPos + 16, true);
 
-      if (
+      const hasZip64Locator = eocdPos >= 20 && tailDv.getUint32(eocdPos - 20, true) === SIG_ZIP64_LOCATOR;
+      const needsZip64 =
         diskEntries === 0xffff ||
         totalEntries === 0xffff ||
         cdSize === 0xffffffff ||
         cdOffset === 0xffffffff ||
-        (eocdPos >= 20 && tailDv.getUint32(eocdPos - 20, true) === SIG_ZIP64_LOCATOR)
-      ) {
-        throw new Error('ZIP64 archive is not supported');
+        hasZip64Locator;
+
+      if (needsZip64) {
+        if (!hasZip64Locator) {
+          throw new Error('Invalid ZIP64 archive: missing ZIP64 locator');
+        }
+        const z64EocdOffset = _readUint64Safe(tailDv, eocdPos - 12);
+        if (z64EocdOffset + 56 > totalSize) {
+          throw new Error('Invalid ZIP64 archive: ZIP64 EOCD out of bounds');
+        }
+        const z64Bytes = await sliceBytes(blobOrBuf, z64EocdOffset, z64EocdOffset + 56);
+        const z64Dv = new DataView(z64Bytes.buffer, z64Bytes.byteOffset, z64Bytes.byteLength);
+        if (z64Bytes.length < 56 || z64Dv.getUint32(0, true) !== SIG_ZIP64_EOCD) {
+          throw new Error('Invalid ZIP64 archive: bad ZIP64 EOCD signature');
+        }
+        diskNum = z64Dv.getUint32(16, true);
+        cdDisk = z64Dv.getUint32(20, true);
+        diskEntries = _readUint64Safe(z64Dv, 24);
+        totalEntries = _readUint64Safe(z64Dv, 32);
+        cdSize = _readUint64Safe(z64Dv, 40);
+        cdOffset = _readUint64Safe(z64Dv, 48);
       }
 
       if (diskNum !== 0 || cdDisk !== 0 || diskEntries !== totalEntries) {
@@ -169,18 +206,43 @@
         if (cdDv.getUint32(p, true) !== SIG_CD) break;
         const flags = cdDv.getUint16(p + 8, true);
         const method = cdDv.getUint16(p + 10, true);
-        const compSize = cdDv.getUint32(p + 20, true);
-        const uncompSize = cdDv.getUint32(p + 24, true);
+        let compSize = cdDv.getUint32(p + 20, true);
+        let uncompSize = cdDv.getUint32(p + 24, true);
         const nameLen = cdDv.getUint16(p + 28, true);
         const extraLen = cdDv.getUint16(p + 30, true);
         const commentLen = cdDv.getUint16(p + 32, true);
-        const lfhOffset = cdDv.getUint32(p + 42, true);
+        let lfhOffset = cdDv.getUint32(p + 42, true);
 
         if (p + 46 + nameLen + extraLen + commentLen > cdBytes.length) {
           throw new Error('Invalid EPUB archive: central directory entry out of bounds');
         }
         if (compSize === 0xffffffff || uncompSize === 0xffffffff || lfhOffset === 0xffffffff) {
-          throw new Error('ZIP64 archive is not supported');
+          let exPos = p + 46 + nameLen;
+          const exEnd = exPos + extraLen;
+          let resolved64 = false;
+          while (exPos + 4 <= exEnd) {
+            const headerId = cdDv.getUint16(exPos, true);
+            const dataSize = cdDv.getUint16(exPos + 2, true);
+            exPos += 4;
+            if (headerId === 0x0001 && exPos + dataSize <= exEnd) {
+              let cursor = exPos;
+              if (uncompSize === 0xffffffff && cursor + 8 <= exPos + dataSize) {
+                uncompSize = _readUint64Safe(cdDv, cursor); cursor += 8;
+              }
+              if (compSize === 0xffffffff && cursor + 8 <= exPos + dataSize) {
+                compSize = _readUint64Safe(cdDv, cursor); cursor += 8;
+              }
+              if (lfhOffset === 0xffffffff && cursor + 8 <= exPos + dataSize) {
+                lfhOffset = _readUint64Safe(cdDv, cursor); cursor += 8;
+              }
+              resolved64 = compSize !== 0xffffffff && uncompSize !== 0xffffffff && lfhOffset !== 0xffffffff;
+              break;
+            }
+            exPos += dataSize;
+          }
+          if (!resolved64) {
+            throw new Error('Invalid ZIP64 archive: missing ZIP64 extra field');
+          }
         }
 
         const rawName = _decodeZipName(cdBytes.subarray(p + 46, p + 46 + nameLen), flags);
@@ -190,7 +252,7 @@
         if (rawName && !rawName.endsWith('/') && !rawName.endsWith('\\')) {
           const name = normalizeEntryPath(rawName);
           if (name) {
-            const entry = { name, rawName, flags, method, compSize, uncompSize, lfhOffset };
+            const entry = { name, rawName, flags, method, compSize, uncompSize, lfhOffset, nameLen };
             entries.set(name, entry);
             lowerIndex.set(name.toLowerCase(), entry);
           }
@@ -237,20 +299,25 @@
           if (entry.lfhOffset + 30 > totalSize) {
             throw new Error('Corrupt ZIP local file header out of bounds: ' + entry.name);
           }
-          const lfhHeader = await sliceBytes(activeSource, entry.lfhOffset, entry.lfhOffset + 30);
-          if (lfhHeader.length < 30) throw new Error('Corrupt ZIP local file header: ' + entry.name);
-          const lfhDv = new DataView(lfhHeader.buffer, lfhHeader.byteOffset, lfhHeader.byteLength);
+          // Single-slice prefetch: read LFH + expected name + up to 256B extra + compressed payload in 1 I/O
+          const prefetchEnd = Math.min(totalSize, entry.lfhOffset + 30 + (entry.nameLen || 0) + LFH_PREFETCH_EXTRA + entry.compSize);
+          const chunk = await sliceBytes(activeSource, entry.lfhOffset, prefetchEnd);
+          if (chunk.length < 30) throw new Error('Corrupt ZIP local file header: ' + entry.name);
+          const lfhDv = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
           if (lfhDv.getUint32(0, true) !== SIG_LFH) {
             throw new Error('Invalid ZIP local file header signature: ' + entry.name);
           }
 
           const lfhNameLen = lfhDv.getUint16(26, true);
           const lfhExtraLen = lfhDv.getUint16(28, true);
-          const dataStart = entry.lfhOffset + 30 + lfhNameLen + lfhExtraLen;
+          const relDataStart = 30 + lfhNameLen + lfhExtraLen;
+          const dataStart = entry.lfhOffset + relDataStart;
           if (dataStart + entry.compSize > totalSize) {
             throw new Error('Corrupt ZIP entry data out of bounds: ' + entry.name);
           }
-          const compBytes = await sliceBytes(activeSource, dataStart, dataStart + entry.compSize);
+          const compBytes = (relDataStart + entry.compSize <= chunk.length)
+            ? chunk.subarray(relDataStart, relDataStart + entry.compSize)
+            : await sliceBytes(activeSource, dataStart, dataStart + entry.compSize);
 
           if (entry.method === 0) return compBytes;
           if (entry.method === 8) return inflateRaw(compBytes);
