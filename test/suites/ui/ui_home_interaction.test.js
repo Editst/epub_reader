@@ -37,14 +37,14 @@ function loadHomeInSandbox({ mockStorage = {}, mockPrefs = {} } = {}) {
   // 构建导航 tab 与 pane
   const tabBooks = createMockElement('tab-books', 'BUTTON');
   tabBooks.classList.add('nav-btn', 'active');
-  tabBooks.setAttribute('data-tab', 'books');
+  tabBooks.setAttribute('data-tab', 'shelf');
   const tabAnnotations = createMockElement('tab-annotations', 'BUTTON');
   tabAnnotations.classList.add('nav-btn');
   tabAnnotations.setAttribute('data-tab', 'annotations');
 
-  const paneBooks = createMockElement('pane-books', 'DIV');
+  const paneBooks = createMockElement('pane-shelf', 'DIV');
   paneBooks.classList.add('tab-pane', 'active');
-  paneBooks.id = 'pane-books';
+  paneBooks.id = 'pane-shelf';
   const paneAnnotations = createMockElement('pane-annotations', 'DIV');
   paneAnnotations.classList.add('tab-pane');
   paneAnnotations.id = 'pane-annotations';
@@ -115,6 +115,7 @@ function loadHomeInSandbox({ mockStorage = {}, mockPrefs = {} } = {}) {
     };
   }
 
+  const storageListeners = [];
   const windowMock = {
     document,
     EpubStorage: defaultStorage,

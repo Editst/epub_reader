@@ -58,31 +58,89 @@ global.TextEncoder = class { encode(s) { return Buffer.from(s, 'utf8'); } };
 
 // ── BroadcastChannel Mock ────────────────────────────────────────────────────
 const _bcRegistry = new Map();
+function _makeDomException(message, name) {
+  if (typeof DOMException === 'function') {
+    return new DOMException(message, name);
+  }
+  const err = new Error(message);
+  err.name = name;
+  return err;
+}
+
 class MockBroadcastChannel {
   constructor(name) {
     this.name = name;
     this.onmessage = null;
+    this.onmessageerror = null;
+    this._closed = false;
     if (!_bcRegistry.has(name)) _bcRegistry.set(name, new Set());
     _bcRegistry.get(name).add(this);
   }
   postMessage(data) {
+    if (this._closed) {
+      throw _makeDomException('BroadcastChannel is closed', 'InvalidStateError');
+    }
+    const cloned = _cloneIdbValue(data);
     const peers = _bcRegistry.get(this.name);
     if (!peers) return;
     for (const peer of peers) {
-      if (peer !== this && typeof peer.onmessage === 'function') {
-        setImmediate(() => peer.onmessage({ data }));
+      if (peer !== this && !peer._closed && typeof peer.onmessage === 'function') {
+        const msgCopy = _cloneIdbValue(cloned);
+        setImmediate(() => {
+          if (!peer._closed && typeof peer.onmessage === 'function') {
+            peer.onmessage({ data: msgCopy });
+          }
+        });
       }
     }
   }
   close() {
+    this._closed = true;
     const peers = _bcRegistry.get(this.name);
     if (peers) peers.delete(this);
   }
 }
 global.BroadcastChannel = MockBroadcastChannel;
 
-// ── In-Memory IndexedDB Mock (支持 v4/v5 增量升级、复合主键、索引与多表事务) ─
+// ── In-Memory IndexedDB Mock (支持 v4/v5 增量升级、事务回滚、失活检查与克隆语义) ─
 const _idbDatabases = new Map();
+
+function _isMockBlobLike(val) {
+  return Boolean(
+    val &&
+    typeof val === 'object' &&
+    !(val instanceof Blob) &&
+    Number.isFinite(val.size) &&
+    (typeof val.arrayBuffer === 'function' || typeof val.slice === 'function')
+  );
+}
+
+function _cloneIdbValue(val) {
+  if (val === null || typeof val !== 'object') {
+    if (typeof val === 'function' || typeof val === 'symbol') {
+      throw _makeDomException('Failed to clone non-serializable value', 'DataCloneError');
+    }
+    return val;
+  }
+  if (val instanceof Blob || val instanceof ArrayBuffer || ArrayBuffer.isView(val) || val instanceof Date) {
+    return structuredClone(val);
+  }
+  if (_isMockBlobLike(val)) {
+    return val;
+  }
+  if (Array.isArray(val)) {
+    return val.map((item) => _cloneIdbValue(item));
+  }
+  const proto = Object.getPrototypeOf(val);
+  if (proto === Object.prototype || proto === null) {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = _cloneIdbValue(v);
+    }
+    return out;
+  }
+  return structuredClone(val);
+}
 
 function _extractKey(keyPath, record) {
   if (!record || typeof record !== 'object') return undefined;
@@ -92,10 +150,6 @@ function _extractKey(keyPath, record) {
   return record[keyPath];
 }
 
-function _encodeSingleKey(val) {
-  return JSON.stringify(val);
-}
-
 class MockObjectStore {
   constructor(storeDef, tx) {
     this.def = storeDef;
@@ -103,19 +157,59 @@ class MockObjectStore {
     this.tx = tx;
   }
 
+  _assertActiveSync() {
+    if (this.tx._aborted || this.tx._finished || !this.tx._active) {
+      throw _makeDomException('The transaction is not active.', 'TransactionInactiveError');
+    }
+  }
+
+  _assertWritable() {
+    this._assertActiveSync();
+    if (this.tx.mode !== 'readwrite') {
+      throw _makeDomException('Attempted to mutate in a readonly transaction.', 'ReadOnlyError');
+    }
+  }
+
   _makeReq(executor) {
+    this._assertActiveSync();
     const req = { result: undefined, error: null, onsuccess: null, onerror: null };
     const tx = this.tx;
     tx._pending++;
     tx._gate.then(() => {
       queueMicrotask(() => {
+        if (tx._aborted) {
+          const abortErr = _makeDomException('Transaction was aborted', 'AbortError');
+          req.error = abortErr;
+          if (typeof req.onerror === 'function') {
+            tx._inCallback++;
+            try { req.onerror({ target: req }); } finally { tx._inCallback--; }
+          }
+          tx._pending--;
+          tx._maybeScheduleComplete();
+          return;
+        }
+        tx._ensureStarted();
+        tx._inCallback++;
         try {
           req.result = executor();
           if (typeof req.onsuccess === 'function') req.onsuccess({ target: req });
         } catch (err) {
           req.error = err;
-          if (typeof req.onerror === 'function') req.onerror({ target: req });
+          let prevented = false;
+          const ev = {
+            target: req,
+            defaultPrevented: false,
+            preventDefault() {
+              prevented = true;
+              this.defaultPrevented = true;
+            }
+          };
+          if (typeof req.onerror === 'function') req.onerror(ev);
+          if (!prevented && !tx._aborted && !tx._finished) {
+            tx._failWithError(err);
+          }
         } finally {
+          tx._inCallback--;
           tx._pending--;
           tx._maybeScheduleComplete();
         }
@@ -125,9 +219,24 @@ class MockObjectStore {
   }
 
   put(record) {
+    this._assertWritable();
+    const cloned = _cloneIdbValue(record);
     return this._makeReq(() => {
-      const k = _extractKey(this.def.keyPath, record);
-      this.def.records.set(k, record);
+      const k = _extractKey(this.def.keyPath, cloned);
+      this.def.records.set(k, cloned);
+      return k;
+    });
+  }
+
+  add(record) {
+    this._assertWritable();
+    const cloned = _cloneIdbValue(record);
+    return this._makeReq(() => {
+      const k = _extractKey(this.def.keyPath, cloned);
+      if (this.def.records.has(k)) {
+        throw _makeDomException('Key already exists in object store', 'ConstraintError');
+      }
+      this.def.records.set(k, cloned);
       return k;
     });
   }
@@ -135,12 +244,12 @@ class MockObjectStore {
   get(key) {
     return this._makeReq(() => {
       const k = Array.isArray(this.def.keyPath) ? JSON.stringify(key) : key;
-      return this.def.records.get(k);
+      return _cloneIdbValue(this.def.records.get(k));
     });
   }
 
   getAll() {
-    return this._makeReq(() => Array.from(this.def.records.values()));
+    return this._makeReq(() => Array.from(this.def.records.values(), (v) => _cloneIdbValue(v)));
   }
 
   count(key) {
@@ -152,6 +261,7 @@ class MockObjectStore {
   }
 
   delete(key) {
+    this._assertWritable();
     return this._makeReq(() => {
       const k = Array.isArray(this.def.keyPath) ? JSON.stringify(key) : key;
       this.def.records.delete(k);
@@ -159,6 +269,7 @@ class MockObjectStore {
   }
 
   clear() {
+    this._assertWritable();
     return this._makeReq(() => {
       this.def.records.clear();
     });
@@ -174,13 +285,14 @@ class MockObjectStore {
           const out = [];
           for (const rec of self.def.records.values()) {
             if (queryKey === undefined || rec[idxDef.keyPath] === queryKey) {
-              out.push(rec);
+              out.push(_cloneIdbValue(rec));
             }
           }
           return out;
         });
       },
       openCursor(queryKey = null, direction = 'next') {
+        self._assertActiveSync();
         const req = { result: null, error: null, onsuccess: null, onerror: null };
         const tx = self.tx;
         let entries = null;
@@ -189,34 +301,60 @@ class MockObjectStore {
           tx._pending++;
           tx._gate.then(() => {
             queueMicrotask(() => {
-              if (!entries) {
-                entries = Array.from(self.def.records.entries())
-                  .filter(([, rec]) => queryKey === null || queryKey === undefined || rec[idxDef.keyPath] === queryKey);
-                entries.sort((a, b) => {
-                  const va = a[1][idxDef.keyPath] ?? 0;
-                  const vb = b[1][idxDef.keyPath] ?? 0;
-                  if (va === vb) return 0;
-                  return direction === 'prev' ? (va < vb ? 1 : -1) : (va > vb ? 1 : -1);
-                });
-              }
-              if (idx >= entries.length) {
-                req.result = null;
-                if (typeof req.onsuccess === 'function') req.onsuccess({ target: req });
+              if (tx._aborted) {
+                req.error = _makeDomException('Transaction was aborted', 'AbortError');
+                if (typeof req.onerror === 'function') {
+                  tx._inCallback++;
+                  try { req.onerror({ target: req }); } finally { tx._inCallback--; }
+                }
                 tx._pending--;
                 tx._maybeScheduleComplete();
                 return;
               }
-              const [pk, val] = entries[idx++];
-              req.result = {
-                primaryKey: pk,
-                key: val[idxDef.keyPath],
-                value: val,
-                delete: () => { self.def.records.delete(pk); },
-                continue: () => step()
-              };
-              if (typeof req.onsuccess === 'function') req.onsuccess({ target: req });
-              tx._pending--;
-              tx._maybeScheduleComplete();
+              tx._ensureStarted();
+              tx._inCallback++;
+              try {
+                if (!entries) {
+                  entries = Array.from(self.def.records.entries())
+                    .filter(([, rec]) => queryKey === null || queryKey === undefined || rec[idxDef.keyPath] === queryKey);
+                  entries.sort((a, b) => {
+                    const va = a[1][idxDef.keyPath] ?? 0;
+                    const vb = b[1][idxDef.keyPath] ?? 0;
+                    if (va === vb) return 0;
+                    return direction === 'prev' ? (va < vb ? 1 : -1) : (va > vb ? 1 : -1);
+                  });
+                }
+                if (idx >= entries.length) {
+                  req.result = null;
+                  if (typeof req.onsuccess === 'function') req.onsuccess({ target: req });
+                } else {
+                  const [pk, val] = entries[idx++];
+                  req.result = {
+                    primaryKey: pk,
+                    key: val[idxDef.keyPath],
+                    value: _cloneIdbValue(val),
+                    delete: () => {
+                      self._assertWritable();
+                      return self._makeReq(() => {
+                        self.def.records.delete(pk);
+                      });
+                    },
+                    continue: () => {
+                      self._assertActiveSync();
+                      step();
+                    }
+                  };
+                  if (typeof req.onsuccess === 'function') req.onsuccess({ target: req });
+                }
+              } catch (err) {
+                req.error = err;
+                if (typeof req.onerror === 'function') req.onerror({ target: req });
+                if (!tx._aborted && !tx._finished) tx._failWithError(err);
+              } finally {
+                tx._inCallback--;
+                tx._pending--;
+                tx._maybeScheduleComplete();
+              }
             });
           });
         };
@@ -227,6 +365,7 @@ class MockObjectStore {
   }
 
   openCursor() {
+    this._assertActiveSync();
     const req = { result: null, error: null, onsuccess: null, onerror: null };
     const tx = this.tx;
     let entries = null;
@@ -235,24 +374,50 @@ class MockObjectStore {
       tx._pending++;
       tx._gate.then(() => {
         queueMicrotask(() => {
-          if (!entries) entries = Array.from(this.def.records.entries());
-          if (idx >= entries.length) {
-            req.result = null;
-            if (typeof req.onsuccess === 'function') req.onsuccess({ target: req });
+          if (tx._aborted) {
+            req.error = _makeDomException('Transaction was aborted', 'AbortError');
+            if (typeof req.onerror === 'function') {
+              tx._inCallback++;
+              try { req.onerror({ target: req }); } finally { tx._inCallback--; }
+            }
             tx._pending--;
             tx._maybeScheduleComplete();
             return;
           }
-          const [pk, val] = entries[idx++];
-          req.result = {
-            primaryKey: Array.isArray(this.def.keyPath) ? JSON.parse(pk) : pk,
-            value: val,
-            delete: () => { this.def.records.delete(pk); },
-            continue: () => step()
-          };
-          if (typeof req.onsuccess === 'function') req.onsuccess({ target: req });
-          tx._pending--;
-          tx._maybeScheduleComplete();
+          tx._ensureStarted();
+          tx._inCallback++;
+          try {
+            if (!entries) entries = Array.from(this.def.records.entries());
+            if (idx >= entries.length) {
+              req.result = null;
+              if (typeof req.onsuccess === 'function') req.onsuccess({ target: req });
+            } else {
+              const [pk, val] = entries[idx++];
+              req.result = {
+                primaryKey: Array.isArray(this.def.keyPath) ? JSON.parse(pk) : pk,
+                value: _cloneIdbValue(val),
+                delete: () => {
+                  this._assertWritable();
+                  return this._makeReq(() => {
+                    this.def.records.delete(pk);
+                  });
+                },
+                continue: () => {
+                  this._assertActiveSync();
+                  step();
+                }
+              };
+              if (typeof req.onsuccess === 'function') req.onsuccess({ target: req });
+            }
+          } catch (err) {
+            req.error = err;
+            if (typeof req.onerror === 'function') req.onerror({ target: req });
+            if (!tx._aborted && !tx._finished) tx._failWithError(err);
+          } finally {
+            tx._inCallback--;
+            tx._pending--;
+            tx._maybeScheduleComplete();
+          }
         });
       });
     };
@@ -266,8 +431,9 @@ function _createDbInstance(name) {
     _idbDatabases.set(name, { version: 0, stores: new Map(), rwTail: Promise.resolve() });
   }
   const state = _idbDatabases.get(name);
-  return {
+  const instance = {
     state,
+    _closed: false,
     objectStoreNames: {
       contains: (storeName) => state.stores.has(storeName)
     },
@@ -290,6 +456,9 @@ function _createDbInstance(name) {
       state.stores.delete(storeName);
     },
     transaction(storeNames, mode = 'readonly') {
+      if (instance._closed) {
+        throw _makeDomException('Database connection is closing or closed.', 'InvalidStateError');
+      }
       const names = Array.isArray(storeNames) ? storeNames : [storeNames];
       let release = null;
       const isReadWrite = mode === 'readwrite';
@@ -297,25 +466,95 @@ function _createDbInstance(name) {
       if (isReadWrite) {
         state.rwTail = new Promise((r) => { release = r; });
       }
+      let snapshots = null;
+      let started = false;
       const tx = {
+        mode,
         oncomplete: null,
         onerror: null,
         onabort: null,
         error: null,
         _gate: gate,
         _pending: 0,
+        _inCallback: 0,
+        _active: true,
+        _aborted: false,
         _finished: false,
-        _completeTimer: null,
+        _completeScheduled: false,
+        _ensureStarted() {
+          if (started) return;
+          started = true;
+          if (isReadWrite) {
+            snapshots = new Map();
+            for (const sName of names) {
+              const def = state.stores.get(sName);
+              if (def) {
+                snapshots.set(sName, new Map(def.records));
+              }
+            }
+          }
+        },
+        _rollback() {
+          if (!snapshots) return;
+          for (const [sName, prevMap] of snapshots.entries()) {
+            const def = state.stores.get(sName);
+            if (def) {
+              def.records = prevMap;
+            }
+          }
+          snapshots = null;
+        },
+        _finishRelease() {
+          tx._active = false;
+          if (release) {
+            const rel = release;
+            release = null;
+            rel();
+          }
+        },
+        _failWithError(err) {
+          if (tx._finished || tx._aborted) return;
+          tx.error = err;
+          if (typeof tx.onerror === 'function') tx.onerror({ target: tx });
+          tx.abort();
+        },
+        abort() {
+          if (tx._finished || tx._aborted) return;
+          tx._aborted = true;
+          tx._active = false;
+          tx._rollback();
+          queueMicrotask(() => {
+            if (tx._finished) return;
+            if (tx._pending === 0) {
+              tx._finished = true;
+              tx._finishRelease();
+              if (typeof tx.onabort === 'function') tx.onabort({ target: tx });
+            }
+          });
+        },
         _maybeScheduleComplete() {
-          if (tx._finished || tx._pending > 0) return;
-          if (tx._completeTimer) clearTimeout(tx._completeTimer);
-          tx._completeTimer = setTimeout(() => {
-            tx._completeTimer = null;
-            if (tx._finished || tx._pending > 0) return;
+          if (tx._finished || tx._pending > 0 || tx._inCallback > 0) return;
+          if (tx._aborted) {
             tx._finished = true;
-            if (release) release();
-            if (typeof tx.oncomplete === 'function') tx.oncomplete();
-          }, 0);
+            tx._finishRelease();
+            if (typeof tx.onabort === 'function') tx.onabort({ target: tx });
+            return;
+          }
+          if (tx._completeScheduled) return;
+          tx._completeScheduled = true;
+          queueMicrotask(() => {
+            tx._completeScheduled = false;
+            if (tx._finished || tx._pending > 0 || tx._inCallback > 0) return;
+            if (tx._aborted) {
+              tx._finished = true;
+              tx._finishRelease();
+              if (typeof tx.onabort === 'function') tx.onabort({ target: tx });
+              return;
+            }
+            tx._finished = true;
+            tx._finishRelease();
+            if (typeof tx.oncomplete === 'function') tx.oncomplete({ target: tx });
+          });
         }
       };
       tx.objectStore = (storeName) => {
@@ -326,15 +565,21 @@ function _createDbInstance(name) {
         if (!def) throw new Error(`Store "${storeName}" not found`);
         return new MockObjectStore(def, tx);
       };
-      gate.then(() => {
-        queueMicrotask(() => tx._maybeScheduleComplete());
+      // 同步创建周期结束后才根据 pending 决定是否自动提交；若期间有 await 非 IDB 微任务，会在第2个微任务检查点自动失活提交
+      queueMicrotask(() => {
+        gate.then(() => {
+          queueMicrotask(() => tx._maybeScheduleComplete());
+        });
       });
       return tx;
     },
-    close() {},
+    close() {
+      instance._closed = true;
+    },
     onversionchange: null,
     onclose: null
   };
+  return instance;
 }
 
 global.indexedDB = {

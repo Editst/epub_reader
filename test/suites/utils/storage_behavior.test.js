@@ -746,8 +746,8 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
   });
 
   test.it('importBookFile 接受有效 Blob 且写入 books 元数据与 files 二进制表', async () => {
-    const blob = new Blob([new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 2, 3, 4])], { type: 'application/epub+zip' });
-    const { bookId } = await EpubStorage.importBookFile(blob, 'valid_header.epub', { skipLRU: true });
+    const fileObj = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 2, 3, 4])], 'valid_header.epub', { type: 'application/epub+zip' });
+    const { bookId } = await EpubStorage.importBookFile(fileObj, { skipLRU: true });
     const meta = await EpubStorage.getBookMeta(bookId);
     const fileRec = await EpubStorage.getFile(bookId);
     assert.equal(meta.hasFile, true);
