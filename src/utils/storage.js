@@ -1,22 +1,27 @@
 /**
  * src/utils/storage.js
- * 统一存储抽象层 — 单一 IndexedDB v5 存储引擎，所有持久化操作的唯一入口。
+ * 统一存储抽象层 — 单一 IndexedDB v6 存储引擎，所有持久化操作的唯一入口。
  *
- * IndexedDB Schema (EpubReaderDB, version = 5):
- *   - kv         (keyPath: 'key')                 preferences / migrated_v5 / migrated_anchor_v1 / backups
+ * IndexedDB Schema (EpubReaderDB, version = 6):
+ *   - kv         (keyPath: 'key')                 preferences
  *   - books      (keyPath: 'id')                  { id, title, author, filename, lastOpened, hasFile, fileTs, epoch, pos, time, speed }
  *   - highlights (keyPath: ['bookId', 'id'], idx: by_bookId, by_timestamp)
  *   - bookmarks  (keyPath: ['bookId', 'id'], idx: by_bookId)
  *   - covers     (keyPath: 'bookId')              { bookId, blob }
  *   - files      (keyPath: 'bookId')              { bookId, blob, filename?, timestamp? }
- *   - (过渡期兼容旧 locations 表)
  */
 (function () {
   'use strict';
 
   const DB_NAME = 'EpubReaderDB';
-  const DB_VERSION = 5;
+  const DB_VERSION = 6;
   const SYNC_CHANNEL_NAME = 'epub-reader-sync';
+  const LEGACY_KV_KEYS = Object.freeze([
+    'migrated_v5',
+    'migrated_anchor_v1',
+    'backup_v4_snapshot',
+    'backup_anchor_v1_snapshot'
+  ]);
   const DEFAULT_PREFERENCES = Object.freeze({
     theme:           'light',
     homeTheme:       null,
@@ -37,8 +42,7 @@
     highlights: 'highlights',
     bookmarks: 'bookmarks',
     covers: 'covers',
-    files: 'files',
-    locations: 'locations'
+    files: 'files'
   });
 
   function _newEpoch() {
@@ -86,7 +90,7 @@
       }, cooldown);
     },
 
-    async _connectRaw() {
+    async connect() {
       if (this._retryCount >= this._retryLimit) {
         throw new Error(`[Storage] IDB connection failed ${this._retryLimit} times consecutively. Refusing further retries.`);
       }
@@ -111,12 +115,9 @@
 
         request.onupgradeneeded = (e) => {
           const db = e.target.result;
-          const oldVersion = e.oldVersion || 0;
 
-          if (oldVersion > 0 && oldVersion < 4) {
-            if (db.objectStoreNames.contains(STORES.files)) db.deleteObjectStore(STORES.files);
-            if (db.objectStoreNames.contains(STORES.covers)) db.deleteObjectStore(STORES.covers);
-            if (db.objectStoreNames.contains(STORES.locations)) db.deleteObjectStore(STORES.locations);
+          if (db.objectStoreNames.contains('locations')) {
+            db.deleteObjectStore('locations');
           }
 
           if (!db.objectStoreNames.contains(STORES.kv)) {
@@ -139,6 +140,14 @@
           }
           if (!db.objectStoreNames.contains(STORES.files)) {
             db.createObjectStore(STORES.files, { keyPath: 'bookId' });
+          }
+
+          const upgradeTx = e.target.transaction;
+          if (upgradeTx && db.objectStoreNames.contains(STORES.kv)) {
+            const kvStore = upgradeTx.objectStore(STORES.kv);
+            for (const key of LEGACY_KV_KEYS) {
+              kvStore.delete(key);
+            }
           }
         };
 
@@ -185,24 +194,11 @@
       return connectionPromise;
     },
 
-    async connect() {
-      const db = await this._connectRaw();
-      if (typeof window !== 'undefined' && window.LegacyMigration && typeof window.LegacyMigration.ensureMigrated === 'function') {
-        await window.LegacyMigration.ensureMigrated(this);
-      }
-      return db;
-    },
-
     async _kvGet(db, key) {
       if (!db.objectStoreNames.contains(STORES.kv)) return undefined;
       const tx = db.transaction(STORES.kv, 'readonly');
       const rec = await _reqToPromise(tx.objectStore(STORES.kv).get(key));
       return rec ? rec.value : undefined;
-    },
-
-    async getKv(key) {
-      const db = await this.connect();
-      return this._kvGet(db, key);
     },
 
     async _runReadWriteTx(storeNames, label, fn) {
@@ -222,12 +218,6 @@
         }
         throw err;
       }
-    },
-
-    async setKv(key, value) {
-      await this._runReadWriteTx(STORES.kv, `setKv:${key}`, (tx) => {
-        tx.objectStore(STORES.kv).put({ key, value });
-      });
     },
 
     // ── BroadcastChannel Sync & Theme Mirror ─────────────────────────────────
@@ -375,11 +365,6 @@
       return valid;
     },
 
-    async getRecentBooks() {
-      const books = await this.getShelfSnapshot();
-      return books.slice(0, 20);
-    },
-
     // ── Book Meta (pos, time, speed, epoch) ──────────────────────────────────
 
     async getBookMeta(bookId) {
@@ -434,17 +419,16 @@
       return Number.isFinite(storedAt) && storedAt > observedAt;
     },
 
-    async savePosition(bookId, cfiOrAnchor, percentage = null, locator = undefined, observedAt = undefined, expectedEpoch = undefined) {
+    async savePosition(bookId, anchor, percentage = null, observedAt = undefined, expectedEpoch = undefined) {
       if (!bookId) return undefined;
       return this._mutateBookRecord(bookId, expectedEpoch, (current) => {
         if (this._isStalePositionWrite(current, observedAt)) return false;
         current.pos = {
-          cfi: cfiOrAnchor,
-          anchor: cfiOrAnchor,
+          cfi: anchor,
+          anchor,
           percentage: Number.isFinite(percentage) ? Math.min(100, Math.max(0, percentage)) : null,
           timestamp: Date.now()
         };
-        if (locator !== undefined && this._isRecord(locator)) current.pos.locator = locator;
         if (Number.isFinite(observedAt)) current.pos.observedAt = observedAt;
         return current;
       });
@@ -507,7 +491,6 @@
             percentage: Number.isFinite(pos.percentage) ? Math.min(100, Math.max(0, pos.percentage)) : null,
             timestamp: Date.now()
           };
-          if (pos.locator !== undefined && this._isRecord(pos.locator)) current.pos.locator = pos.locator;
           if (Number.isFinite(pos.observedAt)) current.pos.observedAt = pos.observedAt;
         }
 
@@ -906,15 +889,12 @@
 
     async removeBook(bookId) {
       if (!bookId) return;
-      const db = await this.connect();
       const stores = [STORES.books, STORES.highlights, STORES.bookmarks, STORES.covers, STORES.files];
-      if (db.objectStoreNames.contains(STORES.locations)) stores.push(STORES.locations);
 
       await this._runReadWriteTx(stores, `removeBook:${bookId}`, async (tx) => {
         tx.objectStore(STORES.books).delete(bookId);
         tx.objectStore(STORES.covers).delete(bookId);
         tx.objectStore(STORES.files).delete(bookId);
-        if (stores.includes(STORES.locations)) tx.objectStore(STORES.locations).delete(bookId);
 
         await this._deleteByBookIdIndex(tx.objectStore(STORES.highlights), bookId);
         await this._deleteByBookIdIndex(tx.objectStore(STORES.bookmarks), bookId);
@@ -925,9 +905,7 @@
     },
 
     async removeAllBooks() {
-      const db = await this.connect();
       const stores = [STORES.books, STORES.highlights, STORES.bookmarks, STORES.covers, STORES.files];
-      if (db.objectStoreNames.contains(STORES.locations)) stores.push(STORES.locations);
 
       await this._runReadWriteTx(stores, 'removeAllBooks', (tx) => {
         for (const s of stores) {
@@ -1270,7 +1248,7 @@
             ? Math.min(100, Math.max(0, raw.pos.percentage))
             : null
         };
-        if (!this._isRecord(pos.locator)) delete pos.locator;
+        delete pos.locator;
       }
       return {
         ...raw,

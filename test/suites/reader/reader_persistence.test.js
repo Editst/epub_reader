@@ -88,8 +88,8 @@ test.describe('ReaderPersistence', () => {
     };
 
     const writes = [];
-    EpubStorage.savePosition = async (bookId, anchor, percent, locator, observedAt, expectedEpoch) => {
-      writes.push({ bookId, anchor, percent, locator, observedAt, expectedEpoch });
+    EpubStorage.savePosition = async (bookId, anchor, percent, observedAt, expectedEpoch) => {
+      writes.push({ bookId, anchor, percent, observedAt, expectedEpoch });
     };
 
     persistence.schedulePositionSave('book-1', 'p:0:10', 10.0, 1000, 'epoch-1');
@@ -108,7 +108,6 @@ test.describe('ReaderPersistence', () => {
       bookId: 'book-1',
       anchor: 'p:0:20',
       percent: 20.0,
-      locator: undefined,
       observedAt: 2000,
       expectedEpoch: 'epoch-1'
     });
@@ -123,7 +122,7 @@ test.describe('ReaderPersistence', () => {
     global.clearTimeout = () => {};
 
     const writes = [];
-    EpubStorage.savePosition = async (bookId, anchor, percent, _loc, observedAt, epoch) => {
+    EpubStorage.savePosition = async (bookId, anchor, percent, observedAt, epoch) => {
       writes.push({ bookId, anchor, percent, observedAt, epoch });
     };
 

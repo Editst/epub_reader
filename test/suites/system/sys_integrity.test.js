@@ -51,7 +51,6 @@ test.describe('项目工程完整性检查', () => {
   test.it('本地工具单例使用 IIFE 并显式导出到 window', () => {
     const modules = [
       ['src/utils/utils.js', 'Utils'],
-      ['src/utils/legacy-migration.js', 'LegacyMigration'],
       ['src/utils/storage.js', 'EpubStorage']
     ];
 
@@ -60,6 +59,7 @@ test.describe('项目工程完整性检查', () => {
       assert.match(source, /\(function \(\) \{\s*'use strict';/);
       assert.ok(source.includes(`window.${exportName} = ${exportName};`));
     }
+    assert.equal(fs.existsSync('src/utils/legacy-migration.js'), false, '已移除 legacy-migration.js');
   });
 
   test.it('全项目 style.* 写入约束 (含豁免清单)', () => {
@@ -82,19 +82,16 @@ test.describe('项目工程完整性检查', () => {
     const expectations = {
       'src/popup/popup.html': [
         '../utils/utils.js',
-        '../utils/legacy-migration.js',
         '../utils/storage.js',
         'popup.js',
       ],
       'src/home/home.html': [
         '../utils/utils.js',
-        '../utils/legacy-migration.js',
         '../utils/storage.js',
         'home.js',
       ],
       'src/reader/reader.html': [
         '../utils/utils.js',
-        '../utils/legacy-migration.js',
         '../utils/storage.js',
         '../engine/epub-zip.js',
         '../engine/epub-anchor.js',
@@ -119,6 +116,7 @@ test.describe('项目工程完整性检查', () => {
         .map((m) => m[1]);
 
       assert.deepEqual(scripts, expectedScripts, `${file} 脚本加载顺序不符`);
+      assert.ok(!scripts.includes('../utils/legacy-migration.js'), `${file} 不应引用已移除的 legacy-migration.js`);
       assert.ok(scripts.every((src) => !src.startsWith('../lib/')), `${file} 不应引用第三方库`);
       assert.ok(scripts.every((src) => !src.includes('?')), `${file} 本地脚本不应使用查询串刷新缓存`);
     }

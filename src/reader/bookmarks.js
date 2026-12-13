@@ -139,7 +139,7 @@
     },
 
     _findBookmarkIndex(bookmarks, anchor, chapterName, percent) {
-      const exact = bookmarks.findIndex((b) => (b.id || b.cfi) === anchor || b.legacyCfi === anchor);
+      const exact = bookmarks.findIndex((b) => (b.id || b.cfi) === anchor);
       if (exact >= 0) return exact;
       if (!Number.isFinite(percent)) return -1;
       return bookmarks.findIndex((b) =>

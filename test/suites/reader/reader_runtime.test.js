@@ -98,7 +98,6 @@ function createFakeRenderer(options = {}) {
 test.describe('ReaderRuntime', () => {
   const origEpubBook = global.EpubBook;
   const origEpubRenderer = global.EpubRenderer;
-  const origLegacyMigration = global.LegacyMigration;
   const origPrefs = EpubStorage.getPreferences;
   const origMeta = EpubStorage.getBookMeta;
   const origSaveMeta = EpubStorage.saveBookIdentity;
@@ -121,15 +120,11 @@ test.describe('ReaderRuntime', () => {
     EpubStorage.savePreferences = async () => {};
     EpubStorage.getHighlights = async () => [];
     EpubStorage.getBookmarks = async () => [];
-    global.LegacyMigration = {
-      async migrateAnchorsIfNeeded() { return { skipped: true }; }
-    };
   });
 
   test.afterEach(() => {
     global.EpubBook = origEpubBook;
     global.EpubRenderer = origEpubRenderer;
-    global.LegacyMigration = origLegacyMigration;
     EpubStorage.getPreferences = origPrefs;
     EpubStorage.getBookMeta = origMeta;
     EpubStorage.saveBookIdentity = origSaveMeta;
@@ -143,7 +138,7 @@ test.describe('ReaderRuntime', () => {
     EpubStorage.getBookmarks = origGetBookmarks;
   });
 
-  test.it('纯辅助函数 isTocHrefMatch / findTocItem / parseLegacyCfiApprox / resolveTargetToNative 准确', () => {
+  test.it('纯辅助函数 isTocHrefMatch / findTocItem / resolveTargetToNative 准确', () => {
     assert.equal(ReaderRuntime.isTocHrefMatch('text/ch1.xhtml', 'OEBPS/text/ch1.xhtml#p1'), true);
     assert.equal(ReaderRuntime.isTocHrefMatch('text/ch1.xhtml', 'OEBPS/text/ch10.xhtml'), false);
 
@@ -152,22 +147,13 @@ test.describe('ReaderRuntime', () => {
     ];
     assert.equal(ReaderRuntime.getTocItemLabel(ReaderRuntime.findTocItem(toc, 'OEBPS/s1.xhtml#a')), 'Sec 1.1');
 
-    assert.deepEqual(ReaderRuntime.parseLegacyCfiApprox('epubcfi(/6/6!/4/2:0)'), { spineIndex: 2, offset: 0 });
-    assert.equal(ReaderRuntime.parseLegacyCfiApprox('r:1:5:9'), null);
-
     const mockBook = { spine: [{}, {}, {}] };
     assert.equal(ReaderRuntime.resolveTargetToNative(mockBook, 'p:1:42'), 'p:1:42');
-    assert.equal(
-      ReaderRuntime.resolveTargetToNative(mockBook, 'epubcfi(/6/4!/4/2:0)', [
-        { legacyCfi: 'epubcfi(/6/4!/4/2:0)', anchor: 'r:1:12:20' }
-      ]),
-      'r:1:12:20'
-    );
-    assert.equal(ReaderRuntime.resolveTargetToNative(mockBook, 'epubcfi(/6/6!/4/2:0)', []), 'p:2:0');
+    assert.equal(ReaderRuntime.resolveTargetToNative(mockBook, 'r:1:12:20#2'), 'r:1:12:20');
     assert.equal(ReaderRuntime.resolveTargetToNative(mockBook, 'chapter2.xhtml#fn1'), 'chapter2.xhtml#fn1');
   });
 
-  test.it('openBook 先挂载模块再执行首次渲染，迁移锚点并跳过脚注 link-click 默认跳转', async () => {
+  test.it('openBook 先挂载模块再执行首次渲染，并跳过脚注 link-click 默认跳转', async () => {
     const order = [];
     const renderer = createFakeRenderer({
       onDisplay: () => { order.push('display'); }
@@ -182,9 +168,6 @@ test.describe('ReaderRuntime', () => {
       destroy() { order.push('book.destroy'); }
     };
 
-    global.LegacyMigration = {
-      async migrateAnchorsIfNeeded() { order.push('migrate'); return { skipped: false }; }
-    };
     global.EpubBook = { async open() { order.push('book.open'); return fakeBook; } };
     global.EpubRenderer = { create() { return renderer; } };
 
@@ -204,7 +187,6 @@ test.describe('ReaderRuntime', () => {
 
     await runtime.openBook(new Uint8Array([1, 2, 3]), 'book-1', 'test.epub');
 
-    assert.equal(order.indexOf('migrate') < order.indexOf('book.open'), true);
     assert.equal(order.indexOf('modules.mount') < order.indexOf('display'), true, '模块必须在首次 display 前挂载以捕获 chapter-rendered');
     assert.deepEqual(renderer.displays, ['p:1:88']);
     assert.equal(state.isBookLoaded, true);
@@ -544,45 +526,6 @@ test.describe('ReaderRuntime', () => {
     } finally {
       EpubStorage.getBookMeta = origGetMeta;
       EpubStorage.getPreferences = origGetPrefs;
-      EpubStorage.touchBookOpened = origTouch;
-    }
-  });
-
-  test.it('openBook 面对遗留 epubcfi 位置时结合 savedPos.percentage 按比例近似恢复', async () => {
-    const origGetMeta = EpubStorage.getBookMeta;
-    const origGetPrefs = EpubStorage.getPreferences;
-    const origGetBms = EpubStorage.getBookmarks;
-    const origTouch = EpubStorage.touchBookOpened;
-    EpubStorage.getPreferences = async () => ({ theme: 'light', layout: 'paginated', spread: 'auto' });
-    EpubStorage.getBookMeta = async () => ({
-      epoch: 'ep-leg',
-      pos: { cfi: 'epubcfi(/6/4!/4/2:0)', percentage: 50 }
-    });
-    EpubStorage.getBookmarks = async () => [{ id: 'p:1:0', cfi: 'p:1:0', legacyCfi: 'epubcfi(/6/4!/4/2:0)' }];
-    EpubStorage.touchBookOpened = async () => {};
-    const renderer = createFakeRenderer();
-    global.EpubBook = {
-      async open() {
-        return {
-          metadata: { title: 'Legacy' },
-          spine: [{ index: 0, zipPath: 'c0.xhtml' }, { index: 1, zipPath: 'c1.xhtml' }],
-          anchorFromProgress(p) { return { s: 1, ratio: p }; },
-          async getCoverBlob() { return null; },
-          async ensureMetricsAndCorpus() { return { totalUnits: 100, corpus: [] }; },
-          destroy() {}
-        };
-      }
-    };
-    global.EpubRenderer = { create() { return renderer; } };
-    try {
-      const { runtime } = createHarness();
-      await runtime.openBook(new Uint8Array([1]), 'b-leg', 'b.epub');
-      assert.equal(typeof renderer.displays[0], 'object');
-      assert.equal(renderer.displays[0].spineIndex, 1);
-    } finally {
-      EpubStorage.getBookMeta = origGetMeta;
-      EpubStorage.getPreferences = origGetPrefs;
-      EpubStorage.getBookmarks = origGetBms;
       EpubStorage.touchBookOpened = origTouch;
     }
   });

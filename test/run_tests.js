@@ -6,26 +6,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-// ── Chrome Storage Local Mock (仅供 LegacyMigration 兼容与测试用) ───────────
-const _store = {};
+// ── Chrome Extension API Mock ────────────────────────────────────────────────
 const _mockChrome = {
-  storage: {
-    local: {
-      get(keys, cb) {
-        const result = {};
-        if (keys === null) {
-          Object.assign(result, _store);
-        } else {
-          [].concat(keys).forEach((k) => { if (_store[k] !== undefined) result[k] = _store[k]; });
-        }
-        cb(result);
-      },
-      set(data, cb) { Object.assign(_store, data); if (cb) cb(); },
-      remove(keys, cb) { [].concat(keys).forEach((k) => delete _store[k]); if (cb) cb(); },
-      _reset() { Object.keys(_store).forEach((k) => delete _store[k]); },
-      get _data() { return _store; }
-    }
-  },
   runtime: { getURL: (p) => `chrome-extension://test/${p}`, lastError: null },
   tabs: { create: () => {} }
 };
@@ -598,9 +580,33 @@ global.indexedDB = {
       req.result = db;
       if (version > oldVersion) {
         db.state.version = version;
+        req.transaction = {
+          objectStore(storeName) {
+            const def = db.state.stores.get(storeName);
+            if (!def) throw new Error(`Store "${storeName}" not found`);
+            return {
+              delete(key) {
+                const k = Array.isArray(def.keyPath) ? JSON.stringify(key) : key;
+                def.records.delete(k);
+                return { onsuccess: null, onerror: null };
+              },
+              get(key) {
+                const k = Array.isArray(def.keyPath) ? JSON.stringify(key) : key;
+                return { result: _cloneIdbValue(def.records.get(k)), onsuccess: null, onerror: null };
+              },
+              put(record) {
+                const cloned = _cloneIdbValue(record);
+                const k = _extractKey(def.keyPath, cloned);
+                def.records.set(k, cloned);
+                return { result: k, onsuccess: null, onerror: null };
+              }
+            };
+          }
+        };
         if (typeof req.onupgradeneeded === 'function') {
           req.onupgradeneeded({ target: req, oldVersion, newVersion: version });
         }
+        req.transaction = null;
       }
       if (typeof req.onsuccess === 'function') {
         req.onsuccess({ target: req });
@@ -622,16 +628,11 @@ function loadWindowExport(filePath, exportName) {
 
 global.window = global;
 global.Utils = loadWindowExport('src/utils/utils.js', 'Utils');
-global.LegacyMigration = loadWindowExport('src/utils/legacy-migration.js', 'LegacyMigration');
 global.EpubStorage = loadWindowExport('src/utils/storage.js', 'EpubStorage');
 
 function resetAll() {
-  chrome.storage.local._reset();
   _idbDatabases.clear();
   _bcRegistry.clear();
-  if (global.LegacyMigration && typeof global.LegacyMigration.resetState === 'function') {
-    global.LegacyMigration.resetState();
-  }
   EpubStorage._dbPromise = null;
   EpubStorage._retryCount = 0;
   EpubStorage._retryEpoch = 0;

@@ -137,46 +137,11 @@
     }
   }
 
-  function parseLegacyCfiApprox(cfiStr) {
-    if (typeof cfiStr !== 'string') return null;
-    const m = cfiStr.match(/epubcfi\(\s*\/\d+\/(\d+)/i);
-    if (!m) return null;
-    const step = Number(m[1]);
-    if (!Number.isFinite(step) || step < 2) return null;
-    return {
-      spineIndex: Math.max(0, Math.floor(step / 2) - 1),
-      offset: 0
-    };
-  }
-
-  function resolveTargetToNative(book, target, savedEntries = []) {
+  function resolveTargetToNative(_book, target) {
     if (!target) return null;
     const hasAnchorParser = typeof EpubAnchor !== 'undefined' && typeof EpubAnchor.parse === 'function';
     const cleanedAnchorTarget = typeof target === 'string' ? target.replace(/#\d+$/, '') : target;
     if (hasAnchorParser && EpubAnchor.parse(cleanedAnchorTarget)) return cleanedAnchorTarget;
-
-    if (typeof target === 'string' && target.startsWith('epubcfi(')) {
-      if (Array.isArray(savedEntries)) {
-        for (const entry of savedEntries) {
-          if (entry && entry.legacyCfi === target) {
-            if (entry.anchor) return entry.anchor;
-            if (Number.isInteger(entry.s) && typeof EpubAnchor !== 'undefined') {
-              return EpubAnchor.encodePoint(entry.s, entry.o || 0);
-            }
-          }
-        }
-      }
-      const approx = parseLegacyCfiApprox(target);
-      if (approx) {
-        const maxIndex = Array.isArray(book?.spine) && book.spine.length > 0 ? book.spine.length - 1 : 0;
-        const clamped = Math.min(maxIndex, Math.max(0, approx.spineIndex));
-        return typeof EpubAnchor !== 'undefined'
-          ? EpubAnchor.encodePoint(clamped, 0)
-          : `p:${clamped}:0`;
-      }
-      return null;
-    }
-
     return target;
   }
 
@@ -334,33 +299,9 @@
       resetReadingSession(state);
     }
 
-    async function _resolveInitialTarget(bookId, book, targetArg, savedPos) {
+    function _resolveInitialTarget(book, targetArg, savedPos) {
       const rawTarget = targetArg || savedPos?.anchor || savedPos?.cfi || null;
       if (!rawTarget) return null;
-      if (typeof rawTarget === 'string' && rawTarget.startsWith('epubcfi(')) {
-        const [hls, bms] = await Promise.all([
-          _attemptStorage('load highlights for legacy target', () => EpubStorage.getHighlights(bookId), []),
-          _attemptStorage('load bookmarks for legacy target', () => EpubStorage.getBookmarks(bookId), [])
-        ]);
-        const entries = [...(Array.isArray(hls) ? hls : []), ...(Array.isArray(bms) ? bms : [])];
-        const resolved = resolveTargetToNative(book, rawTarget, entries);
-        if (
-          resolved &&
-          !targetArg &&
-          Number.isFinite(savedPos?.percentage) &&
-          savedPos.percentage > 0 &&
-          typeof book?.anchorFromProgress === 'function'
-        ) {
-          const parsed = typeof EpubAnchor !== 'undefined' ? EpubAnchor.parse(resolved) : null;
-          if (parsed && parsed.o === 0) {
-            const pctTarget = book.anchorFromProgress(savedPos.percentage / 100);
-            if (pctTarget && pctTarget.s === parsed.s && Number.isFinite(pctTarget.ratio) && pctTarget.ratio > 0) {
-              return { spineIndex: pctTarget.s, ratio: pctTarget.ratio };
-            }
-          }
-        }
-        return resolved;
-      }
       return resolveTargetToNative(book, rawTarget);
     }
 
@@ -446,14 +387,6 @@
       }).catch((err) => {
         console.warn('[Runtime] store book identity failed:', err);
       });
-      if (typeof LegacyMigration !== 'undefined' && typeof LegacyMigration.migrateBookAnchorsIfNeeded === 'function') {
-        await _attemptStorage(
-          'migrate single-book legacy anchors',
-          () => LegacyMigration.migrateBookAnchorsIfNeeded(EpubStorage, bookId, nativeBook),
-          null
-        );
-        _assertOpenActive(openLifecycleSeq);
-      }
 
       const openedLayout = state.prefs.layout === 'scrolled' ? 'scrolled' : 'paginated';
       const themeColors = typeof ui.getActiveThemeColors === 'function'
@@ -545,7 +478,7 @@
         ui.updateProgress(Math.round(savedPos.percentage * 10) / 10);
       }
 
-      const initialTarget = await _resolveInitialTarget(bookId, nativeBook, targetCfi, savedPos);
+      const initialTarget = _resolveInitialTarget(nativeBook, targetCfi, savedPos);
       _assertOpenActive(openLifecycleSeq);
 
       let openAborted = false;
@@ -676,9 +609,6 @@
         }
       }
 
-      const migPromise = (typeof LegacyMigration !== 'undefined' && typeof LegacyMigration.migrateAnchorsIfNeeded === 'function')
-        ? _attemptStorage('migrate legacy anchors', () => LegacyMigration.migrateAnchorsIfNeeded(EpubStorage), null)
-        : Promise.resolve(null);
       const prefsPromise = _attemptStorage('load preferences', () => EpubStorage.getPreferences(), null);
       const metaPromise = _attemptStorage('load book metadata', () => EpubStorage.getBookMeta(bookId), null);
       const rawOpenPromise = EpubBook.open(normalizeBookData(fileData));
@@ -696,8 +626,8 @@
       let meta;
       let nativeBook;
       try {
-        [, prefs, meta, nativeBook] = await _runWithLifecycleAbort(
-          Promise.all([migPromise, prefsPromise, metaPromise, bookOpenPromise, preflightMountPromise]),
+        [prefs, meta, nativeBook] = await _runWithLifecycleAbort(
+          Promise.all([prefsPromise, metaPromise, bookOpenPromise, preflightMountPromise]),
           openLifecycleSeq
         );
         _assertOpenActive(openLifecycleSeq);
@@ -1052,10 +982,9 @@
     createReaderState,
     resetReadingSession,
     isTocHrefMatch,
-    findTocItem,
     getTocItemLabel,
+    findTocItem,
     safeNavigate,
-    parseLegacyCfiApprox,
     resolveTargetToNative,
     createReaderRuntime
   };

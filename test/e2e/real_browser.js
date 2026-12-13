@@ -1,6 +1,6 @@
 /**
  * test/e2e/real_browser.js
- * Chrome CDP 真实扩展全链路 E2E（IDB v5 / Native EPUB Engine / v3.0.1 回归验证）
+ * Chrome CDP 真实扩展全链路 E2E（IDB v6 / Native EPUB Engine / v3.1.0 回归验证）
  */
 'use strict';
 
@@ -364,7 +364,7 @@ async function run() {
       const txt = (sec?.textContent || '').trim().slice(0, 6);
       const bms = await EpubStorage.getBookmarks(${JSON.stringify(nineId)});
       const anchor = bms[0]?.id || ('p:' + s + ':0');
-      await EpubStorage.savePosition(${JSON.stringify(nineId)}, anchor, parseFloat(document.getElementById('progress-slider').value), null, Date.now() + 5000);
+      await EpubStorage.savePosition(${JSON.stringify(nineId)}, anchor, parseFloat(document.getElementById('progress-slider').value), Date.now() + 5000);
       await EpubStorage.updateHighlights(${JSON.stringify(nineId)}, () => [{
         id: 'r:' + s + ':0:' + Math.max(2, txt.length),
         cfi: 'r:' + s + ':0:' + Math.max(2, txt.length),

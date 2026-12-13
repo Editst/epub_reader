@@ -40,7 +40,7 @@
 
     function _savePositionSafely(bookId, anchor, percent, observedAt, expectedEpoch = state.bookEpoch || undefined) {
       state.lastPositionSave = Utils.safeWrite(
-        () => EpubStorage.savePosition(bookId, anchor, percent, undefined, observedAt, expectedEpoch || undefined),
+        () => EpubStorage.savePosition(bookId, anchor, percent, observedAt, expectedEpoch || undefined),
         '[Persistence] save position failed:'
       );
       return state.lastPositionSave;

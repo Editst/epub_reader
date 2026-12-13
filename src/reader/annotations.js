@@ -959,7 +959,7 @@ const Annotations = {
    * Resolve a footnote href, load the content, and open the popup.
    *
    * @param {string}   href         -- raw href from data-footnote-href
-   * @param {Contents} contents     -- epub.js Contents for the current section
+   * @param {object}   contents     -- section context for the current section
    * @param {object}   cancelToken  -- { cancelled: boolean }
    * @returns {Promise<boolean>}
    */
@@ -1225,7 +1225,7 @@ const Annotations = {
    * Render footnote content into the popup and make it visible.
    *
    * @param {string} html  -- footnote body HTML
-   * @param {string} href  -- navigation target (CFI or path#fragment)
+   * @param {string} href  -- navigation target (anchor or path#fragment)
    */
   _displayContent(html, href, context = this._currentContext()) {
     if (!this._isCurrentContext(context)) return;

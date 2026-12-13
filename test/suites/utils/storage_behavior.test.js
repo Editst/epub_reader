@@ -71,25 +71,33 @@ function makeMinimalEpubZip(seed = 1, fileName = 'test.epub') {
   };
 }
 
-test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
+test.describe('EpubStorage 行为覆盖 (IDB v6)', () => {
   test.beforeEach(() => {
     if (global.resetAll) global.resetAll();
   });
 
-  test.it('IDB v5 初始化创建 6 张冷热分离表与索引，从 v4 升级保留旧表', async () => {
+  test.it('IDB v6 初始化创建 6 张冷热分离表与索引，升级时清理遗留 locations 表与迁移 kv 键', async () => {
     const originalIndexedDb = global.indexedDB;
     const originalSetTimeout = global.setTimeout;
     const createdStores = [];
     const createdIndexes = [];
     const deletedStores = [];
+    const deletedKvKeys = [];
 
     global.setTimeout = (fn) => { fn(); return 1; };
     try {
       global.indexedDB = {
         open() {
-          const request = { result: null, onupgradeneeded: null, onsuccess: null };
+          const stores = new Set(['kv', 'books', 'highlights', 'bookmarks', 'covers', 'files', 'locations']);
+          const kvMap = new Map([
+            ['preferences', { key: 'preferences', value: { theme: 'dark' } }],
+            ['migrated_v5', { key: 'migrated_v5', value: true }],
+            ['migrated_anchor_v1', { key: 'migrated_anchor_v1', value: true }],
+            ['backup_v4_snapshot', { key: 'backup_v4_snapshot', value: {} }],
+            ['backup_anchor_v1_snapshot', { key: 'backup_anchor_v1_snapshot', value: {} }]
+          ]);
+          const request = { result: null, transaction: null, onupgradeneeded: null, onsuccess: null };
           setImmediate(() => {
-            const stores = new Set(['files', 'covers', 'locations']);
             request.result = {
               objectStoreNames: { contains: (name) => stores.has(name) },
               createObjectStore(name, options) {
@@ -105,24 +113,21 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
               deleteObjectStore(name) {
                 stores.delete(name);
                 deletedStores.push(name);
-              },
-              transaction() {
-                const tx = { oncomplete: null };
-                setImmediate(() => tx.oncomplete?.());
+              }
+            };
+            request.transaction = {
+              objectStore(name) {
+                assert.equal(name, 'kv');
                 return {
-                  ...tx,
-                  objectStore: () => ({
-                    get: () => {
-                      const r = { result: undefined, onsuccess: null };
-                      setImmediate(() => r.onsuccess?.());
-                      return r;
-                    },
-                    put: () => ({})
-                  })
+                  delete(key) {
+                    deletedKvKeys.push(key);
+                    kvMap.delete(key);
+                  }
                 };
               }
             };
-            request.onupgradeneeded({ target: request, oldVersion: 4 });
+            request.onupgradeneeded({ target: request, oldVersion: 5, newVersion: 6 });
+            request.transaction = null;
             request.onsuccess({ target: request });
           });
           return request;
@@ -131,7 +136,51 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
 
       EpubStorage._dbPromise = null;
       EpubStorage._retryCount = 0;
-      await EpubStorage._connectRaw();
+      await EpubStorage.connect();
+
+      assert.deepEqual(deletedStores, ['locations'], '升级至 v6 应清理废弃的 locations 表');
+      assert.deepEqual(
+        deletedKvKeys.sort(),
+        ['backup_anchor_v1_snapshot', 'backup_v4_snapshot', 'migrated_anchor_v1', 'migrated_v5'],
+        '升级至 v6 应清理历史迁移与备份 kv 键'
+      );
+
+      // 验证全新初始化时建全 6 张冷热分离表与索引
+      createdStores.length = 0;
+      createdIndexes.length = 0;
+      deletedStores.length = 0;
+      const freshStores = new Set();
+      global.indexedDB = {
+        open() {
+          const req = { result: null, transaction: null, onupgradeneeded: null, onsuccess: null };
+          setImmediate(() => {
+            req.result = {
+              objectStoreNames: { contains: (name) => freshStores.has(name) },
+              createObjectStore(name, options) {
+                freshStores.add(name);
+                createdStores.push({ name, keyPath: options.keyPath });
+                return {
+                  keyPath: options.keyPath,
+                  createIndex(indexName, keyPath, opts) {
+                    createdIndexes.push({ name, indexName, keyPath, opts });
+                  }
+                };
+              },
+              deleteObjectStore(name) {
+                freshStores.delete(name);
+                deletedStores.push(name);
+              }
+            };
+            req.transaction = { objectStore: () => ({ delete() {} }) };
+            req.onupgradeneeded({ target: req, oldVersion: 0, newVersion: 6 });
+            req.transaction = null;
+            req.onsuccess({ target: req });
+          });
+          return req;
+        }
+      };
+      EpubStorage._dbPromise = null;
+      await EpubStorage.connect();
     } finally {
       EpubStorage._dbPromise = null;
       EpubStorage._retryCount = 0;
@@ -139,8 +188,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
       global.setTimeout = originalSetTimeout;
     }
 
-    assert.deepEqual(deletedStores, [], '从 v4 升级绝不删除旧 files/covers/locations 表');
-    assert.deepEqual(createdStores.map((s) => s.name), ['kv', 'books', 'highlights', 'bookmarks']);
+    assert.deepEqual(createdStores.map((s) => s.name), ['kv', 'books', 'highlights', 'bookmarks', 'covers', 'files']);
     assert.ok(createdIndexes.some((i) => i.name === 'highlights' && i.indexName === 'by_bookId'));
     assert.ok(createdIndexes.some((i) => i.name === 'highlights' && i.indexName === 'by_timestamp'));
     assert.ok(createdIndexes.some((i) => i.name === 'bookmarks' && i.indexName === 'by_bookId'));
@@ -173,12 +221,12 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
       EpubStorage._dbPromise = null;
       EpubStorage._retryCount = 0;
 
-      const first = await EpubStorage._connectRaw();
+      const first = await EpubStorage.connect();
       first.onversionchange();
       assert.equal(first.closeCount, 1, 'versionchange 应主动关闭旧连接');
       assert.equal(EpubStorage._dbPromise, null, 'versionchange 应使缓存连接失效');
 
-      const second = await EpubStorage._connectRaw();
+      const second = await EpubStorage.connect();
       assert.notEqual(second, first, '下一次访问应建立新连接');
       assert.equal(openCount, 2);
 
@@ -216,19 +264,19 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
       EpubStorage._retryCount = 0;
       EpubStorage._retryEpoch = 0;
 
-      const firstFailure = EpubStorage._connectRaw();
+      const firstFailure = EpubStorage.connect();
       requests[0].onerror({ target: { error: new Error('first failure') } });
       await assert.rejects(firstFailure, /first failure/);
       assert.equal(EpubStorage._retryCount, 1);
 
       const db = { close() {}, onclose: null, onversionchange: null };
-      const success = EpubStorage._connectRaw();
+      const success = EpubStorage.connect();
       requests[1].onsuccess({ target: { result: db } });
       await success;
       assert.equal(EpubStorage._retryCount, 0);
       db.onclose();
 
-      const newFailure = EpubStorage._connectRaw();
+      const newFailure = EpubStorage.connect();
       requests[2].onerror({ target: { error: new Error('new failure') } });
       await assert.rejects(newFailure, /new failure/);
       assert.equal(EpubStorage._retryCount, 1);
@@ -269,11 +317,11 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
       EpubStorage._retryCount = 0;
       EpubStorage._retryEpoch = 0;
 
-      await assert.rejects(() => EpubStorage._connectRaw(), /synchronous open failure/);
+      await assert.rejects(() => EpubStorage.connect(), /synchronous open failure/);
       assert.equal(EpubStorage._dbPromise, null);
       assert.equal(EpubStorage._retryCount, 1);
 
-      await EpubStorage._connectRaw();
+      await EpubStorage.connect();
       assert.equal(openCount, 2);
       assert.equal(EpubStorage._retryCount, 0);
       cooldowns[0]();
@@ -317,13 +365,13 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
     assert.equal(await EpubStorage.getBookMeta('non_existent_book'), null);
 
     await EpubStorage.flushSessionBundle('book_meta_modern', {
-      pos: { cfi: 'epubcfi(/6/2)', percentage: 12.3, observedAt: 1 },
+      pos: { cfi: 'p:0:12', percentage: 12.3, observedAt: 1 },
       readingSeconds: 180
     });
 
     const meta = await EpubStorage.getBookMeta('book_meta_modern');
     assert.ok(meta.epoch);
-    assert.equal(meta.pos.cfi, 'epubcfi(/6/2)');
+    assert.equal(meta.pos.cfi, 'p:0:12');
     assert.equal(meta.pos.percentage, 12.3);
     assert.equal(meta.time, 180);
     assert.deepEqual(meta.speed, {
@@ -352,8 +400,8 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
 
   test.it('observedAt 阻止陈旧位置写覆盖更新的位置', async () => {
     const id = 'book_observed_at';
-    await EpubStorage.savePosition(id, 'p:2:50', 40, undefined, 2000);
-    await EpubStorage.savePosition(id, 'p:1:10', 10, undefined, 1500);
+    await EpubStorage.savePosition(id, 'p:2:50', 40, 2000);
+    await EpubStorage.savePosition(id, 'p:1:10', 10, 1500);
     const meta = await EpubStorage.getBookMeta(id);
     assert.equal(meta.pos.cfi, 'p:2:50');
     assert.equal(meta.pos.percentage, 40);
@@ -375,7 +423,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
     assert.notEqual(newBook.epoch, oldEpoch);
 
     // 旧标签页持旧 epoch 尝试写入位置、时长、高亮
-    await EpubStorage.savePosition(bookId, 'stale:0:1', 88, undefined, Date.now(), oldEpoch);
+    await EpubStorage.savePosition(bookId, 'stale:0:1', 88, Date.now(), oldEpoch);
     await EpubStorage.addReadingTime(bookId, 999, oldEpoch);
     await EpubStorage.saveHighlights(bookId, [{ id: 'h1', text: 'stale', color: '#ff0' }], oldEpoch);
 
@@ -742,7 +790,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
         }
       };
       EpubStorage._dbPromise = null;
-      const p = EpubStorage._connectRaw();
+      const p = EpubStorage.connect();
       await new Promise((r) => setImmediate(r));
       if (blockedCb) blockedCb();
       await assert.rejects(() => p, /blocked/i);
