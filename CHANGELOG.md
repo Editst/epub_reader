@@ -4,6 +4,20 @@
 
 ---
 
+## [3.1.2] - 2026-12-13
+
+### fix
+- **高优稳定性与安全加固收口（阶段 1 + T2.0）**：
+  - 修复 `ReaderUi` 控件监听泄漏并统一经 `AbortController` 清理，消除重复挂载叠加与双重清理告警；`reader.js` 与 `home.js` 先同步绑定交互/拖放再异步读偏好，消除冷启空窗。
+  - 修复 W3C 高亮自愈仅改内存未落库的问题（派发 `highlights-repaired` 去重持久化），补齐乐观写失败/epoch 失配回滚与加载空窗划词。
+  - 修复挂机 `activeSeconds === 0` 污染阅读速度、统计异常卡死“估算中”及定期刷盘遗漏速度样本的问题。
+  - 强化沙箱清洗：剥离 `<a ping>`、SVG `<use>`/`<feImage>`（含字面量 `xlink:href`）及封面远程资源；`importBackupJson` 清洗外部偏好与颜色白名单，并清理不在恢复书架中的孤儿 `files`/`covers` Blob 且补发 `bookmarks` 同步广播；`_normalizeBookRecord` 只读路径不再随机生成新 `epoch`。
+
+### test
+- 拆分 3,952 行 Reader 巨石单测为 10 个隔离测试套件，统一 Chrome CDP E2E（`test/e2e/run_e2e.js`）并修复 `run_bench.js` 进度跳转 Bug；测试运行器在 Node 18 下自动桥接 `node:crypto` 真实 `SHA-256`。
+
+---
+
 ## [3.1.1] - 2026-12-13
 
 ### fix
