@@ -108,18 +108,25 @@
     const desired = desiredRecord ? { ...desiredRecord } : null;
     let updated;
     try {
-      updated = await EpubStorage.updateHighlights(bookId, (current) => {
-        if (contextSeq !== _contextSeq || bookId !== _bookId) return false;
-        const index = current.findIndex((h) => (h.id || h.cfi) === hlId);
-        if (!desired) {
-          if (index >= 0) current.splice(index, 1);
-        } else if (index >= 0) {
-          current[index] = { ...desired };
-        } else {
-          current.push({ ...desired });
-        }
-        return current;
-      }, epoch);
+      if (desired && typeof EpubStorage.putHighlight === 'function') {
+        updated = await EpubStorage.putHighlight(bookId, desired, epoch);
+      } else if (!desired && typeof EpubStorage.deleteHighlight === 'function') {
+        const deleted = await EpubStorage.deleteHighlight(bookId, hlId, epoch);
+        updated = deleted ? true : undefined;
+      } else {
+        updated = await EpubStorage.updateHighlights(bookId, (current) => {
+          if (contextSeq !== _contextSeq || bookId !== _bookId) return false;
+          const index = current.findIndex((h) => (h.id || h.cfi) === hlId);
+          if (!desired) {
+            if (index >= 0) current.splice(index, 1);
+          } else if (index >= 0) {
+            current[index] = { ...desired };
+          } else {
+            current.push({ ...desired });
+          }
+          return current;
+        }, epoch);
+      }
     } catch (e) {
       console.warn('[Highlights] save highlights failed:', e);
       _rollbackItemWrite(hlId, rollbackCtx, contextSeq, bookId, renderer);

@@ -118,11 +118,22 @@ test.describe('ReaderRuntime', () => {
   const origIsDeleted = EpubStorage.isBookDeleted;
   const origGetHighlights = EpubStorage.getHighlights;
   const origGetBookmarks = EpubStorage.getBookmarks;
+  const origGetOpenBundle = EpubStorage.getBookOpenBundle;
+  const origRecordBookOpened = EpubStorage.recordBookOpened;
 
   test.beforeEach(() => {
     EpubStorage.getPreferences = async () => ({});
     EpubStorage.getBookMeta = async () => null;
     EpubStorage.saveBookIdentity = async (_id, ident) => ({ epoch: 'ep-init', ...ident });
+    EpubStorage.getBookOpenBundle = async (bookId) => ({
+      prefs: await EpubStorage.getPreferences(),
+      meta: await EpubStorage.getBookMeta(bookId),
+      bookmarks: await EpubStorage.getBookmarks(bookId),
+      highlights: await EpubStorage.getHighlights(bookId)
+    });
+    EpubStorage.recordBookOpened = async (bookId, ident, _metaCache, epoch) => (
+      EpubStorage.saveBookIdentity(bookId, ident, epoch)
+    );
     EpubStorage.getCover = async () => null;
     EpubStorage.saveCover = async () => {};
     EpubStorage.saveReadingSpeed = async () => {};
@@ -145,6 +156,8 @@ test.describe('ReaderRuntime', () => {
     EpubStorage.isBookDeleted = origIsDeleted;
     EpubStorage.getHighlights = origGetHighlights;
     EpubStorage.getBookmarks = origGetBookmarks;
+    EpubStorage.getBookOpenBundle = origGetOpenBundle;
+    EpubStorage.recordBookOpened = origRecordBookOpened;
   });
 
   test.it('纯辅助函数 isTocHrefMatch / findTocItem / resolveTargetToNative 准确', () => {

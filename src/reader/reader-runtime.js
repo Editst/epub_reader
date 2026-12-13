@@ -362,19 +362,24 @@
       state.book = nativeBook;
 
       ui.setBookTitle(nativeBook.metadata?.title || state.currentFileName);
-      if (typeof EpubStorage.touchBookOpened === 'function') {
-        EpubStorage.touchBookOpened(bookId, state.bookEpoch || undefined).catch((err) => {
-          console.warn('[Runtime] touchBookOpened failed:', err);
-        });
-      }
-      EpubStorage.saveBookIdentity(
-        bookId,
-        {
-          title: nativeBook.metadata?.title || '',
-          author: nativeBook.metadata?.author || ''
-        },
-        state.bookEpoch || undefined
-      ).then((storedMeta) => {
+      const identity = {
+        title: nativeBook.metadata?.title || '',
+        author: nativeBook.metadata?.author || ''
+      };
+      const metaCache = nativeBook.metadata?.writingMode
+        ? { writingMode: nativeBook.metadata.writingMode }
+        : null;
+      const recordOpenedPromise = typeof EpubStorage.recordBookOpened === 'function'
+        ? EpubStorage.recordBookOpened(bookId, identity, metaCache, state.bookEpoch || undefined)
+        : (() => {
+          if (typeof EpubStorage.touchBookOpened === 'function') {
+            EpubStorage.touchBookOpened(bookId, state.bookEpoch || undefined).catch((err) => {
+              console.warn('[Runtime] touchBookOpened failed:', err);
+            });
+          }
+          return EpubStorage.saveBookIdentity(bookId, identity, state.bookEpoch || undefined);
+        })();
+      recordOpenedPromise.then((storedMeta) => {
         if (storedMeta?.epoch && state.currentBookId === bookId && !state.bookEpoch) {
           state.bookEpoch = storedMeta.epoch;
           if (typeof Highlights !== 'undefined' && typeof Highlights.setBookEpoch === 'function') {
@@ -636,8 +641,15 @@
         }
       }
 
-      const prefsPromise = _attemptStorage('load preferences', () => EpubStorage.getPreferences(), null);
-      const metaPromise = _attemptStorage('load book metadata', () => EpubStorage.getBookMeta(bookId), null);
+      const openBundlePromise = typeof EpubStorage.getBookOpenBundle === 'function'
+        ? _attemptStorage('load book open bundle', () => EpubStorage.getBookOpenBundle(bookId), null)
+        : null;
+      const prefsPromise = openBundlePromise
+        ? openBundlePromise.then((b) => (b && b.prefs ? b.prefs : _attemptStorage('load preferences', () => EpubStorage.getPreferences(), null)))
+        : _attemptStorage('load preferences', () => EpubStorage.getPreferences(), null);
+      const metaPromise = openBundlePromise
+        ? openBundlePromise.then((b) => (b ? b.meta : _attemptStorage('load book metadata', () => EpubStorage.getBookMeta(bookId), null)))
+        : _attemptStorage('load book metadata', () => EpubStorage.getBookMeta(bookId), null);
       const rawOpenPromise = EpubBook.open(normalizeBookData(fileData));
       const bookOpenPromise = Promise.resolve(rawOpenPromise).then((bk) => {
         if (bk && (!isMounted || openLifecycleSeq !== lifecycleSeq)) {
