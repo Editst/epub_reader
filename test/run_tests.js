@@ -29,10 +29,15 @@ global.document = {
 };
 
 if (!global.crypto || !global.crypto.subtle) {
-  global.crypto = {
-    randomUUID: () => 'uuid-' + Math.random().toString(36).slice(2, 10),
+  const nodeCrypto = require('node:crypto');
+  global.crypto = nodeCrypto.webcrypto || {
+    randomUUID: () => nodeCrypto.randomUUID(),
     subtle: {
-      digest: async () => new Uint8Array(32).fill(0xab).buffer
+      digest: async (alg, data) => {
+        const name = String(alg || 'SHA-256').toLowerCase().replace('-', '');
+        const buf = nodeCrypto.createHash(name).update(Buffer.from(data)).digest();
+        return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+      }
     }
   };
 }
@@ -232,6 +237,10 @@ class MockObjectStore {
 
   getAll() {
     return this._makeReq(() => Array.from(this.def.records.values(), (v) => _cloneIdbValue(v)));
+  }
+
+  getAllKeys() {
+    return this._makeReq(() => Array.from(this.def.records.keys()));
   }
 
   count(key) {

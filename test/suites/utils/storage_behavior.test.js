@@ -905,6 +905,47 @@ test.describe('EpubStorage 行为覆盖 (IDB v6)', () => {
     assert.ok(!JSON.stringify(hls[0]).includes('evil.example'));
   });
 
+  test.it('importBackupJson 清理孤儿 files/covers Blob、广播 bookmarks 且只读 _normalizeBookRecord 不随机造 epoch', async () => {
+    const fileA = makeMinimalEpubZip(91, 'orphan_a.epub');
+    const fileB = makeMinimalEpubZip(92, 'keep_b.epub');
+    const impA = await EpubStorage.importBookFile(fileA, { skipLRU: true });
+    const impB = await EpubStorage.importBookFile(fileB, { skipLRU: true });
+    await EpubStorage.saveCover(impA.bookId, new Blob(['coverA']));
+    await EpubStorage.saveCover(impB.bookId, new Blob(['coverB']));
+
+    // 只读缺失 epoch 的记录时应保持稳定（不每次随机造新 epoch）
+    const db = await EpubStorage.connect();
+    await new Promise((resolve) => {
+      const tx = db.transaction('books', 'readwrite');
+      tx.objectStore('books').put({ id: 'no_epoch_book', title: '无 Epoch 书' });
+      tx.oncomplete = resolve;
+    });
+    const r1 = await EpubStorage.getBookMeta('no_epoch_book');
+    const r2 = await EpubStorage.getBookMeta('no_epoch_book');
+    assert.equal(r1.epoch, r2.epoch);
+
+    const events = [];
+    const peer = new BroadcastChannel('epub-reader-sync');
+    peer.onmessage = (ev) => events.push(ev.data);
+    try {
+      await EpubStorage.importBackupJson(JSON.stringify({
+        schema: 'epub-reader-backup-v5',
+        books: [{ id: impB.bookId, title: '保留书 B', filename: 'keep_b.epub' }],
+        highlights: [],
+        bookmarks: [{ bookId: impB.bookId, id: 'bm-1', anchor: 'a1:0/10', progress: 10 }]
+      }));
+      await flushAsync(3);
+
+      assert.equal(await EpubStorage.hasFile(impA.bookId), false, '孤儿 files 记录应被清理');
+      assert.equal(await EpubStorage.getCover(impA.bookId), null, '孤儿 covers 记录应被清理');
+      assert.equal(await EpubStorage.hasFile(impB.bookId), true, '保留书 files 应保留');
+      assert.ok(await EpubStorage.getCover(impB.bookId), '保留书 covers 应保留');
+      assert.ok(events.some((m) => m?.type === 'bookmarks'), '恢复备份后应广播 bookmarks 同步事件');
+    } finally {
+      peer.close();
+    }
+  });
+
   test.it('BroadcastChannel 关闭抛 InvalidStateError 时 _broadcast 自动重建通道并重试', async () => {
     const ch = EpubStorage._ensureSyncChannel();
     const received = [];

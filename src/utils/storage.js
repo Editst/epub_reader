@@ -959,7 +959,7 @@
       const rawBookmarks = Array.isArray(data.bookmarks) ? data.bookmarks : [];
       let nextPrefs = null;
       const summary = await this._runReadWriteTx(
-        [STORES.kv, STORES.books, STORES.highlights, STORES.bookmarks, STORES.files],
+        [STORES.kv, STORES.books, STORES.highlights, STORES.bookmarks, STORES.files, STORES.covers],
         'importBackupJson',
         async (tx) => {
           const kvStore = tx.objectStore(STORES.kv);
@@ -967,6 +967,7 @@
           const hlStore = tx.objectStore(STORES.highlights);
           const bmStore = tx.objectStore(STORES.bookmarks);
           const filesStore = tx.objectStore(STORES.files);
+          const coversStore = tx.objectStore(STORES.covers);
 
           if (this._isRecord(data.preferences)) {
             const existingPrefRec = await _reqToPromise(kvStore.get('preferences'));
@@ -979,15 +980,31 @@
           }
 
           let booksRestored = 0;
+          const restoredBookIds = new Set();
           booksStore.clear();
           for (const rawBook of data.books) {
             if (!this._isRecord(rawBook) || typeof rawBook.id !== 'string' || !rawBook.id.trim()) continue;
             const bookId = rawBook.id.trim();
+            restoredBookIds.add(bookId);
             const fileCount = await _reqToPromise(filesStore.count(bookId));
-            const normBook = this._normalizeBookRecord(rawBook, bookId);
+            const normBook = this._normalizeBookRecord(rawBook, bookId, { ensureEpoch: true });
             normBook.hasFile = fileCount > 0;
             booksStore.put(normBook);
             booksRestored++;
+          }
+
+          // 清理不在恢复书架中的孤儿 files 与 covers Blob（零 Blob 读取，且不引入嵌套 async 微任务）
+          if (typeof filesStore.getAllKeys === 'function') {
+            const fileKeys = await _reqToPromise(filesStore.getAllKeys());
+            for (const key of (Array.isArray(fileKeys) ? fileKeys : [])) {
+              if (!restoredBookIds.has(key)) filesStore.delete(key);
+            }
+          }
+          if (typeof coversStore.getAllKeys === 'function') {
+            const coverKeys = await _reqToPromise(coversStore.getAllKeys());
+            for (const key of (Array.isArray(coverKeys) ? coverKeys : [])) {
+              if (!restoredBookIds.has(key)) coversStore.delete(key);
+            }
           }
 
           let highlightsRestored = 0;
@@ -1021,6 +1038,7 @@
 
       this._broadcast({ type: 'shelf' });
       this._broadcast({ type: 'highlights', bookId: '*' });
+      this._broadcast({ type: 'bookmarks', bookId: '*' });
       if (nextPrefs) this._broadcast({ type: 'prefs', prefs: nextPrefs });
       return summary;
     },
@@ -1240,7 +1258,7 @@
       return !!value && typeof value === 'object' && !Array.isArray(value);
     },
 
-    _normalizeBookRecord(raw, bookId) {
+    _normalizeBookRecord(raw, bookId, options = null) {
       if (!this._isRecord(raw)) return null;
       const speed = this._isRecord(raw.speed) ? raw.speed : {};
       let pos = null;
@@ -1265,7 +1283,7 @@
         lastOpened: Number.isFinite(raw.lastOpened) ? raw.lastOpened : 0,
         hasFile: Boolean(raw.hasFile),
         fileTs: Number.isFinite(raw.fileTs) ? raw.fileTs : 0,
-        epoch: typeof raw.epoch === 'string' && raw.epoch ? raw.epoch : _newEpoch(),
+        epoch: typeof raw.epoch === 'string' && raw.epoch ? raw.epoch : (options?.ensureEpoch ? _newEpoch() : ''),
         pos,
         time: Number.isFinite(raw.time) ? Math.max(0, Math.floor(raw.time)) : 0,
         speed: {

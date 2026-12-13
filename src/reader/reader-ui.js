@@ -21,19 +21,7 @@
   const DEFAULT_CUSTOM_TEXT = '#333333';
   const PREF_SCHEMA = Utils.PREF_SCHEMA;
 
-  function normalizeHexColor(input) {
-    if (typeof input !== 'string') return null;
-    const val = input.trim();
-    if (!/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(val)) return null;
-    if (val.length === 4) {
-      return '#' + val.slice(1).split('').map(ch => ch + ch).join('').toLowerCase();
-    }
-    return val.toLowerCase();
-  }
 
-  function normalizePreferences(prefs) {
-    return Utils.normalizePreferences(prefs);
-  }
 
   // isolated 测试沙箱可能没有全局定时器；浏览器环境始终走 window.setTimeout。
   function _safeSetTimeout(fn, ms) {
@@ -83,9 +71,12 @@
     function _listen(target, type, handler, extraOpts) {
       if (!target || typeof target.addEventListener !== 'function') return;
       const signal = _getSignal();
-      const opts = signal ? { ...(extraOpts || {}), signal } : extraOpts;
-      target.addEventListener(type, handler, opts);
-      _cleanups.push(() => target.removeEventListener?.(type, handler));
+      if (signal) {
+        target.addEventListener(type, handler, { ...(extraOpts || {}), signal });
+      } else {
+        target.addEventListener(type, handler, extraOpts);
+        _cleanups.push(() => target.removeEventListener?.(type, handler));
+      }
     }
 
     // ── DOM Cache ─────────────────────────────────────────────────────────────
@@ -278,8 +269,8 @@
 
     function _applyExternalPreferences(rawNext) {
       if (!rawNext || typeof rawNext !== 'object') return;
-      const prev = normalizePreferences(state.prefs || {});
-      const next = normalizePreferences(rawNext);
+      const prev = Utils.normalizePreferences(state.prefs || {});
+      const next = Utils.normalizePreferences(rawNext);
       const changed = { theme: false, typography: false, layout: false, spread: false };
       for (const [key, spec] of Object.entries(PREF_SCHEMA)) {
         if (next[key] !== prev[key]) changed[spec.category] = true;
@@ -361,10 +352,10 @@
     }
 
     function ensureReadableTheme(themeObj) {
-      const bg = normalizeHexColor(themeObj?.bg) || DEFAULT_CUSTOM_BG;
-      const fg = normalizeHexColor(themeObj?.color) || DEFAULT_CUSTOM_TEXT;
+      const bg = Utils.normalizeHexColor(themeObj?.bg) || DEFAULT_CUSTOM_BG;
+      const fg = Utils.normalizeHexColor(themeObj?.color) || DEFAULT_CUSTOM_TEXT;
       const contrast = contrastRatio(bg, fg);
-      const accent = normalizeHexColor(themeObj?.accent) || (
+      const accent = Utils.normalizeHexColor(themeObj?.accent) || (
         contrastRatio(bg, '#c82342') >= contrastRatio(bg, '#ff6b81') ? '#c82342' : '#ff6b81'
       );
       if (contrast >= 4.5) return { bg, color: fg, accent };
@@ -429,7 +420,7 @@
 
     function _applyTypographyToRenderer() {
       if (!state.renderer || typeof state.renderer.setTypography !== 'function' || !state.isBookLoaded) return;
-      const prefs = normalizePreferences(state.prefs);
+      const prefs = Utils.normalizePreferences(state.prefs);
       state.renderer.setTypography({
         fontSize: prefs.fontSize,
         lineHeight: prefs.lineHeight,
@@ -620,7 +611,7 @@
      * 将已加载的 state.prefs 同步到 DOM 控件。
      */
     function syncPrefsToControls() {
-      state.prefs = normalizePreferences(state.prefs);
+      state.prefs = Utils.normalizePreferences(state.prefs);
       if (dom.customBgColor)   dom.customBgColor.value   = state.prefs.customBg;
       if (dom.customTextColor) dom.customTextColor.value = state.prefs.customText;
       if (dom.fontSizeSlider) {
@@ -724,11 +715,11 @@
     function _bindCustomColor(inputEl, prefKey, fallbackHex) {
       if (!inputEl) return;
       _listen(inputEl, 'input', (e) => {
-        state.prefs[prefKey] = normalizeHexColor(e.target.value) || fallbackHex;
+        state.prefs[prefKey] = Utils.normalizeHexColor(e.target.value) || fallbackHex;
         if (state.prefs.theme === 'custom') applyThemeToRenderer('custom');
       });
       _listen(inputEl, 'change', (e) => {
-        _savePreferencesSafely({ [prefKey]: normalizeHexColor(e.target.value) || fallbackHex });
+        _savePreferencesSafely({ [prefKey]: Utils.normalizeHexColor(e.target.value) || fallbackHex });
       });
     }
 

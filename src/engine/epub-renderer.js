@@ -262,7 +262,7 @@
 
     // SVG 外联引用：<use> / <feImage> 的 href 同样可发起远程请求或泄露本地信息。
     for (const svgRef of Array.from(srcDoc.querySelectorAll('use, feImage'))) {
-      const href = svgRef.getAttribute('href') || svgRef.getAttributeNS?.('http://www.w3.org/1999/xlink', 'href') || '';
+      const href = svgRef.getAttribute('href') || svgRef.getAttribute('xlink:href') || svgRef.getAttributeNS?.('http://www.w3.org/1999/xlink', 'href') || '';
       if (!href || href.trim().startsWith('#')) continue;
       const stripRef = () => {
         svgRef.removeAttribute('href');
