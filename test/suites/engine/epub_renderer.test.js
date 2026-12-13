@@ -30,7 +30,8 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
         remove: (...cls) => { cls.forEach((c) => this.classList._set.delete(c)); },
         contains: (c) => this.classList._set.has(c)
       };
-      this.style = {};
+      this._cssVars = new Map();
+      this.style = { setProperty: (k, v) => this._cssVars.set(k, String(v)), getPropertyValue: (k) => this._cssVars.get(k) || '' };
       this.id = '';
       this._rect = { left: 20, top: 40, width: 120, height: 24, right: 140, bottom: 64 };
       this._scrollLeft = 0;
@@ -573,15 +574,19 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       assert.ok(nsIdx >= 0 && nsIdx < layerIdx, '@namespace 必须提到 @layer 之外顶部');
 
       const userCss = sb.iframeDoc.adoptedStyleSheets[2].text;
-      assert.ok(userCss.includes('#1a1a1a') && userCss.includes('20px') && userCss.includes('#ff6b81'));
+      assert.ok(userCss.includes('var(--r-bg)') && userCss.includes('var(--r-font-size)') && userCss.includes('var(--r-accent)'));
+      const rootStyle = sb.iframeDoc.documentElement.style;
+      assert.equal(rootStyle.getPropertyValue('--r-bg'), '#1a1a1a');
+      assert.equal(rootStyle.getPropertyValue('--r-font-size'), '20px');
+      assert.equal(rootStyle.getPropertyValue('--r-accent'), '#ff6b81');
 
       const baseCss = sb.iframeDoc.adoptedStyleSheets[0].text;
       assert.match(baseCss, /width:\s*900px/);
 
       renderer.setTypography({ fontSize: 24, lineHeight: 2.0, fontFamily: 'sans-serif', paragraphIndent: false });
-      assert.ok(sb.iframeDoc.adoptedStyleSheets[2].text.includes('24px'));
+      assert.equal(rootStyle.getPropertyValue('--r-font-size'), '24px');
       renderer.setThemeVars({ bg: '#f8f0dc', color: '#3e2f1c', accent: '#9e3826' });
-      assert.ok(sb.iframeDoc.adoptedStyleSheets[2].text.includes('#9e3826'));
+      assert.equal(rootStyle.getPropertyValue('--r-accent'), '#9e3826');
       await renderer.setSpread('none');
       assert.match(sb.iframeDoc.adoptedStyleSheets[0].text, /column-width:\s*821px/);
 
@@ -1051,7 +1056,8 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
         await rWide.display(0);
         sbWide.iframeDoc.getElementById('epub-stage').scrollWidth = 1350;
         rWide.resize();
-        assert.equal(sbWide.iframeDoc.getElementById('epub-stage').querySelectorAll('.epub-tail-spacer').length, 1);
+        assert.equal(sbWide.iframeDoc.getElementById('epub-stage').classList.contains('has-odd-tail'), true);
+        assert.equal(sbWide.iframeDoc.getElementById('epub-stage').querySelectorAll('.epub-tail-spacer').length, 0);
         rWide.destroy();
       });
     });
