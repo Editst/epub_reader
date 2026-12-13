@@ -1,6 +1,6 @@
 # EPUB Reader — Roadmap
 
-> 更新：2026-12-13（v3.0.2）
+> 更新：2026-12-13（v3.1.0）
 
 本文件只记录未来方向和仍需评估的工作。已完成版本、修复细节与历史演进统一归档到 `CHANGELOG.md`；架构约束与设计决策统一维护在 `docs/architecture.md`。
 
@@ -15,14 +15,6 @@
 
 ---
 
-## v3.1 — 存量迁移收尾（Post-3b，稳定使用一版后执行）
-
-> 确保用户从 v2.6.x 平稳过渡并在 `v3.0.x` 稳定运行至少一个完整发布周期后，集中清除历史迁移载荷：
-
-- [ ] 清理仍保留在 `chrome.storage.local` 的 v2.6.x 历史兼容旧键（`preferences`、`recentBooks`、`bookMeta_*`、`highlights_*`、`bookmarks_*`、`deletedBook_*`，当前 `v3.0.x` 保留作回退安全网）。
-- [ ] 整文件移除 `src/utils/legacy-migration.js`（回收约 `22.7 KB` / `522 SLOC`），并从 `reader.html`、`home.html`、`popup.html` 移除对应 `<script>` 依赖。
-- [ ] 在 `EpubStorage.connect()` 移除旧库迁移调用与 `locations` 兼容表分支，同步更新 `test/suites/system/sys_integrity.test.js`、`docs/architecture.md` 与 `AGENTS.md`。
-
 ## 未来评估 — 大文件与阅读体验增强
 
 - [ ] 超大 EPUB（>50MB）全量字数统计与全文搜索 Web Worker 化，进一步释放大书后台扫描耗时。
@@ -33,9 +25,9 @@
 
 ## 持续巡检
 
-- [ ] 继续关注阅读位置恢复链路：重开、刷新、切书、布局切换与旧版 `legacyCfi` 兜底降级。
+- [ ] 继续关注阅读位置恢复链路：重开、刷新、切书与布局切换。
 - [ ] 继续审计 EPUB 内容进入 `sandbox="allow-same-origin"` iframe、弹窗 DOM、属性和样式上下文的边界。
-- [ ] 保持 IndexedDB v5 事务、异步代次/`epoch` 守卫与模块生命周期契约的回归覆盖。
+- [ ] 保持 IndexedDB v6 事务、异步代次/`epoch` 守卫与模块生命周期契约的回归覆盖。
 
 ## 活跃技术债
 

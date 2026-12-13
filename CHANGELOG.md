@@ -4,6 +4,28 @@
 
 ---
 
+## [3.1.0] - 2026-12-13
+
+### refactor
+- **彻底移除 v2.6.x 存量迁移载荷与遗留兼容分支 (`legacy-migration.js`, `storage.js`, `reader-runtime.js`, `reader-persistence.js`, `bookmarks.js`, `annotations.js`, `manifest.json`)**：
+  - 整文件移除 `src/utils/legacy-migration.js`，并从 `reader.html`、`home.html`、`popup.html` 移除对应 `<script>` 依赖（由 `v2.6.x` 升级的用户需先经 `v3.0.x` 过渡）。
+  - `EpubStorage` 升级至 **IndexedDB v6**：`connect()` 合并原 `_connectRaw()` 并移除 `LegacyMigration.ensureMigrated` 调用；`onupgradeneeded` 自动删除历史遗留的 `locations` 对象存储表，并清理 `kv` 表中残留的 `migrated_v5`、`migrated_anchor_v1`、`backup_v4_snapshot`、`backup_anchor_v1_snapshot` 迁移与备份键（保留 `epub-reader-backup-v5` 全量 JSON 导入/导出兼容）。
+  - 清理 `EpubStorage` 中仅服务于迁移或已零调用的 `getKv`、`setKv`、`getRecentBooks` 接口，以及 `savePosition` / `flushSessionBundle` / `_normalizeBookRecord` 中废弃的 `locator` 参数与字段，同步移除 `removeBook` / `removeAllBooks` 中的 `locations` 兼容分支。
+  - `ReaderRuntime` 移除 `LegacyMigration.migrateAnchorsIfNeeded` / `migrateBookAnchorsIfNeeded` 调用、`parseLegacyCfiApprox` 函数与导出，以及 `resolveTargetToNative` / `_resolveInitialTarget` 中的 `epubcfi(...)` / `legacyCfi` 回退查表逻辑；`Bookmarks._findBookmarkIndex` 移除 `legacyCfi` 匹配分支；清理 `annotations.js` 过期注释。
+  - 收敛 `src/manifest.json` 权限声明：移除不再使用的 `"storage"` 权限，仅保留 `"unlimitedStorage"`。
+
+### docs
+- **文档全量同步与过期契约清理 (`docs/architecture.md`, `docs/ROADMAP.md`, `README.md`, `AGENTS.md`)**：
+  - 移除仅用于重构过渡期的 `docs/behavioral-contract.md`。
+  - 同步更新 `docs/architecture.md`、`docs/ROADMAP.md`、`README.md` 与 `AGENTS.md` 至 `v3.1.0` / IndexedDB v6，移除所有 `LegacyMigration`、`chrome.storage.local`、`legacyCfi`、`getKv`/`setKv`/`getRecentBooks` 与已完成路线图条目。
+
+### test
+- **测试基建与系统契约同步 (`test/run_tests.js`, `storage_behavior.test.js`, `reader_runtime.test.js`, `reader_persistence.test.js`, `sys_integrity.test.js`, `sys_integration.test.js`, `sys_manifest.test.js`, `real_browser.js`)**：
+  - 移除 `test/suites/utils/legacy_migration.test.js`、`test/e2e/upgrade_v268_e2e.js` 与 `test/run_tests.js` 中的 `chrome.storage.local` / `LegacyMigration` Mock。
+  - 更新 `storage_behavior.test.js` 覆盖 IDB v5 → v6 升级清理 `locations` 表与旧迁移 `kv` 键的行为；更新 `sys_manifest.test.js` 校验 `3.1.0` 与最小权限集 `['unlimitedStorage']`；更新 `sys_integrity.test.js` 校验 `legacy-migration.js` 已移除。
+
+---
+
 ## [3.0.2] - 2026-12-13
 
 ### feat

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "EPUB Reader",
-  "version": "3.0.2",
+  "version": "3.1.0",
   "minimum_chrome_version": "120",
   "description": "A beautiful EPUB ebook reader with full Chinese support, image viewing, and annotation popups.",
   "icons": {
@@ -19,7 +19,6 @@
     }
   },
   "permissions": [
-    "storage",
     "unlimitedStorage"
   ],
   "content_security_policy": {

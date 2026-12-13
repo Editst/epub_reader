@@ -1,6 +1,6 @@
 # EPUB Reader — 模块与架构参考
 
-版本：v3.0.2
+版本：v3.1.0
 
 更新：2026-12-13
 
@@ -45,15 +45,13 @@ flowchart TB
         EPUB_REND["EpubRenderer & Sandboxed iframe<br/>(sandbox=allow-same-origin / CSS.highlights / @layer)"]
     end
 
-    subgraph FACADE["5. 存储门面与迁移动作 (Storage & Migration Facade)"]
+    subgraph FACADE["5. 存储门面与工具层 (Storage & Utils Facade)"]
         UTILS["Utils (utils.js)<br/>安全清洗 / 速度与 ETA 模型 / 列表原语 / 格式化"]
-        MIGRATION["LegacyMigration (legacy-migration.js)<br/>v2.6.x JSON 备份 + IDB v5 与原生锚点一次性迁移"]
-        STORAGE["EpubStorage (storage.js)<br/>• 统一持久化门面 (单一 IndexedDB v5)<br/>• BroadcastChannel 跨标签同步<br/>• epoch 删后重导隔离"]
+        STORAGE["EpubStorage (storage.js)<br/>• 统一持久化门面 (单一 IndexedDB v6)<br/>• BroadcastChannel 跨标签同步<br/>• epoch 删后重导隔离"]
     end
 
     subgraph PHYSICAL_STORAGE["6. 物理存储介质 (Physical Storage Media)"]
-        IDB[("IndexedDB: EpubReaderDB (v5)<br/>• kv (preferences / 迁移标记与备份)<br/>• books (元数据 / pos / time / speed / epoch)<br/>• highlights (主键 [bookId, id])<br/>• bookmarks (主键 [bookId, id])<br/>• covers (封面 Blob)<br/>• files (EPUB 二进制原文件 Blob)")]
-        LOCAL_MIRROR[("向后兼容存储层<br/>• chrome.storage.local (保留 v2.6.x 旧键一版作回退安全网)")]
+        IDB[("IndexedDB: EpubReaderDB (v6)<br/>• kv (preferences)<br/>• books (元数据 / pos / time / speed / epoch)<br/>• highlights (主键 [bookId, id])<br/>• bookmarks (主键 [bookId, id])<br/>• covers (封面 Blob)<br/>• files (EPUB 二进制原文件 Blob)")]
     end
 
     %% 连接关系
@@ -78,23 +76,20 @@ flowchart TB
     FEATURES -->|安全导航| RUNTIME
 
     PERSISTENCE -->|原子写入 / 聚合刷盘| STORAGE
-    RUNTIME -->|文件读写 / 触发锚点迁移| STORAGE
-    RUNTIME -->|一次性旧锚点升级| MIGRATION
-    MIGRATION -->|事务迁移| STORAGE
+    RUNTIME -->|文件读写| STORAGE
     UI -->|偏好保存| STORAGE
 
     STORAGE --> UTILS
     STORAGE -->|IDB 多表串行事务| IDB
-    MIGRATION -->|只读旧数据生成备份| LOCAL_MIRROR
 ```
 
 ### 1.2 页面间通信与数据流向契约
 
 | 交互路径 | 通信方式 | 并发控制机制 | 异常降级策略 |
 |---|---|---|---|
-| **页面跳转路由** | URL 查询参数（`?bookId=<id>`、`?target=<anchor\|legacyCfi>`） | 无状态跳转 | 参数缺失或非法回退欢迎屏 |
-| **偏好设置同步** | IDB v5 `kv.preferences` + `BroadcastChannel('epub-reader-sync')` + `visibilitychange` 校对 | IDB 单表事务串行隔离 | 读取失败使用内置默认配置 |
-| **最近书籍管理** | IDB v5 `books` + `getShelfSnapshot()` | IDB 事务串行隔离 + `epoch` 校验 | 单本损坏局部降级过滤 |
+| **页面跳转路由** | URL 查询参数（`?bookId=<id>`、`?target=<anchor>`） | 无状态跳转 | 参数缺失或非法回退欢迎屏 |
+| **偏好设置同步** | IDB v6 `kv.preferences` + `BroadcastChannel('epub-reader-sync')` + `visibilitychange` 校对 | IDB 单表事务串行隔离 | 读取失败使用内置默认配置 |
+| **最近书籍管理** | IDB v6 `books` + `getShelfSnapshot()` | IDB 事务串行隔离 + `epoch` 校验 | 单本损坏局部降级过滤 |
 | **阅读进度与统计** | `flushSessionBundle` 单事务原子写入 IDB `books` | `expectedEpoch` + `observedAt` 条件写 | 增量暂存，下次重试累加 |
 | **文件导入与存储** | File Blob 切片哈希 → IDB `files` + `books` 同事务提交 | `epoch` 保留未读新书 `fileTs` + LRU 隔离执行 | 导入失败事务回滚并清理半写入状态 |
 | **删除与防重写回流** | `removeBook` 单事务原子清空 6 表 + `BroadcastChannel` 广播 | 新导生成新 `epoch`，旧标签写入因 `epoch` 不匹配静默拦截 | `files` 仅受 LRU 淘汰，保留进度与标注 |
@@ -140,7 +135,7 @@ interface RecentBook {
 /** 原生位置坐标与百分比数据 */
 interface BookPosition {
   anchor: string;            // 权威原生坐标 ("p:s:o")
-  cfi: string;               // 兼容别名字段，与 anchor 同步或存迁移前遗留 CFI
+  cfi: string;               // 与 anchor 同步的兼容别名字段
   percentage: number | null; // 0.0 - 100.0 百分比
   timestamp: number;         // 写入完成时间戳 (Unix ms)
   observedAt?: number;       // 观察到该位置的时刻 (Unix ms，旧记录可缺省)
@@ -195,8 +190,7 @@ interface HighlightItem {
   color: string;             // HEX 颜色值或 'transparent' (纯笔记)
   note: string;              // 用户输入的笔记文本
   timestamp: number;         // 创建时间戳 (Unix ms)
-  cfi: string;               // 与 id 一致的标识或兼容回退字段
-  legacyCfi?: string;        // v2.6.x 迁移保留的只读旧 CFI (兼容 ?target=)
+  cfi: string;               // 与 id 一致的兼容别名字段
 }
 
 /** 章节书签条目 */
@@ -208,8 +202,7 @@ interface BookmarkItem {
   chapter: string;           // 章节标题显示文本
   progress: number;          // 0.0 - 100.0 百分比 (toggle/isBookmarked 入参为 0.0 - 1.0)
   timestamp: number;         // 创建时间戳 (Unix ms)
-  cfi: string;               // 与 id 一致的标识
-  legacyCfi?: string;        // v2.6.x 迁移保留的只读旧 CFI
+  cfi: string;               // 与 id 一致的兼容别名字段
 }
 
 /** IndexedDB 中的 EPUB 原始文件记录 */
@@ -231,10 +224,8 @@ interface FileRecord {
 
 ```typescript
 interface IEpubStorage {
-  // ── 连接与 KV / 跨页同步 ──
+  // ── 连接与跨页同步 ──
   connect(): Promise<IDBDatabase>;
-  getKv(key: string): Promise<any>;
-  setKv(key: string, value: any): Promise<void>;
   subscribeSync(callback: (msg: object) => void): () => void;
   subscribeBookDeletion(callback: (bookId: string) => void): () => void;
 
@@ -245,14 +236,13 @@ interface IEpubStorage {
   // ── 最近书籍与书架快照 ──
   addRecentBook(book: RecentBook): Promise<void>;
   getShelfSnapshot(): Promise<RecentBook[]>;
-  getRecentBooks(): Promise<RecentBook[]>;
 
   // ── 书籍元数据 (BookMeta, IDB books store) ──
   getBookMeta(bookId: string): Promise<BookMeta | null>;
   getBookMetaBatch(bookIds: string[]): Promise<Record<string, BookMeta | null>>;
   touchBookOpened(bookId: string, expectedEpoch?: string): Promise<boolean>;
   saveBookIdentity(bookId: string, identity: { title?: string; author?: string }, expectedEpoch?: string): Promise<BookMeta | null>;
-  savePosition(bookId: string, cfiOrAnchor: string, percentage?: number | null, locator?: object, observedAt?: number, expectedEpoch?: string): Promise<void>;
+  savePosition(bookId: string, anchor: string, percentage?: number | null, observedAt?: number, expectedEpoch?: string): Promise<void>;
   addReadingTime(bookId: string, seconds: number, expectedEpoch?: string): Promise<number | undefined>;
   saveReadingSpeed(bookId: string, speedPatch: Partial<ReadingSpeed>, expectedEpoch?: string): Promise<void>;
   addReadingSpeedSample(bookId: string, sampledSeconds: number, sampledProgress: number, expectedEpoch?: string): Promise<ReadingSpeed | undefined>;
@@ -482,9 +472,8 @@ interface LifecycleContext {
 ### 6.1 `reader.html` 脚本按序加载列表
 
 ```html
-<!-- 1. 底层工具、迁移动作与统一存储层 -->
+<!-- 1. 底层工具与统一存储层 -->
 <script src="../utils/utils.js"></script>
-<script src="../utils/legacy-migration.js"></script>
 <script src="../utils/storage.js"></script>
 
 <!-- 2. 零依赖原生 EPUB 引擎 -->
@@ -510,5 +499,5 @@ interface LifecycleContext {
 
 ### 6.2 代码封装与加载契约
 - **严格 IIFE 封装**：所有模块统一遵循 `(function () { 'use strict'; ... window.ModuleName = ModuleName; })();` 封装，禁止向全局作用域泄漏未定义变量。
-- **依赖前置**：`reader.js` 必须位于脚本加载链最末端；`storage.js` 必须在 `utils.js` 与 `legacy-migration.js` 之后加载；原生引擎 4 模块与功能模块必须在阅读器三层装配前就绪。
+- **依赖前置**：`reader.js` 必须位于脚本加载链最末端；`storage.js` 必须在 `utils.js` 之后加载；原生引擎 4 模块与功能模块必须在阅读器三层装配前就绪。
 - **无手动缓存串**：本地脚本禁止附加 `?v=` 等手动查询字符串，依赖 Chrome 开发者模式扩展 Reload 机制更新。
