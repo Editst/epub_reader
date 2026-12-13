@@ -4,6 +4,17 @@
 
 ---
 
+## [3.4.2] - 2026-12-13
+
+### Fixed
+- **阅读时长与阅读速度冻结根治（PDCA）**：
+  - 修复点击 `#epub-frame` 书页触发父窗口 `window.blur` 导致计时器永久停摆（改为区分 `document.hasFocus()`，仅真切出浏览器时停表）。
+  - 修复 `startReadingTimer()` 同步释放后立即 `navigator.locks.request(..., { ifAvailable: true })` 触发的 Web Locks 微任务自抢锁失败；同一 `bookId` 幂等复用锁，切书或重抢串行等待上一锁释放完成。
+  - 修复 `flushSessionBundle` / `flushSpeedSession` 落盘后未刷新底部 `#progress-time` 统计文案的问题，前 60 秒按 10 秒步进刷新时长展示。
+  - 修复开书焦点交接、`pageshow(persisted)` bfcache 恢复及直接点击书页交互时计时器未拉起的问题，并在 `popup.js` 加载最近书籍前补齐 `replayPendingFlushes()`。
+  - 修复 `savePendingFlushSync` 覆盖前序 `speedSample` 及 `replayPendingFlushes` 未按 `token` 清理且未加锁串行化导致多标签并发重放双倍计数的问题。
+- **可验证测试覆盖**：新增持久化/存储单元测试与真实 Chromium E2E 场景（Scenario 10），验证点击 `#epub-frame` 阅读期间计时累加、IDB 落盘及 `#progress-time` 速度/ETA 实时刷新。
+
 ## [3.4.1] - 2026-12-13
 
 ### Refactored (Low-Risk Code Slimming)
