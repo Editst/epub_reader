@@ -516,7 +516,7 @@ function makeSimpleTreeWalker(root, showMask = 0x04) {
     if (showMask === 4 ? node.nodeType === 3 : node.nodeType === 1) {
       nodes.push(node);
     }
-    const children = node.children || node.childNodes || [];
+    const children = (node.childNodes && node.childNodes.length ? node.childNodes : node.children) || [];
     for (const c of children) walk(c);
   };
   walk(root);
@@ -578,11 +578,15 @@ function createTreeElement(tagName, attrs = {}) {
 }
 
 function createTreeText(text) {
+  let _val = String(text ?? '');
   return {
     nodeType: 3,
-    textContent: String(text ?? ''),
-    get nodeValue() { return this.textContent; },
-    set nodeValue(v) { this.textContent = String(v ?? ''); },
+    get data() { return _val; },
+    set data(v) { _val = String(v ?? ''); },
+    get textContent() { return _val; },
+    set textContent(v) { _val = String(v ?? ''); },
+    get nodeValue() { return _val; },
+    set nodeValue(v) { _val = String(v ?? ''); },
     parentNode: null,
     parentElement: null
   };

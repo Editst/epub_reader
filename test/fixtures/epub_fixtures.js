@@ -314,7 +314,7 @@ function buildCoverVariantsEpub(variant = 'cover-image') {
       chapters: [{
         href: 'ch1.xhtml',
         title: '首章',
-        xhtml: '<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="https://evil.example/remote.png"/><img src="images/ch1-pic.png"/></body></html>'
+        xhtml: '<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="images/ch1-pic.png"/></body></html>'
       }]
     });
   }

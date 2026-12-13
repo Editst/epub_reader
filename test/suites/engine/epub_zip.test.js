@@ -4,77 +4,40 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const zlib = require('node:zlib');
 
 const { loadWindowScript } = require('../../helpers/browser_env');
-const { buildEdgeCasesEpub } = require('../../fixtures/epub_fixtures');
+const { buildZip, buildEdgeCasesEpub } = require('../../fixtures/epub_fixtures');
 
 loadWindowScript(path.resolve('src/engine/epub-zip.js'));
 const EpubZip = global.EpubZip;
 
-function buildDataDescriptorZip() {
-  const name = Buffer.from('hello.txt', 'utf8');
-  const raw = Buffer.from('Hello Data Descriptor!', 'utf8');
-  const comp = zlib.deflateRawSync(raw);
-
-  // LFH with flags=0x08 (Data Descriptor) and compSize=0, uncompSize=0
-  const lfh = Buffer.alloc(30);
-  lfh.writeUInt32LE(0x04034b50, 0);
-  lfh.writeUInt16LE(20, 4);
-  lfh.writeUInt16LE(0x0808, 6);
-  lfh.writeUInt16LE(8, 8);
-  lfh.writeUInt16LE(name.length, 26);
-
-  const dd = Buffer.alloc(16);
-  dd.writeUInt32LE(0x08074b50, 0);
-  dd.writeUInt32LE(0, 4);
-  dd.writeUInt32LE(comp.length, 8);
-  dd.writeUInt32LE(raw.length, 12);
-
-  const cdOffset = lfh.length + name.length + comp.length + dd.length;
-  const cdh = Buffer.alloc(46);
-  cdh.writeUInt32LE(0x02014b50, 0);
-  cdh.writeUInt16LE(20, 4);
-  cdh.writeUInt16LE(20, 6);
-  cdh.writeUInt16LE(0x0808, 8);
-  cdh.writeUInt16LE(8, 10);
-  cdh.writeUInt32LE(comp.length, 20);
-  cdh.writeUInt32LE(raw.length, 24);
-  cdh.writeUInt16LE(name.length, 28);
-  cdh.writeUInt32LE(0, 42);
-
-  const cdSize = cdh.length + name.length;
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(1, 8);
-  eocd.writeUInt16LE(1, 10);
-  eocd.writeUInt32LE(cdSize, 12);
-  eocd.writeUInt32LE(cdOffset, 16);
-
-  return Buffer.concat([lfh, name, comp, dd, cdh, name, eocd]);
-}
-
 test.describe('EpubZip 零依赖 ZIP 解析契约', () => {
-  test.it('通过 Blob.slice 仅读尾部 EOCD/CD 与按需条目，不整书读入内存', async () => {
-    const epubBuf = buildEdgeCasesEpub();
+  test.it('通过 Blob.slice 仅读尾部 EOCD/CD 与按需条目，支持带注释 EOCD，close 后安全归零', async () => {
+    const commentedZip = buildZip(
+      [
+        { name: 'META-INF/container.xml', data: '<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>' },
+        { name: 'OEBPS/ch1.xhtml', data: '<p>hello</p>' }
+      ],
+      { comment: 'tail-comment-123' }
+    );
     let fullReadCalled = false;
     const sliceCalls = [];
     const blobLike = {
-      size: epubBuf.length,
+      size: commentedZip.length,
       slice(start, end) {
         sliceCalls.push([start, end]);
         return {
           async arrayBuffer() {
-            return epubBuf.subarray(start, end).buffer.slice(
-              epubBuf.byteOffset + start,
-              epubBuf.byteOffset + end
+            return commentedZip.subarray(start, end).buffer.slice(
+              commentedZip.byteOffset + start,
+              commentedZip.byteOffset + end
             );
           }
         };
       },
       async arrayBuffer() {
         fullReadCalled = true;
-        return epubBuf.buffer;
+        return commentedZip.buffer;
       }
     };
 
@@ -82,104 +45,124 @@ test.describe('EpubZip 零依赖 ZIP 解析契约', () => {
     assert.equal(fullReadCalled, false, '打开 ZIP 绝不得调用整文件 arrayBuffer()');
     assert.ok(sliceCalls.length >= 2, '应只切片读取 EOCD 和 CD');
     assert.equal(zip.has('META-INF/container.xml'), true);
-    assert.equal(zip.has('/OEBPS/../OEBPS/content.opf'), true, '路径多级归一化应命中');
+    assert.equal(zip.has('/OEBPS/../OEBPS/ch1.xhtml'), true, '路径多级归一化应命中');
 
     const containerXml = await zip.readText('META-INF/container.xml');
     assert.ok(containerXml.includes('OEBPS/content.opf'));
     const blob = await zip.readBlob('OEBPS/ch1.xhtml', 'application/xhtml+xml');
     assert.ok(blob && blob.size > 0);
+
     zip.close();
     assert.equal(zip.has('META-INF/container.xml'), false);
+    assert.equal(zip.resolveCanonicalPath('META-INF/container.xml'), '');
+    assert.equal(await zip.readBytes('OEBPS/ch1.xhtml'), null);
+    assert.equal(await zip.readText('OEBPS/ch1.xhtml'), '');
+    assert.equal(await zip.readBlob('OEBPS/ch1.xhtml'), null);
   });
 
-  test.it('兼容 LFH Data Descriptor (bit 3) 仅依赖 Central Directory compSize 解压', async () => {
-    const buf = buildDataDescriptorZip();
+  test.it('兼容 LFH Data Descriptor (bit 3)、LFH/CD 独立 extraLen 及多样输入源（ArrayBuffer/偏移 TypedArray/无 slice）', async () => {
+    const buf = buildZip([
+      {
+        name: 'hello.txt',
+        data: 'Hello Data Descriptor!',
+        dataDescriptor: true,
+        extra: Buffer.from([1, 2, 3, 4, 5, 6]),
+        cdExtra: Buffer.from([9, 8])
+      }
+    ]);
+
+    // 1. Uint8Array 带非零 byteOffset
+    const padded = Buffer.alloc(buf.length + 16);
+    buf.copy(padded, 7);
+    const offsetView = new Uint8Array(padded.buffer, 7, buf.length);
+    const zView = await EpubZip.open(offsetView);
+    assert.equal(await zView.readText('hello.txt'), 'Hello Data Descriptor!');
+    zView.close();
+
+    // 2. 纯 ArrayBuffer
+    const zAb = await EpubZip.open(offsetView.slice().buffer);
+    assert.equal(await zAb.readText('hello.txt'), 'Hello Data Descriptor!');
+    zAb.close();
+
+    // 3. 仅有 arrayBuffer() 无 slice() 的 Blob-like
+    const noSliceBlob = {
+      size: buf.length,
+      async arrayBuffer() { return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength); }
+    };
+    const zNoSlice = await EpubZip.open(noSliceBlob);
+    assert.equal(await zNoSlice.readText('hello.txt'), 'Hello Data Descriptor!');
+    zNoSlice.close();
+  });
+
+  test.it('目录项过滤、含 #/? 保留、latin1 非 UTF-8 文件名及大小写/URL 编码/畸形百分号回退', async () => {
+    const buf = buildZip([
+      { name: 'OEBPS/', data: Buffer.alloc(0), store: true },
+      { name: 'OEBPS/file#1?v=2.xhtml', data: '<p>sharp</p>', store: true },
+      { name: 'OEBPS/Chapter One.xhtml', data: '<p>space</p>', store: true },
+      { name: 'OEBPS/caf\xe9.txt', data: 'latin1', encoding: 'latin1', flags: 0, store: true }
+    ]);
+
     const zip = await EpubZip.open(new Uint8Array(buf));
-    const text = await zip.readText('hello.txt');
-    assert.equal(text, 'Hello Data Descriptor!');
-    zip.close();
-  });
-
-  test.it('对真实 EPUB 文件（九故事）完整读取 container.xml 与 OPF', async () => {
-    const epubPath = path.resolve('九故事 - J.D.塞林格.epub');
-    if (!fs.existsSync(epubPath)) return;
-    const buf = fs.readFileSync(epubPath);
-    const zip = await EpubZip.open(new Blob([buf]));
-    const container = await zip.readText('META-INF/container.xml');
-    assert.ok(container.includes('rootfile'));
-    zip.close();
-  });
-
-  test.it('ZIP64 档案显式拒绝并抛出可读错误', async () => {
-    const eocd64 = Buffer.alloc(22);
-    eocd64.writeUInt32LE(0x06054b50, 0);
-    eocd64.writeUInt16LE(0xffff, 8);
-    eocd64.writeUInt16LE(0xffff, 10);
-    eocd64.writeUInt32LE(0xffffffff, 12);
-    eocd64.writeUInt32LE(0xffffffff, 16);
-
-    await assert.rejects(() => EpubZip.open(new Uint8Array(eocd64)), /ZIP64/);
-  });
-
-  test.it('目录项 (trailing /) 被正确过滤，真实含 #/? 文件名经 resolveCanonicalPath 精确保留', async () => {
-    const entries = [
-      ['OEBPS/', Buffer.alloc(0)],
-      ['OEBPS/file#1?v=2.xhtml', Buffer.from('<p>sharp</p>', 'utf8')]
-    ];
-    const lfhList = [], cdList = []; let off = 0;
-    for (const [name, data] of entries) {
-      const nb = Buffer.from(name, 'utf8');
-      const lfh = Buffer.alloc(30 + nb.length);
-      lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt16LE(0x800, 6);
-      lfh.writeUInt32LE(data.length, 18); lfh.writeUInt32LE(data.length, 22);
-      lfh.writeUInt16LE(nb.length, 26); nb.copy(lfh, 30);
-      lfhList.push(lfh, data);
-      const cd = Buffer.alloc(46 + nb.length);
-      cd.writeUInt32LE(0x02014b50, 0); cd.writeUInt16LE(20, 4); cd.writeUInt16LE(20, 6); cd.writeUInt16LE(0x800, 8);
-      cd.writeUInt32LE(data.length, 20); cd.writeUInt32LE(data.length, 24);
-      cd.writeUInt16LE(nb.length, 28); cd.writeUInt32LE(off, 42); nb.copy(cd, 46);
-      cdList.push(cd); off += lfh.length + data.length;
-    }
-    const cdBuf = Buffer.concat(cdList);
-    const eocd = Buffer.alloc(22);
-    eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(entries.length, 8); eocd.writeUInt16LE(entries.length, 10);
-    eocd.writeUInt32LE(cdBuf.length, 12); eocd.writeUInt32LE(off, 16);
-
-    const zip = await EpubZip.open(new Uint8Array(Buffer.concat([...lfhList, cdBuf, eocd])));
-    assert.equal(zip.has('OEBPS'), false, '目录项不应混入文件表');
+    assert.equal(zip.has('OEBPS'), false);
     assert.equal(zip.resolveCanonicalPath('OEBPS/file#1?v=2.xhtml'), 'OEBPS/file#1?v=2.xhtml');
     assert.equal(await zip.readText('OEBPS/file#1?v=2.xhtml'), '<p>sharp</p>');
+    assert.equal(await zip.readText('oebps/chapter%20one.xhtml'), '<p>space</p>');
+    assert.equal(await zip.readText('OEBPS/café.txt'), 'latin1');
+
+    // 非法 %ZZ 百分号触发 catch 回退后仍能走小写索引或安全返回 null
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      assert.equal(zip.has('OEBPS/missing%ZZ'), false);
+      assert.equal(zip.has('oebps/file#1?v=2.xhtml'), true);
+    } finally {
+      console.warn = origWarn;
+    }
     zip.close();
   });
 
-  test.it('显式拒绝加密条目 (flags & 1) 与越界 LFH 偏移，0 字节 deflate 条目安全返回空文本', async () => {
-    const buildSingle = (flags, method, payload, tamperCompSize = null) => {
-      const nb = Buffer.from('a.txt', 'utf8');
-      const lfh = Buffer.alloc(30 + nb.length);
-      lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt16LE(flags, 6);
-      lfh.writeUInt16LE(method, 8);
-      lfh.writeUInt32LE(tamperCompSize ?? payload.length, 18); lfh.writeUInt32LE(payload.length, 22);
-      lfh.writeUInt16LE(nb.length, 26); nb.copy(lfh, 30);
-      const cd = Buffer.alloc(46 + nb.length);
-      cd.writeUInt32LE(0x02014b50, 0); cd.writeUInt16LE(20, 4); cd.writeUInt16LE(20, 6); cd.writeUInt16LE(flags, 8);
-      cd.writeUInt16LE(method, 10);
-      cd.writeUInt32LE(tamperCompSize ?? payload.length, 20); cd.writeUInt32LE(payload.length, 24);
-      cd.writeUInt16LE(nb.length, 28); cd.writeUInt32LE(0, 42); nb.copy(cd, 46);
-      const eocd = Buffer.alloc(22);
-      eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(1, 8); eocd.writeUInt16LE(1, 10);
-      eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(lfh.length + payload.length, 16);
-      return new Uint8Array(Buffer.concat([lfh, payload, cd, eocd]));
-    };
+  test.it('拒绝多盘 ZIP、ZIP64 (EOCD/Locator/CD)、加密条目、损坏/越界头及不支持压缩法', async () => {
+    await assert.rejects(() => EpubZip.open(new Uint8Array(10)), /too small/i);
+    await assert.rejects(() => EpubZip.open(Buffer.alloc(32)), /EOCD/i);
 
-    const zZero = await EpubZip.open(buildSingle(0x800, 8, Buffer.alloc(0)));
-    assert.equal(await zZero.readText('a.txt'), '');
-    zZero.close();
+    const multiDisk = buildZip([{ name: 'a.txt', data: 'x' }], { diskNumber: 1 });
+    await assert.rejects(() => EpubZip.open(new Uint8Array(multiDisk)), /Multi-disk/i);
 
-    await assert.rejects(() => EpubZip.open(buildSingle(0x801, 0, Buffer.from('secret'))), /Encrypted/);
+    const eocd64 = buildZip([{ name: 'a.txt', data: 'x' }], {
+      eocdTotalEntriesOverride: 0xffff,
+      eocdCdSizeOverride: 0xffffffff,
+      eocdOffsetOverride: 0xffffffff
+    });
+    await assert.rejects(() => EpubZip.open(new Uint8Array(eocd64)), /ZIP64/);
 
-    const zBadBounds = await EpubZip.open(buildSingle(0x800, 0, Buffer.from('hi'), 9999));
-    await assert.rejects(() => zBadBounds.readBytes('a.txt'), /Corrupt|bounds|truncated/i);
-    zBadBounds.close();
+    const zip64Loc = Buffer.alloc(20);
+    zip64Loc.writeUInt32LE(0x07064b50, 0);
+    const withLocator = buildZip([{ name: 'a.txt', data: 'x' }], { comment: 'pad' });
+    // 将 ZIP64 Locator 放在 EOCD 前紧邻位置（20 字节前）
+    const fakeLocatorZip = Buffer.concat([zip64Loc, withLocator.subarray(withLocator.length - 25)]);
+    await assert.rejects(() => EpubZip.open(new Uint8Array(fakeLocatorZip)), /ZIP64/);
+
+    const cd64 = buildZip([{ name: 'a.txt', data: 'x', compSizeOverride: 0xffffffff }]);
+    await assert.rejects(() => EpubZip.open(new Uint8Array(cd64)), /ZIP64/);
+
+    const encrypted = buildZip([{ name: 'a.txt', data: 'secret', flags: 0x801, store: true }]);
+    await assert.rejects(() => EpubZip.open(new Uint8Array(encrypted)), /Encrypted/);
+
+    const zeroDeflate = await EpubZip.open(new Uint8Array(buildZip([{ name: 'a.txt', data: Buffer.alloc(0) }])));
+    assert.equal(await zeroDeflate.readText('a.txt'), '');
+    zeroDeflate.close();
+
+    const badSig = await EpubZip.open(new Uint8Array(buildZip([{ name: 'a.txt', data: 'hi', lfhSignature: 0xdeadbeef }])));
+    await assert.rejects(() => badSig.readBytes('a.txt'), /signature/i);
+    badSig.close();
+
+    const unsupportedMethod = await EpubZip.open(new Uint8Array(buildZip([{ name: 'a.txt', data: 'hi', method: 9 }])));
+    await assert.rejects(() => unsupportedMethod.readBytes('a.txt'), /Unsupported ZIP compression method 9/);
+    unsupportedMethod.close();
+
+    const badBounds = await EpubZip.open(new Uint8Array(buildZip([{ name: 'a.txt', data: 'hi', store: true, compSizeOverride: 9999 }])));
+    await assert.rejects(() => badBounds.readBytes('a.txt'), /bounds/i);
+    badBounds.close();
   });
 
   test.it('readText 自动识别 UTF-16LE 与 UTF-16BE BOM 解码文本', async () => {
@@ -193,32 +176,29 @@ test.describe('EpubZip 零依赖 ZIP 解析契约', () => {
     }
     const utf16bePayload = Buffer.concat([Buffer.from([0xfe, 0xff]), leSwap]);
 
-    const buildTwo = () => {
-      const entries = [['le.txt', utf16lePayload], ['be.txt', utf16bePayload]];
-      const lfhList = [], cdList = []; let off = 0;
-      for (const [name, data] of entries) {
-        const nb = Buffer.from(name, 'utf8');
-        const lfh = Buffer.alloc(30 + nb.length);
-        lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt16LE(0x800, 6);
-        lfh.writeUInt32LE(data.length, 18); lfh.writeUInt32LE(data.length, 22);
-        lfh.writeUInt16LE(nb.length, 26); nb.copy(lfh, 30);
-        lfhList.push(lfh, data);
-        const cd = Buffer.alloc(46 + nb.length);
-        cd.writeUInt32LE(0x02014b50, 0); cd.writeUInt16LE(20, 4); cd.writeUInt16LE(20, 6); cd.writeUInt16LE(0x800, 8);
-        cd.writeUInt32LE(data.length, 20); cd.writeUInt32LE(data.length, 24);
-        cd.writeUInt16LE(nb.length, 28); cd.writeUInt32LE(off, 42); nb.copy(cd, 46);
-        cdList.push(cd); off += lfh.length + data.length;
-      }
-      const cdBuf = Buffer.concat(cdList);
-      const eocd = Buffer.alloc(22);
-      eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(entries.length, 8); eocd.writeUInt16LE(entries.length, 10);
-      eocd.writeUInt32LE(cdBuf.length, 12); eocd.writeUInt32LE(off, 16);
-      return new Uint8Array(Buffer.concat([...lfhList, cdBuf, eocd]));
-    };
-
-    const zip = await EpubZip.open(buildTwo());
+    const zipBuf = buildZip([
+      { name: 'le.txt', data: utf16lePayload, store: true },
+      { name: 'be.txt', data: utf16bePayload, store: true }
+    ]);
+    const zip = await EpubZip.open(new Uint8Array(zipBuf));
     assert.equal(await zip.readText('le.txt'), str);
     assert.equal(await zip.readText('be.txt'), str);
+    zip.close();
+  });
+
+  test.it('确定性夹具与可选实书（九故事）完整读取 container.xml 与 OPF', async (t) => {
+    const fxZip = await EpubZip.open(new Uint8Array(buildEdgeCasesEpub()));
+    assert.ok((await fxZip.readText('META-INF/container.xml')).includes('OEBPS/content.opf'));
+    fxZip.close();
+
+    const epubPath = path.resolve('九故事 - J.D.塞林格.epub');
+    if (!fs.existsSync(epubPath)) {
+      t.skip('本地实书 九故事 - J.D.塞林格.epub 不存在，跳过实书 Smoke Check');
+      return;
+    }
+    const buf = fs.readFileSync(epubPath);
+    const zip = await EpubZip.open(new Blob([buf]));
+    assert.ok((await zip.readText('META-INF/container.xml')).includes('rootfile'));
     zip.close();
   });
 });

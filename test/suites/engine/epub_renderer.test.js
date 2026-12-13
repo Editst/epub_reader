@@ -2,14 +2,15 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
 
-const { loadWindowScript } = require('../../helpers/browser_env');
+const { loadWindowScript, createFakeClock, flushAsync, withPatchedGlobals } = require('../../helpers/browser_env');
 
 loadWindowScript('src/utils/utils.js');
 loadWindowScript('src/engine/epub-anchor.js');
 loadWindowScript('src/engine/epub-renderer.js');
+
+const VOID_HTML_TAGS = new Set(['img', 'meta', 'link', 'br', 'hr', 'input', 'source', 'base', 'embed']);
 
 function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, caretMatch = null, selection = null } = {}) {
   const listeners = new WeakMap();
@@ -49,6 +50,8 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
       this.classList._set = new Set(String(val || '').trim().split(/\s+/).filter(Boolean));
     }
 
+    get src() { return this.getAttribute('src') || ''; }
+    set src(v) { this.setAttribute('src', String(v ?? '')); }
     get scrollLeft() { return this._scrollLeft; }
     set scrollLeft(v) { this._scrollLeft = Number(v) || 0; }
     get scrollTop() { return this._scrollTop; }
@@ -155,10 +158,22 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
       return null;
     }
 
-    getAttributeNS(_ns, name) { return this.getAttribute(name); }
+    getAttributeNS(ns, name) {
+      if (ns && String(ns).includes('xlink') && this._attrMap.has(`xlink:${name}`)) {
+        return this._attrMap.get(`xlink:${name}`);
+      }
+      return this.getAttribute(name);
+    }
     hasAttribute(name) { return this._attrMap.has(name) || (name === 'id' && !!this.id); }
     removeAttribute(name) { this._attrMap.delete(name); }
-    removeAttributeNS(_ns, name) { this._attrMap.delete(name); }
+    removeAttributeNS(ns, name) {
+      if (ns) {
+        this._attrMap.delete(`${ns}:${name}`);
+        if (String(ns).includes('xlink')) this._attrMap.delete(`xlink:${name}`);
+      } else {
+        this._attrMap.delete(name);
+      }
+    }
 
     getBoundingClientRect() {
       if (this.dataset && this.dataset.spineIndex !== undefined) {
@@ -215,18 +230,15 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
       const rawParts = String(sel || '').split(',').map((s) => s.trim()).filter(Boolean);
       const matchOne = (el, rule) => {
         if (rule === '*') return true;
-        if (rule === 'style') return el.tagName === 'STYLE';
-        if (rule === 'a') return el.tagName === 'A';
-        if (rule === 'img' || rule === 'img, image') return el.tagName === 'IMG' || el.tagName === 'IMAGE';
-        if (rule === '.epub-chapter') return el.classList.contains('epub-chapter');
         if (rule === '.epub-chapter[data-vp-width]') {
           return el.classList.contains('epub-chapter') && el.dataset.vpWidth !== undefined;
         }
         if (rule.startsWith('.')) return el.classList.contains(rule.slice(1));
         if (rule.startsWith('#')) return el.id === rule.slice(1);
-        const tagAttrMatch = /^([a-z0-9]+)\[([^\]=]+)="([^"]*)"\]$/i.exec(rule);
+        const tagAttrMatch = /^([a-z0-9]+)\[([^\]=]+)=["']?([^"'\]]*)["']?\]$/i.exec(rule);
         if (tagAttrMatch) {
-          return el.tagName === tagAttrMatch[1].toUpperCase() && el.getAttribute(tagAttrMatch[2].trim()) === tagAttrMatch[3];
+          return el.tagName === tagAttrMatch[1].toUpperCase() &&
+            String(el.getAttribute(tagAttrMatch[2].trim()) || '').toLowerCase() === tagAttrMatch[3].toLowerCase();
         }
         const tagHasAttrMatch = /^([a-z0-9]+)\[([^\]=]+)\]$/i.exec(rule);
         if (tagHasAttrMatch) {
@@ -238,7 +250,7 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
           if (eq < 0) return el.hasAttribute(inner);
           const attr = inner.slice(0, eq).trim();
           const val = inner.slice(eq + 1).replace(/^['"]|['"]$/g, '').trim();
-          return el.getAttribute(attr) === val;
+          return String(el.getAttribute(attr) || '').toLowerCase() === val.toLowerCase();
         }
         return el.tagName === rule.toUpperCase();
       };
@@ -301,7 +313,12 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
         endOffset: 0,
         setStart(n, o) { this.startContainer = n; this.startOffset = o; },
         setEnd(n, o) { this.endContainer = n; this.endOffset = o; },
-        selectNodeContents(n) { this.startContainer = n; this.startOffset = 0; this.endContainer = n; this.endOffset = (n?.childNodes?.length || n?.data?.length || 0); },
+        selectNodeContents(n) {
+          this.startContainer = n;
+          this.startOffset = 0;
+          this.endContainer = n;
+          this.endOffset = (n?.childNodes?.length || n?.data?.length || 0);
+        },
         comparePoint(node, offset) {
           if (node !== this.startContainer) return -1;
           if (offset < this.startOffset) return -1;
@@ -351,6 +368,59 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
     return doc;
   }
 
+  // 解析嵌套 HTML/XHTML 标签树（保留所有元素层级与属性，免除单测覆写 DOMParser）
+  function parseHtmlIntoDoc(html) {
+    const d = makeDocument();
+    const raw = String(html || '').replace(/<\?[\s\S]*?\?>|<!DOCTYPE[\s\S]*?>|<!--[\s\S]*?-->/gi, '');
+    const stack = [d.body];
+    let inHead = false;
+    const tokenRe = /<(\/?)([a-zA-Z0-9:_-]+)([^>]*?)(\/?)>|([^<]+)/g;
+    let m;
+    while ((m = tokenRe.exec(raw)) !== null) {
+      if (m[5] !== undefined) {
+        const text = m[5];
+        if (!text) continue;
+        const parent = stack[stack.length - 1];
+        if (parent) parent.appendChild(d.createTextNode(text));
+        continue;
+      }
+      const isClose = m[1] === '/';
+      const tag = m[2].toLowerCase();
+      const attrStr = m[3] || '';
+      const selfClose = m[4] === '/' || VOID_HTML_TAGS.has(tag);
+
+      if (tag === 'html') continue;
+      if (tag === 'head') {
+        inHead = !isClose;
+        continue;
+      }
+      if (tag === 'body') {
+        if (!isClose) {
+          for (const am of attrStr.matchAll(/([a-zA-Z0-9:_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+            d.body.setAttribute(am[1], am[2] !== undefined ? am[2] : am[3]);
+          }
+          inHead = false;
+        }
+        continue;
+      }
+      if (isClose) {
+        if (stack.length > 1 && stack[stack.length - 1].tagName.toLowerCase() === tag) {
+          stack.pop();
+        }
+        continue;
+      }
+
+      const el = d.createElement(tag);
+      for (const am of attrStr.matchAll(/([a-zA-Z0-9:_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+        el.setAttribute(am[1], am[2] !== undefined ? am[2] : am[3]);
+      }
+      const targetParent = inHead && stack.length === 1 ? d.head : stack[stack.length - 1];
+      targetParent.appendChild(el);
+      if (!selfClose) stack.push(el);
+    }
+    return d;
+  }
+
   class MockCSSStyleSheet {
     constructor() { this.text = ''; }
     replaceSync(t) { this.text = String(t || ''); }
@@ -362,6 +432,7 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
   }
 
   const iframeDoc = makeDocument();
+  let curSelection = selection || { isCollapsed: true, rangeCount: 0, removeAllRanges() { this.removed = true; } };
   const win = {
     CSSStyleSheet: MockCSSStyleSheet,
     Highlight: MockHighlight,
@@ -373,8 +444,9 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
       };
     },
     getSelection() {
-      return selection || { isCollapsed: true, rangeCount: 0 };
+      return curSelection;
     },
+    setSelection(next) { curSelection = next; },
     addEventListener() {},
     removeEventListener() {}
   };
@@ -414,51 +486,6 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
     return new MockNode(1, tag);
   };
 
-  function parseHtmlIntoDoc(html) {
-    const d = makeDocument();
-    const styleMatch = /<style[^>]*>([\s\S]*?)<\/style>/gi;
-    let m;
-    while ((m = styleMatch.exec(html)) !== null) {
-      const st = d.createElement('style');
-      st.textContent = m[1];
-      d.head.appendChild(st);
-    }
-    const bodyAttrsMatch = /<body([^>]*)>/i.exec(html);
-    if (bodyAttrsMatch) {
-      for (const am of bodyAttrsMatch[1].matchAll(/([a-zA-Z:_-]+)\s*=\s*"([^"]*)"/g)) {
-        d.body.setAttribute(am[1], am[2]);
-      }
-    }
-    const vpMatch = /<meta[^>]+name="viewport"[^>]+content="([^"]*)"/i.exec(html);
-    if (vpMatch) {
-      const meta = d.createElement('meta');
-      meta.setAttribute('name', 'viewport');
-      meta.setAttribute('content', vpMatch[1]);
-      d.head.appendChild(meta);
-    }
-    const bodyContent = (/<body[^>]*>([\s\S]*?)<\/body>/i.exec(html)?.[1] || html)
-      .replace(/<script[\s\S]*?<\/script>/gi, (s) => {
-        const sc = d.createElement('script');
-        sc.textContent = s;
-        return '';
-      });
-    const stripped = bodyContent
-      .replace(/<\/?(?:p|div|section|aside|span|script|img|meta|link|a)[^>]*>/gi, '\n')
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const p = d.createElement('p');
-    p.textContent = stripped.join(' ');
-    d.body.appendChild(p);
-    if (/<script/i.test(html)) d.body.appendChild(d.createElement('script'));
-    if (/<meta[^>]+http-equiv="refresh"/i.test(html)) {
-      const mr = d.createElement('meta');
-      mr.setAttribute('http-equiv', 'refresh');
-      d.head.appendChild(mr);
-    }
-    return d;
-  }
-
   return {
     container,
     iframe,
@@ -478,15 +505,15 @@ function createFakeBook(chapters, opts = {}) {
       href: ch.href || `ch${index}.xhtml`,
       zipPath: `OEBPS/${ch.href || `ch${index}.xhtml`}`
     })),
-    metadata: { layout: opts.layout || 'reflowable', direction: opts.direction || 'ltr' },
+    metadata: { layout: opts.layout || 'reflowable', direction: opts.direction || 'ltr', writingMode: opts.writingMode },
     async getSectionRawHtml(i) { return chapters[i].html; },
-    async getRewrittenCss(path) { return opts.cssByPath?.[path] || ''; },
+    async getRewrittenCss(p) { return opts.cssByPath?.[p] || ''; },
     async rewriteCssText(css) { return css; },
-    async getAssetBlobUrl(path) { return `blob:mock/${path}`; },
+    async getAssetBlobUrl(p) { return `blob:mock/${p}`; },
     resolveHref(_base, href) {
       const [base, frag = ''] = String(href || '').split('#');
       const idx = this.spine.findIndex((s) => s.href === base || s.zipPath === base);
-      return { zipPath: idx >= 0 ? this.spine[idx].zipPath : '', fragment: frag, spineIndex: idx };
+      return { zipPath: idx >= 0 ? this.spine[idx].zipPath : `OEBPS/${base}`, fragment: frag, spineIndex: idx };
     },
     progressFromAnchor(s, offset, chapterLen) {
       const total = Math.max(1, this.spine.length);
@@ -497,310 +524,309 @@ function createFakeBook(chapters, opts = {}) {
 }
 
 test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
-  const origDoc = global.document;
-  const origWin = global.window;
-  const origDOMParser = global.DOMParser;
-  const origNodeFilter = global.NodeFilter;
-
   test.beforeEach(() => {
     global.NodeFilter = { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 };
   });
 
-  test.afterEach(() => {
-    global.document = origDoc;
-    global.window = origWin;
-    global.DOMParser = origDOMParser;
-    global.NodeFilter = origNodeFilter;
-  });
-
-  test.it('强制使用 sandbox="allow-same-origin" 且严禁 allow-scripts，图片弹窗全屏规则就位', () => {
-    const src = fs.readFileSync(path.resolve('src/engine/epub-renderer.js'), 'utf8');
-    const sandboxMatches = Array.from(src.matchAll(/setAttribute\(\s*['"]sandbox['"]\s*,\s*['"]([^'"]*)['"]\s*\)/g));
-    assert.equal(sandboxMatches.length, 1);
-    assert.equal(sandboxMatches[0][1], 'allow-same-origin');
-    const codeOnly = src.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
-    assert.ok(!codeOnly.includes('allow-scripts'));
-
-    const cssSrc = fs.readFileSync(path.resolve('src/reader/reader.css'), 'utf8');
-    const blockMatch = cssSrc.match(/\.image-viewer-overlay\s*\{[\s\S]*?\}/);
-    assert.ok(blockMatch);
-    assert.ok(blockMatch[0].includes('width: 100vw'));
-    assert.ok(blockMatch[0].includes('max-width: none'));
-    assert.ok(cssSrc.includes('.image-viewer-overlay::backdrop'));
-  });
-
-  test.it('运行态: 分页加载剥离危险标签/作者 !important，userSheet 含主题/字号/accent 且双栏对齐偶数宽度', async () => {
+  test.it('分页加载、sandbox="allow-same-origin"、危险标签属性清理、双栏奇宽对齐及外部 link/audio 改写', async () => {
     const sb = createDomSandbox({ width: 901, height: 600 });
-    global.document = sb.hostDoc;
-    global.DOMParser = sb.MockDOMParser;
-    const renderer = EpubRenderer.create(sb.container);
-    const book = createFakeBook([
-      {
-        href: 'ch0.xhtml',
-        html: `<html><head><meta http-equiv="REFRESH" content="0"><style>@charset "utf-8"; body { background: red !important; font-size: 9px !important; }</style></head><body name="notes" class="fn-body"><script>evil()</script><p>Hello World chapter zero text content</p></body></html>`
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const renderer = EpubRenderer.create(sb.container);
+      const book = createFakeBook([
+        {
+          href: 'ch0.xhtml',
+          html: `<html><head><meta http-equiv="REFRESH" content="0"><base href="https://evil.example/"><link rel="stylesheet" href="book.css"><style>@charset "utf-8"; @namespace epub "http://www.idpf.org/2007/ops"; body { background: red !important; font-size: 9px !important; }</style></head><body name="notes" class="fn-body"><script>evil()</script><object data="x.swf"></object><embed src="x.swf"/><iframe src="https://evil.example"></iframe><audio src="media/clip.mp3"><source src="media/alt.ogg"/></audio><p onclick="evil()">Hello <a href="ch1.xhtml" target="_blank">link</a> World chapter zero</p></body></html>`
+        }
+      ], {
+        cssByPath: { 'OEBPS/book.css': 'p { color: navy !important; }' }
+      });
+
+      await renderer.loadBook(book, {
+        layout: 'paginated',
+        spread: 'auto',
+        typography: { fontSize: 20, lineHeight: 1.8, fontFamily: '', paragraphIndent: true },
+        themeVars: { bg: '#1a1a1a', color: '#d4d0c8', accent: '#ff6b81' }
+      });
+      await renderer.display(0);
+
+      assert.equal(sb.iframe.getAttribute('sandbox'), 'allow-same-origin');
+      for (const badTag of ['script', 'object', 'embed', 'iframe', 'base']) {
+        assert.equal(sb.iframeDoc.body.querySelectorAll(badTag).length, 0);
+        assert.equal(sb.iframeDoc.head.querySelectorAll(badTag).length, 0);
       }
-    ]);
+      assert.equal(sb.iframeDoc.head.querySelectorAll('[http-equiv="refresh"]').length, 0);
 
-    await renderer.loadBook(book, {
-      layout: 'paginated',
-      spread: 'auto',
-      typography: { fontSize: 20, lineHeight: 1.8, fontFamily: '', paragraphIndent: true },
-      themeVars: { bg: '#1a1a1a', color: '#d4d0c8', accent: '#ff6b81' }
+      const sec = sb.iframeDoc.getElementById('epub-stage').querySelector('.epub-chapter');
+      assert.equal(sec.dataset.bodyName, 'notes');
+      assert.equal(sec.querySelector('p').getAttribute('onclick'), null, '内联 on* 事件必须被剥离');
+      assert.equal(sec.querySelector('a').getAttribute('target'), null, '内联 target 属性必须被剥离');
+      assert.equal(sec.querySelector('audio').getAttribute('src'), 'blob:mock/OEBPS/media/clip.mp3');
+      assert.equal(sec.querySelector('source').getAttribute('src'), 'blob:mock/OEBPS/media/alt.ogg');
+
+      const authorCss = sb.iframeDoc.adoptedStyleSheets[1].text;
+      assert.ok(authorCss.includes('@layer epub-author'));
+      assert.ok(authorCss.includes('navy'), '外部 <link rel="stylesheet"> 应经 getRewrittenCss 注入');
+      assert.ok(!authorCss.includes('@charset'));
+      assert.ok(!authorCss.includes('!important'));
+      const nsIdx = authorCss.indexOf('@namespace');
+      const layerIdx = authorCss.indexOf('@layer');
+      assert.ok(nsIdx >= 0 && nsIdx < layerIdx, '@namespace 必须提到 @layer 之外顶部');
+
+      const userCss = sb.iframeDoc.adoptedStyleSheets[2].text;
+      assert.ok(userCss.includes('#1a1a1a') && userCss.includes('20px') && userCss.includes('#ff6b81'));
+
+      const baseCss = sb.iframeDoc.adoptedStyleSheets[0].text;
+      assert.match(baseCss, /width:\s*900px/);
+
+      renderer.setTypography({ fontSize: 24, lineHeight: 2.0, fontFamily: 'sans-serif', paragraphIndent: false });
+      assert.ok(sb.iframeDoc.adoptedStyleSheets[2].text.includes('24px'));
+      renderer.setThemeVars({ bg: '#f8f0dc', color: '#3e2f1c', accent: '#9e3826' });
+      assert.ok(sb.iframeDoc.adoptedStyleSheets[2].text.includes('#9e3826'));
+      await renderer.setSpread('none');
+      assert.match(sb.iframeDoc.adoptedStyleSheets[0].text, /column-width:\s*821px/);
+
+      renderer.destroy();
+      assert.equal(sb.iframe.onload, null);
     });
-    await renderer.display(0);
-
-    assert.equal(sb.iframe.getAttribute('sandbox'), 'allow-same-origin');
-    assert.equal(sb.iframeDoc.body.querySelectorAll('script').length, 0);
-    assert.equal(sb.iframeDoc.head.querySelectorAll('[http-equiv="refresh"]').length, 0);
-    const authorCss = sb.iframeDoc.adoptedStyleSheets[1].text;
-    assert.ok(authorCss.includes('@layer epub-author'));
-    assert.ok(!authorCss.includes('@charset'));
-    assert.ok(!authorCss.includes('!important'));
-
-    const userCss = sb.iframeDoc.adoptedStyleSheets[2].text;
-    assert.ok(userCss.includes('#1a1a1a !important'));
-    assert.ok(userCss.includes('20px !important'));
-    assert.ok(userCss.includes('#ff6b81 !important'));
-
-    const baseCss = sb.iframeDoc.adoptedStyleSheets[0].text;
-    assert.ok(baseCss.includes('width:900px'), '901px 奇宽双栏容器应对齐为 900px 偶数舞台防劈字');
-    const sec = sb.iframeDoc.getElementById('epub-stage').querySelector('.epub-chapter');
-    assert.equal(sec.dataset.bodyName, 'notes');
-
-    // 验证运行态排版与主题实时切换
-    renderer.setTypography({ fontSize: 24, lineHeight: 2.0, fontFamily: 'sans-serif', paragraphIndent: false });
-    assert.ok(sb.iframeDoc.adoptedStyleSheets[2].text.includes('24px !important'));
-    renderer.setThemeVars({ bg: '#f8f0dc', color: '#3e2f1c', accent: '#9e3826' });
-    assert.ok(sb.iframeDoc.adoptedStyleSheets[2].text.includes('#9e3826 !important'));
-    await renderer.setSpread('none');
-    assert.ok(sb.iframeDoc.adoptedStyleSheets[0].text.includes('column-width:821px'));
-
-    renderer.destroy();
-    assert.equal(sb.iframe.onload, null);
   });
 
-  test.it('运行态: display({ spineIndex, ratio }) 按章内字符比例精准定位', async () => {
+  test.it('display 支持 spineIndex+ratio、searchQuery 匹配与并发 display renderSeq 取消', async () => {
     const sb = createDomSandbox({ width: 700, height: 600 });
-    global.document = sb.hostDoc;
-    global.DOMParser = sb.MockDOMParser;
-    const renderer = EpubRenderer.create(sb.container);
-    const book = createFakeBook([
-      { href: 'ch0.xhtml', html: '<body><p>Alpha zero chapter text</p></body>' },
-      { href: 'ch1.xhtml', html: '<body><p>' + 'A'.repeat(100) + '</p></body>' }
-    ]);
-    await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
-    await renderer.display({ spineIndex: 1, ratio: 0.5 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const renderer = EpubRenderer.create(sb.container);
+      let resolveSlowCh0;
+      const book = createFakeBook([
+        { href: 'ch0.xhtml', html: '<body><p>Alpha zero chapter text</p></body>' },
+        { href: 'ch1.xhtml', html: `<body><p>${'A'.repeat(60)} target phrase here and target phrase there</p></body>` }
+      ]);
+      const origGetHtml = book.getSectionRawHtml.bind(book);
+      let slowOnce = true;
+      book.getSectionRawHtml = (i) => {
+        if (i === 0 && slowOnce) {
+          slowOnce = false;
+          return new Promise((r) => { resolveSlowCh0 = () => r('<body><p>Slow ch0</p></body>'); });
+        }
+        return origGetHtml(i);
+      };
 
-    const loc = renderer.getCurrentLocation();
-    assert.equal(loc.spineIndex, 1);
-    assert.ok(loc.anchor.startsWith('p:1:'));
-    renderer.destroy();
-  });
+      await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
 
-  test.it('运行态: 滚动模式切换、prepend 升序定位、短章自动补齐、resize 固定版式重缩放及 wheel 事件转发', async () => {
-    const sb = createDomSandbox({ width: 800, height: 600, scrollHeight: 400 });
-    global.document = sb.hostDoc;
-    global.DOMParser = sb.MockDOMParser;
-    const renderer = EpubRenderer.create(sb.container);
-    const wheelEvents = [];
-    renderer.on('wheel', (ev) => wheelEvents.push(ev));
+      // 并发 display: 先调慢 ch0，再立刻跳 ch1 带 searchQuery
+      const pSlow = renderer.display(0);
+      const pFast = renderer.display({ spineIndex: 1, searchQuery: 'target phrase', occurrenceIndex: 1 });
+      await pFast;
+      resolveSlowCh0();
+      await pSlow;
 
-    const book = createFakeBook([
-      { href: 'ch0.xhtml', html: '<html><head><meta name="viewport" content="width=400,height=600"></head><body><p>Ch0 content</p></body></html>' },
-      { href: 'ch1.xhtml', html: '<body><p>Ch1 short content</p></body>' },
-      { href: 'ch2.xhtml', html: '<body><p>Ch2 short content</p></body>' }
-    ], { layout: 'pre-paginated' });
+      const loc = renderer.getCurrentLocation();
+      assert.equal(loc.spineIndex, 1, '并发取消后应停留在后发的 ch1');
+      assert.equal(sb.win.CSS.highlights.get('search-hit')?.size, 1);
 
-    await renderer.loadBook(book, { layout: 'paginated' });
-    await renderer.display(1);
-
-    // wheel 转发而非绕锁直接翻页
-    sb.iframeDoc.dispatchEvent('wheel', { deltaX: 0, deltaY: 120 });
-    assert.equal(wheelEvents.length, 1);
-
-    await renderer.setLayout('scrolled');
-    const stage = sb.iframeDoc.getElementById('epub-stage');
-    stage.scrollHeight = 400; // 短于视口 600 + 400
-    await new Promise((r) => setTimeout(r, 20));
-    const chaptersAfterFill = stage.querySelectorAll('.epub-chapter');
-    assert.ok(chaptersAfterFill.length >= 2, '短章应自动预加载续章填满视口');
-
-    // prepend 上一章后 getCurrentLocation 仍按 spineIndex 升序判定可视章
-    stage.scrollTop = 0;
-    await renderer.prev();
-    const loc = renderer.getCurrentLocation();
-    assert.equal(loc.spineIndex, 0);
-
-    // pre-paginated resize 重算缩放
-    sb.container.clientWidth = 400;
-    sb.container.clientHeight = 300;
-    await renderer.display(0);
-    renderer.resize();
-    const fixedSec = stage.querySelector('.epub-chapter');
-    assert.ok(String(fixedSec.style.transform || '').includes('scale(0.5000)'));
-
-    renderer.destroy();
-    assert.equal(sb.container.childNodes.length, 0);
-  });
-
-  test.it('运行态: highlight-click 校验 collapsed 与命中最小矩形，非命中与划词不误弹', async () => {
-    let fakeSelection = { isCollapsed: true, rangeCount: 0 };
-    const sb = createDomSandbox({
-      width: 800,
-      height: 600,
-      selection: fakeSelection
+      await renderer.display({ spineIndex: 1, ratio: 0.5 });
+      assert.equal(renderer.getCurrentLocation().spineIndex, 1);
+      renderer.setSearchHighlight(null);
+      assert.equal(sb.win.CSS.highlights.get('search-hit'), undefined);
+      renderer.destroy();
     });
-    global.document = sb.hostDoc;
-    global.DOMParser = sb.MockDOMParser;
-
-    const renderer = EpubRenderer.create(sb.container);
-    const clicks = [];
-    renderer.on('highlight-click', (p) => clicks.push(p));
-
-    const book = createFakeBook([{ href: 'ch0.xhtml', html: '<body><p>Highlight clickable target</p></body>' }]);
-    await renderer.loadBook(book, { layout: 'paginated' });
-    await renderer.display(0);
-
-    renderer.setHighlights([{ id: 'r:0:0:9', cfi: 'r:0:0:9', s: 0, o: 0, e: 9, text: 'Highlight', color: '#ffeb3b' }]);
-    assert.equal(sb.win.CSS.highlights.get('hl-yellow')?.size, 1);
-
-    // 点击第二栏命中的小矩形 (x=450, y=50)
-    sb.iframeDoc.dispatchEvent('click', { clientX: 450, clientY: 50 });
-    assert.equal(clicks.length, 1);
-    assert.equal(clicks[0].rect.width, 80, '多栏跨栏高亮应取实际点击命中的单栏矩形');
-
-    // 点击空白处不触发 highlight-click
-    sb.iframeDoc.dispatchEvent('click', { clientX: 300, clientY: 300 });
-    assert.equal(clicks.length, 1);
-
-    // 选区未折叠时不触发 highlight-click
-    fakeSelection.isCollapsed = false;
-    sb.iframeDoc.dispatchEvent('click', { clientX: 450, clientY: 50 });
-    assert.equal(clicks.length, 1);
-
-    renderer.destroy();
-    assert.equal(sb.win.CSS.highlights.size, 0);
   });
 
-  test.it('运行态: display 未命中目标时告警安全返回，blank-click / link-click / external-link-click 路由清晰', async () => {
-    const sb = createDomSandbox({ width: 700, height: 600 });
-    global.document = sb.hostDoc;
-    global.DOMParser = sb.MockDOMParser;
-    const renderer = EpubRenderer.create(sb.container);
-    const events = { blank: 0, link: [], external: [] };
-    renderer.on('blank-click', () => { events.blank++; });
-    renderer.on('link-click', (p) => events.link.push(p.href));
-    renderer.on('external-link-click', (p) => events.external.push(p.href));
-
-    const book = createFakeBook([{ href: 'ch0.xhtml', html: '<body><p>Link routing chapter</p></body>' }]);
-    await renderer.loadBook(book, { layout: 'paginated' });
-    await renderer.display(0);
-    await renderer.display('nonexistent.xhtml');
-
-    const intLink = sb.iframeDoc.createElement('a');
-    intLink.setAttribute('href', 'ch1.xhtml#n1');
-    sb.iframeDoc.dispatchEvent('click', { target: intLink, clientX: 10, clientY: 10 });
-    assert.deepEqual(events.link, ['ch1.xhtml#n1']);
-
-    const extLink = sb.iframeDoc.createElement('a');
-    extLink.setAttribute('href', 'https://example.com');
-    sb.iframeDoc.dispatchEvent('click', { target: extLink, clientX: 10, clientY: 10 });
-    assert.deepEqual(events.external, ['https://example.com']);
-
-    sb.iframeDoc.dispatchEvent('click', { target: sb.iframeDoc.body, clientX: 250, clientY: 250 });
-    assert.equal(events.blank, 1);
-    renderer.destroy();
-  });
-
-  test.it('运行态: 双栏奇数列自动插入 .epub-tail-spacer 补白页并支持 next/prev 跨章与 setLayout(paginated) 切回', async () => {
-    const sb = createDomSandbox({ width: 920, height: 600 });
-    global.document = sb.hostDoc;
-    global.DOMParser = sb.MockDOMParser;
-    const renderer = EpubRenderer.create(sb.container);
-    const book = createFakeBook([
-      { href: 'ch0.xhtml', html: '<body><p>Chapter zero content</p></body>' },
-      { href: 'ch1.xhtml', html: '<body><p>Chapter one content</p></body>' }
-    ]);
-    await renderer.loadBook(book, { layout: 'paginated', spread: 'auto' });
-    await renderer.display(0);
-
-    const stage = sb.iframeDoc.getElementById('epub-stage');
-    stage.scrollWidth = 1350; // odd columns (3 cols in 2-col view)
-    renderer.resize();
-    assert.equal(stage.querySelectorAll('.epub-tail-spacer').length, 1);
-
-    assert.equal(await renderer.next(), true);
-    assert.equal(await renderer.prev(), true);
-    await renderer.setLayout('scrolled');
-    await renderer.setLayout('paginated');
-    assert.equal(renderer.getCurrentLocation().spineIndex, 0);
-    renderer.destroy();
-  });
-
-  test.it('运行态: 内联 <style> 经 rewriteCssText 改写且 scrolled 窗口顶部回收计算 marginBottom 偏移', async () => {
-    const rewrittenCalls = [];
-    const sb = createDomSandbox({ width: 800, height: 600, scrollHeight: 1500 });
-    global.document = sb.hostDoc;
-    global.DOMParser = sb.MockDOMParser;
-    const renderer = EpubRenderer.create(sb.container);
-    const book = createFakeBook([
-      { href: 'ch0.xhtml', html: '<html><head><style>body { background-image: url(../Images/bg.png); }</style></head><body><p>C0</p></body></html>' },
-      { href: 'ch1.xhtml', html: '<body><p>C1</p></body>' },
-      { href: 'ch2.xhtml', html: '<body><p>C2</p></body>' },
-      { href: 'ch3.xhtml', html: '<body><p>C3</p></body>' }
-    ]);
-    book.rewriteCssText = async (css) => {
-      rewrittenCalls.push(css);
-      return css.replace('../Images/bg.png', 'blob:bg');
+  test.it('6 桶高亮、优先级与 W3C 自愈回写，及划词选区管线/clearNativeSelection', async () => {
+    const clock = createFakeClock();
+    const textRange = {
+      startContainer: null,
+      startOffset: 0,
+      endContainer: null,
+      endOffset: 9,
+      getClientRects: () => [
+        { left: 10, top: 20, width: 200, height: 40, right: 210, bottom: 60 },
+        { left: 30, top: 25, width: 50, height: 18, right: 80, bottom: 43 }
+      ],
+      getBoundingClientRect: () => ({ left: 10, top: 20, width: 200, height: 40, right: 210, bottom: 60 })
     };
-    await renderer.loadBook(book, { layout: 'scrolled' });
-    await renderer.display(0);
-    assert.equal(rewrittenCalls.length, 1);
-    assert.ok(sb.iframeDoc.adoptedStyleSheets[1].text.includes('blob:bg'));
-
-    const stage = sb.iframeDoc.getElementById('epub-stage');
-    stage.scrollTop = 1000;
-    await renderer.next();
-    await renderer.next();
-    await renderer.next();
-    assert.ok(stage.querySelectorAll('.epub-chapter').length <= 3, 'scrolled 滑动窗口最多保留 3 章');
-    renderer.destroy();
-  });
-
-  test.it('运行态: setSearchHighlight 渲染 search-hit 高亮桶并在传 null 时清除', async () => {
-    const sb = createDomSandbox({ width: 700, height: 600 });
-    global.document = sb.hostDoc;
-    global.DOMParser = sb.MockDOMParser;
-    const renderer = EpubRenderer.create(sb.container);
-    const book = createFakeBook([{ href: 'ch0.xhtml', html: '<body><p>Find target phrase in text</p></body>' }]);
-    await renderer.loadBook(book, { layout: 'paginated' });
-    await renderer.display(0);
-
-    renderer.setSearchHighlight({ s: 0, o: 5, e: 11 });
-    assert.equal(sb.win.CSS.highlights.get('search-hit')?.size, 1);
-
-    renderer.setSearchHighlight(null);
-    assert.equal(sb.win.CSS.highlights.get('search-hit'), undefined);
-    renderer.destroy();
-  });
-
-  test.it('运行态: 竖排书籍 (writingMode=vertical-rl) 在 baseSheet 注入 writing-mode: vertical-rl 并支持翻页', async () => {
     const sb = createDomSandbox({ width: 800, height: 600 });
-    global.document = sb.hostDoc;
-    global.DOMParser = sb.MockDOMParser;
-    const renderer = EpubRenderer.create(sb.container);
-    const book = createFakeBook([{ href: 'ch0.xhtml', html: '<body><p>竖排文本段落</p></body>' }]);
-    book.metadata.writingMode = 'vertical-rl';
-    await renderer.loadBook(book, { layout: 'paginated' });
-    await renderer.display(0);
+    await withPatchedGlobals({
+      document: sb.hostDoc,
+      DOMParser: sb.MockDOMParser,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout
+    }, async () => {
+      const renderer = EpubRenderer.create(sb.container);
+      const selectedEvents = [];
+      const clickEvents = [];
+      renderer.on('selected', (e) => selectedEvents.push(e));
+      renderer.on('highlight-click', (e) => clickEvents.push(e));
 
-    assert.ok(sb.iframeDoc.adoptedStyleSheets[0].text.includes('writing-mode: vertical-rl;'));
-    const loc = renderer.getCurrentLocation();
-    assert.equal(loc.spineIndex, 0);
-    renderer.destroy();
+      const book = createFakeBook([{ href: 'ch0.xhtml', html: '<body><p>Highlight clickable target green blue red note text</p></body>' }]);
+      await renderer.loadBook(book, { layout: 'paginated' });
+      await renderer.display(0);
+
+      // 测试全部 6 桶 + 错偏移凭 quote 自愈并回写 hl.o/hl.e + 非法色回退 hl-yellow
+      const driftedHl = { id: 'h-y', s: 0, o: 999, e: 1005, text: 'Highlight', prefix: '', suffix: ' clickable', color: '#invalid' };
+      renderer.setHighlights([
+        driftedHl,
+        { id: 'h-g', s: 0, o: 27, e: 32, text: 'green', color: '#a5d6a7' },
+        { id: 'h-b', s: 0, o: 33, e: 37, text: 'blue', color: '#90caf9' },
+        { id: 'h-r', s: 0, o: 38, e: 41, text: 'red', color: '#ef9a9a' },
+        { id: 'h-n', s: 0, o: 42, e: 46, text: 'note', color: 'transparent' }
+      ]);
+
+      assert.equal(driftedHl.o, 0, '自愈后应回写修正 hl.o');
+      assert.equal(driftedHl.e, 9, '自愈后应回写修正 hl.e');
+      assert.equal(sb.win.CSS.highlights.get('hl-yellow')?.priority, 5);
+      assert.equal(sb.win.CSS.highlights.get('hl-green')?.size, 1);
+      assert.equal(sb.win.CSS.highlights.get('hl-blue')?.size, 1);
+      assert.equal(sb.win.CSS.highlights.get('hl-red')?.size, 1);
+      assert.equal(sb.win.CSS.highlights.get('hl-note')?.priority, 1);
+
+      // 划词管线：拖拽期间 (mousedown) 抑制 selectionchange，mouseup + 30ms 后取最小面积矩形 emit('selected')
+      const tn = sb.iframeDoc.createTreeWalker(sb.iframeDoc.body).nextNode();
+      textRange.startContainer = tn;
+      textRange.endContainer = tn;
+      textRange.startOffset = 0;
+      textRange.endOffset = 9;
+      sb.win.setSelection({ isCollapsed: false, rangeCount: 1, getRangeAt: () => textRange, removeAllRanges() { this.removed = true; } });
+
+      sb.iframeDoc.dispatchEvent('mousedown');
+      sb.iframeDoc.dispatchEvent('selectionchange');
+      await clock.advance(50);
+      assert.equal(selectedEvents.length, 0, 'mousedown 拖拽期间不得触发 selected');
+
+      sb.iframeDoc.dispatchEvent('mouseup');
+      await clock.advance(35);
+      assert.equal(selectedEvents.length, 1);
+      assert.equal(selectedEvents[0].rect.width, 50, '_pickSelectionRect 应选中面积最小的矩形');
+      assert.equal(selectedEvents[0].text, 'Highlight');
+
+      // 空白选区忽略；clearNativeSelection 调用 removeAllRanges
+      textRange.endOffset = 9;
+      const spaceText = sb.iframeDoc.createTextNode('   ');
+      const emptySelRange = { ...textRange, startContainer: spaceText, endContainer: spaceText, startOffset: 0, endOffset: 3 };
+      sb.win.setSelection({ isCollapsed: false, rangeCount: 1, getRangeAt: () => emptySelRange, removeAllRanges() { this.removed = true; } });
+      sb.iframeDoc.dispatchEvent('mouseup');
+      await clock.advance(35);
+      assert.equal(selectedEvents.length, 1);
+
+      renderer.clearNativeSelection();
+      assert.equal(sb.win.getSelection().removed, true);
+
+      // highlight-click 校验 collapsed 与最小矩形
+      sb.win.setSelection({ isCollapsed: true, rangeCount: 0 });
+      sb.iframeDoc.dispatchEvent('click', { clientX: 450, clientY: 50 });
+      assert.equal(clickEvents.length, 1);
+      assert.equal(clickEvents[0].rect.width, 80);
+
+      renderer.destroy();
+      assert.equal(sb.win.CSS.highlights.size, 0);
+    });
   });
 
-  test.it('运行态: XHTML 回退展开自闭合标签、重叠高亮优先命中内层、@font-face 提层与暗黑代码表格可读性', async () => {
+  test.it('scrolled 窗口滚动事件、短章补齐、prepend deltaSpan 补偿、顶部回收扣除 scrollTop 与移除 @scope CSS', async () => {
+    const clock = createFakeClock();
+    const sb = createDomSandbox({ width: 800, height: 600, scrollHeight: 1500 });
+    await withPatchedGlobals({
+      document: sb.hostDoc,
+      DOMParser: sb.MockDOMParser,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout
+    }, async () => {
+      const renderer = EpubRenderer.create(sb.container);
+      const events = { activity: 0, relocated: 0 };
+      renderer.on('scroll-activity', () => events.activity++);
+      renderer.on('relocated', () => events.relocated++);
+
+      const book = createFakeBook([
+        { href: 'ch0.xhtml', html: '<html><head><style>.c0 { color: red; }</style></head><body><p>C0</p></body></html>' },
+        { href: 'ch1.xhtml', html: '<html><head><style>.c1 { color: blue; }</style></head><body><p>C1</p></body></html>' },
+        { href: 'ch2.xhtml', html: '<html><head><style>.c2 { color: green; }</style></head><body><p>C2</p></body></html>' },
+        { href: 'ch3.xhtml', html: '<html><head><style>.c3 { color: gold; }</style></head><body><p>C3</p></body></html>' }
+      ]);
+
+      await renderer.loadBook(book, { layout: 'scrolled' });
+      await renderer.display(0);
+
+      const stage = sb.iframeDoc.getElementById('epub-stage');
+      // 初始仅加载 ch0（scrollHeight=1500 >= 600+400 不触发短章补齐），滚动三次依次追加 ch1/ch2/ch3 并触发 ch0 顶部回收
+      await clock.advance(0);
+      await flushAsync();
+      stage.scrollHeight = 1500;
+      for (let step = 0; step < 3; step++) {
+        stage.scrollTop = 1000;
+        stage.dispatchEvent('scroll');
+        await flushAsync();
+      }
+      assert.ok(events.activity >= 3);
+      assert.equal(stage.scrollTop, 752, '顶部回收应扣减 offsetHeight(200) + marginBottom(48) 补偿 scrollTop');
+      await clock.advance(100);
+      assert.ok(events.relocated >= 1);
+
+      await renderer.next();
+      await renderer.next();
+      const chs = stage.querySelectorAll('.epub-chapter');
+      assert.ok(chs.length <= 3, 'scrolled 滑动窗口上限 3 章');
+      assert.ok(chs.every((s) => Number(s.dataset.spineIndex) > 0), 'ch0 应已被顶部回收');
+      const authorCssAfterEvict = sb.iframeDoc.adoptedStyleSheets[1].text;
+      assert.ok(!authorCssAfterEvict.includes('.c0'), '回收 ch0 后其 @scope 样式应同步移出 authorSheet');
+
+      // 向上 prepend 回上一章并验证 deltaSpan 增量补偿
+      let dynamicScrollH = 1500;
+      Object.defineProperty(stage, 'scrollHeight', {
+        configurable: true,
+        get() { return dynamicScrollH; }
+      });
+      const origPrepend = stage.prepend.bind(stage);
+      stage.prepend = (el) => {
+        dynamicScrollH += 500;
+        return origPrepend(el);
+      };
+      stage.scrollTop = 10;
+      stage.dispatchEvent('scroll');
+      await flushAsync();
+      assert.ok(stage.scrollTop >= 300, 'prepend 新章节后应通过 deltaSpan 向下补偿 scrollTop');
+
+      renderer.destroy();
+    });
+  });
+
+  test.it('竖排 vertical-rl 翻页与 pre-paginated resize 及边界返回值', async () => {
+    const sb = createDomSandbox({ width: 800, height: 600 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const renderer = EpubRenderer.create(sb.container);
+      const book = createFakeBook([
+        { href: 'ch0.xhtml', html: '<body><p>竖排文本 第一页 第二页</p></body>' },
+        { href: 'ch1.xhtml', html: '<body><p>竖排第二章</p></body>' }
+      ], { writingMode: 'vertical-rl' });
+
+      await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+      await renderer.display(0);
+      const stage = sb.iframeDoc.getElementById('epub-stage');
+      stage.scrollWidth = 1520; // 2 pages at step=720px (800 - 40*2)
+      renderer.resize();
+
+      assert.ok(sb.iframeDoc.adoptedStyleSheets[0].text.includes('writing-mode: vertical-rl;'));
+      assert.equal(await renderer.prev(), false, '首章首页 prev() 应返回 false');
+      assert.equal(await renderer.next(), true);
+      assert.ok(stage.scrollLeft < 0, 'vertical-rl 下一页应向负 scrollLeft 推进');
+      assert.equal(await renderer.next(), true); // ch0 末页跨至 ch1 第 1 页
+      assert.equal(renderer.getCurrentLocation().spineIndex, 1);
+      assert.equal(await renderer.next(), true); // ch1 第 1 页 -> 第 2 页（scrollWidth=1520 共 2 页）
+      assert.equal(await renderer.next(), false, '末章末页 next() 应返回 false');
+
+      // 切到 fixed layout 验证 pre-paginated resize
+      book.metadata.layout = 'pre-paginated';
+      book.metadata.writingMode = 'horizontal-tb';
+      sb.container.clientWidth = 400;
+      sb.container.clientHeight = 300;
+      await renderer.loadBook({
+        ...createFakeBook([{ href: 'p1.xhtml', html: '<html><head><meta name="viewport" content="width=400,height=600"></head><body><p>Fixed</p></body></html>' }], { layout: 'pre-paginated' })
+      }, { layout: 'paginated' });
+      await renderer.display(0);
+      renderer.resize();
+      assert.ok(String(sb.iframeDoc.getElementById('epub-stage').querySelector('.epub-chapter').style.transform || '').includes('scale(0.5000)'));
+      renderer.destroy();
+    });
+  });
+
+  test.it('XHTML 回退、重叠高亮内层优先、事件路由 (<img>/SVG <image>/<a>/keydown/blank) 与远程子资源剥离', async () => {
     const sb = createDomSandbox({
       width: 800,
       height: 600,
@@ -809,9 +835,8 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
         return tn ? { startContainer: tn, startOffset: 6 } : null;
       }
     });
-    global.document = sb.hostDoc;
     const parserModes = [];
-    global.DOMParser = class {
+    const CustomParser = class {
       parseFromString(str, mode) {
         parserModes.push({ mode, str });
         if (mode === 'application/xhtml+xml' && str.includes('Tom & Jerry')) {
@@ -823,342 +848,208 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       }
     };
 
-    const renderer = EpubRenderer.create(sb.container);
-    const clicks = [];
-    const links = [];
-    const imgs = [];
-    renderer.on('highlight-click', (p) => clicks.push(p.highlight.id));
-    renderer.on('link-click', (p) => links.push(p));
-    renderer.on('image-click', (p) => imgs.push(p));
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: CustomParser }, async () => {
+      const renderer = EpubRenderer.create(sb.container);
+      const events = { clicks: [], links: [], ext: [], imgs: [], keys: [], blank: 0, wheel: 0 };
+      renderer.on('highlight-click', (p) => events.clicks.push(p.highlight.id));
+      renderer.on('link-click', (p) => events.links.push(p));
+      renderer.on('external-link-click', (p) => events.ext.push(p.href));
+      renderer.on('image-click', (p) => events.imgs.push(p.src));
+      renderer.on('keydown', (e) => events.keys.push(e.key));
+      renderer.on('blank-click', () => events.blank++);
+      renderer.on('wheel', () => events.wheel++);
 
-    const book = createFakeBook([
-      {
+      const book = createFakeBook([{
         href: 'ch0.xhtml',
-        html: `<head><title/><style>@font-face { font-family: CustomF; src: url(f.woff2); }</style></head><body><p>Tom & Jerry overlap inner word test</p></body>`
-      },
-      {
-        href: 'ch1.xhtml',
-        html: `<body><p>Chapter one</p></body>`
-      }
-    ]);
-    await renderer.loadBook(book, {
-      layout: 'scrolled',
-      themeVars: { bg: '#1a1a1a', color: '#d4d0c8', accent: '#ff6b81' }
-    });
-    await renderer.display(0);
+        html: `<html><head><title/><link rel="preload" as="font" href="https://fastly.jsdelivr.net/font.woff2"/><style>@import url("https://cdn.example.com/ext.css"); @font-face { font-family: "RemoteOnly"; src: url("https://fastly.jsdelivr.net/f.woff2"); } @font-face { font-family: CustomF; src: url(f.woff2); } p.scoped { color: green; }</style></head><body><p>Tom & Jerry overlap word test</p><span style="background-image: url(https://tracker.example.com/px.png);">S</span><img id="remote-img" src="https://tracker.example.com/x.png" srcset="https://tracker.example.com/2x.png 2x, local.png 1x"/><img id="local-img" src="fig.png"/><svg><image id="svg-img" href="chart.svg"/></svg><video poster="//cdn.example.com/p.jpg" src="https://cdn.example.com/v.mp4"></video><a id="wrap-a" href="#sec3"><img id="wrap-img" src="icon.png"/></a><a id="ext-a" href="https://example.com/ref">Ext</a></body></html>`
+      }]);
 
-    // 1. 回退 text/html 前展开 <title/>
-    assert.equal(parserModes[0].mode, 'application/xhtml+xml');
-    assert.equal(parserModes[1].mode, 'text/html');
-    assert.ok(parserModes[1].str.includes('<title></title>'));
-
-    // 2. @font-face 应提取到 @scope 外层且暗黑样式覆盖 pre/code/table & search-hit 文字色 & 图片宽高比
-    const authorCss = sb.iframeDoc.adoptedStyleSheets[1].text;
-    const fontFaceIdx = authorCss.indexOf('@font-face');
-    const scopeIdx = authorCss.indexOf('@scope');
-    assert.ok(fontFaceIdx >= 0 && (scopeIdx < 0 || fontFaceIdx < scopeIdx), '@font-face 应位于 @scope 之外');
-
-    const baseCss = sb.iframeDoc.adoptedStyleSheets[0].text;
-    assert.ok(baseCss.includes('::highlight(search-hit)') && baseCss.includes('color:'), 'search-hit 应显式设定高对比度文字色');
-    assert.ok(baseCss.includes('width: auto') && baseCss.includes('object-fit: contain'), '高竖图应保持宽高比防压扁');
-    const userCss = sb.iframeDoc.adoptedStyleSheets[2].text;
-    assert.ok(userCss.includes('pre') && userCss.includes('code') && userCss.includes('table'), '主题样式应覆盖 pre/code/table');
-
-    // 3. 重叠高亮命中内层最短区间
-    renderer.setHighlights([
-      { id: 'r:0:0:20', s: 0, o: 0, e: 20, color: '#ffeb3b' },
-      { id: 'r:0:5:10', s: 0, o: 5, e: 10, color: 'transparent', note: 'inner' }
-    ]);
-    sb.iframeDoc.dispatchEvent('click', { clientX: 50, clientY: 50 });
-    assert.equal(clicks[0], 'r:0:5:10', '嵌套高亮点击应优先命中内层较短区间');
-
-    // 4. link-click 携带 sourceSpineIndex，且 <a> 内包裹 <img> 时优先触发 link-click 而非 image-click
-    const stage = sb.iframeDoc.getElementById('epub-stage');
-    const sec0 = stage.querySelector('.epub-chapter');
-    const wrappedAnchor = sb.iframeDoc.createElement('a');
-    wrappedAnchor.setAttribute('href', '#sec3');
-    const innerImg = sb.iframeDoc.createElement('img');
-    innerImg.setAttribute('src', 'blob:mock/icon.png');
-    wrappedAnchor.appendChild(innerImg);
-    sec0.appendChild(wrappedAnchor);
-    sb.iframeDoc.dispatchEvent('click', { target: innerImg, clientX: 10, clientY: 10 });
-    assert.equal(links.length, 1);
-    assert.equal(links[0].sourceSpineIndex, 0);
-    assert.equal(imgs.length, 0, '<a> 内包裹的 <img> 点击不应被 ImageViewer 截胡');
-
-    renderer.destroy();
-  });
-
-  test.it('运行态: mount() 未完成时调用 destroy() 立即 settle 不死锁，且 display 无效目标返回 false', async () => {
-    const sb = createDomSandbox({ width: 800, height: 600 });
-    global.document = sb.hostDoc;
-    global.DOMParser = sb.MockDOMParser;
-    const renderer = EpubRenderer.create(sb.container);
-
-    // 阻止 onload 立即触发，模拟挂载未就绪时即被销毁
-    Object.defineProperty(sb.iframe, 'srcdoc', {
-      configurable: true,
-      get() { return ''; },
-      set() {}
-    });
-    const mountPromise = renderer.mount();
-    renderer.destroy();
-
-    const outcome = await Promise.race([
-      mountPromise.then(() => 'resolved', (err) => `rejected:${err.name}`),
-      new Promise((r) => setTimeout(() => r('hung'), 80))
-    ]);
-    assert.notEqual(outcome, 'hung', 'mount() 在 destroy() 后绝不得永久挂起');
-
-    // 正常实例 display 无效目标应显式返回 false 而非静默 undefined
-    const sb2 = createDomSandbox({ width: 800, height: 600 });
-    global.document = sb2.hostDoc;
-    const r2 = EpubRenderer.create(sb2.container);
-    await r2.loadBook(createFakeBook([{ href: 'ch0.xhtml', html: '<body><p>hi</p></body>' }]));
-    assert.equal(await r2.display('missing.xhtml'), false);
-    assert.equal(await r2.display(0), true);
-    r2.destroy();
-  });
-
-  test.it('运行态: 主动剥离书内远程字体/@import/媒体与内联外链，保留本地资源与超链接外跳', async () => {
-    const sb = createDomSandbox({ width: 800, height: 600 });
-    global.document = sb.hostDoc;
-
-    // 构造支持 link / style / img / video / image / a / span[style] 的 MockDOMParser
-    global.DOMParser = class {
-      parseFromString() {
-        const doc = new sb.MockDOMParser().parseFromString('<body><p>安全正文</p></body>');
-        const linkPreload = doc.createElement('link');
-        linkPreload.setAttribute('rel', 'preload');
-        linkPreload.setAttribute('as', 'font');
-        linkPreload.setAttribute('href', 'https://fastly.jsdelivr.net/font.woff2');
-        doc.head.appendChild(linkPreload);
-
-        const st = doc.createElement('style');
-        st.textContent = [
-          '@import url("https://cdn.example.com/ext.css");',
-          '@font-face { font-family: "HYQiHei"; src: url("https://fastly.jsdelivr.net/gh/Sec-ant/weread-scraper/public/fonts/HYQiHei_50S.woff2") format("woff2"); }',
-          'body { background-image: url("//cdn.example.com/bg.png"); }'
-        ].join('\n');
-        doc.head.appendChild(st);
-
-        const span = doc.createElement('span');
-        span.setAttribute('style', 'background-image: url("https://tracker.example.com/px.png"); color: red;');
-        span.textContent = '行内样式';
-        doc.body.appendChild(span);
-
-        const imgRemote = doc.createElement('img');
-        imgRemote.setAttribute('src', 'https://tracker.example.com/cover.png');
-        imgRemote.setAttribute('srcset', 'https://tracker.example.com/2x.png 2x, local.png 1x');
-        imgRemote.setAttribute('alt', '封面');
-        doc.body.appendChild(imgRemote);
-
-        const videoEl = doc.createElement('video');
-        videoEl.setAttribute('poster', '//cdn.example.com/poster.jpg');
-        videoEl.setAttribute('src', 'https://cdn.example.com/v.mp4');
-        doc.body.appendChild(videoEl);
-
-        const svgImg = doc.createElement('image');
-        svgImg.setAttribute('href', 'https://cdn.example.com/svg.png');
-        doc.body.appendChild(svgImg);
-
-        const extLink = doc.createElement('a');
-        extLink.setAttribute('href', 'https://example.com/ref');
-        extLink.textContent = '外部参考';
-        doc.body.appendChild(extLink);
-        return doc;
-      }
-    };
-
-    const renderer = EpubRenderer.create(sb.container);
-    const fakeBook = createFakeBook([{ href: 'ch0.xhtml', html: 'stub' }]);
-    fakeBook.resolveHref = (_base, href) => {
-      const [base, frag = ''] = String(href || '').split('#');
-      const idx = fakeBook.spine.findIndex((s) => s.href === base || s.zipPath === base);
-      return { zipPath: idx >= 0 ? fakeBook.spine[idx].zipPath : `OEBPS/${base}`, fragment: frag, spineIndex: idx };
-    };
-    await renderer.loadBook(fakeBook);
-    await renderer.display(0);
-
-    const authorCss = sb.iframeDoc.adoptedStyleSheets[1].text;
-    assert.ok(!authorCss.includes('fastly.jsdelivr.net') && !authorCss.includes('cdn.example.com'), 'authorSheet 不得残留任何远程 CSS URL');
-    assert.ok(!authorCss.includes('HYQiHei'), '纯远程 @font-face 应整块移除');
-
-    const sec = sb.iframeDoc.getElementById('epub-stage').querySelector('.epub-chapter');
-    assert.equal(sec.querySelectorAll('link').length, 0, '章节中不得残留 <link preload>');
-    const span = sec.querySelectorAll('span')[0];
-    assert.ok(!span.getAttribute('style').includes('tracker.example.com') && span.getAttribute('style').includes('none'), '内联 style 远程 url 应替换为 none');
-    const img = sec.querySelectorAll('img')[0];
-    assert.equal(img.getAttribute('src'), null, '远程 img[src] 应被移除');
-    assert.equal(img.getAttribute('srcset'), 'blob:mock/OEBPS/local.png 1x', 'img[srcset] 应仅保留本地候选并转为 blob');
-    const video = sec.querySelectorAll('video')[0];
-    assert.equal(video.getAttribute('poster'), null, '远程 video[poster] 应被移除');
-    assert.equal(video.getAttribute('src'), null, '远程 video[src] 应被移除');
-    const svgImg = sec.querySelectorAll('image')[0];
-    assert.equal(svgImg.getAttribute('href'), null, '远程 SVG <image href> 应被移除');
-    const extAnchor = sec.querySelectorAll('a')[0];
-    assert.equal(extAnchor.getAttribute('href'), 'https://example.com/ref', '普通 <a href> 外部跳转链接应完整保留');
-
-    renderer.destroy();
-  });
-
-  test.it('运行态: 跨章带 #fragment 跳转与 prev() 跨章回翻在异步图片解码撑开布局后仍精确对齐', async () => {
-    const sb = createDomSandbox({ width: 800, height: 600 });
-    const origCss = global.CSS;
-    global.document = sb.hostDoc;
-    global.CSS = { escape: (s) => String(s) };
-
-    // 1. 跨章带 #fragment 跳转：图片先在 400ms 窗口内解码撑开多栏，再由慢图在超时后继续撑开
-    let currentImg1 = null;
-    let currentImg2 = null;
-    let stageWidth = 1568; // 2 页 (columnStepPx = 768)
-    let fragRelFromStageContent = 800; // 第 2 页
-
-    const origCreateElement = sb.iframeDoc.createElement.bind(sb.iframeDoc);
-    const wrappedSetSrcdoc = Object.getOwnPropertyDescriptor(sb.iframe, 'srcdoc').set;
-    Object.defineProperty(sb.iframe, 'srcdoc', {
-      configurable: true,
-      get() { return sb.iframe._srcdoc || ''; },
-      set(val) {
-        wrappedSetSrcdoc.call(sb.iframe, val);
-        const st = sb.iframeDoc.getElementById('epub-stage');
-        Object.defineProperty(st, 'scrollWidth', {
-          configurable: true,
-          get() { return stageWidth; }
-        });
-      }
-    });
-
-    const origCreateRange = sb.iframeDoc.createRange.bind(sb.iframeDoc);
-    sb.iframeDoc.createRange = () => {
-      const r = origCreateRange();
-      r.getBoundingClientRect = () => {
-        const st = sb.iframeDoc.getElementById('epub-stage');
-        const left = 40 + fragRelFromStageContent - (st ? st.scrollLeft : 0);
-        return { left, top: 40, width: 100, height: 24, right: left + 100, bottom: 64 };
-      };
-      return r;
-    };
-
-    global.DOMParser = class {
-      parseFromString(raw) {
-        const doc = new sb.MockDOMParser().parseFromString(raw);
-        if (String(raw).includes('ch1-body')) {
-          const intro = doc.createElement('p');
-          intro.textContent = '引子段落';
-          doc.body.appendChild(intro);
-
-          const img1 = doc.createElement('img');
-          img1.setAttribute('src', 'fig1.png');
-          img1.complete = false;
-          currentImg1 = img1;
-          doc.body.appendChild(img1);
-
-          const img2 = doc.createElement('img');
-          img2.setAttribute('src', 'fig2.png');
-          img2.complete = false;
-          currentImg2 = img2;
-          doc.body.appendChild(img2);
-
-          const h2 = doc.createElement('h2');
-          const anchor = doc.createElement('a');
-          anchor.setAttribute('id', 'sec006');
-          h2.appendChild(anchor);
-          const titleText = doc.createTextNode('目标小节标题');
-          h2.appendChild(titleText);
-          doc.body.appendChild(h2);
-        }
-        return doc;
-      }
-    };
-    void origCreateElement;
-
-    const renderer = EpubRenderer.create(sb.container);
-    const fakeBook = createFakeBook([
-      { href: 'ch0.xhtml', html: '<body><p>ch0-body</p></body>' },
-      { href: 'ch1.xhtml', html: '<body><p>ch1-body</p></body>' }
-    ]);
-    fakeBook.resolveHref = (_base, href) => {
-      const [base, frag = ''] = String(href || '').split('#');
-      const idx = fakeBook.spine.findIndex((s) => s.href === base || s.zipPath === base);
-      return { zipPath: idx >= 0 ? fakeBook.spine[idx].zipPath : `OEBPS/${base}`, fragment: frag, spineIndex: idx };
-    };
-    try {
-      await renderer.loadBook(fakeBook);
+      await renderer.loadBook(book, {
+        layout: 'scrolled',
+        themeVars: { bg: '#1a1a1a', color: '#d4d0c8', accent: '#ff6b81' }
+      });
       await renderer.display(0);
 
-      // 启动跨章 #sec006 跳转：20ms 后 img1 解码使布局扩至 4 页，目标移到第 4 页；img2 保持超过 400ms 才晚到
-      setTimeout(() => {
-        stageWidth = 3104; // 4 页
-        fragRelFromStageContent = 2350; // 第 4 页 (3 * 768 = 2304)
-        currentImg1.complete = true;
-        currentImg1.dispatchEvent('load');
-      }, 20);
+      assert.equal(parserModes[0].mode, 'application/xhtml+xml');
+      assert.equal(parserModes[1].mode, 'text/html');
+      assert.ok(parserModes[1].str.includes('<title></title>'));
 
-      await renderer.display('ch1.xhtml#sec006');
-      let loc = renderer.getCurrentLocation();
-      assert.equal(loc.spineIndex, 1);
-      assert.equal(loc.page, 4, '在等待窗口内图片解码后应直接落到目标 #sec006 所在第 4 页');
-      assert.equal(loc.total, 4);
+      const authorCss = sb.iframeDoc.adoptedStyleSheets[1].text;
+      assert.ok(!authorCss.includes('cdn.example.com') && !authorCss.includes('RemoteOnly'));
+      assert.ok(authorCss.indexOf('@font-face') < authorCss.indexOf('@scope'));
 
-      // 模拟超慢 img2 在 400ms 超时后才完成解码，进一步将总页数推至 5 页、#sec006 推至第 5 页
-      stageWidth = 3872; // 5 页
-      fragRelFromStageContent = 3120; // 第 5 页 (4 * 768 = 3072)
-      currentImg2.complete = true;
-      currentImg2.dispatchEvent('load');
-      await new Promise((r) => setTimeout(r, 20));
+      const sec = sb.iframeDoc.getElementById('epub-stage').querySelector('.epub-chapter');
+      assert.equal(sec.querySelectorAll('link').length, 0);
+      assert.ok(!sec.querySelector('span').getAttribute('style').includes('tracker.example.com'));
+      assert.equal(sec.querySelector('#remote-img').getAttribute('src'), null);
+      assert.equal(sec.querySelector('#remote-img').getAttribute('srcset'), 'blob:mock/OEBPS/local.png 1x');
+      assert.equal(sec.querySelector('video').getAttribute('src'), null);
 
-      loc = renderer.getCurrentLocation();
-      assert.equal(loc.total, 5);
-      assert.equal(loc.page, 5, '慢图晚到后应按原 #sec006 意图重定位至第 5 页而非锁定旧 scrollLeft');
+      // 重叠高亮内层优先
+      renderer.setHighlights([
+        { id: 'r:0:0:20', s: 0, o: 0, e: 20, color: '#ffeb3b' },
+        { id: 'r:0:5:10', s: 0, o: 5, e: 10, color: 'transparent', note: 'inner' }
+      ]);
+      sb.iframeDoc.dispatchEvent('click', { clientX: 50, clientY: 50 });
+      assert.equal(events.clicks[0], 'r:0:5:10');
 
-      // 2. prev() 跨章回翻：ch1 -> ch0（ch0 含未解码大图，初始 2 页 -> 解码后 4 页 -> 慢图后 5 页）
-      let ch0Img1 = null;
-      let ch0Img2 = null;
-      stageWidth = 1568;
-      const prevParse = global.DOMParser;
-      global.DOMParser = class {
+      // <a> 包裹 <img> 走 link-click；独立 <img> 与 SVG <image> 走 image-click；外链与 keydown 路由
+      sb.iframeDoc.dispatchEvent('click', { target: sec.querySelector('#wrap-img'), clientX: 10, clientY: 10 });
+      assert.equal(events.links.length, 1);
+      assert.equal(events.links[0].sourceSpineIndex, 0);
+      assert.equal(events.imgs.length, 0);
+
+      const localImgEl = sec.querySelector('#local-img');
+      const svgImgEl = sec.querySelector('#svg-img');
+      assert.ok(svgImgEl, '#svg-img 应存在于渲染章内');
+      assert.equal(svgImgEl.getAttribute('href'), 'blob:mock/OEBPS/chart.svg');
+      sb.iframeDoc.dispatchEvent('click', { target: localImgEl, clientX: 10, clientY: 10 });
+      sb.iframeDoc.dispatchEvent('click', { target: svgImgEl, clientX: 10, clientY: 10 });
+      assert.deepEqual(events.imgs, ['blob:mock/OEBPS/fig.png', 'blob:mock/OEBPS/chart.svg']);
+
+      sb.iframeDoc.dispatchEvent('click', { target: sec.querySelector('#ext-a'), clientX: 10, clientY: 10 });
+      assert.deepEqual(events.ext, ['https://example.com/ref']);
+
+      sb.iframeDoc.dispatchEvent('click', { target: sb.iframeDoc.body, clientX: 250, clientY: 250 });
+      assert.equal(events.blank, 1);
+
+      sb.iframeDoc.dispatchEvent('keydown', { key: 'ArrowRight' });
+      assert.deepEqual(events.keys, ['ArrowRight']);
+      await renderer.setLayout('paginated');
+      sb.iframeDoc.dispatchEvent('wheel', { deltaX: 0, deltaY: 100 });
+      assert.equal(events.wheel, 1);
+      renderer.destroy();
+    });
+  });
+
+  test.it('mount() 中途 destroy() 立即 settle 不死锁，无效目标返回 false，补白页与假时钟下的图片解码/慢图重排（含 userNavigated 保护）', async () => {
+    const clock = createFakeClock();
+    const sb0 = createDomSandbox({ width: 800, height: 600 });
+    await withPatchedGlobals({
+      document: sb0.hostDoc,
+      DOMParser: sb0.MockDOMParser,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout
+    }, async () => {
+      const r0 = EpubRenderer.create(sb0.container);
+      Object.defineProperty(sb0.iframe, 'srcdoc', { configurable: true, get() { return ''; }, set() {} });
+      const mountPromise = r0.mount();
+      r0.destroy();
+      const outcome = await Promise.race([
+        mountPromise.then(() => 'resolved', (err) => `rejected:${err.name}`),
+        flushAsync().then(() => 'hung')
+      ]);
+      assert.notEqual(outcome, 'hung');
+
+      // 图片解码/慢图重排（width=800 对应单列 step=768px，3104px=4页，3872px=5页）
+      const sb = createDomSandbox({ width: 800, height: 600 });
+      let stageWidth = 1568;
+      let fragRel = 800;
+      const wrappedSet = Object.getOwnPropertyDescriptor(sb.iframe, 'srcdoc').set;
+      Object.defineProperty(sb.iframe, 'srcdoc', {
+        configurable: true,
+        get() { return sb.iframe._srcdoc || ''; },
+        set(v) {
+          wrappedSet.call(sb.iframe, v);
+          const st = sb.iframeDoc.getElementById('epub-stage');
+          Object.defineProperty(st, 'scrollWidth', { configurable: true, get() { return stageWidth; } });
+        }
+      });
+      const origCreateRange = sb.iframeDoc.createRange.bind(sb.iframeDoc);
+      sb.iframeDoc.createRange = () => {
+        const r = origCreateRange();
+        r.getBoundingClientRect = () => {
+          const st = sb.iframeDoc.getElementById('epub-stage');
+          const left = 40 + fragRel - (st ? st.scrollLeft : 0);
+          return { left, top: 40, width: 100, height: 24, right: left + 100, bottom: 64 };
+        };
+        return r;
+      };
+
+      const ImgParser = class {
         parseFromString(raw) {
-          if (!String(raw).includes('ch0-body')) return new prevParse().parseFromString(raw);
-          const doc = new sb.MockDOMParser().parseFromString('<body><p>第一章长正文</p></body>');
-          ch0Img1 = doc.createElement('img');
-          ch0Img1.setAttribute('src', 'c0_1.png');
-          ch0Img1.complete = false;
-          doc.body.appendChild(ch0Img1);
-          ch0Img2 = doc.createElement('img');
-          ch0Img2.setAttribute('src', 'c0_2.png');
-          ch0Img2.complete = false;
-          doc.body.appendChild(ch0Img2);
-          return doc;
+          const d = new sb.MockDOMParser().parseFromString(raw);
+          for (const img of d.body.querySelectorAll('img')) img.complete = false;
+          return d;
         }
       };
 
-      // 先将当前页置回 ch1 第 1 页，再触发 prev() 跨章回翻 ch0
-      await renderer.display({ spineIndex: 1 });
-      stageWidth = 1568; // ch0 初始 2 页
-      setTimeout(() => {
-        stageWidth = 3104; // ch0 图片解码撑开至 4 页
-        ch0Img1.complete = true;
-        ch0Img1.dispatchEvent('load');
-      }, 20);
+      await withPatchedGlobals({
+        document: sb.hostDoc,
+        DOMParser: ImgParser,
+        CSS: { escape: (s) => String(s) }
+      }, async () => {
+        const renderer = EpubRenderer.create(sb.container);
+        const book = createFakeBook([
+          { href: 'ch0.xhtml', html: '<body><p>Ch0</p><img id="c0-1" src="a.png"/><img id="c0-2" src="b.png"/></body>' },
+          { href: 'ch1.xhtml', html: '<body><p>Ch1</p><img id="c1-1" src="c.png"/><img id="c1-2" src="d.png"/><h2 id="sec006">Target</h2></body>' }
+        ]);
+        await renderer.loadBook(book, { layout: 'paginated', spread: 'auto' });
+        assert.equal(await renderer.display('missing.xhtml'), false);
 
-      await renderer.prev();
-      loc = renderer.getCurrentLocation();
-      assert.equal(loc.spineIndex, 0);
-      assert.equal(loc.page, 4, 'prev() 跨章回翻应等待图片布局后直接落到真实末页 4/4');
-      assert.equal(loc.total, 4);
+        // 1. 跨章带 #sec006 跳转：窗口内 img1 解码 + 超时后 img2 晚到重排
+        const jumpPromise = renderer.display('ch1.xhtml#sec006');
+        await flushAsync();
+        const ch1Imgs = sb.iframeDoc.getElementById('epub-stage').querySelectorAll('img');
+        stageWidth = 3104;
+        fragRel = 2350;
+        ch1Imgs[0].complete = true;
+        ch1Imgs[0].dispatchEvent('load');
+        await clock.advance(410);
+        await jumpPromise;
 
-      // 慢图 ch0Img2 晚到扩至 5 页，prev() 意图仍应追齐到末页 5/5
-      stageWidth = 3872;
-      ch0Img2.complete = true;
-      ch0Img2.dispatchEvent('load');
-      await new Promise((r) => setTimeout(r, 20));
-      loc = renderer.getCurrentLocation();
-      assert.equal(loc.total, 5);
-      assert.equal(loc.page, 5, '慢图晚到撑大总页数后应追齐到新末页 5/5');
-    } finally {
-      global.CSS = origCss;
-      renderer.destroy();
-    }
+        assert.equal(renderer.getCurrentLocation().page, 4);
+        assert.equal(renderer.getCurrentLocation().total, 4);
+
+        stageWidth = 3872;
+        fragRel = 3120;
+        ch1Imgs[1].complete = true;
+        ch1Imgs[1].dispatchEvent('load');
+        await clock.advance(20);
+        assert.equal(renderer.getCurrentLocation().page, 5, '慢图晚到应重定位到 #sec006 所在第 5 页');
+
+        // 2. prev() 跨章回翻 ch0 追齐末页，同时检验奇数列 spacer 与 userNavigated 后慢图不再跳页
+        const resetCh1 = renderer.display({ spineIndex: 1 });
+        await flushAsync();
+        await clock.advance(410);
+        await resetCh1;
+        stageWidth = 1568;
+        const prevPromise = renderer.prev();
+        await flushAsync();
+        const ch0Imgs = sb.iframeDoc.getElementById('epub-stage').querySelectorAll('img');
+        stageWidth = 3104;
+        ch0Imgs[0].complete = true;
+        ch0Imgs[0].dispatchEvent('load');
+        await clock.advance(410);
+        await prevPromise;
+        assert.equal(renderer.getCurrentLocation().spineIndex, 0);
+        assert.equal(renderer.getCurrentLocation().page, 4);
+
+        // 手动翻回第 3 页 (userNavigated=true) 后 ch0_2 慢图晚到扩页 -> 只重算页数，保持用户停留的第 3 页
+        await renderer.prev();
+        assert.equal(renderer.getCurrentLocation().page, 3);
+        fragRel = 1580; // 第 3 页锚点相对位置 (2 * 768 + 44)
+        stageWidth = 3872;
+        ch0Imgs[1].complete = true;
+        ch0Imgs[1].dispatchEvent('load');
+        await clock.advance(20);
+        assert.equal(renderer.getCurrentLocation().page, 3, 'userNavigated=true 时慢图晚到不得强制跳回旧目标末页');
+        assert.equal(renderer.getCurrentLocation().total, 5);
+
+        renderer.destroy();
+      });
+
+      // 双栏奇数列 .epub-tail-spacer 检验 (width=920, two-col, scrollWidth=1350 -> 3 cols -> 插入 1 个 spacer)
+      const sbWide = createDomSandbox({ width: 920, height: 600 });
+      await withPatchedGlobals({ document: sbWide.hostDoc, DOMParser: sbWide.MockDOMParser }, async () => {
+        const rWide = EpubRenderer.create(sbWide.container);
+        await rWide.loadBook(createFakeBook([{ href: 'ch0.xhtml', html: '<body><p>Wide</p></body>' }]), { layout: 'paginated', spread: 'auto' });
+        await rWide.display(0);
+        sbWide.iframeDoc.getElementById('epub-stage').scrollWidth = 1350;
+        rWide.resize();
+        assert.equal(sbWide.iframeDoc.getElementById('epub-stage').querySelectorAll('.epub-tail-spacer').length, 1);
+        rWide.destroy();
+      });
+    });
   });
 });

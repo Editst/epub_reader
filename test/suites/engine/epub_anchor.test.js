@@ -5,273 +5,326 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 
 const { loadWindowScript } = require('../../helpers/browser_env');
+const { createTreeElement, createTreeText, makeSimpleTreeWalker } = require('../../helpers/reader_mocks');
+
 loadWindowScript(path.resolve('src/engine/epub-anchor.js'));
 const EpubAnchor = global.EpubAnchor;
 
-function makeTextTree(chunks) {
-  const root = { nodeType: 1, children: [] };
-  const textNodes = chunks.map((txt) => ({
-    nodeType: 3,
-    data: txt,
-    textContent: txt,
-    parentNode: root
-  }));
-  root.children = textNodes;
-
+function attachDoc(root, opts = {}) {
   const doc = {
-    createTreeWalker() {
-      let i = -1;
-      return {
-        currentNode: null,
-        nextNode() {
-          i++;
-          if (i >= textNodes.length) return null;
-          this.currentNode = textNodes[i];
-          return this.currentNode;
-        }
-      };
-    },
+    createTreeWalker: opts.noTreeWalker ? undefined : (target) => makeSimpleTreeWalker(target, 0x04),
     createRange() {
       return {
         startContainer: null,
         startOffset: 0,
         endContainer: null,
         endOffset: 0,
+        _node: null,
         setStart(n, o) { this.startContainer = n; this.startOffset = o; },
-        setEnd(n, o) { this.endContainer = n; this.endOffset = o; }
+        setEnd(n, o) { this.endContainer = n; this.endOffset = o; },
+        selectNodeContents(n) {
+          this._node = n;
+          this.startContainer = n;
+          this.startOffset = 0;
+          this.endContainer = n;
+          this.endOffset = n?.data?.length || n?.childNodes?.length || 0;
+        },
+        getBoundingClientRect() {
+          if (typeof opts.getRect === 'function') {
+            return opts.getRect(this);
+          }
+          return { left: 10, top: 10, right: 50, bottom: 30, width: 40, height: 20 };
+        }
       };
-    }
+    },
+    caretRangeFromPoint: opts.caretRangeFromPoint
   };
-  root.ownerDocument = doc;
+  const bind = (n) => {
+    n.ownerDocument = doc;
+    for (const c of n.childNodes || []) bind(c);
+  };
+  bind(root);
+  return doc;
+}
+
+function makeTextTree(chunks, opts = {}) {
+  const root = createTreeElement('div');
+  const textNodes = chunks.map((txt) => {
+    const tn = createTreeText(txt);
+    tn.data = txt;
+    root.appendChild(tn);
+    return tn;
+  });
+  const doc = attachDoc(root, opts);
   return { root, doc, textNodes };
 }
 
 test.describe('EpubAnchor DOM 唯一坐标与 W3C 自愈契约', () => {
-  test.it('encodePoint / encodeRange / parse 编解码一致且校验非法输入', () => {
+  test.it('encodePoint / encodeRange / parse 编解码一致且拒绝 NaN 与非法格式', () => {
     assert.equal(EpubAnchor.encodePoint(2, 145), 'p:2:145');
     assert.equal(EpubAnchor.encodeRange(3, 10, 42), 'r:3:10:42');
+    assert.equal(EpubAnchor.encodePoint(NaN, -5), 'p:0:0');
+    assert.equal(EpubAnchor.encodeRange(Number('bad'), 3.9, 1.2), 'r:0:3:3');
     assert.deepEqual(EpubAnchor.parse('p:2:145'), { type: 'point', s: 2, o: 145 });
     assert.deepEqual(EpubAnchor.parse('r:3:10:42'), { type: 'range', s: 3, o: 10, e: 42 });
     assert.equal(EpubAnchor.parse('epubcfi(/6/4!)'), null);
     assert.equal(EpubAnchor.parse('r:1:20:10'), null);
   });
 
-  test.it('buildTextIndex / offsetToRange / rangeToOffset 精确往返', () => {
+  test.it('buildTextIndex / offsetToRange / rangeToOffset 精确往返（含反向 Range 与空容器兜底）', () => {
     const { root, doc } = makeTextTree(['第一章 ', '你好世界，', '这是一段测试文本。']);
     const index = EpubAnchor.buildTextIndex(root);
     assert.equal(index.text, '第一章 你好世界，这是一段测试文本。');
     assert.equal(index.totalLength, 18);
 
     const range = EpubAnchor.offsetToRange(doc, index, 4, 13);
-    assert.equal(range.startContainer.data, '你好世界，');
+    assert.equal(range.startContainer.textContent, '你好世界，');
     assert.equal(range.startOffset, 0);
-    assert.equal(range.endContainer.data, '这是一段测试文本。');
+    assert.equal(range.endContainer.textContent, '这是一段测试文本。');
     assert.equal(range.endOffset, 4);
-
     assert.deepEqual(EpubAnchor.rangeToOffset(index, range), { o: 4, e: 13 });
+
+    // 反向 Range (o > e) 自动交换对齐
+    const revRange = {
+      startContainer: range.endContainer,
+      startOffset: range.endOffset,
+      endContainer: range.startContainer,
+      endOffset: range.startOffset
+    };
+    assert.deepEqual(EpubAnchor.rangeToOffset(index, revRange), { o: 4, e: 13 });
+
+    // 越界夹紧与空索引安全返回
+    const clamped = EpubAnchor.offsetToRange(doc, index, -10, 999);
+    assert.deepEqual(EpubAnchor.rangeToOffset(index, clamped), { o: 0, e: 18 });
+    assert.equal(EpubAnchor.offsetToRange(doc, { nodes: [], starts: [], totalLength: 0 }, 0, 1), null);
   });
 
-  test.it('resolveWithQuote 快路径命中并在偏移漂移时凭 prefix/suffix 在重复短语中精准自愈', () => {
+  test.it('resolveWithQuote 快路径、上下文与距离消歧及 \\u00a0/正则元字符跨空白自愈', () => {
     const { root } = makeTextTree([
       '序言：目标短语出现一次。',
-      '中间插播了二十个新增字符用于制造全局偏移漂移！',
+      '前缀A 重复词(v1) 后缀B。',
+      '中间插播了一段文本。',
+      '前缀A 重复词(v1) 后缀B。',
       '正文：目标短语出现在这里，紧随其后的唯一后缀。'
     ]);
     const index = EpubAnchor.buildTextIndex(root);
     const secondStart = index.text.lastIndexOf('目标短语');
     const quote = EpubAnchor.extractQuote(index, secondStart, secondStart + 4, 10);
 
-    // 1. 精确快路径
-    const exact = EpubAnchor.resolveWithQuote(index, {
-      o: secondStart,
-      e: secondStart + 4,
-      ...quote
-    });
-    assert.deepEqual(exact, { o: secondStart, e: secondStart + 4, repaired: false });
+    assert.deepEqual(
+      EpubAnchor.resolveWithQuote(index, { o: secondStart, e: secondStart + 4, ...quote }),
+      { o: secondStart, e: secondStart + 4, repaired: false }
+    );
+    assert.deepEqual(
+      EpubAnchor.resolveWithQuote(index, { o: 0, e: 4, ...quote }),
+      { o: secondStart, e: secondStart + 4, repaired: true }
+    );
 
-    // 2. 传入漂移后的错误偏移，应匹配第二处而非第一处
-    const healed = EpubAnchor.resolveWithQuote(index, {
-      o: 0,
-      e: 4,
-      ...quote
+    // 两个候选的 prefix/suffix 完全一致时按与原 o 的距离更近消歧
+    const dup2 = index.text.lastIndexOf('重复词(v1)');
+    const healedNearest = EpubAnchor.resolveWithQuote(index, {
+      o: dup2 - 2,
+      e: dup2 + 5,
+      text: '重复词(v1)',
+      prefix: '前缀A ',
+      suffix: ' 后缀B。'
     });
-    assert.deepEqual(healed, { o: secondStart, e: secondStart + 4, repaired: true });
+    assert.equal(healedNearest.o, dup2);
+    assert.equal(healedNearest.repaired, true);
+
+    // 含 \u00a0 与正则特殊字符跨空白归一化匹配：findNthOccurrence 归一化 \u00a0，resolveWithQuote 进一步折合多连续空白
+    const { root: wsRoot } = makeTextTree(['Hello\u00a0C++ world!  Repeat:  hello C++   world!']);
+    const wsIndex = EpubAnchor.buildTextIndex(wsRoot);
+    assert.deepEqual(EpubAnchor.findNthOccurrence(wsIndex, 'hello c++ world', 0), { o: 0, e: 15 });
+    const wsHealed = EpubAnchor.resolveWithQuote(wsIndex, {
+      o: 999,
+      e: 1005,
+      text: 'hello C++ world',
+      prefix: 'Repeat:  ',
+      suffix: '!'
+    });
+    assert.ok(wsHealed && wsHealed.repaired === true && wsHealed.o > 20);
   });
 
-  test.it('findNthOccurrence 大小写不敏感查找第 n 次出现', () => {
-    const { root } = makeTextTree(['Hello C++ world, ', 'learn c++ today, ', 'C++ rocks.']);
-    const index = EpubAnchor.buildTextIndex(root);
-    const occ1 = EpubAnchor.findNthOccurrence(index, 'c++', 1);
-    assert.ok(occ1);
-    assert.equal(index.text.slice(occ1.o, occ1.e), 'c++');
-    assert.equal(EpubAnchor.findNthOccurrence(index, 'C++', 3), null);
-  });
-
-  test.it('buildTextIndex 过滤 script/style/noscript/template/rt/rp 及 hidden/aria-hidden 不可见节点', () => {
-    const makeEl = (tag, attrs = {}, children = []) => {
-      const el = {
-        nodeType: 1,
-        tagName: tag.toUpperCase(),
-        childNodes: [],
-        children: [],
-        parentNode: null,
-        getAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null; },
-        hasAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name); },
-        appendChild(c) { c.parentNode = el; el.childNodes.push(c); el.children.push(c); }
-      };
-      for (const c of children) el.appendChild(c);
-      return el;
+  test.it('buildTextIndex 过滤全部不可见/注音标签，且支持无 createTreeWalker 递归回退', () => {
+    const txt = (s) => {
+      const t = createTreeText(s);
+      t.data = s;
+      return t;
     };
-    const makeTxt = (data) => ({ nodeType: 3, data, textContent: data, parentNode: null });
-    const root = makeEl('div');
-    const p1 = makeEl('p', {}, [makeTxt('可见正文')]);
-    const ruby = makeEl('ruby', {}, [makeTxt('汉字'), makeEl('rt', {}, [makeTxt('拼音注音')])]);
-    const hiddenEl = makeEl('div', { hidden: '' }, [makeTxt('隐藏段落')]);
-    const ariaHidden = makeEl('span', { 'aria-hidden': 'true' }, [makeTxt('读屏隐藏')]);
-    const scriptEl = makeEl('script', {}, [makeTxt('window.evil=1')]);
+    const root = createTreeElement('div');
+    const p1 = createTreeElement('p');
+    p1.appendChild(txt('可见正文'));
+    const ruby = createTreeElement('ruby');
+    ruby.appendChild(txt('汉字'));
+    const rt = createTreeElement('rt');
+    rt.appendChild(txt('かんじ'));
+    const rp = createTreeElement('rp');
+    rp.appendChild(txt('()'));
+    ruby.appendChild(rt);
+    ruby.appendChild(rp);
+
+    for (const [tag, attrs, content] of [
+      ['head', {}, 'HeadTitle'],
+      ['style', {}, '.a{}'],
+      ['noscript', {}, 'NoScript'],
+      ['template', {}, 'TemplateTxt'],
+      ['script', {}, 'window.evil=1'],
+      ['div', { hidden: '' }, '隐藏段'],
+      ['span', { 'aria-hidden': 'true' }, '读屏隐藏']
+    ]) {
+      const el = createTreeElement(tag, attrs);
+      el.appendChild(txt(content));
+      root.appendChild(el);
+    }
     root.appendChild(p1);
     root.appendChild(ruby);
-    root.appendChild(hiddenEl);
-    root.appendChild(ariaHidden);
-    root.appendChild(scriptEl);
-    root.ownerDocument = {
-      createTreeWalker(target, _what, filter) {
-        const list = [];
-        const walk = (n) => {
-          if (n.nodeType === 3) {
-            if (!filter || filter.acceptNode(n) === 1) list.push(n);
-            return;
-          }
-          if (n.nodeType === 1 && filter && filter.acceptNode(n) === 2) return;
-          for (const c of n.childNodes) walk(c);
-        };
-        walk(target);
-        let i = -1;
-        return {
-          currentNode: null,
-          nextNode() { i++; this.currentNode = list[i] || null; return this.currentNode; }
-        };
+
+    attachDoc(root);
+    const indexWalker = EpubAnchor.buildTextIndex(root);
+    assert.equal(indexWalker.text, '可见正文汉字');
+
+    // 无 createTreeWalker 时安全退化为整块 textContent，不抛出异常
+    attachDoc(root, { noTreeWalker: true });
+    const indexFallback = EpubAnchor.buildTextIndex(root);
+    assert.deepEqual(indexFallback.nodes, []);
+    assert.ok(indexFallback.text.includes('可见正文') && indexFallback.totalLength === root.textContent.length);
+  });
+
+  test.it('元素边界点位（含 offset === childNodes.length 与文末跳过节点回落 totalLength）', () => {
+    const txt = (s) => {
+      const t = createTreeText(s);
+      t.data = s;
+      return t;
+    };
+    const t1 = txt('第一段');
+    const t2 = txt('第二段');
+    const tSkip = txt('文末注释');
+    const p1 = createTreeElement('p');
+    p1.appendChild(t1);
+    const p2 = createTreeElement('p');
+    p2.appendChild(t2);
+    const rtEnd = createTreeElement('rt');
+    rtEnd.appendChild(tSkip);
+    const sec = createTreeElement('section');
+    sec.appendChild(p1);
+    sec.appendChild(p2);
+    sec.appendChild(rtEnd);
+
+    const contains = (el, target) => {
+      let cur = target;
+      while (cur) {
+        if (cur === el) return true;
+        cur = cur.parentNode;
       }
+      return false;
     };
+    p1.contains = (t) => contains(p1, t);
+    p2.contains = (t) => contains(p2, t);
+    sec.contains = (t) => contains(sec, t);
 
-    const index = EpubAnchor.buildTextIndex(root);
-    assert.equal(index.text, '可见正文汉字');
-  });
-
-  test.it('encodePoint / encodeRange 拒绝 NaN 并对齐整数坐标，不产出 p:NaN:0', () => {
-    assert.equal(EpubAnchor.encodePoint(NaN, -5), 'p:0:0');
-    assert.equal(EpubAnchor.encodeRange(Number('bad'), 3.9, 1.2), 'r:0:3:3');
-  });
-
-  test.it('_resolvePointToOffset 元素边界点位命中后代文本节点而非误归零', () => {
-    const makeEl = (tag, children = []) => {
-      const el = {
-        nodeType: 1,
-        tagName: tag.toUpperCase(),
-        childNodes: [],
-        children: [],
-        parentNode: null,
-        getAttribute() { return null; },
-        hasAttribute() { return false; },
-        appendChild(c) { c.parentNode = el; el.childNodes.push(c); el.children.push(c); },
-        contains(target) {
-          let cur = target;
-          while (cur) {
-            if (cur === el) return true;
-            cur = cur.parentNode;
-          }
-          return false;
-        }
-      };
-      for (const c of children) el.appendChild(c);
-      return el;
+    const order = [sec, p1, t1, p2, t2, rtEnd, tSkip];
+    const cmp = (node) => (other) => {
+      if (node.contains && node.contains(other)) return 20;
+      return order.indexOf(node) < order.indexOf(other) ? 4 : 2;
     };
-    const makeTxt = (data) => ({ nodeType: 3, data, textContent: data, parentNode: null });
-    const t1 = makeTxt('第一段');
-    const t2 = makeTxt('第二段');
-    const p1 = makeEl('p', [t1]);
-    const p2 = makeEl('p', [t2]);
-    const sec = makeEl('section', [p1, p2]);
-    const root = makeEl('div', [sec]);
+    [p1, p2, rtEnd, tSkip].forEach((n) => { n.compareDocumentPosition = cmp(n); });
 
-    const order = [root, sec, p1, t1, p2, t2];
     const index = {
       nodes: [t1, t2],
       starts: [0, 3],
       totalLength: 6,
       text: '第一段第二段'
     };
-    p1.compareDocumentPosition = (other) => (p1.contains(other) ? 20 : (order.indexOf(p1) < order.indexOf(other) ? 4 : 2));
-    p2.compareDocumentPosition = (other) => (p2.contains(other) ? 20 : (order.indexOf(p2) < order.indexOf(other) ? 4 : 2));
-    const range = {
-      startContainer: sec,
-      startOffset: 0,
-      endContainer: p2,
-      endOffset: 1
-    };
-    const res = EpubAnchor.rangeToOffset(index, range);
-    assert.deepEqual(res, { o: 0, e: 6 });
-  });
 
-  test.it('findNthOccurrence 支持 \\u00a0 不间断空格归一化与 resolveWithQuote 跨空白自愈', () => {
-    const { root } = makeTextTree(['Hello\u00a0world, say   hello  world!']);
-    const index = EpubAnchor.buildTextIndex(root);
-    const occ0 = EpubAnchor.findNthOccurrence(index, 'hello world', 0);
-    assert.ok(occ0);
-    assert.equal(occ0.o, 0);
-    const healed = EpubAnchor.resolveWithQuote(index, {
-      o: 999,
-      e: 1005,
-      text: 'hello world',
-      prefix: 'say ',
-      suffix: '!'
-    });
-    assert.ok(healed && healed.repaired === true);
-    assert.ok(healed.o > 10);
+    // sec offset=0 -> p1 -> 0；sec offset=2 (超过 p2 末尾落在 rtEnd 处) -> 6
+    assert.deepEqual(
+      EpubAnchor.rangeToOffset(index, { startContainer: sec, startOffset: 0, endContainer: p2, endOffset: 1 }),
+      { o: 0, e: 6 }
+    );
+    assert.deepEqual(
+      EpubAnchor.rangeToOffset(index, { startContainer: t2, startOffset: 0, endContainer: rtEnd, endOffset: 1 }),
+      { o: 3, e: 6 }
+    );
+    assert.deepEqual(
+      EpubAnchor.rangeToOffset(index, { startContainer: sec, startOffset: 3, endContainer: sec, endOffset: 3 }),
+      { o: 6, e: 6 }
+    );
   });
 
   test.it('findFirstVisibleOffset 跳过块首折叠空白，且划词落入跳过节点 <rt> 时回退邻近有效偏移', () => {
-    const makeEl = (tag, attrs = {}, children = []) => {
-      const el = {
-        nodeType: 1,
-        tagName: tag.toUpperCase(),
-        childNodes: [],
-        children: [],
-        parentNode: null,
-        getAttribute(n) { return attrs[n] ?? null; },
-        hasAttribute(n) { return Object.prototype.hasOwnProperty.call(attrs, n); },
-        appendChild(c) { c.parentNode = el; el.childNodes.push(c); el.children.push(c); }
-      };
-      for (const c of children) el.appendChild(c);
-      return el;
+    const mk = (s) => {
+      const t = createTreeText(s);
+      t.data = s;
+      return t;
     };
-    const makeTxt = (data) => ({ nodeType: 3, data, textContent: data, parentNode: null });
-    const tLead = makeTxt('\n  ');
-    const tWord1 = makeTxt('汉字');
-    const tRt = makeTxt('かんじ');
-    const tWord2 = makeTxt('正文');
-    const rtEl = makeEl('rt', {}, [tRt]);
-    const sec = makeEl('section', {}, [tLead, tWord1, rtEl, tWord2]);
-    const index = {
-      nodes: [tLead, tWord1, tWord2],
-      starts: [0, 3, 5],
-      totalLength: 7,
-      text: '\n  汉字正文'
-    };
-    const order = [sec, tLead, tWord1, rtEl, tRt, tWord2];
-    const addCmp = (node) => {
-      node.compareDocumentPosition = (other) => (order.indexOf(node) < order.indexOf(other) ? 4 : 2);
-    };
-    [rtEl, tRt].forEach(addCmp);
+    const tLead = mk('\n  ');
+    const tWord1 = mk('汉字');
+    const tRt = mk('かんじ');
+    const tWord2 = mk('正文');
+    const rtEl = createTreeElement('rt');
+    rtEl.appendChild(tRt);
+    const sec = createTreeElement('section');
+    [tLead, tWord1, rtEl, tWord2].forEach((c) => sec.appendChild(c));
 
-    assert.equal(EpubAnchor.findFirstVisibleOffset(index, 0, 7), 3, '应跳过块首折叠空白 \\n  ');
-    const rangeInRt = {
-      startContainer: tWord1,
-      startOffset: 0,
-      endContainer: tRt,
-      endOffset: 2
-    };
-    const res = EpubAnchor.rangeToOffset(index, rangeInRt);
-    assert.deepEqual(res, { o: 3, e: 5 }, '终点在 <rt> 内时应回落至紧随其后的有效正文起点而非 null');
+    const index = { nodes: [tLead, tWord1, tWord2], starts: [0, 3, 5], totalLength: 7, text: '\n  汉字正文' };
+    const order = [sec, tLead, tWord1, rtEl, tRt, tWord2];
+    [rtEl, tRt].forEach((n) => {
+      n.compareDocumentPosition = (other) => (order.indexOf(n) < order.indexOf(other) ? 4 : 2);
+    });
+
+    assert.equal(EpubAnchor.findFirstVisibleOffset(index, 0, 7), 3);
+    assert.deepEqual(
+      EpubAnchor.rangeToOffset(index, { startContainer: tWord1, startOffset: 0, endContainer: tRt, endOffset: 2 }),
+      { o: 3, e: 5 }
+    );
+  });
+
+  test.it('capturePageStart 与 _firstVisibleOffsetInTextNode 覆盖 caret 过滤及 4 种布局二分回退', () => {
+    const container = { getBoundingClientRect: () => ({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 }) };
+    const { root, doc, textNodes } = makeTextTree(['0123456789', 'abcdefghij'], {
+      caretRangeFromPoint(x, _y) {
+        // 越界 rect 应被过滤掉，不误用；若在右上方探测点 (x > 700) 返回第2节点 offset 4
+        if (x > 700) {
+          return {
+            startContainer: textNodes[1],
+            startOffset: 4,
+            endContainer: textNodes[1],
+            endOffset: 4,
+            getBoundingClientRect: () => ({ left: 750, top: 20, right: 770, bottom: 40 })
+          };
+        }
+        return {
+          startContainer: textNodes[0],
+          startOffset: 2,
+          endContainer: textNodes[0],
+          endOffset: 2,
+          getBoundingClientRect: () => ({ left: -50, top: 20, right: -10, bottom: 40 })
+        };
+      }
+    });
+    const index = EpubAnchor.buildTextIndex(root);
+    assert.equal(EpubAnchor.capturePageStart(doc, container, index, 'paginated', { isVertical: true }), 14, '竖排应探测右上角起点');
+
+    // 回退分支：无 caretRangeFromPoint，检验 4 种 (mode × isVertical) 下的节点扫描 + 单字二分查找
+    const modes = [
+      { mode: 'paginated', isVertical: false, rectForChar: (i) => ({ left: -30 + i * 10, top: 50, right: -20 + i * 10, bottom: 70, width: 10, height: 20 }), expected: 3 },
+      { mode: 'scrolled', isVertical: false, rectForChar: (i) => ({ left: 20, top: -30 + i * 10, right: 80, bottom: -20 + i * 10, width: 60, height: 10 }), expected: 3 },
+      { mode: 'paginated', isVertical: true, rectForChar: (i) => ({ left: 820 - i * 10, top: 20, right: 830 - i * 10, bottom: 40, width: 10, height: 20 }), expected: 3 },
+      { mode: 'scrolled', isVertical: true, rectForChar: (i) => ({ left: 820 - i * 10, top: 20, right: 830 - i * 10, bottom: 40, width: 10, height: 20 }), expected: 3 }
+    ];
+    for (const tc of modes) {
+      const { root: r2, doc: d2, textNodes: t2 } = makeTextTree(['0123456789'], {
+        getRect(range) {
+          if (range._node === t2[0] && range.startOffset === 0 && range.endOffset === 10) {
+            return { left: 10, top: 10, right: 790, bottom: 590, width: 780, height: 580 };
+          }
+          return tc.rectForChar(range.startOffset);
+        }
+      });
+      const idx2 = EpubAnchor.buildTextIndex(r2);
+      const startOff = EpubAnchor.capturePageStart(d2, container, idx2, tc.mode, { isVertical: tc.isVertical });
+      assert.equal(startOff, tc.expected, `${tc.mode} vertical=${tc.isVertical} 二分起点定位`);
+    }
   });
 });
