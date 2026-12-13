@@ -1,0 +1,540 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const { createFakeClock, flushAsync } = require('../../helpers/browser_env');
+const { createReaderUiHarness, createMockRenderer } = require('../../helpers/reader_mocks');
+
+test.describe('ReaderUi 界面与交互模块', () => {
+  test.it('集中维护共享侧栏互斥与遮罩状态，切换时调用被隐藏面板关闭回调', () => {
+    const calls = [];
+    const { ReaderUi, document } = createReaderUiHarness({
+      Search: { closePanel() { calls.push('search-closed'); } },
+      Bookmarks: { closePanel() { calls.push('bookmarks-closed'); } },
+      TOC: { close() { calls.push('toc-closed'); } },
+      Highlights: { closePanels() { calls.push('hl-closed'); } }
+    });
+    const ui = ReaderUi.createReaderUi({ state: { prefs: {} } });
+    const sidebar = document.getElementById('sidebar');
+    const bookmarksPanel = document.getElementById('bookmarks-panel');
+    const searchPanel = document.getElementById('search-panel');
+    const settingsPanel = document.getElementById('settings-panel');
+    const overlay = document.getElementById('sidebar-overlay');
+
+    sidebar.classList.add('open');
+    bookmarksPanel.classList.add('open');
+    ui.openExclusivePanel(searchPanel);
+
+    assert.equal(sidebar.classList.contains('open'), false);
+    assert.equal(bookmarksPanel.classList.contains('open'), false);
+    assert.equal(searchPanel.classList.contains('open'), true);
+    assert.equal(overlay.classList.contains('visible'), true);
+    assert.ok(calls.includes('hl-closed'));
+    assert.ok(calls.includes('toc-closed'));
+    assert.ok(calls.includes('bookmarks-closed'));
+
+    ui.openExclusivePanel(bookmarksPanel);
+    assert.equal(searchPanel.classList.contains('open'), false);
+    assert.equal(bookmarksPanel.classList.contains('open'), true);
+    assert.ok(calls.includes('search-closed'));
+
+    ui.closePanelWithOverlayCheck(bookmarksPanel);
+    assert.equal(overlay.classList.contains('visible'), false);
+
+    settingsPanel.classList.add('open');
+    assert.equal(ui.hasAnyPanelOpen(), true);
+    ui.closeAllPanels();
+    assert.equal(settingsPanel.classList.contains('open'), false);
+    assert.equal(ui.hasAnyPanelOpen(), false);
+  });
+
+  test.it('设置面板纳入右侧互斥队列，与搜索面板互斥且统一维护遮罩', () => {
+    const { ReaderUi, document } = createReaderUiHarness({
+      Search: { closePanel() { document.getElementById('search-panel').classList.remove('open'); } }
+    });
+    const ui = ReaderUi.createReaderUi({ state: { prefs: { theme: 'light' }, isBookLoaded: true } });
+    ui.bindRuntime({}, {});
+
+    const searchPanel = document.getElementById('search-panel');
+    const settingsPanel = document.getElementById('settings-panel');
+    const overlay = document.getElementById('sidebar-overlay');
+
+    ui.openExclusivePanel(searchPanel);
+    assert.equal(searchPanel.classList.contains('open'), true);
+    assert.equal(overlay.classList.contains('visible'), true);
+
+    document.getElementById('btn-settings').dispatch('click');
+    assert.equal(settingsPanel.classList.contains('open'), true);
+    assert.equal(searchPanel.classList.contains('open'), false);
+    assert.equal(overlay.classList.contains('visible'), true);
+
+    document.getElementById('btn-settings-close').dispatch('click');
+    assert.equal(settingsPanel.classList.contains('open'), false);
+    assert.equal(overlay.classList.contains('visible'), false);
+    ui.unmount();
+  });
+
+  test.it('本地导入等待文件缓存落盘、顺序处理连续选择、支持批量多选与拖放并保护首本防淘汰', async () => {
+    let releaseStore;
+    const calls = [];
+    let storeStartedResolve;
+    const storeStarted = new Promise((r) => { storeStartedResolve = r; });
+
+    const { ReaderUi, document } = createReaderUiHarness({
+      EpubStorage: {
+        async importBookFile(file) {
+          calls.push('store-start');
+          storeStartedResolve();
+          await new Promise((r) => { releaseStore = r; });
+          calls.push('store-end');
+          return { bookId: 'book-ui-import', fileData: file };
+        },
+        async savePreferences() {}
+      }
+    });
+    const ui = ReaderUi.createReaderUi({ state: { prefs: {}, isBookLoaded: false } });
+    ui.bindRuntime({
+      async openBook() { calls.push('open-book'); },
+      next() {}, prev() {}, setLayout() {}, displayPercentage() {}
+    }, {});
+
+    const fileInput = document.getElementById('file-input');
+    fileInput.files = [{ name: 'sample.epub', async arrayBuffer() { return new Uint8Array([1, 2, 3]).buffer; } }];
+    const changeHandler = fileInput.listeners.get('change')[0];
+    const p = changeHandler({ target: fileInput });
+    await storeStarted;
+    assert.deepEqual(calls, ['store-start']);
+    releaseStore();
+    await p;
+    assert.deepEqual(calls, ['store-start', 'store-end', 'open-book']);
+    ui.unmount();
+
+    // 连续选择 + 批量多选 + 拖放
+    let releaseFirst;
+    const firstRead = new Promise((r) => { releaseFirst = r; });
+    const seqCalls = [];
+    const h2 = createReaderUiHarness({
+      EpubStorage: {
+        async importBookFile(file) {
+          seqCalls.push(['store', file.name]);
+          return { bookId: 'id-' + file.name, fileData: file };
+        },
+        async savePreferences() {}
+      }
+    });
+    const ui2 = h2.ReaderUi.createReaderUi({ state: { prefs: {}, isBookLoaded: false } });
+    ui2.bindRuntime({
+      async openBook(_d, _id, name) { seqCalls.push(['open', name]); },
+      next() {}, prev() {}, setLayout() {}, displayPercentage() {}
+    }, {});
+    const ch2 = h2.document.getElementById('file-input').listeners.get('change')[0];
+    const t1 = ch2({ target: { files: [{ name: 'first.epub', arrayBuffer: () => firstRead }], value: '' } });
+    const t2 = ch2({ target: { files: [{ name: 'second.epub', arrayBuffer: async () => new Uint8Array([2]).buffer }], value: '' } });
+    await flushAsync();
+    releaseFirst(new Uint8Array([1]).buffer);
+    await Promise.all([t1, t2]);
+    assert.deepEqual(seqCalls, [
+      ['store', 'first.epub'], ['open', 'first.epub'],
+      ['store', 'second.epub'], ['open', 'second.epub']
+    ]);
+    ui2.unmount();
+
+    // importEpubFiles 批量导入传 pinFirst 且对失败/无效文件告警提示
+    let importedOpts = null;
+    const h3 = createReaderUiHarness({
+      EpubStorage: {
+        async importEpubFiles(files, opts) {
+          importedOpts = opts;
+          return {
+            imported: [{ bookId: 'b0', fileData: files[0] }],
+            failed: [{ file: { name: 'bad.epub' }, error: new Error('bad') }],
+            invalidCount: 1
+          };
+        },
+        async addRecentBook() {},
+        async savePreferences() {}
+      }
+    });
+    const ui3 = h3.ReaderUi.createReaderUi({ state: { prefs: {}, isBookLoaded: false } });
+    const dropCalls = [];
+    ui3.bindRuntime({
+      cancelPendingLoad() { dropCalls.push('cancelPending'); },
+      async openBook(_d, id) { dropCalls.push(['open', id]); }
+    }, {});
+    h3.document.dispatchEvent('drop', {
+      dataTransfer: { files: [{ name: 'f0.epub', size: 10 }, { name: 'ignored.txt', size: 10 }] }
+    });
+    await flushAsync();
+    assert.equal(importedOpts?.pinFirst, true);
+    assert.ok(h3.alerts.length >= 1);
+    assert.deepEqual(dropCalls, ['cancelPending', ['open', 'b0']]);
+    ui3.unmount();
+  });
+
+  test.it('导入遭遇 QuotaExceededError 时显示明确存储空间不足错误页', async () => {
+    const quotaErr = Object.assign(new Error('Quota exceeded'), { name: 'QuotaExceededError' });
+    const { ReaderUi, document } = createReaderUiHarness({
+      EpubStorage: {
+        async importEpubFiles() {
+          return { imported: [], failed: [{ file: { name: 'big.epub' }, error: quotaErr }], invalidCount: 0 };
+        },
+        async savePreferences() {}
+      }
+    });
+    const ui = ReaderUi.createReaderUi({ state: { prefs: {}, isBookLoaded: false } });
+    await ui.openLocalFiles([{ name: 'big.epub', size: 1024 }], { cancelPendingLoad() {}, async openBook() {} });
+    const errText = document.getElementById('reader-main').querySelector('.reader-error-detail')?.textContent || '';
+    assert.match(errText, /存储空间不足/);
+  });
+
+  test.it('bindRuntime 重复调用不叠加顶层监听；布局按钮收口异步失败', async () => {
+    const calls = [];
+    const { ReaderUi, document } = createReaderUiHarness();
+    const layoutBtn = document.createElement('button');
+    layoutBtn.classList.add('layout-btn');
+    layoutBtn.dataset.layout = 'scrolled';
+    document.body.appendChild(layoutBtn);
+
+    const ui = ReaderUi.createReaderUi({ state: { prefs: {}, isBookLoaded: true } });
+    ui.bindRuntime({ next() { calls.push('old-next'); }, prev() {} }, {});
+    let layoutRejectedHandled = false;
+    ui.bindRuntime({
+      next() { calls.push('new-next'); },
+      prev() {},
+      setLayout() {
+        return Promise.reject(new Error('layout boom')).catch((e) => { layoutRejectedHandled = true; throw e; });
+      }
+    }, {});
+
+    document.dispatchEvent('keydown', { key: 'ArrowRight', preventDefault() {}, stopImmediatePropagation() {} });
+    document.getElementById('btn-next').click();
+    assert.deepEqual(calls, ['new-next', 'new-next']);
+
+    layoutBtn.click();
+    await flushAsync();
+    assert.equal(layoutRejectedHandled, true);
+    ui.unmount();
+  });
+
+  test.it('字号与行距滑块双轨防抖/change flush、切字体 _reflowOwner 锁保护、resize 防抖与 unmount 清理', async () => {
+    const clock = createFakeClock();
+    const appliedTypo = [];
+    const savedPrefs = [];
+    const relocated = [];
+    const renderer = createMockRenderer({
+      currentLocation: { anchor: 'p:0:12', spineIndex: 0, offset: 12, percentage: 12.5 },
+      setTypography(patch) { appliedTypo.push({ ...patch }); }
+    });
+    const state = {
+      prefs: { fontSize: 18, lineHeight: 1.8, theme: 'light', fontFamily: '', paragraphIndent: true },
+      renderer,
+      isBookLoaded: true,
+      isResizing: false,
+      isRestoringPosition: false
+    };
+    const { ReaderUi, document, window } = createReaderUiHarness({
+      clock,
+      EpubStorage: {
+        async savePreferences(p) { savedPrefs.push(p); },
+        subscribeSync: () => () => {}
+      }
+    });
+    const ui = ReaderUi.createReaderUi({ state });
+    ui.bindRuntime({}, { onRelocated(loc) { relocated.push(loc); } });
+
+    // 1. 字号连续 input 合并为单次排版更新
+    const fsSlider = document.getElementById('font-size-slider');
+    fsSlider.value = '20'; fsSlider.dispatch('input');
+    fsSlider.value = '22'; fsSlider.dispatch('input');
+    fsSlider.value = '24'; fsSlider.dispatch('input');
+    assert.equal(state.isResizing, true);
+    assert.equal(appliedTypo.length, 0);
+    await clock.advance(200);
+    assert.equal(appliedTypo.length, 1);
+    assert.equal(appliedTypo[0].fontSize, 24);
+    assert.equal(state.isResizing, false);
+    assert.equal(relocated.length, 1);
+
+    // 2. 行距滑块 input 防抖 + change 立即 flush 并持久化
+    const lhSlider = document.getElementById('line-height-slider');
+    lhSlider.value = '22';
+    lhSlider.dispatch('input');
+    assert.equal(document.getElementById('line-height-value').textContent, '2.2');
+    assert.equal(state.isResizing, true);
+    lhSlider.dispatch('change');
+    await flushAsync();
+    assert.equal(appliedTypo.at(-1).lineHeight, 2.2);
+    assert.equal(savedPrefs.at(-1).lineHeight, 2.2);
+    assert.equal(state.isResizing, false);
+
+    // 3. _reflowOwner 保护：滑块防抖期内切字体不发生死锁
+    fsSlider.value = '26';
+    fsSlider.dispatch('input');
+    const fontSelect = document.getElementById('font-family-select');
+    fontSelect.value = 'serif';
+    fontSelect.dispatch('change');
+    assert.equal(state.isResizing, false);
+    assert.equal(appliedTypo.at(-1).fontFamily, 'serif');
+    assert.equal(appliedTypo.at(-1).fontSize, 26);
+
+    // 4. cancelReflow 切书后旧回调不误操作新书 renderer
+    fsSlider.value = '28';
+    fsSlider.dispatch('input');
+    ui.cancelReflow();
+    const newRenderer = createMockRenderer();
+    state.renderer = newRenderer;
+    await clock.advance(250);
+    assert.equal(newRenderer.typographyCalls.length, 0);
+    assert.equal(state.isResizing, false);
+
+    // 5. resize 触发 renderer.resize 并释放锁；unmount 移除 resize 监听与未执行定时器
+    window.dispatchEvent('resize');
+    assert.equal(state.isResizing, true);
+    await clock.advance(250);
+    assert.equal(newRenderer.resizeCalls, 1);
+    assert.equal(state.isResizing, false);
+
+    fsSlider.value = '30';
+    fsSlider.dispatch('input');
+    ui.unmount();
+    assert.equal((window.listeners.get('resize') || []).length, 0);
+    await clock.advance(300);
+    assert.equal(newRenderer.typographyCalls.length, 0, 'unmount 必须清理未执行的字号防抖定时器');
+  });
+
+  test.it('自定义主题色板输入、对比度不足自动降级、偏好边界收敛与损坏偏好消毒', async () => {
+    const { ReaderUi, document } = createReaderUiHarness();
+    const renderer = createMockRenderer();
+    const state = {
+      prefs: {
+        theme: 'custom',
+        customBg: '#fff;} body { display:none',
+        customText: 'red; background:url(evil)',
+        fontFamily: 'serif; } body { color: red',
+        fontSize: '18; color:red',
+        lineHeight: '1.8; display:none',
+        layout: 'broken-layout',
+        spread: 'broken-spread',
+        paragraphIndent: 'false'
+      },
+      renderer
+    };
+    const ui = ReaderUi.createReaderUi({ state });
+    ui.bindRuntime({}, {});
+    ui.syncPrefsToControls();
+
+    const vars = renderer.themeVarsCalls.at(-1);
+    assert.equal(vars.bg, '#ffffff');
+    assert.equal(vars.color, '#333333');
+    assert.equal(state.prefs.fontSize, 18);
+    assert.equal(state.prefs.lineHeight, 1.8);
+    assert.equal(state.prefs.layout, 'paginated');
+    assert.equal(state.prefs.spread, 'auto');
+    assert.equal(state.prefs.fontFamily, '');
+
+    // 自定义色板 input 对比度不足 (<4.5) 自动降级为高对比度前景色
+    const bgInput = document.getElementById('custom-bg-color');
+    const fgInput = document.getElementById('custom-text-color');
+    bgInput.value = '#ffffff';
+    bgInput.dispatch('input');
+    fgInput.value = '#ffff00';
+    fgInput.dispatch('input');
+    assert.equal(renderer.themeVarsCalls.at(-1).color, '#1f2937');
+
+    bgInput.value = '#111111';
+    bgInput.dispatch('input');
+    fgInput.value = '#000000';
+    fgInput.dispatch('input');
+    assert.equal(renderer.themeVarsCalls.at(-1).color, '#f3f4f6');
+
+    // 字号 / 行距越界收敛
+    state.prefs.fontSize = 6;
+    state.prefs.lineHeight = 0.8;
+    ui.syncPrefsToControls();
+    assert.equal(state.prefs.fontSize, 12);
+    assert.equal(state.prefs.lineHeight, 1.2);
+
+    state.prefs.fontSize = 50;
+    state.prefs.lineHeight = 5.5;
+    ui.syncPrefsToControls();
+    assert.equal(state.prefs.fontSize, 32);
+    assert.equal(state.prefs.lineHeight, 3);
+    ui.unmount();
+  });
+
+  test.it('键盘导航隔离输入控件、<dialog open>、Shift+Arrow、repeat 节流与 CapsLock；进度条 scrub/blur 与 showLoadError 重置', async () => {
+    const clock = createFakeClock(10000);
+    const { ReaderUi, document } = createReaderUiHarness({ clock });
+    const calls = [];
+    let openDialog = null;
+    const origQuerySelector = document.querySelector.bind(document);
+    document.querySelector = (sel) => (String(sel) === 'dialog[open]' ? openDialog : origQuerySelector(sel));
+
+    const slider = document.getElementById('progress-slider');
+    let sliderBlurred = 0;
+    slider.blur = () => { sliderBlurred++; };
+    slider.value = '10';
+
+    const state = { prefs: { theme: 'light', layout: 'paginated', spread: 'auto' }, isBookLoaded: true, isScrubbing: false, lastProgress: 0.1 };
+    const ui = ReaderUi.createReaderUi({ state });
+    ui.bindRuntime({ next() { calls.push('next'); }, prev() { calls.push('prev'); }, displayPercentage() {} }, {});
+
+    ui.handleKeyNav({ key: 'ArrowRight', target: { tagName: 'INPUT', blur() {} }, preventDefault() {}, stopImmediatePropagation() {} });
+    assert.deepEqual(calls, []);
+
+    openDialog = { tagName: 'DIALOG' };
+    ui.handleKeyNav({ key: 'ArrowRight', preventDefault() {}, stopImmediatePropagation() {} });
+    assert.deepEqual(calls, []);
+    openDialog = null;
+
+    ui.handleKeyNav({ key: 'ArrowRight', shiftKey: true, preventDefault() {}, stopImmediatePropagation() {} });
+    assert.deepEqual(calls, []);
+
+    ui.handleKeyNav({ key: 'ArrowRight', repeat: true, preventDefault() {}, stopImmediatePropagation() {} });
+    ui.handleKeyNav({ key: 'ArrowRight', repeat: true, preventDefault() {}, stopImmediatePropagation() {} });
+    assert.deepEqual(calls, ['next']);
+
+    ui.handleKeyNav({ key: 'S', preventDefault() {}, stopImmediatePropagation() {} });
+    assert.equal(document.getElementById('settings-panel').classList.contains('open'), true);
+
+    slider.dispatch('input', { target: slider });
+    assert.equal(state.isScrubbing, true);
+    slider.dispatch('pointerup');
+    assert.equal(state.isScrubbing, false);
+    slider.dispatch('change', { target: slider });
+    assert.equal(sliderBlurred, 1);
+
+    ui.updateProgressLocation('2 / 10');
+    assert.equal(document.getElementById('progress-location').textContent, '2 / 10');
+
+    document.getElementById('book-title').textContent = '旧书A';
+    document.getElementById('chapter-title').textContent = '旧章节';
+    document.getElementById('btn-bookmark').classList.add('active');
+    document.getElementById('bottom-bar').classList.add('is-visible');
+    ui.showLoadError('加载失败');
+    assert.notEqual(document.getElementById('book-title').textContent, '旧书A');
+    assert.equal(document.getElementById('chapter-title').textContent, '');
+    assert.equal(document.getElementById('btn-bookmark').classList.contains('active'), false);
+    assert.equal(document.getElementById('bottom-bar').classList.contains('is-visible'), false);
+    ui.unmount();
+  });
+
+  test.it('响应 subscribeSync 跨标签页偏好变更与 _bindVisibilitySync 切回校对和删书拦截', async () => {
+    let capturedLayout = null;
+    let spreadSet = null;
+    let discardedId = null;
+    let remotePrefs = { layout: 'paginated', spread: 'auto', fontSize: 18, lineHeight: 1.8, fontFamily: '', theme: 'light', paragraphIndent: true };
+    let remoteMeta = { id: 'book-vis', epoch: 'ep-1' };
+    const syncListeners = [];
+
+    const renderer = createMockRenderer({
+      setSpread(val) { spreadSet = val; }
+    });
+    const state = {
+      currentBookId: 'book-vis',
+      bookEpoch: 'ep-1',
+      prefs: { ...remotePrefs },
+      isBookLoaded: true,
+      isResizing: false,
+      renderer
+    };
+    const { ReaderUi, document } = createReaderUiHarness({
+      EpubStorage: {
+        async getPreferences() { return remotePrefs; },
+        async getBookMeta() { return remoteMeta; },
+        async savePreferences() {},
+        subscribeSync(fn) { syncListeners.push(fn); return () => {}; }
+      }
+    });
+    const ui = ReaderUi.createReaderUi({ state });
+    ui.bindRuntime({
+      async setLayout(l) { capturedLayout = l; },
+      discardDeletedBook(id) { discardedId = id; return true; }
+    }, { onRelocated() {} });
+
+    syncListeners[0]({ type: 'prefs', prefs: { ...state.prefs, homeTheme: 'dark' } });
+    assert.equal(capturedLayout, null);
+
+    syncListeners[0]({ type: 'prefs', prefs: { ...state.prefs, layout: 'scrolled' } });
+    assert.equal(capturedLayout, 'scrolled');
+
+    syncListeners[0]({ type: 'prefs', prefs: { ...state.prefs, spread: 'none' } });
+    assert.equal(spreadSet, 'none');
+
+    // 切回可见时校对偏好及发现本书已被删后拦截
+    remotePrefs = { ...state.prefs, theme: 'dark' };
+    remoteMeta = null;
+    document.visibilityState = 'visible';
+    document.dispatchEvent('visibilitychange');
+    await flushAsync();
+    assert.equal(document.documentElement.attrs['data-theme'], 'dark');
+    assert.equal(discardedId, 'book-vis');
+    assert.match(document.getElementById('reader-main').querySelector('.reader-error-detail')?.textContent || '', /已从书架删除/);
+    ui.unmount();
+  });
+
+  test.it('书签按钮/偏好保存失败只告警不阻断；同步并响应 paragraphIndent 与 spread 变更', async () => {
+    const warnings = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => warnings.push(a.join(' '));
+    try {
+      const savedPrefs = [];
+      const spreadCalls = [];
+      const renderer = createMockRenderer({
+        setSpread(s) { spreadCalls.push(s); },
+        currentLocation: { anchor: 'p:0:10', spineIndex: 0, offset: 10, href: 'ch.xhtml', percentage: 50 }
+      });
+      const { ReaderUi, document } = createReaderUiHarness({
+        ReaderRuntime: { findTocItem: () => ({ label: '章节一' }), getTocItemLabel: (it) => it?.label || '' },
+        Bookmarks: {
+          closePanel() {},
+          async toggle() { throw new Error('bookmark failed'); },
+          async isBookmarked() { return false; }
+        },
+        EpubStorage: {
+          async savePreferences(p) {
+            if (p.theme === 'dark') throw new Error('storage failed');
+            savedPrefs.push(p);
+          },
+          subscribeSync: () => () => {}
+        }
+      });
+      const state = {
+        prefs: { paragraphIndent: false, spread: 'none', layout: 'paginated', fontSize: 18, lineHeight: 1.8, fontFamily: '', theme: 'light' },
+        isBookLoaded: true,
+        renderer,
+        book: { toc: [] }
+      };
+      const ui = ReaderUi.createReaderUi({ state });
+      ui.bindRuntime({ next() {}, prev() {}, setLayout() {}, displayPercentage() {} }, {});
+      ui.syncPrefsToControls();
+
+      document.getElementById('btn-bookmark').click();
+      await flushAsync();
+      assert.ok(warnings.some((w) => /toggle bookmark failed/.test(w)));
+
+      ui.applyTheme('dark');
+      await flushAsync();
+      assert.equal(document.documentElement.attrs['data-theme'], 'dark');
+      assert.ok(warnings.some((w) => /save preferences failed/.test(w)));
+
+      const indentCheck = document.getElementById('paragraph-indent-checkbox');
+      assert.equal(indentCheck.checked, false);
+      indentCheck.checked = true;
+      indentCheck.dispatch('change', { target: indentCheck });
+      assert.equal(state.prefs.paragraphIndent, true);
+      assert.equal(renderer.typographyCalls.at(-1).paragraphIndent, true);
+
+      const spreadSel = document.getElementById('spread-select');
+      assert.equal(spreadSel.value, 'none');
+      spreadSel.value = 'auto';
+      spreadSel.dispatch('change', { target: spreadSel });
+      assert.deepEqual(spreadCalls, ['auto']);
+      assert.equal(savedPrefs.at(-1).spread, 'auto');
+      ui.unmount();
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+});

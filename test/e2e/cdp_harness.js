@@ -1,0 +1,231 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const childProcess = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
+const SRC_DIR = path.join(REPO_ROOT, 'src');
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function findChromeBinary() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    process.env.CHROME_BINARY,
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe'
+  ].filter(Boolean);
+  for (const bin of candidates) {
+    if (fs.existsSync(bin)) return bin;
+  }
+  throw new Error('Chrome binary not found; set CHROME_PATH or CHROME_BINARY');
+}
+
+async function waitUntil(fn, timeoutMs = 45000, pollMs = 40) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await fn();
+    if (val) return val;
+    await delay(pollMs);
+  }
+  throw new Error(`Timeout waiting for condition (${timeoutMs}ms)`);
+}
+
+class CDPClient {
+  constructor(ws) {
+    this.ws = ws;
+    this.seq = 1;
+    this.pending = new Map();
+    this.events = [];
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(ev.data.toString());
+      if (msg.id && this.pending.has(msg.id)) {
+        const p = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) p.reject(new Error(`${p.method}: ${msg.error.message}`));
+        else p.resolve(msg.result);
+      } else if (msg.method) {
+        this.events.push(msg);
+      }
+    });
+  }
+
+  static async connect(wsUrl) {
+    const ws = new WebSocket(wsUrl);
+    await new Promise((resolve, reject) => {
+      ws.onopen = resolve;
+      ws.onerror = (e) => reject(new Error('CDP error: ' + (e.message || 'unknown')));
+    });
+    return new CDPClient(ws);
+  }
+
+  send(method, params = {}) {
+    const id = this.seq++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject, method });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async eval(expression) {
+    const res = await this.send('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true
+    });
+    if (res.exceptionDetails) {
+      throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text);
+    }
+    return res.result?.value;
+  }
+
+  resetEvents() {
+    this.events.length = 0;
+  }
+
+  assertCleanRuntime(label = 'Chrome session', opts = {}) {
+    const exceptions = this.events.filter((e) => e.method === 'Runtime.exceptionThrown');
+    assert.equal(
+      exceptions.length,
+      0,
+      `${label}: unexpected Runtime.exceptionThrown: ${JSON.stringify(exceptions)}`
+    );
+    const ignoreUrls = opts.ignoreNetworkUrls || [];
+    const cspOrConsoleErrors = this.events.filter((e) => {
+      if (e.method === 'Log.entryAdded') {
+        const entry = e.params?.entry;
+        if (
+          entry?.source === 'network' &&
+          ignoreUrls.some((re) => (typeof re === 'string' ? entry.url === re : re.test(entry.url || '')))
+        ) {
+          return false;
+        }
+        return entry && (
+          entry.source === 'security' ||
+          entry.level === 'error' ||
+          /Content Security Policy/i.test(entry.text || '')
+        );
+      }
+      if (e.method === 'Runtime.consoleAPICalled' && e.params?.type === 'error') {
+        return true;
+      }
+      return false;
+    });
+    assert.equal(
+      cspOrConsoleErrors.length,
+      0,
+      `${label}: unexpected CSP/console errors: ${JSON.stringify(cspOrConsoleErrors)}`
+    );
+  }
+
+  close() {
+    try { this.ws.close(); } catch (err) { console.warn('[CDP] close error:', err); }
+  }
+}
+
+async function waitReaderSettled(pClient, timeoutMs = 25000) {
+  await waitUntil(() => pClient.eval(`(() => {
+    const iframe = document.querySelector('#epub-viewer iframe');
+    const sec = iframe?.contentDocument?.querySelector('.epub-chapter');
+    const overlay = document.getElementById('loading-overlay');
+    const rm = document.getElementById('reader-main');
+    return !!sec && !!rm?.classList.contains('is-visible') && (!overlay || overlay.classList.contains('is-hidden'));
+  })()`), timeoutMs, 50);
+}
+
+async function launchExtensionSession(options = {}) {
+  const chromeBin = findChromeBinary();
+  const prefix = options.prefix || 'epub-cdp-';
+  const windowSize = options.windowSize || '1280,900';
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const cdpPort = 19600 + Math.floor(Math.random() * 350);
+  const proc = childProcess.spawn(chromeBin, [
+    '--headless=new',
+    '--no-sandbox',
+    '--disable-gpu',
+    '--disable-dev-shm-usage',
+    '--no-first-run',
+    `--window-size=${windowSize}`,
+    '--enable-unsafe-extension-debugging',
+    `--remote-debugging-port=${cdpPort}`,
+    `--user-data-dir=${profileDir}`,
+    'about:blank'
+  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+  let bClient = null;
+  let pClient = null;
+  try {
+    let browserWsUrl = null;
+    await waitUntil(async () => {
+      try {
+        const r = await fetch(`http://127.0.0.1:${cdpPort}/json/version`);
+        if (r.ok) {
+          browserWsUrl = (await r.json()).webSocketDebuggerUrl;
+          return true;
+        }
+      } catch (err) { void err; }
+      return false;
+    }, 15000, 100);
+
+    bClient = await CDPClient.connect(browserWsUrl);
+    const { id: extId } = await bClient.send('Extensions.loadUnpacked', { path: SRC_DIR });
+    const urls = {
+      home: `chrome-extension://${extId}/home/home.html`,
+      popup: `chrome-extension://${extId}/popup/popup.html`,
+      reader: `chrome-extension://${extId}/reader/reader.html`
+    };
+
+    const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
+    pClient = await CDPClient.connect(targets.find((t) => t.type === 'page').webSocketDebuggerUrl);
+    await pClient.send('Page.enable');
+    await pClient.send('Runtime.enable');
+    await pClient.send('Log.enable');
+    if (options.enableDOM) await pClient.send('DOM.enable');
+    if (options.enablePerformance) await pClient.send('Performance.enable');
+    if (options.addScriptOnNewDoc) {
+      await pClient.send('Page.addScriptToEvaluateOnNewDocument', { source: options.addScriptOnNewDoc });
+    }
+
+    return {
+      extId,
+      urls,
+      bClient,
+      pClient,
+      assertCleanRuntime(label, opts) {
+        pClient.assertCleanRuntime(label, opts);
+      },
+      async close() {
+        if (pClient) pClient.close();
+        if (bClient) bClient.close();
+        try { proc.kill(); } catch (err) { console.warn('[CDP] kill error:', err); }
+        await delay(300);
+        try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch (err) {
+          console.warn('[CDP] profile cleanup error:', err);
+        }
+      }
+    };
+  } catch (err) {
+    if (pClient) pClient.close();
+    if (bClient) bClient.close();
+    try { proc.kill(); } catch (killErr) { void killErr; }
+    await delay(200);
+    try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch (rmErr) { void rmErr; }
+    throw err;
+  }
+}
+
+module.exports = {
+  REPO_ROOT,
+  SRC_DIR,
+  delay,
+  findChromeBinary,
+  waitUntil,
+  waitReaderSettled,
+  CDPClient,
+  launchExtensionSession
+};

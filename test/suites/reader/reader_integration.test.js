@@ -1,0 +1,199 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const { createMockDocument, flushAsync } = require('../../helpers/browser_env');
+const { createWindowMock, READER_UI_IDS } = require('../../helpers/reader_mocks');
+
+function runReaderEntry(options = {}) {
+  const { document } = createMockDocument(READER_UI_IDS);
+  const win = createWindowMock();
+  win.document = document;
+  win.location = { search: options.search || '', href: 'reader.html' };
+  win.history = { replaceState() {} };
+
+  const logs = [];
+  const errors = [];
+  let deletionCb = null;
+  let deletionUnsubCalls = 0;
+  let deletionSubCalls = 0;
+  const loadedBooks = [];
+  let discardedId = null;
+  let showLoadErrorMsg = null;
+
+  const makeMod = (name, extra = {}) => ({
+    init() { logs.push(`${name}:init`); },
+    mount(ctx) { logs.push(`${name}:mount`); if (extra.mount) return extra.mount(ctx); },
+    unmount() { logs.push(`${name}:unmount`); if (extra.unmount) return extra.unmount(); }
+  });
+
+  const uiMock = {
+    bindRuntime() { logs.push('ui:bindRuntime'); },
+    mount() { logs.push('ui:mount'); },
+    showLoadError(msg) { showLoadErrorMsg = msg; }
+  };
+  const persistenceMock = {
+    mount() { logs.push('persistence:mount'); }
+  };
+  const stateMock = { prefs: { theme: 'light' }, isBookLoaded: false };
+  let capturedLifecycle = null;
+
+  const sandbox = {
+    console: {
+      log() {},
+      warn() {},
+      error(...args) { errors.push(args.map(String).join(' ')); }
+    },
+    document,
+    window: win,
+    URLSearchParams,
+    Promise,
+    ImageViewer: makeMod('ImageViewer', options.ImageViewer),
+    Annotations: makeMod('Annotations', options.Annotations),
+    TOC: makeMod('TOC', options.TOC),
+    Search: makeMod('Search', options.Search),
+    Bookmarks: makeMod('Bookmarks', options.Bookmarks),
+    Highlights: makeMod('Highlights', options.Highlights),
+    EpubStorage: {
+      async getPreferences() {
+        if (options.failPrefs) throw new Error('prefs load error');
+        return options.prefs || { theme: 'sepia', fontSize: 20 };
+      },
+      subscribeBookDeletion(cb) {
+        deletionSubCalls++;
+        deletionCb = cb;
+        return () => { deletionUnsubCalls++; };
+      }
+    },
+    ReaderUi: {
+      createReaderUi({ state }) {
+        logs.push(`ui:create:${state.prefs.theme}`);
+        return uiMock;
+      }
+    },
+    ReaderPersistence: {
+      createReaderPersistence() {
+        logs.push('persistence:create');
+        return persistenceMock;
+      }
+    },
+    ReaderRuntime: {
+      createReaderState() {
+        logs.push('runtime:createState');
+        return stateMock;
+      },
+      createReaderRuntime({ moduleLifecycle }) {
+        capturedLifecycle = moduleLifecycle;
+        logs.push('runtime:create');
+        return {
+          async mount() { logs.push('runtime:mount'); },
+          async loadFileByBookId(bookId, opts) { loadedBooks.push({ bookId, opts }); },
+          discardDeletedBook(id) {
+            discardedId = id;
+            return id === 'book-active';
+          }
+        };
+      }
+    }
+  };
+  win.window = win;
+  sandbox.globalThis = win;
+
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync('src/reader/reader.js', 'utf8'), sandbox, { filename: 'src/reader/reader.js' });
+
+  return {
+    document,
+    win,
+    logs,
+    errors,
+    loadedBooks,
+    stateMock,
+    getLifecycle: () => capturedLifecycle,
+    getDeletionSubCalls: () => deletionSubCalls,
+    getDeletionUnsubCalls: () => deletionUnsubCalls,
+    emitDeletion: (id) => deletionCb && deletionCb(id),
+    getDiscardedId: () => discardedId,
+    getShowLoadErrorMsg: () => showLoadErrorMsg
+  };
+}
+
+test.describe('Reader 入口装配与生命周期集成', () => {
+  test.it('bootstrap 按序初始化模块、加载偏好、装配三层并消费 URL ?bookId=&target=', async () => {
+    const env = runReaderEntry({
+      search: '?bookId=book-42&target=p%3A2%3A100'
+    });
+    env.document.dispatchEvent('DOMContentLoaded');
+    await flushAsync();
+
+    assert.deepEqual(env.logs.slice(0, 12), [
+      'ImageViewer:init',
+      'Annotations:init',
+      'TOC:init',
+      'Search:init',
+      'Bookmarks:init',
+      'Highlights:init',
+      'runtime:createState',
+      'ui:create:sepia',
+      'persistence:create',
+      'runtime:create',
+      'ui:bindRuntime',
+      'ui:mount'
+    ]);
+    assert.ok(env.logs.includes('persistence:mount'));
+    assert.ok(env.logs.includes('runtime:mount'));
+    assert.equal(env.loadedBooks.length, 1);
+    assert.equal(env.loadedBooks[0].bookId, 'book-42');
+    assert.equal(env.loadedBooks[0].opts.targetCfi, 'p:2:100');
+    assert.equal(env.errors.length, 0);
+  });
+
+  test.it('createModuleLifecycle 对单模块同步/异步异常进行隔离，不阻断兄弟模块挂载', async () => {
+    const env = runReaderEntry({
+      Annotations: { mount() { throw new Error('sync mount boom'); } },
+      Bookmarks: { async mount() { throw new Error('async mount boom'); } }
+    });
+    env.document.dispatchEvent('DOMContentLoaded');
+    await flushAsync();
+
+    const lifecycle = env.getLifecycle();
+    assert.ok(lifecycle);
+    lifecycle.mount({ book: {} });
+    await flushAsync();
+
+    assert.ok(env.logs.includes('ImageViewer:mount'));
+    assert.ok(env.logs.includes('TOC:mount'));
+    assert.ok(env.logs.includes('Search:mount'));
+    assert.ok(env.logs.includes('Highlights:mount'));
+    assert.equal(env.errors.length, 2, '同步与异步模块异常均应被捕获并记录日志');
+
+    lifecycle.unmount();
+    assert.ok(env.logs.includes('Highlights:unmount'));
+  });
+
+  test.it('subscribeBookDeletion 拦截删书通知，pagehide 解绑与 pageshow(persisted) 自动重挂', async () => {
+    const env = runReaderEntry({ failPrefs: true });
+    env.document.dispatchEvent('DOMContentLoaded');
+    await flushAsync();
+
+    assert.equal(env.getDeletionSubCalls(), 1);
+    env.emitDeletion('other-book');
+    assert.equal(env.getDiscardedId(), 'other-book');
+    assert.equal(env.getShowLoadErrorMsg(), null);
+
+    env.emitDeletion('book-active');
+    assert.match(env.getShowLoadErrorMsg(), /已从书架删除/);
+
+    env.win.dispatchEvent('pagehide');
+    assert.equal(env.getDeletionUnsubCalls(), 1);
+
+    // 非 bfcache 恢复不重挂，persisted=true 时重挂
+    env.win.dispatchEvent('pageshow', { persisted: false });
+    assert.equal(env.getDeletionSubCalls(), 1);
+    env.win.dispatchEvent('pageshow', { persisted: true });
+    assert.equal(env.getDeletionSubCalls(), 2);
+  });
+});

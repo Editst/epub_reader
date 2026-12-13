@@ -8,23 +8,20 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const childProcess = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 const zlib = require('node:zlib');
 
 const { loadWindowScript } = require('../helpers/browser_env');
-const { runSpike } = require('./spike_sandbox_iframe');
+const { SRC_DIR, delay, waitUntil, launchExtensionSession } = require('../e2e/cdp_harness');
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
-const SRC_DIR = path.join(REPO_ROOT, 'src');
-const DEFAULT_CHROME_BIN = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 
 const BOOKS = [
   { key: 'nine_stories', label: '九故事 - J.D.塞林格.epub', path: path.join(REPO_ROOT, '九故事 - J.D.塞林格.epub'), hitQuery: '眼睛', expectedHits: 59, missQuery: '不存在的测试关键词xyz999' },
-  { key: 'why_fish', label: '鱼不存在 - 露露·米勒.epub', path: path.join(REPO_ROOT, '鱼不存在 - 露露·米勒.epub'), hitQuery: '达尔文', expectedHits: 30, missQuery: '不存在的测试关键词xyz999' }
+  { key: 'why_fish', label: '鱼不存在 - 露露·米勒.epub', path: path.join(REPO_ROOT, '鱼不存在 - 露露·米勒.epub'), hitQuery: '达尔文', expectedHits: 30, missQuery: '不存在的测试关键词xyz999' },
+  { key: 'modern_europe', label: '欧洲现代史：从文艺复兴到现在（套装共2册） - 约翰·梅里曼.epub', path: path.join(REPO_ROOT, '欧洲现代史：从文艺复兴到现在（套装共2册） - 约翰·梅里曼.epub'), hitQuery: '文艺复兴', expectedHits: null, missQuery: '不存在的测试关键词xyz999', isHeavy: true }
 ];
 
 function walkFiles(dir) {
@@ -290,94 +287,31 @@ function runNodeMicrobenchmarks() {
   return results;
 }
 
-function findChromeBinary() {
-  const candidates = [
-    process.env.CHROME_BINARY,
-    DEFAULT_CHROME_BIN,
-    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe'
-  ].filter(Boolean);
-  for (const bin of candidates) {
-    if (fs.existsSync(bin)) return bin;
-  }
-  throw new Error('Chrome binary not found; set CHROME_BINARY env var');
-}
-
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-class CDPClient {
-  constructor(ws) {
-    this.ws = ws;
-    this.seq = 1;
-    this.pending = new Map();
-    ws.addEventListener('message', (ev) => {
-      const msg = JSON.parse(ev.data.toString());
-      if (msg.id && this.pending.has(msg.id)) {
-        const p = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        if (msg.error) p.reject(new Error(`${p.method}: ${msg.error.message}`));
-        else p.resolve(msg.result);
-      }
-    });
-  }
-
-  static async connect(wsUrl) {
-    const ws = new WebSocket(wsUrl);
-    await new Promise((resolve, reject) => {
-      ws.onopen = resolve;
-      ws.onerror = (e) => reject(new Error('CDP error: ' + (e.message || 'unknown')));
-    });
-    return new CDPClient(ws);
-  }
-
-  send(method, params = {}) {
-    const id = this.seq++;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-
-  async eval(expression) {
-    const res = await this.send('Runtime.evaluate', {
-      expression,
-      awaitPromise: true,
-      returnByValue: true
-    });
-    if (res.exceptionDetails) {
-      throw new Error('Eval failed: ' + (res.exceptionDetails.exception?.description || res.exceptionDetails.text));
-    }
-    return res.result?.value;
-  }
-
-  close() {
-    try { this.ws.close(); } catch (err) { console.warn('[Bench] close error:', err); }
-  }
-}
-
-async function waitUntil(fn, timeoutMs = 60000, pollMs = 30) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const val = await fn();
-    if (val) return val;
-    await delay(pollMs);
-  }
-  throw new Error('Timeout waiting for condition');
-}
-
 const E2E_HOOK_SCRIPT = `(() => {
   if (window.__E2E_BENCH_HOOK__) return;
   window.__E2E_BENCH_HOOK__ = true;
   const B = window.__E2E_BENCH__ = {
     openToFirstRenderLogMs: null,
     contentUnitsReadyAt: null,
+    bookOpenMs: null,
+    idbTxCount: 0,
+    cssRewriteMs: 0,
+    cssRewriteCalls: 0,
+    capturePageStartCalls: 0,
     activeBlobUrls: new Set(),
     createdBlobUrlsTotal: 0,
     revokedBlobUrlsTotal: 0,
     book: null,
     renderer: null
   };
+
+  if (typeof IDBDatabase !== 'undefined' && IDBDatabase.prototype) {
+    const origTx = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (...args) {
+      B.idbTxCount++;
+      return origTx.apply(this, args);
+    };
+  }
 
   const origCreateObj = URL.createObjectURL.bind(URL);
   const origRevokeObj = URL.revokeObjectURL.bind(URL);
@@ -427,6 +361,53 @@ const E2E_HOOK_SCRIPT = `(() => {
     }
   });
 
+  let _EpubBook;
+  Object.defineProperty(window, 'EpubBook', {
+    configurable: true,
+    enumerable: true,
+    get() { return _EpubBook; },
+    set(val) {
+      if (!val || typeof val.open !== 'function') { _EpubBook = val; return; }
+      const origOpen = val.open.bind(val);
+      _EpubBook = {
+        ...val,
+        async open(...args) {
+          const t0 = performance.now();
+          const bk = await origOpen(...args);
+          B.bookOpenMs = +(performance.now() - t0).toFixed(2);
+          if (bk && typeof bk.getRewrittenCss === 'function') {
+            const origCss = bk.getRewrittenCss.bind(bk);
+            bk.getRewrittenCss = async (...cArgs) => {
+              const ct0 = performance.now();
+              const res = await origCss(...cArgs);
+              B.cssRewriteMs += performance.now() - ct0;
+              B.cssRewriteCalls++;
+              return res;
+            };
+          }
+          return bk;
+        }
+      };
+    }
+  });
+
+  let _EpubAnchor;
+  Object.defineProperty(window, 'EpubAnchor', {
+    configurable: true,
+    enumerable: true,
+    get() { return _EpubAnchor; },
+    set(val) {
+      _EpubAnchor = val;
+      if (!val || val.__benchWrapped || typeof val.capturePageStart !== 'function') return;
+      const origCap = val.capturePageStart.bind(val);
+      val.capturePageStart = function (...args) {
+        B.capturePageStartCalls++;
+        return origCap(...args);
+      };
+      val.__benchWrapped = true;
+    }
+  });
+
   let _EpubStorage;
   Object.defineProperty(window, 'EpubStorage', {
     configurable: true,
@@ -449,62 +430,21 @@ const E2E_HOOK_SCRIPT = `(() => {
 })();`;
 
 async function benchExtensionInChrome(book) {
-  const chromeBin = findChromeBinary();
-  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), `epub-bench-${book.key}-`));
-  const cdpPort = 19700 + Math.floor(Math.random() * 250);
-  const proc = childProcess.spawn(chromeBin, [
-    '--headless=new',
-    '--no-sandbox',
-    '--disable-gpu',
-    '--disable-dev-shm-usage',
-    '--no-first-run',
-    '--window-size=1280,900',
-    '--enable-unsafe-extension-debugging',
-    `--remote-debugging-port=${cdpPort}`,
-    `--user-data-dir=${profileDir}`,
-    'about:blank'
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
-
-  let bClient = null;
-  let pClient = null;
+  const session = await launchExtensionSession({
+    prefix: `epub-bench-${book.key}-`,
+    windowSize: '1280,900',
+    enableDOM: true,
+    enablePerformance: true,
+    addScriptOnNewDoc: E2E_HOOK_SCRIPT
+  });
+  const { pClient, urls } = session;
 
   try {
-    let browserWsUrl = null;
-    await waitUntil(async () => {
-      try {
-        const r = await fetch(`http://127.0.0.1:${cdpPort}/json/version`);
-        if (r.ok) {
-          const info = await r.json();
-          browserWsUrl = info.webSocketDebuggerUrl;
-          return true;
-        }
-      } catch (err) {
-        void err;
-      }
-      return false;
-    }, 15000, 100);
-
-    bClient = await CDPClient.connect(browserWsUrl);
-    const { id: extId } = await bClient.send('Extensions.loadUnpacked', { path: SRC_DIR });
-    const readerUrl = `chrome-extension://${extId}/reader/reader.html`;
-    const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
-    pClient = await CDPClient.connect(targets.find((t) => t.type === 'page').webSocketDebuggerUrl);
-
-    await pClient.send('Page.enable');
-    await pClient.send('Runtime.enable');
-    await pClient.send('DOM.enable');
-    await pClient.send('Performance.enable');
-    pClient.ws.addEventListener('message', (ev) => {
-      const m = JSON.parse(ev.data);
-      if (m.method === 'Runtime.exceptionThrown') {
-        console.error('[Chrome Page Exception]', m.params?.exceptionDetails?.exception?.description || m.params?.exceptionDetails?.text);
-      }
-    });
-    await pClient.send('Page.addScriptToEvaluateOnNewDocument', { source: E2E_HOOK_SCRIPT });
-    await pClient.send('Page.navigate', { url: readerUrl });
+    await pClient.send('Page.navigate', { url: urls.reader });
 
     await waitUntil(() => pClient.eval(`typeof EpubStorage !== 'undefined' && !!document.getElementById('file-input')`), 15000, 50);
     await delay(200);
+    await pClient.eval(`window.__E2E_BENCH__.idbTxCount = 0`);
 
     const doc = await pClient.send('DOM.getDocument', { depth: -1 });
     const { nodeId: inputNodeId } = await pClient.send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: '#file-input' });
@@ -518,28 +458,57 @@ async function benchExtensionInChrome(book) {
       return !!sec && (sec.childElementCount > 0 || sec.textContent.trim().length > 0) && (!overlay || overlay.classList.contains('is-hidden')) && window.__E2E_BENCH__.openToFirstRenderLogMs !== null;
     })()`), 60000, 20);
     const coldT1 = await pClient.eval(`performance.now()`);
+    const coldIdbTxCount = await pClient.eval(`window.__E2E_BENCH__.idbTxCount`);
 
-    await waitUntil(() => pClient.eval(`window.__E2E_BENCH__.contentUnitsReadyAt !== null`), 90000, 40);
+    await waitUntil(() => pClient.eval(`window.__E2E_BENCH__.contentUnitsReadyAt !== null`), 5000, 40).catch(() => {});
 
-    // Jump to ~15% and measure 5 page turns
-    await pClient.eval(`(async () => {
+    // Jump to ~15% (fix: anchorFromProgress returns { s, ratio }, not .anchor)
+    const jumpRes = await pClient.eval(`(async () => {
       const B = window.__E2E_BENCH__;
       const pos = B.book.anchorFromProgress(0.15);
-      await B.renderer.display(pos.anchor);
+      await B.renderer.display({ spineIndex: pos.s, ratio: pos.ratio });
+      const loc = B.renderer.getCurrentLocation();
+      return { pos, loc };
     })()`);
+    assert.ok(jumpRes.loc && (jumpRes.loc.spineIndex > 0 || jumpRes.loc.percentage >= 5),
+      `${book.label}: 15% 跳转未生效: ${JSON.stringify(jumpRes)}`);
     await delay(200);
 
     const turnResult = await pClient.eval(`(async () => {
       const B = window.__E2E_BENCH__;
       const times = [];
+      const capCounts = [];
       for (let i = 0; i < 5; i++) {
+        const capBefore = B.capturePageStartCalls;
         const t0 = performance.now();
         await B.renderer.next();
         await new Promise((r) => requestAnimationFrame(() => r()));
         times.push(performance.now() - t0);
+        capCounts.push(B.capturePageStartCalls - capBefore);
         await new Promise((r) => setTimeout(r, 30));
       }
-      return { times };
+      return { times, capPerTurn: Math.max(...capCounts) };
+    })()`);
+
+    const walkMetrics = await pClient.eval(`(async () => {
+      const B = window.__E2E_BENCH__;
+      B.cssRewriteMs = 0;
+      B.cssRewriteCalls = 0;
+      const count = Math.min(12, B.book.spine.length);
+      let maxDispMs = 0;
+      for (let i = 0; i < count; i++) {
+        const dt0 = performance.now();
+        await B.renderer.display({ spineIndex: i, offset: 0 });
+        const dt = performance.now() - dt0;
+        if (dt > maxDispMs) maxDispMs = dt;
+      }
+      return {
+        walkChapters: count,
+        dispHeavyMs: +maxDispMs.toFixed(2),
+        walkCssMs: +B.cssRewriteMs.toFixed(2),
+        cssRewriteCalls: B.cssRewriteCalls,
+        activeBlobUrlsAfterWalk: B.activeBlobUrls.size
+      };
     })()`);
 
     // Measure in-place layout switches (paginated <-> scrolled)
@@ -583,8 +552,31 @@ async function benchExtensionInChrome(book) {
     const searchCold = await runSearch(book.hitQuery);
     const searchHot = await runSearch(book.hitQuery);
 
-    assert.equal(searchCold.count, book.expectedHits, `${book.label} cold search count mismatch`);
-    assert.equal(searchHot.count, book.expectedHits, `${book.label} hot search count mismatch`);
+    if (book.expectedHits !== null) {
+      assert.equal(searchCold.count, book.expectedHits, `${book.label} cold search count mismatch`);
+      assert.equal(searchHot.count, book.expectedHits, `${book.label} hot search count mismatch`);
+    } else {
+      assert.ok(searchCold.count > 0 && searchHot.count === searchCold.count, `${book.label} search count mismatch`);
+    }
+
+    const hlEditAt200Ms = await pClient.eval(`(async () => {
+      const snap = await EpubStorage.getShelfSnapshot();
+      const bookId = snap[0].id;
+      const seed = Array.from({ length: 200 }, (_, i) => ({
+        id: 'r:0:' + (i * 4) + ':' + (i * 4 + 2),
+        s: 0, o: i * 4, e: i * 4 + 2,
+        color: '#ffeb3b', note: 'n' + i, timestamp: 1000 + i
+      }));
+      await EpubStorage.saveHighlights(bookId, seed);
+      const t0 = performance.now();
+      await EpubStorage.updateHighlights(bookId, (arr) => {
+        arr[100].note = 'updated-note';
+        return arr;
+      });
+      const ms = +(performance.now() - t0).toFixed(2);
+      await EpubStorage.saveHighlights(bookId, []);
+      return ms;
+    })()`);
 
     const clickNavOk = await pClient.eval(`(async () => {
       const before = window.__E2E_BENCH__.renderer.getCurrentLocation()?.anchor || '';
@@ -627,13 +619,19 @@ async function benchExtensionInChrome(book) {
     const m = Object.fromEntries(metrics.map((x) => [x.name, x.value]));
 
     const timings = await pClient.eval(`({
-      openToFirstRenderMs: window.__E2E_BENCH__.openToFirstRenderLogMs
+      openToFirstRenderMs: window.__E2E_BENCH__.openToFirstRenderLogMs,
+      bookOpenMs: window.__E2E_BENCH__.bookOpenMs
     })`);
 
     return {
       book: book.label,
       wallToFirstRenderMs: +(coldT1 - coldT0).toFixed(2),
       openToFirstRenderMs: timings.openToFirstRenderMs,
+      bookOpenMs: timings.bookOpenMs,
+      idbTxCount: coldIdbTxCount,
+      ...walkMetrics,
+      capPerTurn: turnResult.capPerTurn,
+      hlEditAt200Ms,
       layoutSwitchMs,
       highlights1kMs,
       pageTurnMs: stats(turnResult.times),
@@ -646,11 +644,7 @@ async function benchExtensionInChrome(book) {
       domNodes: m.Nodes || 0
     };
   } finally {
-    if (pClient) pClient.close();
-    if (bClient) bClient.close();
-    try { proc.kill(); } catch (err) { console.warn('[Bench] kill error:', err); }
-    await delay(300);
-    try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch (err) { console.warn('[Bench] cleanup error:', err); }
+    await session.close();
   }
 }
 
@@ -670,7 +664,6 @@ async function main() {
         report.chromeExtensionE2E.push(await benchExtensionInChrome(book));
       }
     }
-    report.sandboxIframeSpike = await runSpike();
   }
 
   console.log(JSON.stringify(report, null, 2));

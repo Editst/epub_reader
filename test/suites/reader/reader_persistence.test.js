@@ -530,4 +530,39 @@ test.describe('ReaderPersistence', () => {
       global.window = origWin;
     }
   });
+
+  test.it('isRestoringPosition 期间不替换 currentStableAnchor 且仅更新内存百分比，避免关闭时落盘过渡锚点', async () => {
+    const { state, uiCalls, persistence } = createHarness();
+    state.currentBookId = 'book-restore-flush';
+    state.currentStableAnchor = 'p:4:800';
+    state.isBookLoaded = true;
+    state.isRestoringPosition = true;
+
+    const savedArgs = [];
+    EpubStorage.savePosition = async (bookId, anchor, percent) => {
+      savedArgs.push({ bookId, anchor, percent });
+    };
+
+    persistence.onRelocated({
+      anchor: 'p:3:10',
+      spineIndex: 3,
+      offset: 10,
+      href: 'chapter3.xhtml',
+      percentage: 42.0
+    });
+
+    assert.equal(state.currentStableAnchor, 'p:4:800', '位置恢复期不得覆写已有稳定锚点');
+    assert.equal(state.lastPercent, 42.0);
+    assert.equal(state.lastProgress, 0.42);
+    assert.equal(uiCalls.progress.at(-1), 42.0);
+    assert.equal(savedArgs.length, 0);
+
+    state.isRestoringPosition = false;
+    await persistence.flushPositionSave();
+    assert.deepEqual(savedArgs, [{
+      bookId: 'book-restore-flush',
+      anchor: 'p:4:800',
+      percent: 42
+    }]);
+  });
 });

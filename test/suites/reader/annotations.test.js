@@ -1,0 +1,403 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const { createMockDocument, loadIsolatedWindowExport, flushAsync } = require('../../helpers/browser_env');
+const { createMockRenderer } = require('../../helpers/reader_mocks');
+
+function createAnnotationsHarness(overrides = {}) {
+  const { document } = createMockDocument([
+    'annotation-popup', 'annotation-body', 'annotation-title', 'annotation-close'
+  ]);
+  const popup = document.getElementById('annotation-popup');
+  popup.open = false;
+  popup.showModal = () => { popup.open = true; };
+  popup.close = () => { popup.open = false; };
+
+  const Annotations = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations', {
+    document,
+    Utils: global.Utils,
+    ...overrides
+  });
+  return { Annotations, document, popup };
+}
+
+test.describe('Annotations 注释与脚注模块', () => {
+  test.it('init/mount/unmount 生命周期幂等、解绑旧 renderer 订阅且切书后仍可用 Escape 关闭弹窗', () => {
+    const { Annotations, document } = createAnnotationsHarness();
+    const count = (el, type) => (el.listeners.get(type) || []).length;
+
+    Annotations.init();
+    Annotations.init();
+    assert.equal(count(document.getElementById('annotation-close'), 'click'), 1);
+    assert.equal(count(document.getElementById('annotation-popup'), 'click'), 1);
+
+    let unsubCount = 0;
+    const r1 = { on: () => () => { unsubCount++; } };
+    const r2 = createMockRenderer();
+    Annotations.mount({ book: { spine: [] }, renderer: r1 });
+    Annotations.mount({ book: { spine: [] }, renderer: r2 });
+    assert.equal(unsubCount, 2, '重复 mount 应清理前一次订阅（chapter-rendered + link-click）');
+
+    Annotations.unmount();
+    Annotations.mount({ book: { spine: [] }, renderer: r2 });
+    const popup = document.getElementById('annotation-popup');
+    popup.classList.add('is-visible');
+    document.dispatchEvent('keydown', { key: 'Escape' });
+    assert.equal(popup.classList.contains('is-visible'), false);
+  });
+
+  test.it('弹窗内容经 <template> 逐属性清洗，剥离主动内容、样式与书内属性', () => {
+    const { Annotations, document } = createAnnotationsHarness();
+    const originalCreateElement = document.createElement;
+    document.createElement = (tag) => {
+      if (String(tag).toLowerCase() !== 'template') return originalCreateElement(tag);
+      let raw = '';
+      const elements = [];
+      const escapeRegExp = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const attrPattern = /\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*)))?/g;
+      function syncElements() {
+        elements.splice(0);
+        raw.replace(/<([a-z0-9:-]+)([^>]*)>/gi, (_tagMatch, tagName, attrsText) => {
+          const attrs = [];
+          attrsText.replace(attrPattern, (_m, name, dq, sq, bare) => {
+            attrs.push({ name, value: dq ?? sq ?? bare ?? '' });
+            return '';
+          });
+          elements.push({
+            tagName: tagName.toUpperCase(),
+            attributes: attrs,
+            removeAttribute(name) {
+              const attrRe = new RegExp(`\\s+${escapeRegExp(name)}(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s>]*))?`, 'gi');
+              raw = raw.replace(attrRe, '');
+            },
+            remove() {
+              const esc = escapeRegExp(tagName);
+              raw = raw.replace(new RegExp(`<${esc}\\b[^>]*>[\\s\\S]*?<\\/${esc}\\s*>`, 'gi'), '')
+                .replace(new RegExp(`<${esc}\\b[^>]*\\/?>`, 'gi'), '');
+            }
+          });
+          return '';
+        });
+      }
+      return {
+        content: { querySelectorAll() { syncElements(); return elements; } },
+        set innerHTML(value) { raw = value; },
+        get innerHTML() { return raw; }
+      };
+    };
+
+    Annotations.init();
+    Annotations._displayContent(
+      '<style>body{display:none}</style><iframe srcdoc="危险"></iframe>' +
+        '<a href=javascript:alert(1) onclick=alert(2)>危险</a>' +
+        '<p class="book-style" style="position:fixed" onmouseover="alert(3)">安全正文</p>' +
+        '<img src="java\nscript:alert(4)" onerror="alert(5)">',
+      'chapter.xhtml#note'
+    );
+    const html = document.getElementById('annotation-body').innerHTML;
+    assert.doesNotMatch(html, /javascript:/i);
+    assert.doesNotMatch(html, /<(?:style|iframe|img)\b/i);
+    assert.doesNotMatch(html, /\s(?:on\w+|style|class|href|src|srcdoc)\s*=/i);
+    assert.match(html, /安全正文/);
+  });
+
+  test.it('isBackLink 覆盖 4 阶段（语义 / class / 字形词 / 无 <sup> 块首）', () => {
+    const { Annotations } = createAnnotationsHarness();
+    const mkLink = (opts = {}) => ({
+      textContent: opts.text ?? '',
+      className: opts.cls ?? '',
+      parentElement: opts.parent ?? { tagName: 'P', textContent: opts.blockText ?? opts.text ?? '' },
+      getAttribute: (k) => opts.attrs?.[k] ?? '',
+      getAttributeNS: (ns, k) => opts.nsAttrs?.[`${ns}:${k}`] ?? '',
+      closest: (sel) => (opts.closest?.(sel) ?? (/p, li/.test(sel) ? (opts.block ?? opts.parent) : null)),
+      querySelector: (sel) => (sel === 'sup' ? (opts.hasSup ? {} : null) : null)
+    });
+
+    // 阶段 1: 语义 epub:type / role=doc-backlink
+    assert.equal(Annotations.isBackLink(mkLink({ attrs: { 'epub:type': 'backlink' }, text: 'x' })), true);
+    assert.equal(Annotations.isBackLink(mkLink({ attrs: { role: 'doc-backlink' }, text: 'x' })), true);
+    // 阶段 2: class 命中 backref/backlink/return
+    assert.equal(Annotations.isBackLink(mkLink({ cls: 'fn-backref', text: 'note' })), true);
+    // 阶段 3: 字形词（↩ / [返回]）
+    assert.equal(Annotations.isBackLink(mkLink({ text: '↩' })), true);
+    assert.equal(Annotations.isBackLink(mkLink({ text: '返回' })), true);
+    // 阶段 4: 无 <sup> 的块首数字/方括号短标记 -> 回跳；嵌套 <sup> 则保留为前向引用
+    assert.equal(Annotations.isBackLink(mkLink({ text: '[1]', blockText: '[1] 脚注正文说明' })), true);
+    assert.equal(Annotations.isBackLink(mkLink({ text: '[1]', blockText: '[1] 正文', parent: { tagName: 'SUP', textContent: '[1] 正文' } })), false);
+    assert.equal(Annotations.isBackLink(mkLink({ text: '[1]', blockText: '前面有字 [1]' })), false);
+  });
+
+  test.it('isFootnoteLink 识别启发式规则、XML 命名空间、FB2 notes 与拦截危险协议', () => {
+    const { Annotations } = createAnnotationsHarness();
+    const baseCtx = (extra = {}) => ({
+      isGlobalTocDoc: false,
+      hasTocLinks: false,
+      tocLinkNodes: new WeakSet(),
+      hasFootnoteSections: false,
+      footnoteSectionNodes: new WeakSet(),
+      hasNavBlocks: false,
+      doc: null,
+      ...extra
+    });
+
+    // CSS vertical-align: super 上标
+    const supLink = {
+      textContent: 'a', className: '', id: '', parentElement: { tagName: 'SPAN' }, firstElementChild: null,
+      ownerDocument: { defaultView: { getComputedStyle: () => ({ verticalAlign: 'super' }) } },
+      getAttribute: (n) => (n === 'href' ? 'notes.xhtml#t' : ''), getAttributeNS: () => '',
+      closest: () => null, querySelector: () => null
+    };
+    assert.equal(Annotations.isFootnoteLink(supLink, baseCtx()), true);
+
+    // 孤立长链接 & 四位年份排除 & 显式 noteref 优先
+    const longParent = { tagName: 'P', textContent: 'Long Appendix Notes' };
+    const longLink = {
+      textContent: 'Long Appendix Notes', className: '', id: '', parentElement: longParent, firstElementChild: null,
+      ownerDocument: { defaultView: { getComputedStyle: () => ({ verticalAlign: 'baseline' }) } },
+      getAttribute: (n) => (n === 'href' ? 'notes.xhtml#n1' : ''), getAttributeNS: () => '',
+      closest: (s) => (s.includes('p, li') ? longParent : null), querySelector: () => null
+    };
+    assert.equal(Annotations.isFootnoteLink(longLink, baseCtx()), false);
+
+    const yearParent = { tagName: 'P', textContent: 'The year 1984 appears in this paragraph.' };
+    const yearLink = {
+      textContent: '1984', className: '', id: '', parentElement: yearParent, firstElementChild: null,
+      ownerDocument: { defaultView: { getComputedStyle: () => ({ verticalAlign: 'baseline' }) } },
+      getAttribute: (n) => (n === 'href' ? '#note1984' : ''), getAttributeNS: () => '',
+      closest: (s) => (s.includes('p, li') ? yearParent : null), querySelector: () => null
+    };
+    assert.equal(Annotations.isFootnoteLink(yearLink, baseCtx()), false);
+
+    yearLink.getAttribute = (n) => (n === 'href' ? '#note1984' : (n === 'epub:type' ? 'noteref' : ''));
+    assert.equal(Annotations.isFootnoteLink(yearLink, baseCtx()), true);
+
+    // data: / tel: 拦截
+    const protoLink = (href) => ({
+      getAttribute: (n) => (n === 'href' ? href : ''), getAttributeNS: () => '',
+      textContent: '[1]', closest: () => null, parentElement: null
+    });
+    assert.equal(Annotations.isFootnoteLink(protoLink('data:text/html;base64,x#f'), baseCtx()), false);
+    assert.equal(Annotations.isFootnoteLink(protoLink('tel:12345#f'), baseCtx()), false);
+
+    // 同文档/跨文档目标前置压低弱阳性但保留 noteref/sup
+    const doc = {};
+    const target = { tagName: 'DIV', className: '', ownerDocument: doc, getAttribute: () => '', getAttributeNS: () => '', closest: () => null };
+    doc.getElementById = () => target;
+    const prevTargetLink = {
+      textContent: 'note', className: 'note-ref', id: '', parentElement: { tagName: 'SPAN', textContent: 'note' },
+      firstElementChild: null, ownerDocument: doc,
+      getAttribute: (n) => (n === 'href' ? '#note42' : ''), getAttributeNS: () => '',
+      closest: () => null, querySelector: () => null, compareDocumentPosition: (node) => (node === target ? 2 : 0)
+    };
+    assert.equal(Annotations.isFootnoteLink(prevTargetLink, baseCtx({ doc })), false);
+
+    // 跨文档目标位于当前 section 之后保留 fragment 弱阳性；之前压低
+    const crossLink = {
+      textContent: 'note', className: 'note-ref', id: '', parentElement: { tagName: 'SPAN', textContent: 'note' },
+      firstElementChild: null, ownerDocument: null,
+      getAttribute: (n) => (n === 'href' ? 'notes.xhtml#note42' : ''), getAttributeNS: () => '',
+      closest: () => null, querySelector: () => null
+    };
+    assert.equal(Annotations.isFootnoteLink(crossLink, baseCtx({
+      currentSpineIndex: 1, currentSpineHref: 'chapter.xhtml',
+      spineIndexesByHref: new Map([['chapter.xhtml', 1], ['notes.xhtml', 3]]), spineIndexesByFilename: new Map()
+    })), true);
+    assert.equal(Annotations.isFootnoteLink(crossLink, baseCtx({
+      currentSpineIndex: 3, currentSpineHref: 'end.xhtml',
+      spineIndexesByHref: new Map([['end.xhtml', 3], ['notes.xhtml', 0]]), spineIndexesByFilename: new Map()
+    })), false);
+  });
+
+  test.it('识别 XML 命名空间 epub:type、FB2 notes body、_isTocList 短路与 _hookChapter 两阶段标记', () => {
+    const { Annotations } = createAnnotationsHarness();
+    const fnAnchor = { getAttribute: (n) => (n === 'href' ? '#ref1' : null), getAttributeNS: () => null, textContent: '↩' };
+    const asideFootnote = {
+      tagName: 'ASIDE',
+      getAttribute: () => null,
+      getAttributeNS: (ns, local) => (ns === 'http://www.idpf.org/2007/ops' && local === 'type' ? 'footnote' : null),
+      querySelectorAll: (sel) => (String(sel).includes('a[href]') ? [fnAnchor] : [])
+    };
+    const navToc = {
+      tagName: 'NAV',
+      getAttribute: () => null,
+      getAttributeNS: (ns, local) => (ns === 'http://www.idpf.org/2007/ops' && local === 'type' ? 'toc' : null)
+    };
+    const docToc = {
+      tagName: 'SECTION', querySelector: () => null,
+      querySelectorAll: (s) => (String(s).includes('nav') ? [navToc] : (s === '*' ? [asideFootnote] : []))
+    };
+    assert.equal(Annotations._buildDocContext(docToc, { doc: docToc, sectionEl: docToc, zipPath: 'nav.xhtml' }, { spine: [] }).isGlobalTocDoc, true);
+
+    const docFn = {
+      tagName: 'SECTION', querySelector: () => null,
+      querySelectorAll: (s) => (s === '*' ? [asideFootnote] : (String(s).includes('data-body-name="notes"') ? [{ querySelectorAll: () => [fnAnchor] }] : []))
+    };
+    const ctxFn = Annotations._buildDocContext(docFn, { doc: docFn, sectionEl: docFn, zipPath: 'ch1.xhtml' }, { spine: [] });
+    assert.equal(ctxFn.hasFootnoteSections, true);
+    assert.equal(ctxFn.footnoteSectionNodes.has(fnAnchor), true);
+    assert.equal(Annotations.isFootnoteLink(fnAnchor, ctxFn), false);
+
+    assert.equal(Annotations._isTocList(null), false);
+    assert.equal(Annotations._isTocList({ children: [{ tagName: 'LI', querySelector: () => ({ textContent: 'Short' }) }] }), false);
+
+    // _hookChapter 两阶段标记 + 空锚点收集 + 超长截断
+    const { document: doc } = createMockDocument();
+    const sup = doc.createElement('sup');
+    const fnLink = doc.createElement('a');
+    fnLink.setAttribute('href', '#note-1');
+    fnLink.textContent = '[1]';
+    sup.appendChild(fnLink);
+    fnLink.parentElement = sup;
+    const normalLink = doc.createElement('a');
+    normalLink.setAttribute('href', 'https://example.com');
+    normalLink.textContent = 'Example';
+    doc.body.children = [sup, normalLink];
+    Annotations.book = { spine: [{ index: 0, zipPath: 'chapter1.xhtml', href: 'chapter1.xhtml' }] };
+    Annotations._hookChapter({ spineIndex: 0, doc, sectionEl: doc.body });
+    assert.equal(fnLink.getAttribute('data-footnote-href'), '#note-1');
+    assert.equal(fnLink.getAttribute('href'), null);
+    assert.equal(normalLink.getAttribute('href'), 'https://example.com');
+
+    const anchor = {
+      nodeType: 1, tagName: 'A', textContent: '', innerHTML: '',
+      nextSibling: { nodeType: 3, nodeValue: '第一句', textContent: '第一句', nextSibling: { nodeType: 1, tagName: 'HR', outerHTML: '<hr>' } }
+    };
+    assert.equal(Annotations._extractContent(anchor), '第一句');
+    const longText = '注'.repeat(2050);
+    assert.match(Annotations._extractContent({ nodeType: 1, tagName: 'DIV', textContent: longText, innerHTML: `<p>${longText}</p>` }), /内容过长，请点击原文/);
+  });
+
+  test.it('跨章 DOM LRU 上限 5 淘汰、Method 4 原文预筛与同文档缺失短路、切书取消旧加载', async () => {
+    const parsedDocs = [];
+    const loadedSections = [];
+    const { Annotations, document } = createAnnotationsHarness({
+      DOMParser: class {
+        parseFromString(str) {
+          parsedDocs.push(str);
+          const matchId = str.match(/id="([^"]+)"/)?.[1];
+          return {
+            getElementById(id) {
+              if (id !== matchId) return null;
+              return { tagName: 'DIV', textContent: `正文 ${id}`, innerHTML: `<p>正文 ${id}</p>` };
+            },
+            querySelector() { return null; }
+          };
+        }
+      }
+    });
+
+    // 7 个章节，其中仅 ch6 包含 id="fn-method4"，Method 4 仅对唯一命中章做 DOMParser
+    const spine = Array.from({ length: 7 }, (_, i) => ({
+      index: i,
+      zipPath: `ch${i}.xhtml`,
+      href: `ch${i}.xhtml`
+    }));
+    const book = {
+      spine,
+      async getSectionRawHtml(s) {
+        const idx = typeof s === 'number' ? s : s.index;
+        loadedSections.push(`ch${idx}.xhtml`);
+        if (idx === 6) return '<div id="fn-method4"><p>Method4命中</p></div>';
+        return `<div id="fn-${idx}"><p>第${idx}章</p></div>`;
+      }
+    };
+
+    Annotations.init();
+    Annotations.setBook(book);
+
+    // 依次加载 6 个章节（0..5），触发 LRU 上限 5 淘汰 ch0
+    for (let i = 0; i < 6; i++) {
+      const res = await Annotations._loadFromBook(`ch${i}.xhtml`, `fn-${i}`, { cancelled: false });
+      assert.ok(res.html.includes(`fn-${i}`));
+    }
+    assert.equal(Annotations._sectionDocCache.size, 5, '跨章 DOM LRU 缓存上限应为 5');
+    assert.equal(Annotations._sectionDocCache.has('ch0.xhtml'), false, '最早章节应被 LRU 淘汰');
+
+    // 缓存命中 ch1 不再调用 getSectionRawHtml
+    const beforeCount = loadedSections.length;
+    await Annotations._loadFromBook('ch1.xhtml', 'fn-1', { cancelled: false });
+    assert.equal(loadedSections.length, beforeCount);
+
+    // Method 4 全书扫描：缺失路径但 id="fn-method4" 仅存在于 ch6，预筛后仅对 ch6 做 1 次 DOMParser
+    parsedDocs.length = 0;
+    const m4Res = await Annotations._loadFromBook('missing.xhtml', 'fn-method4', { cancelled: false });
+    assert.equal(m4Res.href, 'ch6.xhtml');
+    assert.equal(parsedDocs.length, 1, 'Method 4 原文预筛后应仅对唯一命中章调用 DOMParser');
+    assert.equal(Annotations._targetIdIndex.get('fn-method4'), 'ch6.xhtml');
+
+    // 同文档缺失锚点直接返回 false 不触发 Method 4
+    const beforeM4 = loadedSections.length;
+    const sameDocMiss = await Annotations.showFootnote('#missing-local', { document: { getElementById: () => null } }, { cancelled: false });
+    assert.equal(sameDocMiss, false);
+    assert.equal(loadedSections.length, beforeM4);
+
+    // 指定 targetId 但原章未找到时不误返回整章 body
+    const missTarget = await Annotations._loadFromBook('ch1.xhtml', 'not-found-id', { cancelled: false });
+    assert.equal(missTarget, null);
+
+    // 切书取消旧加载
+    let resolveSlow;
+    const slowBook = {
+      spine: [{ index: 0, zipPath: 'slow.xhtml', href: 'slow.xhtml' }],
+      getSectionRawHtml: () => new Promise((r) => { resolveSlow = r; })
+    };
+    Annotations.mount({ book: slowBook, renderer: createMockRenderer() });
+    const slowP = Annotations.showFootnote('slow.xhtml#fn-slow', { document }, { cancelled: false });
+    await Promise.resolve();
+    Annotations.mount({ book: { spine: [] }, renderer: createMockRenderer() });
+    resolveSlow('<div id="fn-slow">旧书</div>');
+    await slowP;
+    assert.equal(document.getElementById('annotation-popup').classList.contains('is-visible'), false);
+    assert.equal(Annotations._targetIdIndex.size, 0);
+  });
+
+  test.it('link-click 触发 showFootnote 并在未弹窗时回退到 navigate 跳转', async () => {
+    const { Annotations, document } = createAnnotationsHarness();
+    const renderer = createMockRenderer();
+    const navigated = [];
+
+    Annotations.init();
+    Annotations.mount({
+      book: {
+        spine: [{ index: 0, zipPath: 'ch1.xhtml', href: 'ch1.xhtml' }],
+        resolveHref: (_cur, href) => ({ zipPath: 'ch2.xhtml', fragment: href.split('#')[1] || '' })
+      },
+      renderer,
+      navigate: (t) => navigated.push(t)
+    });
+
+    const sec = document.createElement('section');
+    sec.classList.add('epub-chapter');
+    sec.dataset.spineIndex = '0';
+    sec.isConnected = true;
+    const targetEl = { tagName: 'DIV', textContent: '同章脚注内容', innerHTML: '<p>同章脚注内容</p>' };
+    const fakeDoc = {
+      getElementById: (id) => (id === 'fn-ok' ? targetEl : null),
+      querySelector: () => null
+    };
+    const okLink = {
+      ownerDocument: fakeDoc,
+      closest: () => null,
+      getAttribute: (n) => (n === 'data-footnote-href' ? '#fn-ok' : null)
+    };
+    renderer.emit('link-click', { element: okLink });
+    await flushAsync();
+    assert.equal(document.getElementById('annotation-popup').classList.contains('is-visible'), true);
+    assert.match(document.getElementById('annotation-body').textContent, /同章脚注内容/);
+    Annotations.close();
+
+    // 同文档目标未找到时 showFootnote 返回 false -> 回退触发 navigate
+    const missLink = {
+      ownerDocument: { getElementById: () => null, querySelector: () => null },
+      closest: (s) => (s === '.epub-chapter' ? sec : null),
+      getAttribute: (n) => (n === 'data-footnote-href' ? '#fn-missing' : null)
+    };
+    renderer.emit('link-click', { element: missLink });
+    await flushAsync();
+    assert.equal(navigated.length, 1);
+    assert.equal(navigated[0]?.spineIndex, 0);
+    assert.equal(navigated[0]?.fragment, 'fn-missing');
+  });
+});

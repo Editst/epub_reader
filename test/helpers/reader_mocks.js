@@ -24,10 +24,20 @@ function createMockRenderer(initial = {}) {
   let writingMode = initial.writingMode || 'horizontal-tb';
   let spread = initial.spread || 'auto';
   let spineIndex = initial.spineIndex ?? 0;
+  let currentLocation = initial.currentLocation !== undefined
+    ? initial.currentLocation
+    : { anchor: 'p:0:0', spineIndex, offset: 0, href: 'ch1.xhtml', percentage: 0, page: 1, total: 1 };
 
   return {
+    iframe: initial.iframe || null,
+    book: initial.book || null,
     highlights: [],
     searchHits: null,
+    mountedContainers: [],
+    loadedBooks: [],
+    displays: [],
+    typographyCalls: [],
+    themeVarsCalls: [],
     clearSelectionCalls: 0,
     resizeCalls: 0,
     destroyed: false,
@@ -50,17 +60,28 @@ function createMockRenderer(initial = {}) {
     listenerCount(event) {
       return listeners.has(event) ? listeners.get(event).size : 0;
     },
-    getLayout: () => layout,
-    setLayoutValue(v) { layout = v; },
-    getWritingMode: () => writingMode,
-    setWritingModeValue(v) { writingMode = v; },
-    getSpread: () => spread,
-    setSpreadValue(v) { spread = v; },
-    getCurrentSpineIndex: () => spineIndex,
-    setCurrentSpineIndexValue(v) { spineIndex = v; },
-    getAnchorAtPoint: initial.getAnchorAtPoint || (() => null),
-    captureCurrentAnchor: initial.captureCurrentAnchor || (() => null),
-    getContents: initial.getContents || (() => []),
+    setCurrentLocation(loc) {
+      currentLocation = loc;
+      if (loc && Number.isFinite(loc.spineIndex)) spineIndex = loc.spineIndex;
+    },
+    getCurrentLocation() {
+      if (typeof initial.getCurrentLocation === 'function') {
+        return initial.getCurrentLocation();
+      }
+      return currentLocation;
+    },
+    async mount(container) {
+      this.mountedContainers.push(container);
+      if (typeof initial.mount === 'function') return initial.mount(container);
+    },
+    async loadBook(book, opts = {}) {
+      this.book = book;
+      this.loadedBooks.push({ book, opts });
+      if (opts.layout) layout = opts.layout;
+      if (opts.spread) spread = opts.spread;
+      if (book?.metadata?.writingMode) writingMode = book.metadata.writingMode;
+      if (typeof initial.loadBook === 'function') return initial.loadBook(book, opts);
+    },
     setHighlights(list) {
       this.highlights = Array.isArray(list) ? list : [];
     },
@@ -71,6 +92,7 @@ function createMockRenderer(initial = {}) {
       this.clearSelectionCalls++;
     },
     async display(target) {
+      this.displays.push(target);
       if (typeof initial.display === 'function') return initial.display(target);
       return true;
     },
@@ -90,15 +112,18 @@ function createMockRenderer(initial = {}) {
       spread = nextSpread;
       if (typeof initial.setSpread === 'function') return initial.setSpread(nextSpread);
     },
+    setTypography(patch) {
+      this.typographyCalls.push(patch);
+      if (typeof initial.setTypography === 'function') return initial.setTypography(patch);
+    },
+    setThemeVars(vars) {
+      this.themeVarsCalls.push(vars);
+      if (typeof initial.setThemeVars === 'function') return initial.setThemeVars(vars);
+    },
     resize() {
       this.resizeCalls++;
       if (typeof initial.resize === 'function') return initial.resize();
     },
-    async relocateToAnchor(anchor) {
-      if (typeof initial.relocateToAnchor === 'function') return initial.relocateToAnchor(anchor);
-      return true;
-    },
-    applyPreferences: initial.applyPreferences || (() => {}),
     destroy() {
       this.destroyed = true;
       if (typeof initial.destroy === 'function') initial.destroy();
@@ -109,38 +134,55 @@ function createMockRenderer(initial = {}) {
 function createPanelControllerMock() {
   const registered = new Map();
   const openSet = new Set();
+  const bookmarkButtonStates = [];
   const calls = [];
+
+  function _closePanel(panelEl) {
+    if (!panelEl) return;
+    panelEl.classList?.remove('open');
+    openSet.delete(panelEl);
+    registered.get(panelEl)?.onClose?.();
+  }
+
   return {
     calls,
     registered,
-    register(name, cfg) {
-      registered.set(name, cfg || {});
-      calls.push({ type: 'register', name });
+    bookmarkButtonStates,
+    registerPanel(panelEl, cfg = {}) {
+      if (!panelEl) return;
+      registered.set(panelEl, cfg);
+      calls.push({ type: 'registerPanel', id: panelEl.id || '' });
     },
-    openExclusive(name) {
-      calls.push({ type: 'openExclusive', name });
+    openExclusivePanel(panelEl) {
+      calls.push({ type: 'openExclusivePanel', id: panelEl?.id || '' });
       for (const other of [...openSet]) {
-        if (other !== name) {
-          openSet.delete(other);
-          registered.get(other)?.close?.();
+        if (other !== panelEl) {
+          _closePanel(other);
         }
       }
-      openSet.add(name);
-    },
-    close(name) {
-      calls.push({ type: 'close', name });
-      openSet.delete(name);
-      registered.get(name)?.close?.();
-    },
-    closeAll() {
-      calls.push({ type: 'closeAll' });
-      for (const name of [...openSet]) {
-        openSet.delete(name);
-        registered.get(name)?.close?.();
+      if (panelEl) {
+        panelEl.classList?.add('open');
+        openSet.add(panelEl);
       }
     },
-    isOpen: (name) => openSet.has(name),
-    hasOpenPanel: () => openSet.size > 0
+    closePanelWithOverlayCheck(panelEl) {
+      calls.push({ type: 'closePanelWithOverlayCheck', id: panelEl?.id || '' });
+      if (!panelEl) return;
+      panelEl.classList?.remove('open');
+      openSet.delete(panelEl);
+    },
+    closeAllPanels() {
+      calls.push({ type: 'closeAllPanels' });
+      for (const panelEl of [...openSet]) {
+        _closePanel(panelEl);
+      }
+    },
+    updateBookmarkButtonState(isBookmarked) {
+      bookmarkButtonStates.push(Boolean(isBookmarked));
+      calls.push({ type: 'updateBookmarkButtonState', value: Boolean(isBookmarked) });
+    },
+    hasAnyPanelOpen: () => openSet.size > 0,
+    isOpen: (panelEl) => openSet.has(panelEl)
   };
 }
 
@@ -187,7 +229,9 @@ const READER_UI_IDS = [
   'font-size-slider', 'font-size-value', 'line-height-slider', 'line-height-value',
   'font-family-select', 'paragraph-indent-checkbox', 'spread-select', 'spread-settings-group',
   'settings-panel', 'custom-theme-options', 'custom-bg-color', 'custom-text-color',
-  'drag-overlay', 'btn-bookmark', 'sidebar-overlay', 'sidebar', 'bookmarks-panel', 'search-panel'
+  'drag-overlay', 'btn-bookmark', 'sidebar-overlay', 'sidebar', 'btn-toc-close', 'toc-container',
+  'bookmarks-panel', 'btn-bookmarks-close', 'bookmarks-list',
+  'search-panel', 'btn-search-close', 'search-input', 'btn-do-search', 'search-status', 'search-results-list'
 ];
 
 function createReaderUiHarness(overrides = {}) {
@@ -235,13 +279,17 @@ function createReaderUiHarness(overrides = {}) {
     Bookmarks: overrides.Bookmarks,
     TOC: overrides.TOC,
     Search: overrides.Search,
-    ImageViewer: overrides.ImageViewer
+    ImageViewer: overrides.ImageViewer,
+    ReaderRuntime: overrides.ReaderRuntime,
+    requestAnimationFrame: overrides.requestAnimationFrame || (clock ? (fn) => clock.setTimeout(fn, 0) : (fn) => setTimeout(fn, 0)),
+    cancelAnimationFrame: overrides.cancelAnimationFrame || (clock ? clock.clearTimeout : clearTimeout)
   };
   if (clock) {
     sandboxExtras.setTimeout = clock.setTimeout;
     sandboxExtras.clearTimeout = clock.clearTimeout;
     sandboxExtras.setInterval = clock.setInterval;
     sandboxExtras.clearInterval = clock.clearInterval;
+    sandboxExtras.Date = { now: clock.DateNow };
   }
 
   const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', sandboxExtras);
@@ -261,7 +309,7 @@ function createReaderUiHarness(overrides = {}) {
 function createSearchHarness(overrides = {}) {
   const { document, elements, ensureElement } = createMockDocument([
     'search-panel', 'search-input', 'btn-do-search',
-    'search-results-list', 'search-status', 'btn-search', 'btn-search-close'
+    'search-results-list', 'search-status', 'btn-search', 'btn-search-close', 'sidebar-overlay'
   ]);
   const panelController = overrides.panelController || createPanelControllerMock();
   const win = overrides.window || createWindowMock(overrides.clock || null);
@@ -269,6 +317,7 @@ function createSearchHarness(overrides = {}) {
     document,
     window: win,
     EpubAnchor: overrides.EpubAnchor || global.EpubAnchor,
+    ReaderRuntime: overrides.ReaderRuntime,
     Utils: overrides.Utils || global.Utils
   };
   if (overrides.clock) {
@@ -366,6 +415,7 @@ function createImageViewerHarness(overrides = {}) {
   const ImageViewer = loadIsolatedWindowExport('src/reader/image-viewer.js', 'ImageViewer', {
     document,
     window: win,
+    PointerEvent: overrides.PointerEvent !== undefined ? overrides.PointerEvent : global.PointerEvent,
     ReaderRuntime: overrides.ReaderRuntime,
     Utils: overrides.Utils || global.Utils
   });
@@ -382,8 +432,14 @@ function createHighlightsHarness(overrides = {}) {
   toolbar.getBoundingClientRect = () => ({ width: 220, height: 40 });
   const notePopup = ensureElement('note-popup');
   notePopup.getBoundingClientRect = () => ({ width: 280, height: 180 });
+  notePopup.appendChild(ensureElement('note-textarea'));
+  notePopup.appendChild(ensureElement('btn-cancel-note'));
+  notePopup.appendChild(ensureElement('btn-save-note'));
+  notePopup.appendChild(ensureElement('btn-show-toolbar'));
   const btnClear = ensureElement('btn-clear-hl');
   btnClear.style.display = 'none';
+  toolbar.appendChild(ensureElement('btn-add-note'));
+  toolbar.appendChild(btnClear);
 
   const colorButtons = [
     { color: '#ffeb3b', title: '黄色' },

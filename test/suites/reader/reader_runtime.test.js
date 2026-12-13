@@ -716,7 +716,9 @@ test.describe('ReaderRuntime', () => {
       r2.setCurrentLocation({ anchor: 'p:1:0', spineIndex: 1, page: 1, total: 2 });
       await runtime.prev();
       assert.equal(dimCalls[0], true, '跨章回退上一章末页应先变暗防闪现首页');
-      assert.equal(state.navLock === true || state.navLock === false, true);
+      assert.equal(dimCalls.at(-1), false, '跨章回退完成后应恢复显示');
+      await new Promise((r) => setTimeout(r, 170));
+      assert.equal(state.navLock, false, '防抖期结束后应释放 navLock');
     } finally {
       global.window.open = origWindowOpen;
     }

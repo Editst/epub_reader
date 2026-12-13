@@ -7,6 +7,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { extractHtmlIds, READER_UI_IDS } = require('../../helpers/reader_mocks');
 
 test.describe('项目工程完整性检查', () => {
   test.it('S-5: reader/home/popup 三入口包含 color-scheme 声明', () => {
@@ -126,5 +127,24 @@ test.describe('项目工程完整性检查', () => {
     const bottomTag = readerHtml.match(/<[^>]*\bid="bottom-bar"[^>]*>/)?.[0] || '';
     assert.ok(!/\bstyle=/.test(mainTag), '#reader-main 不得含内联 style=');
     assert.ok(!/\bstyle=/.test(bottomTag), '#bottom-bar 不得含内联 style=');
+  });
+
+  test.it('Reader 模块导出契约与 READER_UI_IDS 保持一致且无历史工单注释或过期类残留', () => {
+    const realIds = new Set(extractHtmlIds('src/reader/reader.html'));
+    for (const id of READER_UI_IDS) {
+      assert.ok(realIds.has(id), `READER_UI_IDS 中的 #${id} 在 src/reader/reader.html 中不存在`);
+    }
+
+    const uiSrc = fs.readFileSync('src/reader/reader-ui.js', 'utf8');
+    assert.ok(uiSrc.includes('EpubStorage.subscribeSync'), 'ReaderUi 应订阅跨标签页同步');
+    assert.ok(!uiSrc.includes('chrome.storage.onChanged'), '不应保留已废弃的 chrome.storage.onChanged');
+    assert.ok(!uiSrc.includes('_withCfiLock'), '不应残留 epub.js 重排锁');
+    assert.ok(!uiSrc.includes("classList.add('hidden')") && !uiSrc.includes("classList.remove('hidden')"));
+
+    const hlSrc = fs.readFileSync('src/reader/highlights.js', 'utf8');
+    assert.ok(!/FIX P\d|Issue \d|v1\.\d/.test(hlSrc), '实现注释不应保留历史版本/工单标签');
+
+    const persistenceSrc = fs.readFileSync('src/reader/reader-persistence.js', 'utf8');
+    assert.ok(persistenceSrc.includes('flushSessionBundle'), 'ReaderPersistence 必须导出 flushSessionBundle');
   });
 });

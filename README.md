@@ -30,9 +30,8 @@ Chrome MV3 EPUB 阅读器扩展。无框架、无构建步骤，直接加载 `sr
 ```bash
 node test/run_tests.js
 node --test-name-pattern="ReaderPersistence" test/run_tests.js
+node test/e2e/run_e2e.js
 node test/bench/run_bench.js --chrome
-node test/e2e/real_browser.js
-node test/e2e/pdca2_regression_e2e.js
 ```
 
 基于 Chrome CDP 的基准测试与 E2E 回归验证会直接加载 `src/` 与本地 EPUB 样本，覆盖首帧耗时、分页/滚动布局切换、千条高亮绘制、Blob URL 泄漏及全链路阅读交互与备份恢复。

@@ -1,0 +1,294 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const { flushAsync } = require('../../helpers/browser_env');
+const { createHighlightsHarness, createMockRenderer } = require('../../helpers/reader_mocks');
+
+test.describe('Highlights 高亮与笔记模块', () => {
+  test.it('init 重复调用不叠加顶层监听，mount/unmount 正确绑定与清理 sync 订阅及 renderer 监听', async () => {
+    const { Highlights, document, window, syncListenerCount, emitSync, EpubStorage } = createHighlightsHarness();
+    Highlights.init();
+    Highlights.init();
+    assert.equal((window.listeners.get('mousedown') || []).length, 1);
+    assert.equal((document.getElementById('btn-show-toolbar').listeners.get('click') || []).length, 1);
+
+    const r1 = createMockRenderer();
+    const r2 = createMockRenderer();
+    EpubStorage._items = [{ id: 'r:0:1:4', cfi: 'r:0:1:4', s: 0, o: 1, e: 4, color: '#ffeb3b', text: 'a' }];
+    Highlights.mount({ bookId: 'b-sync', renderer: r1, bookEpoch: 'ep1' });
+    await flushAsync();
+    assert.equal(syncListenerCount(), 1);
+    assert.equal(r1.listenerCount('selected'), 1);
+    assert.deepEqual(r1.highlights.map((h) => h.id), ['r:0:1:4']);
+
+    // 跨标签页同步重载（忽略非当前书广播，响应当前书广播）
+    EpubStorage._items = [{ id: 'r:0:5:9', cfi: 'r:0:5:9', s: 0, o: 5, e: 9, color: '#a5d6a7', text: 'b' }];
+    emitSync({ type: 'highlights', bookId: 'other-book' });
+    await flushAsync();
+    assert.deepEqual(r1.highlights.map((h) => h.id), ['r:0:1:4']);
+
+    emitSync({ type: 'highlights', bookId: 'b-sync' });
+    await flushAsync();
+    assert.deepEqual(r1.highlights.map((h) => h.id), ['r:0:5:9']);
+
+    // 切换 mount 清理旧 renderer 监听
+    Highlights.mount({ bookId: 'b-sync-2', renderer: r2, bookEpoch: 'ep2' });
+    await flushAsync();
+    assert.equal(r1.listenerCount('selected'), 0);
+    assert.equal(r2.listenerCount('selected'), 1);
+
+    Highlights.unmount();
+    assert.equal(syncListenerCount(), 0);
+    assert.equal(r2.listenerCount('selected'), 0);
+  });
+
+  test.it('切书后忽略上一书延迟返回的高亮列表；加载失败记录告警并按空列表绑定', async () => {
+    let resolveFirst;
+    const warnings = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => warnings.push(a.join(' '));
+    try {
+      const { Highlights } = createHighlightsHarness({
+        EpubStorage: {
+          getHighlights(bookId) {
+            if (bookId === 'book-1') return new Promise((r) => { resolveFirst = r; });
+            if (bookId === 'book-fail') return Promise.reject(new Error('storage down'));
+            return Promise.resolve([{ id: 'r:0:10:20', s: 0, o: 10, e: 20, color: '#ffeb3b' }]);
+          },
+          saveHighlights: async () => {},
+          subscribeSync: () => () => {}
+        }
+      });
+      Highlights.init();
+      const r1 = createMockRenderer();
+      const r2 = createMockRenderer();
+      const first = Highlights.setBookDetails('book-1', r1, 'e1');
+      await Highlights.setBookDetails('book-2', r2, 'e2');
+      resolveFirst([{ id: 'r:0:0:5', s: 0, o: 0, e: 5, color: '#a5d6a7' }]);
+      await first;
+      assert.equal(r1.highlights.length, 0);
+      assert.deepEqual(r2.highlights.map((h) => h.id), ['r:0:10:20']);
+
+      const rFail = createMockRenderer();
+      await Highlights.setBookDetails('book-fail', rFail, 'ef');
+      assert.ok(warnings.some((w) => /load highlights failed/i.test(w)));
+      assert.equal(rFail.highlights.length, 0);
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  test.it('缺失或损坏颜色回退默认可见色，显式 transparent 保留为纯笔记', async () => {
+    const { Highlights, EpubStorage } = createHighlightsHarness();
+    EpubStorage._items = [
+      { id: 'r:0:1:2', s: 0, o: 1, e: 2, color: '' },
+      { id: 'r:0:3:4', s: 0, o: 3, e: 4, color: 'javascript:alert(1)' },
+      { id: 'r:0:5:6', s: 0, o: 5, e: 6, color: 'transparent', note: 'note' }
+    ];
+    const renderer = createMockRenderer();
+    Highlights.init();
+    await Highlights.setBookDetails('book-1', renderer);
+    assert.equal(renderer.highlights[0].color, '#ffeb3b');
+    assert.equal(renderer.highlights[1].color, '#ffeb3b');
+    assert.equal(renderer.highlights[2].color, 'transparent');
+  });
+
+  test.it('创建高亮保留 s/o/e/prefix/suffix，支持改色与切书后忽略旧保存；保存失败告警不抛错', async () => {
+    let releaseFirstSave;
+    const savedByBook = new Map();
+    const { Highlights, colorButtons } = createHighlightsHarness({
+      EpubStorage: {
+        async getHighlights(bookId) { return savedByBook.get(bookId) || []; },
+        async updateHighlights(bookId, mutator) {
+          if (bookId === 'book-1') await new Promise((r) => { releaseFirstSave = r; });
+          const cur = savedByBook.get(bookId) || [];
+          const next = mutator(cur);
+          if (next === false) return cur;
+          savedByBook.set(bookId, next);
+          return next;
+        },
+        subscribeSync: () => () => {}
+      }
+    });
+    Highlights.init();
+    const r1 = createMockRenderer();
+    const r2 = createMockRenderer();
+    await Highlights.setBookDetails('book-1', r1, 'ep-1');
+    r1.emit('selected', {
+      anchor: 'r:1:10:25',
+      s: 1,
+      o: 10,
+      e: 25,
+      text: 'selected phrase',
+      prefix: 'before ',
+      suffix: ' after',
+      rect: { top: 100, bottom: 120, left: 50, width: 80 }
+    });
+    const savePromise = colorButtons[0].dispatch('click');
+    await Promise.resolve();
+    await Highlights.setBookDetails('book-2', r2, 'ep-2');
+    releaseFirstSave();
+    await savePromise;
+    assert.equal(savedByBook.has('book-2'), false);
+    assert.equal(r1.clearSelectionCalls, 0);
+
+    // 正常新建 -> 改色 -> 清除高亮
+    await Highlights.setBookDetails('book-3', r2, 'ep-3');
+    r2.emit('selected', {
+      anchor: 'r:0:1:6',
+      s: 0,
+      o: 1,
+      e: 6,
+      text: 'hello',
+      rect: { top: 100, bottom: 120, left: 50, width: 30 }
+    });
+    await colorButtons[0].dispatch('click');
+    await flushAsync();
+    assert.equal(savedByBook.get('book-3')[0].color, '#ffeb3b');
+
+    // 点击已有高亮改色
+    r2.emit('highlight-click', {
+      highlight: savedByBook.get('book-3')[0],
+      rect: { top: 120, bottom: 140, left: 60, width: 40 }
+    });
+    await colorButtons[1].dispatch('click');
+    await flushAsync();
+    assert.equal(savedByBook.get('book-3')[0].color, '#a5d6a7');
+  });
+
+  test.it('删除高亮触发重绘；保存失败仅告警不抛未捕获异常', async () => {
+    const warnings = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => warnings.push(a.join(' '));
+    try {
+      const { Highlights, document, colorButtons, EpubStorage } = createHighlightsHarness();
+      EpubStorage._items = [{ id: 'r:0:1:5', s: 0, o: 1, e: 5, color: '#ffeb3b', text: 'test' }];
+      const renderer = createMockRenderer();
+      Highlights.init();
+      await Highlights.setBookDetails('book-1', renderer);
+
+      renderer.emit('highlight-click', {
+        highlight: EpubStorage._items[0],
+        rect: { top: 100, bottom: 120, left: 50, width: 30 }
+      });
+      document.getElementById('btn-clear-hl').dispatch('click');
+      await flushAsync();
+      assert.equal(EpubStorage._items.length, 0);
+      assert.equal(renderer.highlights.length, 0);
+
+      EpubStorage.updateHighlights = async () => { throw new Error('disk full'); };
+      renderer.emit('selected', {
+        anchor: 'r:0:5:10',
+        s: 0,
+        o: 5,
+        e: 10,
+        text: 'hello',
+        rect: { top: 80, bottom: 100, left: 40, width: 30 }
+      });
+      colorButtons[0].dispatch('click');
+      await flushAsync();
+      assert.ok(warnings.some((w) => /save highlights? failed/i.test(w)));
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  test.it('blank-click / relocated / scroll-activity 与 mousedown 外部点击关闭浮层；切书旧回调不干扰', async () => {
+    const { Highlights, document, window } = createHighlightsHarness();
+    const r1 = createMockRenderer();
+    const r2 = createMockRenderer();
+    Highlights.init();
+    await Highlights.setBookDetails('book-1', r1);
+    await Highlights.setBookDetails('book-2', r2);
+
+    r2.emit('selected', { anchor: 'r:0:2:8', s: 0, o: 2, e: 8, text: 'b2', rect: { top: 100, bottom: 120, left: 50, width: 30 } });
+    const toolbar = document.getElementById('selection-toolbar');
+    const notePopup = document.getElementById('note-popup');
+    assert.equal(toolbar.classList.contains('show'), true);
+
+    r1.emit('blank-click');
+    r1.emit('highlight-click', { highlight: { id: 'r:0:0:1', color: '#a5d6a7' }, rect: { top: 50, bottom: 70, left: 10, width: 20 } });
+    assert.equal(toolbar.classList.contains('show'), true);
+
+    // 点击 #toolbar / #note-popup 内部不误关
+    window.dispatchEvent('mousedown', { target: { closest: (sel) => (String(sel).includes('#toolbar') ? document.getElementById('toolbar') : null) } });
+    assert.equal(toolbar.classList.contains('show'), true);
+
+    document.getElementById('btn-add-note').dispatch('click');
+    assert.equal(notePopup.classList.contains('show'), true);
+    window.dispatchEvent('mousedown', { target: document.getElementById('note-textarea') });
+    assert.equal(notePopup.classList.contains('show'), true);
+
+    window.dispatchEvent('mousedown', { target: { closest: () => null } });
+    assert.equal(notePopup.classList.contains('show'), false);
+
+    r2.emit('selected', { anchor: 'r:0:2:8', s: 0, o: 2, e: 8, text: 'b2', rect: { top: 100, bottom: 120, left: 50, width: 30 } });
+    r2.emit('scroll-activity', {});
+    assert.equal(toolbar.classList.contains('show'), false);
+
+    r2.emit('selected', { anchor: 'r:0:5:9', s: 0, o: 5, e: 9, text: 'def', rect: { top: 200, bottom: 220, left: 100, width: 30 } });
+    document.getElementById('btn-add-note').dispatch('click');
+    r2.emit('selected', { anchor: 'r:0:10:15', s: 0, o: 10, e: 15, text: 'new', rect: { top: 240, bottom: 260, left: 100, width: 30 } });
+    assert.equal(notePopup.classList.contains('show'), false);
+    assert.equal(toolbar.classList.contains('show'), true);
+
+    r2.emit('relocated', { spineIndex: 1, offset: 0 });
+    assert.equal(toolbar.classList.contains('show'), false);
+  });
+
+  test.it('清空纯笔记删除记录，新建空白纯笔记不产生幽灵记录；缺失 activeHighlightId 回退新建', async () => {
+    const { Highlights, document, colorButtons, EpubStorage } = createHighlightsHarness();
+    EpubStorage._items = [{ id: 'r:0:10:20', s: 0, o: 10, e: 20, color: 'transparent', note: 'initial', text: 'txt' }];
+    const renderer = createMockRenderer();
+    Highlights.init();
+    await Highlights.setBookDetails('book-1', renderer);
+
+    renderer.emit('highlight-click', { highlight: EpubStorage._items[0], rect: { top: 100, bottom: 120, left: 50, width: 20 } });
+    document.getElementById('btn-add-note').dispatch('click');
+    document.getElementById('note-textarea').value = '   ';
+    document.getElementById('btn-save-note').dispatch('click');
+    await flushAsync();
+    assert.equal(EpubStorage._items.length, 0);
+
+    renderer.emit('selected', { anchor: 'r:0:30:40', s: 0, o: 30, e: 40, text: 'ghost', rect: { top: 140, bottom: 160, left: 50, width: 20 } });
+    document.getElementById('btn-add-note').dispatch('click');
+    document.getElementById('note-textarea').value = '   ';
+    document.getElementById('btn-save-note').dispatch('click');
+    await flushAsync();
+    assert.equal(EpubStorage._items.length, 0);
+
+    renderer.emit('highlight-click', { highlight: { id: 'missing-id', color: '#ffeb3b' }, rect: { top: 100, bottom: 120, left: 50, width: 20 } });
+    renderer.emit('selected', { anchor: 'r:0:40:55', s: 0, o: 40, e: 55, text: 'new hl', rect: { top: 100, bottom: 120, left: 50, width: 30 } });
+    colorButtons[1].dispatch('click');
+    await flushAsync();
+    assert.equal(EpubStorage._items.length, 1);
+    assert.equal(EpubStorage._items[0].id, 'r:0:40:55');
+    assert.equal(EpubStorage._items[0].color, '#a5d6a7');
+  });
+
+  test.it('浮层边缘夹紧 (300px 笔记弹窗) 与 flip 类防顶栏重叠', async () => {
+    const { Highlights, document, EpubStorage } = createHighlightsHarness({ innerWidth: 800, innerHeight: 600 });
+    EpubStorage._items = [{ id: 'r:0:0:5', s: 0, o: 0, e: 5, text: 'edge', color: '#ffeb3b', note: 'existing note' }];
+    const renderer = createMockRenderer();
+    Highlights.init();
+    await Highlights.setBookDetails('book-1', renderer);
+
+    const toolbar = document.getElementById('selection-toolbar');
+    const notePopup = document.getElementById('note-popup');
+
+    renderer.emit('selected', { anchor: 'r:0:0:5', s: 0, o: 0, e: 5, text: 'edge', rect: { top: 40, bottom: 60, left: 10, width: 20 } });
+    assert.equal(toolbar.classList.contains('flip'), true);
+    assert.ok(parseFloat(toolbar.style.left) >= 122);
+
+    toolbar.getBoundingClientRect = () => ({ top: 60, bottom: 110, left: 10, width: 220 });
+    document.getElementById('btn-add-note').dispatch('click');
+    assert.ok(parseFloat(notePopup.style.left) >= 162);
+    assert.equal(notePopup.classList.contains('flip'), true);
+
+    renderer.emit('highlight-click', { highlight: { id: 'r:0:0:5', color: '#ffeb3b', note: '' }, rect: { top: 260, bottom: 286, left: 300, width: 80 } });
+    assert.equal(toolbar.classList.contains('flip'), true);
+    assert.equal(parseFloat(toolbar.style.top), 286);
+  });
+});

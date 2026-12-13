@@ -1,0 +1,230 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const { flushAsync } = require('../../helpers/browser_env');
+const { createBookmarksHarness, createMockRenderer } = require('../../helpers/reader_mocks');
+
+test.describe('Bookmarks 书签模块', () => {
+  test.it('init 重复调用不叠加顶层监听，打开/关闭维护 panelController 状态', async () => {
+    const { Bookmarks, document, panelController } = createBookmarksHarness();
+    const count = (el, type) => (el.listeners.get(type) || []).length;
+
+    Bookmarks.init();
+    Bookmarks.init();
+    assert.equal(count(document.getElementById('btn-bookmarks'), 'click'), 1);
+    assert.equal(count(document.getElementById('btn-bookmarks-close'), 'click'), 1);
+
+    Bookmarks.mount({ bookId: 'book-1', renderer: createMockRenderer(), panelController });
+    Bookmarks.togglePanel();
+    await flushAsync();
+    assert.equal(panelController.isOpen(document.getElementById('bookmarks-panel')), true);
+
+    Bookmarks.closePanel();
+    assert.equal(panelController.isOpen(document.getElementById('bookmarks-panel')), false);
+  });
+
+  test.it('toggle 按进度排序并支持精确锚点与同章 ±0.5% 进度容差识别与移除', async () => {
+    const { Bookmarks, EpubStorage } = createBookmarksHarness();
+    EpubStorage._items = [
+      { id: 'p:1:10', cfi: 'p:1:10', chapter: '第二章', progress: 50, timestamp: 1 }
+    ];
+    Bookmarks.init();
+    Bookmarks.mount({ bookId: 'book-1', renderer: createMockRenderer(), navigate: () => {} });
+    await flushAsync();
+
+    assert.equal(await Bookmarks.isBookmarked('p:1:99', '第二章', 0.502), true, '锚点漂移时应命中同章 ±0.5% 书签');
+    assert.equal(await Bookmarks.isBookmarked('p:1:99', '第一章', 0.502), false, '不同章节不得被容差误判');
+
+    await Bookmarks.toggle('p:0:5', '第一章', 0.12);
+    assert.equal(EpubStorage._items.length, 2);
+    assert.equal(EpubStorage._items[0].progress, 12, '新增书签应按 progress 升序排列');
+    assert.equal(EpubStorage._items[1].progress, 50);
+
+    await Bookmarks.toggle('p:1:99', '第二章', 0.502);
+    assert.equal(EpubStorage._items.length, 1, '容差命中的旧书签应被移除而不是新增重复项');
+  });
+
+  test.it('内存缓存命中避免翻页重复 IPC，且随 toggle / remove / setBook / reset 同步与失效', async () => {
+    let getCalls = 0;
+    let items = [{ id: 'p:0:2', cfi: 'p:0:2', chapter: '第一章', progress: 10, timestamp: 1 }];
+    const { Bookmarks, document } = createBookmarksHarness({
+      EpubStorage: {
+        async getBookmarks() { getCalls++; return items.slice(); },
+        async updateBookmarks(_id, mutator) {
+          const next = mutator(items.slice());
+          if (next !== false) items = next;
+          return items;
+        },
+        subscribeSync: () => () => {}
+      }
+    });
+
+    Bookmarks.init();
+    Bookmarks.mount({ bookId: 'b-cache-1', renderer: createMockRenderer(), navigate: () => {} });
+    await flushAsync();
+    assert.equal(getCalls, 1);
+
+    assert.equal(await Bookmarks.isBookmarked('p:0:2', '第一章', 0.1), true);
+    assert.equal(await Bookmarks.isBookmarked('p:1:4', '第二章', 0.5), false);
+    assert.equal(getCalls, 1, '重复 isBookmarked 不得再触发 getBookmarks IPC');
+
+    await Bookmarks.toggle('p:1:4', '第二章', 0.5);
+    assert.equal(await Bookmarks.isBookmarked('p:1:4', '第二章', 0.5), true);
+    assert.equal(getCalls, 1);
+
+    const removeBtn = document.getElementById('bookmarks-list').querySelector('.bookmark-item-remove');
+    removeBtn.dispatch('click', { stopPropagation() {} });
+    await flushAsync();
+    assert.equal(await Bookmarks.isBookmarked('p:0:2', '第一章', 0.1), false);
+    assert.equal(getCalls, 1);
+
+    Bookmarks.setBook('b-cache-2', createMockRenderer());
+    await flushAsync();
+    assert.equal(getCalls, 2);
+
+    Bookmarks.reset();
+    Bookmarks.bookId = 'b-cache-2';
+    await Bookmarks.isBookmarked('p:0:2', '第一章', 0.1);
+    assert.equal(getCalls, 3);
+  });
+
+  test.it('切书后忽略上一书延迟加载结果与旧 toggle 写入；加载失败安全兜底', async () => {
+    let resolveOldLoad;
+    let oldToggleCount = 0;
+    let resolveOldToggle;
+    const saveCalls = [];
+    const warnings = [];
+
+    const { Bookmarks, document } = createBookmarksHarness({
+      EpubStorage: {
+        async getBookmarks(bookId) {
+          if (bookId === 'fail-book') throw new Error('storage down');
+          if (bookId === 'old-book') {
+            oldToggleCount++;
+            if (oldToggleCount === 1) return new Promise((r) => { resolveOldLoad = r; });
+            return new Promise((r) => { resolveOldToggle = r; });
+          }
+          return [{ id: 'new-bm', chapter: '新书章节', progress: 20, timestamp: 1 }];
+        },
+        async updateBookmarks(bookId, mutator) {
+          const cur = await this.getBookmarks(bookId);
+          const next = mutator(cur);
+          if (next !== false) saveCalls.push({ bookId, next });
+          return next === false ? cur : next;
+        },
+        subscribeSync: () => () => {}
+      }
+    });
+
+    const origWarn = console.warn;
+    console.warn = (...a) => warnings.push(a.join(' '));
+    try {
+      Bookmarks.init();
+      Bookmarks.setBook('old-book', createMockRenderer());
+      Bookmarks.setBook('new-book', createMockRenderer());
+      await flushAsync();
+      resolveOldLoad([{ id: 'old-bm', chapter: '旧书章节', progress: 10, timestamp: 1 }]);
+      await flushAsync();
+
+      const chapters = document.getElementById('bookmarks-list')
+        .querySelectorAll('.bookmark-item-chapter')
+        .map((el) => el.textContent);
+      assert.deepEqual(chapters, ['新书章节']);
+
+      Bookmarks.setBook('old-book', createMockRenderer());
+      resolveOldLoad([]);
+      await flushAsync();
+      const toggleP = Bookmarks.toggle('old-bm', '旧书章节', 0.5);
+      await Promise.resolve();
+      Bookmarks.setBook('new-book', createMockRenderer());
+      resolveOldToggle([]);
+      await toggleP;
+      assert.deepEqual(saveCalls, []);
+
+      Bookmarks.setBook('fail-book', createMockRenderer());
+      await flushAsync();
+      assert.ok(warnings.some((w) => /load bookmarks failed/.test(w)));
+      Bookmarks.renderList(null);
+      assert.equal(await Bookmarks.isBookmarked('x'), false);
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  test.it('subscribeSync 跨标签页同步重载书签列表并联动更新工具栏按钮，unmount 退订', async () => {
+    const { Bookmarks, EpubStorage, panelController, emitSync, syncListenerCount } = createBookmarksHarness({
+      ReaderRuntime: {
+        findTocItem: (toc, href) => (toc || []).find((t) => t.href === href) || null,
+        getTocItemLabel: (it) => it?.label || ''
+      }
+    });
+    const renderer = createMockRenderer({
+      currentLocation: { anchor: 'p:0:99', href: 'ch1.xhtml', percentage: 10.2 }
+    });
+
+    Bookmarks.init();
+    Bookmarks.mount({
+      bookId: 'b-sync',
+      book: { toc: [{ href: 'ch1.xhtml', label: '第一章' }] },
+      renderer,
+      panelController
+    });
+    await flushAsync();
+    assert.equal(syncListenerCount(), 1);
+
+    // 对端新增同章同进度书签后广播
+    EpubStorage._items = [{ id: 'p:0:50', chapter: '第一章', progress: 10.1, timestamp: 1 }];
+    emitSync({ type: 'bookmarks', bookId: 'other-book' });
+    await flushAsync();
+    assert.equal(panelController.bookmarkButtonStates.length, 0, '非当前书广播应忽略');
+
+    emitSync({ type: 'bookmarks', bookId: 'b-sync' });
+    await flushAsync();
+    assert.equal(panelController.bookmarkButtonStates.at(-1), true, '跨标签页同步后应联动点亮工具栏书签按钮');
+
+    Bookmarks.unmount();
+    assert.equal(syncListenerCount(), 0, 'unmount 应退订 subscribeSync');
+  });
+
+  test.it('点击书签项通过 navigate 跳转并关闭面板，侧栏删书签同步按钮状态', async () => {
+    const navigated = [];
+    const { Bookmarks, document, EpubStorage, panelController } = createBookmarksHarness({
+      ReaderRuntime: {
+        findTocItem: () => ({ label: '第一章', href: 'ch1.xhtml' }),
+        getTocItemLabel: (it) => it?.label || '',
+        safeNavigate: async (nav, _r, target) => nav(target)
+      }
+    });
+    EpubStorage._items = [
+      { id: 'p:0:10', chapter: '第一章', progress: 10.0, timestamp: 1 },
+      { id: 'p:0:20', chapter: '第一章', progress: 10.2, timestamp: 2 }
+    ];
+    const renderer = createMockRenderer({
+      currentLocation: { anchor: 'p:0:99', href: 'ch1.xhtml', percentage: 10.1 }
+    });
+
+    Bookmarks.init();
+    Bookmarks.mount({
+      bookId: 'b1',
+      book: { toc: [{ href: 'ch1.xhtml', label: '第一章' }] },
+      renderer,
+      navigate: (t) => navigated.push(t),
+      panelController
+    });
+    await flushAsync();
+
+    const removeBtns = document.getElementById('bookmarks-list').querySelectorAll('.bookmark-item-remove');
+    removeBtns[0].dispatch('click', { stopPropagation() {} });
+    await flushAsync();
+    assert.equal(panelController.bookmarkButtonStates.at(-1), true, '同章 ±0.5% 内仍有书签时按钮保持点亮');
+
+    document.getElementById('bookmarks-list').querySelector('.bookmark-item-info').click();
+    assert.deepEqual(navigated, ['p:0:20']);
+
+    document.getElementById('bookmarks-list').querySelector('.bookmark-item-remove').dispatch('click', { stopPropagation() {} });
+    await flushAsync();
+    assert.equal(panelController.bookmarkButtonStates.at(-1), false, '清空后按钮应灭灯');
+  });
+});
