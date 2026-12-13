@@ -19,6 +19,7 @@
   const DEFAULT_FILE_LRU_MAX_BYTES = 512 * 1024 * 1024;
   const DEFAULT_FILE_LRU_MIN_COUNT = 10;
   const DEFAULT_FILE_LRU_MAX_COUNT = 200;
+  const PENDING_FLUSH_KEY = 'epub_reader_pending_flush_v1';
   const LEGACY_KV_KEYS = Object.freeze([
     'migrated_v5',
     'migrated_anchor_v1',
@@ -599,6 +600,91 @@
         this._broadcast({ type: 'shelf', bookId });
       }
       return updated;
+    },
+
+    savePendingFlushSync(bookId, bundle = {}, expectedEpoch = undefined) {
+      if (!bookId || !this._isRecord(bundle)) return false;
+      if (typeof localStorage === 'undefined' || typeof localStorage.setItem !== 'function') return false;
+      try {
+        let map = {};
+        const raw = typeof localStorage.getItem === 'function' ? localStorage.getItem(PENDING_FLUSH_KEY) : null;
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (this._isRecord(parsed)) map = parsed;
+        }
+        const prev = this._isRecord(map[bookId]) ? map[bookId] : null;
+        const prevBundle = prev && this._isRecord(prev.bundle) ? prev.bundle : {};
+        const prevSec = Number.isFinite(prevBundle.readingSeconds) ? prevBundle.readingSeconds : 0;
+        const nextSec = Number.isFinite(bundle.readingSeconds) ? bundle.readingSeconds : 0;
+        map[bookId] = {
+          bookId,
+          expectedEpoch,
+          savedAt: Date.now(),
+          bundle: {
+            pos: bundle.pos || prevBundle.pos || null,
+            readingSeconds: prevSec + nextSec,
+            speedSample: bundle.speedSample || prevBundle.speedSample || null
+          }
+        };
+        localStorage.setItem(PENDING_FLUSH_KEY, JSON.stringify(map));
+        return true;
+      } catch (_err) {
+        return false;
+      }
+    },
+
+    clearPendingFlushSync(bookId) {
+      if (!bookId || typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function') return false;
+      try {
+        const raw = localStorage.getItem(PENDING_FLUSH_KEY);
+        if (!raw) return false;
+        const map = JSON.parse(raw);
+        if (!this._isRecord(map) || !Object.prototype.hasOwnProperty.call(map, bookId)) return false;
+        delete map[bookId];
+        if (Object.keys(map).length === 0) {
+          if (typeof localStorage.removeItem === 'function') localStorage.removeItem(PENDING_FLUSH_KEY);
+        } else {
+          localStorage.setItem(PENDING_FLUSH_KEY, JSON.stringify(map));
+        }
+        return true;
+      } catch (_err) {
+        return false;
+      }
+    },
+
+    async replayPendingFlushes() {
+      if (typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function') {
+        return { replayed: 0, failed: 0 };
+      }
+      let map = null;
+      try {
+        const raw = localStorage.getItem(PENDING_FLUSH_KEY);
+        if (!raw) return { replayed: 0, failed: 0 };
+        const parsed = JSON.parse(raw);
+        if (!this._isRecord(parsed)) return { replayed: 0, failed: 0 };
+        map = parsed;
+      } catch (_err) {
+        try { localStorage.removeItem(PENDING_FLUSH_KEY); } catch (_) {}
+        return { replayed: 0, failed: 0 };
+      }
+
+      let replayed = 0;
+      let failed = 0;
+      for (const [bookId, entry] of Object.entries(map)) {
+        if (!this._isRecord(entry) || !this._isRecord(entry.bundle)) {
+          this.clearPendingFlushSync(bookId);
+          continue;
+        }
+        try {
+          await this.flushSessionBundle(bookId, entry.bundle, entry.expectedEpoch);
+          this.clearPendingFlushSync(bookId);
+          replayed++;
+        } catch (err) {
+          console.warn('[Storage] replayPendingFlushes failed for', bookId, err);
+          failed++;
+        }
+      }
+      return { replayed, failed };
     },
 
     // ── Highlights ───────────────────────────────────────────────────────────

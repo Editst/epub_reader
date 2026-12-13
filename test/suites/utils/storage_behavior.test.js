@@ -439,6 +439,39 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     assert.ok(snap.some((b) => b.id === 'dirty_book'));
   });
 
+  test.it('savePendingFlushSync 与 replayPendingFlushes 兜底关页未落盘的进度与阅读时长并在重放后清理', async () => {
+    const store = new Map();
+    await withPatchedGlobals({
+      localStorage: {
+        getItem: (k) => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => { store.set(k, String(v)); },
+        removeItem: (k) => { store.delete(k); }
+      }
+    }, async () => {
+      const bookId = 'book_pending_replay';
+      await EpubStorage.addRecentBook({ id: bookId, title: 'T', author: 'A', filename: 'a.epub' });
+      const meta0 = await EpubStorage.getBookMeta(bookId);
+
+      const ok = EpubStorage.savePendingFlushSync(
+        bookId,
+        { pos: { anchor: 'epub:s=2:o=55', percentage: 66, observedAt: Date.now() }, readingSeconds: 25 },
+        meta0.epoch
+      );
+      assert.equal(ok, true);
+      assert.equal(store.size, 1);
+
+      const res = await EpubStorage.replayPendingFlushes();
+      assert.equal(res.replayed, 1);
+      assert.equal(res.failed, 0);
+      assert.equal(store.size, 0);
+
+      const meta1 = await EpubStorage.getBookMeta(bookId);
+      assert.equal(meta1.pos.anchor, 'epub:s=2:o=55');
+      assert.equal(meta1.pos.percentage, 66);
+      assert.equal(meta1.time, 25);
+    });
+  });
+
   test.it('observedAt 与无 observedAt 时回退 pos.timestamp 均阻止陈旧位置写，但仍累加阅读时长', async () => {
     const id = 'book_observed_at';
     await EpubStorage.savePosition(id, 'p:2:50', 40, 2000);

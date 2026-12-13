@@ -450,9 +450,16 @@
         return state.lastPositionSave || Promise.resolve();
       }
 
+      const usedSyncFallback = Boolean(options?.syncFallback)
+        && typeof EpubStorage.savePendingFlushSync === 'function'
+        && EpubStorage.savePendingFlushSync(bookId, { pos, readingSeconds, speedSample }, expectedEpoch);
+
       const write = Promise.resolve()
         .then(() => EpubStorage.flushSessionBundle(bookId, { pos, readingSeconds, speedSample }, expectedEpoch))
         .then((meta) => {
+          if (usedSyncFallback && typeof EpubStorage.clearPendingFlushSync === 'function') {
+            EpubStorage.clearPendingFlushSync(bookId);
+          }
           if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && meta) {
             if (Number.isFinite(meta.time)) {
               state.activeReadingSeconds = Math.max(
@@ -500,7 +507,7 @@
       const now = Date.now();
       if (now - _lastHideFlushAt < 1000) return;
       _lastHideFlushAt = now;
-      flushSessionBundle();
+      flushSessionBundle(undefined, { syncFallback: true });
     }
 
     function _onVisibilityChange() {

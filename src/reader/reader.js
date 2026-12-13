@@ -124,6 +124,12 @@
       if (e?.persisted) attachDeletionSub();
     });
 
+    if (typeof EpubStorage.replayPendingFlushes === 'function') {
+      await EpubStorage.replayPendingFlushes().catch((err) => {
+        console.warn('[Reader] replayPendingFlushes failed:', err);
+      });
+    }
+
     // ── URL 参数启动：bookId → 直接从缓存打开 ────────────────────────────────
     const params      = new URLSearchParams(window.location.search);
     const bookIdParam = params.get('bookId');
