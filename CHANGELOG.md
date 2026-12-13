@@ -4,6 +4,35 @@
 
 ---
 
+## [3.0.2] - 2026-12-13
+
+### feat
+- **全量 JSON 备份恢复闭环 (`utils/storage.js`, `home.html`, `home.js`)**：
+  - `EpubStorage` 新增 `importBackupJson(rawBackup)`，在单一 ACID 读写事务内还原偏好、书架元数据、高亮笔记与书签，自动探测本地 `files` 表保持 `hasFile` 真实缓存状态且保留本地封面与 EPUB 文件。
+  - `home.html` / `home.js` 书架工具栏新增“恢复备份”入口（`#btn-import-backup` + `#backup-file-input`），支持校验格式后恢复并同步主题/视图状态。
+
+### fix
+- **原生引擎解析回退、定位与 CSS 隔离加固 (`epub-zip.js`, `epub-anchor.js`, `epub-book.js`, `epub-renderer.js`, `utils.js`, `annotations.js`)**：
+  - `EpubZip.readText()` 支持 UTF-16LE/BE BOM 解码；`Utils.expandSelfClosingNonVoidTags()` 在 XHTML 解析失败回退 `text/html` 前展开 `<title/>`、`<a/>` 等自闭合非空标签（同时跳过 SVG/MathML 并保持多轮可逆）。
+  - `EpubBook` 修复空 `spine` 显式报错、`extractSectionPlainText` 对 `aria-hidden="false"` 等带引号属性误杀、`rewriteCssText` 跳过 `/*...*/` 注释内 `@import` 并保留含括号 `url("fig (1).png")` 与外部锚点片段，并将 `vertical-rl` 检测扩扫前 3 个章节避免封面页漏判。
+  - `EpubRenderer` 抽取并提层 `@namespace` / `@font-face` 至 `@scope`/`@layer` 之外、补充暗黑模式表格/代码块可读性与竖排翻页步长修正、修复 `display()` 对 `[name=...]` 片段与纯图跨页、重叠高亮优先命中内层最窄区间、`<a>` 内嵌 `<img>` 点击链接优先且携带 `sourceSpineIndex`、拖拽选区期间抑制中间 `selectionchange`、滚动模式发送 `scroll-activity`、未完成 `mount()` 时 `destroy()` 立即以 `AbortError` reject 防止永久挂起。
+  - `EpubAnchor` 新增 `findFirstVisibleOffset` 并修复落入 `<rt>`/`aria-hidden` 跳过节点的选区回退至邻近有效正文偏移；`annotations.js` 改用 `getAttributeNS` 兼容 XML 命名空间 `epub:type`，按 `sectionEl.isConnected` 精准取消脱离视口的旧章节 token（不再误杀滚动窗口相邻章），清洗图片/公式时保留 `[插图]`/`[公式]`/`[媒体]` 占位符，并在同文档缺失脚注锚点点击时安全导航回退。
+- **生命周期、队列、状态泄漏与 UI 边界修复 (`reader-runtime.js`, `reader-persistence.js`, `reader-ui.js`, `reader.js`, `highlights.js`, `bookmarks.js`, `search.js`, `toc.js`, `image-viewer.js`, `themes.css`, `reader.css`)**：
+  - `ReaderRuntime`：`resolveTargetToNative` 剥离 `#2` 等去重后缀；`openBook` 在已有旧书时先并行预检再 teardown 以免打开坏书误毁旧书，冷启动无旧书时保持并行 `renderer.mount()` 维持首绘速度；`cancelPendingLoad()` / `unmount()` / `discardDeletedBook()` 通过 `_bumpLifecycle()` 立即唤醒并销毁迟到孤儿 `nativeBook`；订阅 `external-link-click` 仅允许 `https:`/`mailto:` 安全新开外链；消费 URL `?target=` 后通过 `history.replaceState` 剥离防止刷新重复跳转；修正 `prev()` 仅在 `spineIndex > 0 && page <= 1` 跨章回退时短暂变暗。
+  - `ReaderPersistence`：对 `visibilitychange(hidden)` 与紧邻的 `pagehide`/`beforeunload` 增加 1 秒短窗去重保护；`onRelocated` 同步 `#progress-location` 页码（`page / total`）。
+  - `Highlights` / `Bookmarks` / `Search` / `TOC` / `ImageViewer` / `ReaderUi`：`Highlights` 在新建选区时关闭旧笔记弹窗，监听 `relocated`/`scroll-activity` 自动收起浮动栏，与 `Bookmarks` 均支持 `getBookEpoch`/`setBookEpoch`；`Bookmarks.mount` 保存 `this.book` 支持跨页同步 ±0.5% 容差；`ReaderUi` 复位进度条 `pointerup`/`keyup`/`blur` 态并在 `change` 后 `blur()`、`openLocalFiles` 传 `pinFirst: true` 保护首本不被 batch LRU 淘汰、`showLoadError` 清理旧书标题/书签/底栏、`_handleKeyNav` 避让 `Shift+Arrow` 并节流 `e.repeat`、`unmount()` 复位 `_isRuntimeBound`；`Search` 兼容 `\u00a0` 检索与高亮切分、展示章节标题、关闭面板保留 `search-hit`（清空输入或重搜时清除）并修复首尾 `...`；`TOC.mount` 做好空 `book` 守卫；`ImageViewer.close()` 调用 `removeAttribute('src')`。
+  - 修复 `themes.css` `dialog.annotation-popup` 优先级误覆写 `reader.css` `90vw/60vh` 上限问题，并给 `.toolbar-left` 补充 `min-width: 0`、`.toolbar-right`/`.toolbar-btn` 补充 `flex-shrink: 0` 解决窄屏顶栏溢出。
+- **存储事务原子性、ZIP 预检与 Home/Popup 韧性 (`storage.js`, `home.js`, `popup.js`, `popup.html`)**：
+  - `EpubStorage` 全量读写方法收敛到 `_runReadWriteTx` 统一包装，同步或异步抛错显式触发 `tx.abort()` 回滚事务并原样传播 `QuotaExceededError` / `DataCloneError`；`importBookFile` 通过 `Blob.slice()` 校验 ZIP EOCD 与 Central Directory 中 `META-INF/container.xml` 存在性拦截伪装压缩包；`enforceFileLRU` 支持 `protectedBookIds`；`_broadcast` 遇 `BroadcastChannel` 关闭 `InvalidStateError` 自动重建重试。
+  - `home.js` 修复同步/删书重置 `_annotationsLoaded`、删除标注保持展开分页并兼容字符串时间戳、拦截已 LRU 淘汰书标注误跳、导出延迟 `URL.revokeObjectURL`、规范 Markdown `\r\n` / 空白笔记 / 本地日期与导出失败提示，并对 `QuotaExceededError` 给出清理存储引导；`popup.js`/`popup.html` 隔离单本封面渲染异常、增加删除防双击重入锁并补充日期/作者单行省略。
+
+### test
+- **高保真模拟契约与 Chrome 159 全量回归门禁**：
+  - 升级 `test/run_tests.js` In-Memory IDB Mock（事务活跃态、快照回滚、`tx.abort()`、结构化克隆 `DataCloneError` 与 `MockBroadcastChannel` 状态机）与 `test/helpers/browser_env.js`（`strictGetElementById`、事件去重/`once`/`signal`、复合选择器与 `HTMLImageElement.src` 语义），全量测试扩充至 324 项（0 失败）。
+  - 新增真实 Chrome 159 扩展 E2E `test/e2e/pdca2_regression_e2e.js`，并串联 `spike_sandbox_iframe.js`、`run_bench.js --chrome` 与 `upgrade_v268_e2e.js` 验证通过。
+
+---
+
 ## [3.0.1] - 2026-12-13
 
 ### fix

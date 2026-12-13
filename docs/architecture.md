@@ -1,6 +1,6 @@
 # EPUB Reader — 模块与架构参考
 
-版本：v3.0.1
+版本：v3.0.2
 
 更新：2026-12-13
 
@@ -227,7 +227,7 @@ interface FileRecord {
 
 ### 3.1 EpubStorage (`src/utils/storage.js`)
 
-所有持久化操作的统一门面单例。
+所有持久化操作的统一门面单例。全量写事务均通过 `_runReadWriteTx` 包装确保异常 `tx.abort()` 回滚并原样透传 `QuotaExceededError` / `DataCloneError`；`importBookFile` 通过 `Blob.slice()` 校验 ZIP EOCD 与 Central Directory 内 `META-INF/container.xml` 存在性；`BroadcastChannel` 失效时自动重建重试。
 
 ```typescript
 interface IEpubStorage {
@@ -275,22 +275,23 @@ interface IEpubStorage {
   getFile(bookId: string): Promise<FileRecord | null>;
   isBookDeleted(bookId: string): Promise<boolean>;
   hasFile(bookId: string): Promise<boolean>;
-  enforceFileLRU(maxCount?: number): Promise<void>;
+  enforceFileLRU(maxCount?: number, protectedBookIds?: string[] | Set<string>): Promise<void>;
 
   // ── 级联清理与备份 ──
   removeBook(bookId: string): Promise<void>;
   removeAllBooks(): Promise<void>;
   exportBackupJson(): Promise<string>;
+  importBackupJson(rawBackup: string | object): Promise<{ booksRestored: number; highlightsRestored: number; bookmarksRestored: number }>;
   generateBookId(filename: string, data: ArrayBuffer | Blob | Uint8Array): Promise<string>;
 }
 ```
 
 ### 3.2 零依赖原生引擎 (`src/engine/`)
 
-- **`EpubZip` (`src/engine/epub-zip.js`)**：`EpubZip.open(blobOrBuf)` → `{ entries, has, readBytes, readText, readBlob, close }`；`Blob.slice` 仅读取 EOCD/CD 与按需条目，原生 `DecompressionStream('deflate-raw')` 解压，显式拒绝 ZIP64。
-- **`EpubAnchor` (`src/engine/epub-anchor.js`)**：基于渲染后 DOM `TreeWalker(SHOW_TEXT)` 的唯一权威文本索引；编码 `"p:s:o"` / `"r:s:o:e"`；支持 W3C `prefix`/`text`/`suffix` 自愈重定位与章内第 `n` 次搜索匹配。
-- **`EpubBook` (`src/engine/epub-book.js`)**：`EpubBook.open(source)` → EPUB2/3 OPF/NAV/NCX 解析、4 级封面提取、章节按需资源 Blob URL 改写与 `destroy()` 全量释放、`t=0` 字节权重进度估算、后台单遍无 DOM 字词统计；`resolveHref` 支持章节相对路径、ZIP 根路径与 OPF 相对路径多级匹配及 URI 编码兼容。
-- **`EpubRenderer` (`src/engine/epub-renderer.js`)**：`EpubRenderer.create(containerEl)` → 单持久化 `sandbox="allow-same-origin"` `<iframe>`，支持 `@layer epub-author` 隔离、CSS Multi-Column 分页与 1–3 章滚动滑动窗口就地切换（共享 `_applyChapterTarget` 处理片段锚点/搜索/偏移定位）、6 桶 `CSS.highlights`、分级安全清洗与键盘/点击/选区事件桥接。
+- **`EpubZip` (`src/engine/epub-zip.js`)**：`EpubZip.open(blobOrBuf)` → `{ entries, has, readBytes, readText, readBlob, close }`；`Blob.slice` 仅读取 EOCD/CD 与按需条目，原生 `DecompressionStream('deflate-raw')` 解压，`readText` 自动识别 UTF-16LE/BE BOM，显式拒绝 ZIP64 与加密条目。
+- **`EpubAnchor` (`src/engine/epub-anchor.js`)**：基于渲染后 DOM `TreeWalker(SHOW_TEXT)` 的唯一权威文本索引；编码 `"p:s:o"` / `"r:s:o:e"`；支持 W3C `prefix`/`text`/`suffix` 自愈重定位、跳过节点的 `findFirstVisibleOffset` / 邻近有效偏移回落与章内第 `n` 次搜索匹配（含 `\u00a0` 归一化）。
+- **`EpubBook` (`src/engine/epub-book.js`)**：`EpubBook.open(source)` → EPUB2/3 OPF/NAV/NCX 解析（含 XHTML 自闭合标签展开后 `text/html` 回退）、4 级封面提取、章节按需资源 Blob URL 改写与 `destroy()` 全量释放、`t=0` 字节权重进度估算、后台单遍无 DOM 字词统计；`resolveHref` 支持章节相对路径、ZIP 根路径与 OPF 相对路径多级匹配及 URI 编码兼容。
+- **`EpubRenderer` (`src/engine/epub-renderer.js`)**：`EpubRenderer.create(containerEl)` → 单持久化 `sandbox="allow-same-origin"` `<iframe>`，支持 `@namespace`/`@font-face` 提层与 `@layer epub-author` 隔离、CSS Multi-Column 分页与 1–3 章滚动滑动窗口就地切换（共享 `_applyChapterTarget` 处理片段锚点/搜索/偏移定位）、6 桶 `CSS.highlights`、分级安全清洗、`destroy()` 对未完成 `mount()` 立即 `AbortError` 解锁与键盘/点击/选区事件桥接。
 
 ### 3.3 Utils (`src/utils/utils.js`)
 
@@ -415,6 +416,8 @@ interface IReaderUi {
   updateChapterTitle(chapterName: string): void;
   updateBookmarkButtonState(isBookmarked: boolean): void;
   updateReadingStatsText(text: string): void;
+  updateProgressLocation(text: string): void;
+  openLocalFiles(files: FileList | File[], runtime?: IReaderRuntime): Promise<void>;
   showLoading(show: boolean, message?: string): void;
   showLoadError(msg: string): void;
   updateProgress(percent: number): void;
@@ -451,6 +454,7 @@ interface LifecycleContext {
   renderer: any;             // EpubRenderer 实例
   bookId?: string;           // 当前书籍标识
   bookEpoch?: string;        // 当前书籍隔离代数
+  getBookEpoch?: () => string; // 读取实时 bookEpoch（含后台 identity 回填后的代数）
   navigate?: (target: string) => Promise<boolean>; // 统一安全导航函数
   panelController?: {        // 统一面板互斥控制器
     openExclusivePanel: (panelElement: HTMLElement) => void;
@@ -464,8 +468,8 @@ interface LifecycleContext {
 
 | 模块 | 公开方法签名 | 核心职责与设计约束 |
 |---|---|---|
-| **Highlights** (`highlights.js`) | `init(): void`<br/>`setBookDetails(bookId, renderer, bookEpoch): Promise<void>`<br/>`closePanels(): void`<br/>`mount(context): Promise<void>`<br/>`unmount(): void` | • 对接 `CSS.highlights` 六桶渲染（1,000 条 < 10 ms）<br/>• 仅 `color === 'transparent'` 为纯笔记<br/>• 基于 `"r:s:o:e"` + W3C 引用文本自愈定位 |
-| **Bookmarks** (`bookmarks.js`) | `init(): void`<br/>`setBook(bookId, renderer): void`<br/>`toggle(anchor, chapter, progress, spineIndex, offset): Promise<void>`<br/>`isBookmarked(anchor, chapter, progress, spineIndex, offset): Promise<boolean>`<br/>`loadBookmarks(): Promise<void>`<br/>`renderList(bookmarks): void`<br/>`togglePanel(): void`<br/>`closePanel(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • UI 状态委托 `panelController` 更新<br/>• 读改写采用 Copy-on-Write 机制<br/>• 基于 `"p:s:o"` 精确锚点或章节 + ±0.5% 进度匹配<br/>• 用户点击跳转直调注入的 `navigate(target)` |
+| **Highlights** (`highlights.js`) | `init(): void`<br/>`setBookDetails(bookId, renderer, bookEpoch): Promise<void>`<br/>`setBookEpoch(bookEpoch, bookId?): void`<br/>`closePanels(): void`<br/>`mount(context): Promise<void>`<br/>`unmount(): void` | • 对接 `CSS.highlights` 六桶渲染（1,000 条 < 10 ms）<br/>• 仅 `color === 'transparent'` 为纯笔记<br/>• 监听 `relocated`/`scroll-activity` 收起浮动栏；基于 `"r:s:o:e"` + W3C 引用文本自愈定位 |
+| **Bookmarks** (`bookmarks.js`) | `init(): void`<br/>`setBook(bookId, renderer): void`<br/>`setBookEpoch(bookEpoch, bookId?): void`<br/>`toggle(anchor, chapter, progress, spineIndex, offset): Promise<void>`<br/>`isBookmarked(anchor, chapter, progress, spineIndex, offset): Promise<boolean>`<br/>`loadBookmarks(): Promise<void>`<br/>`renderList(bookmarks): void`<br/>`togglePanel(): void`<br/>`closePanel(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • UI 状态委托 `panelController` 更新；`mount` 保存 `this.book` 支持跨页同步目录匹配<br/>• 读改写采用 Copy-on-Write 机制<br/>• 基于 `"p:s:o"` 精确锚点或章节 + ±0.5% 进度匹配<br/>• 用户点击跳转直调注入的 `navigate(target)` |
 | **TOC** (`toc.js`) | `init(): void`<br/>`build(tocItems, book): void`<br/>`setActive(href): void`<br/>`open(): void`<br/>`close(): void`<br/>`toggle(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • 递归构建原生 `book.toc`，支持 3 级嵌套<br/>• 目录路径匹配使用 `isTocHrefMatch` 校验边界<br/>• 侧边栏互斥委托 `panelController`<br/>• 目录点击跳转直调注入的 `navigate(target)` |
 | **Search** (`search.js`) | `init(): void`<br/>`setBook(book, renderer): void`<br/>`doSearch(query): Promise<void>`<br/>`togglePanel(): void`<br/>`closePanel(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • `_SEARCH_MAX_RESULTS = 1000` 结果上限<br/>• `_SEARCH_TIME_BUDGET_MS = 16ms` 连续帧预算让步<br/>• 走 `EpubBook` 纯文本快路径与章内第 `n` 次出现高亮<br/>• 搜索结果跳转直调注入的 `navigate(target)` |
 | **ImageViewer** (`image-viewer.js`) | `init(): void`<br/>`open(src): void`<br/>`close(): void`<br/>`zoom(delta): void`<br/>`resetTransform(): void`<br/>`applyTransform(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • 基于原生 `<dialog>` 展示，CSS 显式覆写 UA 尺寸为 `100vw × 100vh`（透明 `::backdrop`）保证全屏居中<br/>• 缩放范围 `0.2x` ~ `8.0x`，滚轮 `0.15` / 按钮 `0.3`<br/>• 拖拽平移时临时禁用 CSS transition |
