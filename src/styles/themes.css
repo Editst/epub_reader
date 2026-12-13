@@ -197,13 +197,18 @@
 .drag-overlay-content p { font-size: 18px; font-weight: 600; }
 
 /* Native <dialog> modal backdrop resets */
-dialog.image-viewer-overlay,
-dialog.annotation-popup {
+dialog.image-viewer-overlay {
   border: none;
   padding: 0;
   color: inherit;
   max-width: none;
   max-height: none;
+}
+dialog.annotation-popup {
+  border: none;
+  padding: 0;
+  margin: 0;
+  color: inherit;
 }
 dialog.image-viewer-overlay:not([open]).is-hidden { display: none !important; }
 dialog.image-viewer-overlay::backdrop { background: transparent; }

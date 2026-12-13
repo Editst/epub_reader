@@ -29,7 +29,7 @@
     if (text.length < 150) return text;
     const start = Math.max(0, index - 75);
     const end = Math.min(text.length, index + matchLen + 75);
-    return '...' + text.slice(start, end) + '...';
+    return (start > 0 ? '...' : '') + text.slice(start, end) + (end < text.length ? '...' : '');
   }
 
   function cancelPendingFocus() {
@@ -73,6 +73,9 @@
           const query = searchInput.value.trim();
           if (query) doSearch(query);
         }
+      });
+      searchInput.addEventListener('input', () => {
+        if (!searchInput.value.trim()) clearSearchHighlight();
       });
     }
 
@@ -145,7 +148,6 @@
     isSearching = false;
     currentSearchId++;
     if (searchBtn) searchBtn.disabled = false;
-    clearSearchHighlight();
   }
 
   function reset() {
@@ -177,7 +179,8 @@
       if (!metrics || searchId !== currentSearchId || !isSearching || activeBook !== book) return;
 
       const corpus = metrics.corpus || [];
-      const lowerQuery = query.toLowerCase();
+      const normQuery = query.replace(/\u00a0/g, ' ');
+      const lowerQuery = normQuery.toLowerCase();
       let results = [];
       let lastYield = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
@@ -194,20 +197,28 @@
         }
 
         const ch = corpus[c];
+        const chLower = String(ch.lower || '').replace(/\u00a0/g, ' ');
+        const tocItem = typeof ReaderRuntime !== 'undefined' && ReaderRuntime.findTocItem
+          ? ReaderRuntime.findTocItem(activeBook?.toc || [], ch.href || '')
+          : null;
+        const chapterLabel = tocItem && typeof ReaderRuntime !== 'undefined' && ReaderRuntime.getTocItemLabel
+          ? ReaderRuntime.getTocItemLabel(tocItem)
+          : '';
         const hits = [];
         let pos = -1;
         let occ = 0;
-        while ((pos = ch.lower.indexOf(lowerQuery, pos + 1)) !== -1) {
-          const endPos = pos + query.length;
+        while ((pos = chLower.indexOf(lowerQuery, pos + 1)) !== -1) {
+          const endPos = pos + normQuery.length;
           hits.push({
             spineIndex: ch.spineIndex,
             href: ch.href,
+            chapterLabel,
             occurrenceIndex: occ++,
             query,
             text: ch.text.slice(pos, endPos),
             prefix: ch.text.slice(Math.max(0, pos - 32), pos),
             suffix: ch.text.slice(endPos, Math.min(ch.text.length, endPos + 32)),
-            excerpt: _buildExcerpt(ch.text, pos, query.length)
+            excerpt: _buildExcerpt(ch.text, pos, normQuery.length)
           });
           if (results.length + hits.length >= _SEARCH_MAX_RESULTS) break;
         }
@@ -243,7 +254,7 @@
   function renderPartialResults(newResults, query, searchId, activeBook = book) {
     if (searchId !== currentSearchId || !resultsList || !Array.isArray(newResults)) return;
 
-    const safeQuery = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const safeQuery = query.replace(/\u00a0/g, ' ').replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '[ \\u00a0]');
     const splitRegex = new RegExp(`(${safeQuery})`, 'gi');
     const testRegex = new RegExp(`^${safeQuery}$`, 'i');
 
@@ -255,10 +266,17 @@
       const itemEl = document.createElement('div');
       itemEl.className = 'bookmark-item search-result-item';
 
+      if (res.chapterLabel) {
+        const chapterEl = document.createElement('div');
+        chapterEl.className = 'search-result-chapter';
+        chapterEl.textContent = res.chapterLabel;
+        itemEl.appendChild(chapterEl);
+      }
+
       const textEl = document.createElement('div');
       textEl.className = 'bookmark-title search-result-text';
 
-      const parts = String(res.excerpt || '').trim().split(splitRegex);
+      const parts = String(res.excerpt || '').replace(/^\s+|\s+$/g, '').split(splitRegex);
       for (const part of parts) {
         if (testRegex.test(part)) {
           const mark = document.createElement('mark');

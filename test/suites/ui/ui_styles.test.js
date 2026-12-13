@@ -189,4 +189,17 @@ test.describe('样式与辅助类检查', () => {
       global.document = origDoc;
     }
   });
+
+  test.it('dialog.annotation-popup 不覆写 reader.css 宽高约束，且顶栏窄屏不溢出', () => {
+    const themesCss = fs.readFileSync('src/styles/themes.css', 'utf8');
+    const readerCss = fs.readFileSync('src/reader/reader.css', 'utf8');
+
+    const imgOverlayAndPopupCombined = /dialog\.image-viewer-overlay[\s\S]*?dialog\.annotation-popup\s*\{[^}]*max-width:\s*none/.test(themesCss);
+    assert.equal(imgOverlayAndPopupCombined, false, 'themes.css 不得对 dialog.annotation-popup 设置 max-width: none');
+    assert.match(themesCss, /dialog\.annotation-popup\s*\{[^}]*margin:\s*0/s, 'themes.css 应显式清除 dialog 默认 auto margin');
+
+    assert.match(readerCss, /\.toolbar-left\s*(?:,\s*\.toolbar-right)?\s*\{[^}]*min-width:\s*0/s, '.toolbar-left 需允许 flex 子项收缩以启用省略号截断');
+    assert.match(readerCss, /\.toolbar-right\s*\{[^}]*flex-shrink:\s*0/s, '.toolbar-right 按钮组应禁止被标题挤出视口');
+    assert.match(readerCss, /\.toolbar-btn\s*\{[^}]*flex-shrink:\s*0/s, '.toolbar-btn 应设 flex-shrink: 0');
+  });
 });

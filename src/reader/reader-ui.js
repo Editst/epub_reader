@@ -96,6 +96,7 @@
     let _reflowOwner = null;
     let _syncUnsubscribe = null;
     let _eventAbortController = null;
+    let _lastRepeatNavAt = 0;
     const _cleanups = [];
 
     function _getSignal() {
@@ -235,6 +236,10 @@
       if (dom.progressTime) dom.progressTime.textContent = text;
     }
 
+    function updateProgressLocation(text) {
+      if (dom.progressLocation) dom.progressLocation.textContent = text || '';
+    }
+
     function showLoading(show, message = '') {
       dom.loadingOverlay?.classList.toggle('is-hidden', !show);
       if (show && message && dom.loadingText) dom.loadingText.textContent = message;
@@ -247,6 +252,7 @@
       if (dom.bookTitleEl) dom.bookTitleEl.textContent = 'EPUB Reader';
       document.title = 'EPUB Reader';
       if (dom.chapterTitleEl) dom.chapterTitleEl.textContent = '';
+      updateProgressLocation('');
       updateBookmarkButtonState(false);
       if (dom.bottomBar) dom.bottomBar.classList.remove('is-visible');
       const rm = dom.readerMain;
@@ -591,13 +597,27 @@
         return;
       }
       if (e.altKey) return;
-      switch (e.key) {
-        case 'Escape':
+      const key = e.key;
+      const keyLower = String(key || '').toLowerCase();
+      switch (keyLower) {
+        case 'escape':
           e.preventDefault(); closeAllPanels(); break;
-        case 'ArrowLeft': case 'PageUp':
+        case 'arrowleft': case 'pageup':
+          if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+          if (e.repeat) {
+            const now = Date.now();
+            if (now - _lastRepeatNavAt < 120) return;
+            _lastRepeatNavAt = now;
+          }
           e.preventDefault(); e.stopImmediatePropagation();
           if (runtime) runtime.prev(); break;
-        case 'ArrowRight': case 'PageDown': case ' ':
+        case 'arrowright': case 'pagedown': case ' ':
+          if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+          if (e.repeat) {
+            const now = Date.now();
+            if (now - _lastRepeatNavAt < 120) return;
+            _lastRepeatNavAt = now;
+          }
           e.preventDefault(); e.stopImmediatePropagation();
           if (runtime) runtime.next(); break;
         case 'o':
@@ -1083,6 +1103,7 @@
       }
       _resizeBound = false;
       _visibilityBound = false;
+      _isRuntimeBound = false;
       if (_eventAbortController) {
         _eventAbortController.abort();
         _eventAbortController = null;
@@ -1111,6 +1132,7 @@
       updateChapterTitle,
       updateBookmarkButtonState,
       updateReadingStatsText,
+      updateProgressLocation,
       showLoading,
       showLoadError,
       updateProgress,

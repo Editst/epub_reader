@@ -3341,7 +3341,10 @@ test.describe('Reader 模块基础行为', () => {
     assert.equal(navigated[0].occurrenceIndex, 0);
 
     Search.closePanel();
-    assert.equal(searchSlotCalls.at(-1), null, '关闭面板时应清空 search-hit 高亮');
+    assert.equal(searchSlotCalls.includes(null), false, '关闭面板时应保留 search-hit 高亮以便阅读正文');
+    document.getElementById('search-input').value = '';
+    document.getElementById('search-input').dispatch('input');
+    assert.equal(searchSlotCalls.at(-1), null, '清空搜索输入时应清理 search-hit 高亮');
   });
 
   test.it('Search 两次搜索复用 ensureMetricsAndCorpus，点击仅传递出现次序 occurrenceIndex', async () => {
@@ -4229,6 +4232,117 @@ test.describe('Reader 模块基础行为', () => {
     assert.equal(document.getElementById('btn-bookmark').classList.contains('active'), false);
     assert.equal(document.getElementById('bottom-bar').classList.contains('is-visible'), false);
     void hlClosed;
+  });
+
+  test.it('Stage 4 P2: 快捷键避让 Shift+Arrow、节流 repeat 并支持 CapsLock；unmount 允许重绑；#progress-location 同步；Search/TOC/ImageViewer 边界全通过', async () => {
+    // 1. ReaderUi 键盘 Shift/repeat/CapsLock + unmount 重绑 + updateProgressLocation
+    const { document, elements } = createMockDocument([
+      'progress-slider', 'progress-current', 'progress-location', 'book-title', 'chapter-title',
+      'btn-bookmark', 'bottom-bar', 'reader-main', 'welcome-screen', 'loading-overlay', 'file-input',
+      'settings-panel', 'toc-sidebar', 'bookmarks-panel', 'search-panel', 'sidebar-overlay', 'epub-viewer'
+    ]);
+    const calls = [];
+    const state = { prefs: { theme: 'light', layout: 'paginated', spread: 'auto' }, isBookLoaded: true };
+    const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
+      document,
+      window: { document, addEventListener() {}, removeEventListener() {}, focus() {} },
+      chrome: { runtime: { getURL: (p) => p } },
+      Highlights: { closePanels() {} },
+      EpubStorage: { async savePreferences() {}, subscribeSync: () => () => {} }
+    });
+    const ui = ReaderUi.createReaderUi({ state });
+    ui.bindRuntime({
+      prev() { calls.push('prev'); },
+      next() { calls.push('next'); }
+    }, {});
+
+    ui.handleKeyNav({ key: 'ArrowRight', shiftKey: true, preventDefault() {}, stopImmediatePropagation() {} });
+    assert.deepEqual(calls, [], 'Shift+ArrowRight 应保留给原生选区，不得翻页');
+
+    ui.handleKeyNav({ key: 'ArrowRight', repeat: true, preventDefault() {}, stopImmediatePropagation() {} });
+    ui.handleKeyNav({ key: 'ArrowRight', repeat: true, preventDefault() {}, stopImmediatePropagation() {} });
+    assert.equal(calls.length, 1, '连续 repeat 翻页事件应在短窗口内节流');
+
+    ui.handleKeyNav({ key: 'S', preventDefault() {}, stopImmediatePropagation() {} });
+    assert.equal(elements.get('settings-panel').classList.contains('open'), true, 'CapsLock 大写 S 应能切换设置面板');
+
+    ui.updateProgressLocation('2 / 10');
+    assert.equal(document.getElementById('progress-location').textContent, '2 / 10');
+
+    let nextRuntimeBoundClicks = 0;
+    ui.unmount();
+    ui.bindRuntime({
+      prev() {},
+      next() { nextRuntimeBoundClicks++; }
+    }, {});
+    ui.handleKeyNav({ key: 'ArrowRight', preventDefault() {}, stopImmediatePropagation() {} });
+    assert.equal(nextRuntimeBoundClicks, 1, 'unmount 后重新 bindRuntime 应正常生效');
+    ui.unmount();
+
+    // 2. Search: NBSP 归一化、章节标题、closePanel 保留高亮、_buildExcerpt 首部无冗余 ... 与 <mark>
+    const searchDoc = createMockDocument([
+      'search-panel', 'sidebar-overlay', 'search-input', 'btn-do-search', 'search-results-list', 'search-status'
+    ]).document;
+    let clearedCount = 0;
+    const Search = loadIsolatedWindowExport('src/reader/search.js', 'Search', {
+      document: searchDoc,
+      ReaderRuntime: {
+        findTocItem: () => ({ label: '第一章 起源' }),
+        getTocItemLabel: (it) => it?.label || '',
+        safeNavigate: async () => true
+      }
+    });
+    Search.init();
+    const longPrefix = 'A'.repeat(200);
+    Search.mount({
+      book: {
+        toc: [{ href: 'ch1.xhtml', label: '第一章 起源' }],
+        async ensureMetricsAndCorpus() {
+          return {
+            corpus: [
+              { spineIndex: 0, href: 'ch1.xhtml', text: 'hello\u00a0world ' + longPrefix, lower: 'hello\u00a0world ' + longPrefix.toLowerCase() }
+            ]
+          };
+        }
+      },
+      renderer: {
+        setSearchHighlight(v) { if (v === null) clearedCount++; }
+      }
+    });
+    await Search.doSearch('hello world');
+    const resultItem = searchDoc.getElementById('search-results-list').querySelector('.search-result-item');
+    assert.ok(resultItem, 'NBSP 归一化后 hello world 应命中 hello\\u00a0world');
+    assert.equal(resultItem.querySelector('.search-result-chapter')?.textContent, '第一章 起源');
+    assert.equal(resultItem.querySelector('.search-result-text')?.textContent.startsWith('...'), false, '起始位置在 0 时不得在首部强行加 ...');
+    assert.ok(resultItem.querySelector('mark.search-highlight'), 'NBSP 命中在摘录中仍应包入 <mark>');
+
+    const clearedBeforeClose = clearedCount;
+    Search.closePanel();
+    assert.equal(clearedCount, clearedBeforeClose, '关闭搜索面板不应清除正文 search-hit 高亮');
+    Search.unmount();
+
+    // 3. TOC: mount({ book: null }) 不抛异常且安全归零
+    const tocDoc = createMockDocument(['toc-container', 'sidebar', 'sidebar-overlay']).document;
+    const TOC = loadIsolatedWindowExport('src/reader/toc.js', 'TOC', { document: tocDoc });
+    TOC.mount({ book: null, renderer: null });
+    assert.equal(TOC.book, null);
+    TOC.unmount();
+
+    // 4. ImageViewer: close() 调用 removeAttribute('src') 而非保留 src=""
+    const ivDoc = createMockDocument(['image-viewer', 'image-viewer-img', 'image-viewer-container', 'image-viewer-close', 'img-zoom-in', 'img-zoom-out', 'img-zoom-reset']).document;
+    let removedAttr = null;
+    const ivImg = ivDoc.getElementById('image-viewer-img');
+    const origRemoveAttr = ivImg.removeAttribute.bind(ivImg);
+    ivImg.removeAttribute = (name) => {
+      removedAttr = name;
+      return origRemoveAttr(name);
+    };
+    const ImageViewer = loadIsolatedWindowExport('src/reader/image-viewer.js', 'ImageViewer', { document: ivDoc });
+    ImageViewer.init();
+    ImageViewer.open('blob:img-1');
+    ImageViewer.close();
+    assert.equal(removedAttr, 'src', '关闭图片预览应 removeAttribute("src") 而非赋值空串触发文档自请求');
+    ImageViewer.unmount();
   });
 });
 

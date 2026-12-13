@@ -120,10 +120,17 @@ function _expandFragmentOrNodes(nodes) {
 function createMockElement(id = '', tagName = 'DIV') {
   let _textContent = '';
   let _innerHTML = '';
+  let _src = '';
+  let _hasSrc = false;
   const el = {
     id,
     tagName: tagName.toUpperCase(),
     _directText: '',
+    get src() { return _src; },
+    set src(val) {
+      _src = String(val ?? '');
+      _hasSrc = true;
+    },
     get textContent() {
       if (this.children && this.children.length > 0) {
         return (this._directText || '') + this.children.map((c) => c.textContent).join('');
@@ -210,6 +217,10 @@ function createMockElement(id = '', tagName = 'DIV') {
       }
     },
     setAttribute(name, value) {
+      if (name === 'src') {
+        this.src = value;
+        return;
+      }
       this[name] = value;
       if (name === 'disabled') this.disabled = value !== 'false' && value !== false;
       if (name.startsWith('data-')) {
@@ -218,6 +229,11 @@ function createMockElement(id = '', tagName = 'DIV') {
       }
     },
     removeAttribute(name) {
+      if (name === 'src') {
+        _src = '';
+        _hasSrc = false;
+        return;
+      }
       delete this[name];
       if (name === 'disabled') this.disabled = false;
       if (name.startsWith('data-')) {
@@ -226,6 +242,7 @@ function createMockElement(id = '', tagName = 'DIV') {
       }
     },
     getAttribute(name) {
+      if (name === 'src') return _hasSrc ? _src : null;
       if (name.startsWith('data-')) {
         const key = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
         return this.dataset && this.dataset[key] !== undefined ? this.dataset[key] : null;
@@ -236,6 +253,7 @@ function createMockElement(id = '', tagName = 'DIV') {
       return this.getAttribute(name);
     },
     hasAttribute(name) {
+      if (name === 'src') return _hasSrc;
       if (name.startsWith('data-')) {
         const key = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
         return Boolean(this.dataset && this.dataset[key] !== undefined);

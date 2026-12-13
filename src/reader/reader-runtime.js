@@ -377,13 +377,15 @@
       state.navLock         = false;
       appliedLayout         = null;
 
-      const { nativeBook, prefs, meta } = preflightData;
+      const { nativeBook, prefs, meta, renderer: preflightRenderer } = preflightData;
       const container = typeof ui.getViewerContainer === 'function'
         ? ui.getViewerContainer()
         : (typeof document !== 'undefined' ? document.getElementById('epub-viewer') : null);
-      const renderer = EpubRenderer.create(container);
+      const renderer = preflightRenderer || EpubRenderer.create(container);
       state.renderer = renderer;
-      const iframeReadyPromise = typeof renderer.mount === 'function' ? renderer.mount() : Promise.resolve();
+      const iframeReadyPromise = preflightRenderer
+        ? Promise.resolve()
+        : (typeof renderer.mount === 'function' ? renderer.mount() : Promise.resolve());
       if (typeof iframeReadyPromise?.catch === 'function') {
         iframeReadyPromise.catch((err) => {
           console.warn('[Runtime] renderer mount failed:', err);
@@ -656,6 +658,24 @@
       layoutSeq++;
       _assertOpenActive(openLifecycleSeq);
 
+      const hasActiveBook = Boolean(state.book || state.renderer);
+      let preflightRenderer = null;
+      let preflightMountPromise = Promise.resolve();
+      if (!hasActiveBook && typeof EpubRenderer !== 'undefined' && typeof EpubRenderer.create === 'function') {
+        const container = typeof ui.getViewerContainer === 'function'
+          ? ui.getViewerContainer()
+          : (typeof document !== 'undefined' ? document.getElementById('epub-viewer') : null);
+        preflightRenderer = EpubRenderer.create(container);
+        preflightMountPromise = typeof preflightRenderer.mount === 'function'
+          ? preflightRenderer.mount()
+          : Promise.resolve();
+        if (typeof preflightMountPromise?.catch === 'function') {
+          preflightMountPromise.catch((err) => {
+            console.warn('[Runtime] preflight renderer mount failed:', err);
+          });
+        }
+      }
+
       const migPromise = (typeof LegacyMigration !== 'undefined' && typeof LegacyMigration.migrateAnchorsIfNeeded === 'function')
         ? _attemptStorage('migrate legacy anchors', () => LegacyMigration.migrateAnchorsIfNeeded(EpubStorage), null)
         : Promise.resolve(null);
@@ -672,11 +692,21 @@
         console.warn('[Runtime] openBook preflight failed:', err);
       });
 
-      const [, prefs, meta, nativeBook] = await _runWithLifecycleAbort(
-        Promise.all([migPromise, prefsPromise, metaPromise, bookOpenPromise]),
-        openLifecycleSeq
-      );
-      _assertOpenActive(openLifecycleSeq);
+      let prefs;
+      let meta;
+      let nativeBook;
+      try {
+        [, prefs, meta, nativeBook] = await _runWithLifecycleAbort(
+          Promise.all([migPromise, prefsPromise, metaPromise, bookOpenPromise, preflightMountPromise]),
+          openLifecycleSeq
+        );
+        _assertOpenActive(openLifecycleSeq);
+      } catch (preflightErr) {
+        if (preflightRenderer) {
+          try { preflightRenderer.destroy?.(); } catch (destroyErr) { console.warn('[Runtime] destroy preflight renderer failed:', destroyErr); }
+        }
+        throw preflightErr;
+      }
 
       await _teardownActiveBookForReplacement();
       try {
@@ -688,9 +718,12 @@
           targetCfi,
           openStartedAt,
           openLifecycleSeq,
-          { nativeBook, prefs, meta }
+          { nativeBook, prefs, meta, renderer: preflightRenderer }
         );
       } catch (error) {
+        if (preflightRenderer && state.renderer !== preflightRenderer) {
+          try { preflightRenderer.destroy?.(); } catch (destroyErr) { console.warn('[Runtime] destroy preflight renderer failed:', destroyErr); }
+        }
         if (nativeBook && state.book !== nativeBook) {
           try { nativeBook.destroy?.(); } catch (destroyErr) { console.warn('[Runtime] destroy preflight book failed:', destroyErr); }
         }

@@ -59,7 +59,10 @@
 
     mount(context) {
       this.init();
-      if (!context?.book) return;
+      if (!context?.book) {
+        this.reset();
+        return;
+      }
       this.book = context.book;
       this.renderer = context.renderer || null;
       this.navigate = typeof context.navigate === 'function' ? context.navigate : null;
@@ -93,7 +96,9 @@
         ({ item, level }) => {
           const el = document.createElement('div');
           el.className = `toc-item toc-item-level-${level}`;
-          el.textContent = ReaderRuntime.getTocItemLabel(item);
+          el.textContent = typeof ReaderRuntime !== 'undefined' && ReaderRuntime.getTocItemLabel
+            ? ReaderRuntime.getTocItemLabel(item)
+            : (item?.label || '');
           const rawHref = item.href || '';
           el.dataset.href = rawHref;
           const hashIdx = rawHref.indexOf('#');
@@ -131,7 +136,7 @@
       const items = this.container.querySelectorAll('.toc-item');
       items.forEach((item) => {
         item.classList.remove('active');
-        if (!activeItem && ReaderRuntime.isTocHrefMatch(item.dataset.href, href)) {
+        if (!activeItem && typeof ReaderRuntime !== 'undefined' && ReaderRuntime.isTocHrefMatch?.(item.dataset.href, href)) {
           activeItem = item;
         }
       });

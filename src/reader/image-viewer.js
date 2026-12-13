@@ -179,7 +179,10 @@
         }
         this.overlay.classList.add('is-hidden');
       }
-      if (this.img) this.img.src = '';
+      if (this.img) {
+        if (typeof this.img.removeAttribute === 'function') this.img.removeAttribute('src');
+        else this.img.src = '';
+      }
       document.body?.classList.remove('image-viewer-open');
     },
 

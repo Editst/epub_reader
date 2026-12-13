@@ -145,10 +145,18 @@ html, body {
   transition: transform 0.3s ease, background 0.3s ease;
 }
 
-.toolbar-left, .toolbar-right {
+.toolbar-left {
   display: flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+}
+
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .toolbar-btn {
@@ -157,6 +165,7 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   background: transparent;
   border: none;
   border-radius: 10px;
@@ -615,6 +624,19 @@ html, body {
 
 .search-result-item {
   user-select: none;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.search-result-chapter {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
 .search-result-text {

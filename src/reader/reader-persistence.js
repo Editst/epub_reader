@@ -283,6 +283,14 @@
 
       updateReadingStats();
 
+      if (typeof ui.updateProgressLocation === 'function') {
+        if (Number.isInteger(location.page) && Number.isInteger(location.total) && location.total > 0) {
+          ui.updateProgressLocation(`${location.page} / ${location.total}`);
+        } else {
+          ui.updateProgressLocation('');
+        }
+      }
+
       // 章节标题 + TOC 高亮（同章连续翻页跳过冗余目录递归）
       const currentHref = location.href || '';
       const currentBookId = state.currentBookId || '';
