@@ -117,11 +117,15 @@
     _pending: null,
     _pendingAnchor: null,
     _lastBackupJson: null,
+    _migratedV5: false,
+    _anchorCheckedInSession: false,
 
     resetState() {
       this._pending = null;
       this._pendingAnchor = null;
       this._lastBackupJson = null;
+      this._migratedV5 = false;
+      this._anchorCheckedInSession = false;
     },
 
     getLastBackupJson() {
@@ -138,12 +142,16 @@
       let stepHint = 0;
       if (bangIdx >= 0) {
         const nums = Array.from(cfi.slice(bangIdx + 1).matchAll(/\/(\d+)/g)).map((m) => Number(m[1]));
-        if (nums.length > 0) stepHint = nums[0] + (nums[1] || 0) * 0.01;
+        if (nums.length > 0) {
+          const baseIdx = nums[0] === 4 && nums.length > 1 ? 1 : 0;
+          stepHint = nums[baseIdx] + (nums[baseIdx + 1] || 0) * 0.01;
+        }
       }
       return { s, stepHint };
     },
 
     async migrateAnchorsIfNeeded(storage) {
+      if (this._anchorCheckedInSession) return { skipped: true };
       if (!storage || typeof storage.getKv !== 'function') return { skipped: true };
       if (this._pendingAnchor) return this._pendingAnchor;
       const task = this._runAnchorMigration(storage).finally(() => {
@@ -155,7 +163,10 @@
 
     async _runAnchorMigration(storage) {
       const done = await storage.getKv(KV_KEY_MIGRATED_ANCHOR_V1);
-      if (done === true) return { skipped: true };
+      if (done === true) {
+        this._anchorCheckedInSession = true;
+        return { skipped: true };
+      }
 
       const [books, allHighlights] = await Promise.all([
         storage.getShelfSnapshot(),
@@ -183,11 +194,14 @@
         return { skipped: false, convertedHighlights: 0, convertedBookmarks: 0 };
       }
 
-      // 转换前自动生成可读 JSON 备份快照
+      // 转换前自动生成可读 JSON 备份快照（不覆盖首次完整备份）
       const backupJson = await storage.exportBackupJson();
       this._lastBackupJson = backupJson;
       try {
-        await storage.setKv(KV_KEY_BACKUP_ANCHOR_V1, JSON.parse(backupJson));
+        const existingBackup = await storage.getKv(KV_KEY_BACKUP_ANCHOR_V1);
+        if (!existingBackup) {
+          await storage.setKv(KV_KEY_BACKUP_ANCHOR_V1, JSON.parse(backupJson));
+        }
       } catch (err) {
         console.warn('[LegacyMigration] store anchor backup failed:', err);
       }
@@ -195,6 +209,7 @@
       const canParseBooks = typeof EpubBook !== 'undefined' && typeof EpubAnchor !== 'undefined' && typeof DOMParser === 'function';
       let convertedHighlights = 0;
       let convertedBookmarks = 0;
+      let hasUnmigratedEvicted = false;
 
       const bookIds = new Set([...Object.keys(allHighlights), ...bookBookmarks.keys()]);
       for (const bookId of bookIds) {
@@ -205,20 +220,6 @@
         if (legacyHls.length === 0 && legacyBms.length === 0) continue;
 
         let nativeBook = null;
-        const chapterIndexCache = new Map();
-        const getChapterIndex = async (s) => {
-          if (chapterIndexCache.has(s)) return chapterIndexCache.get(s);
-          if (!nativeBook || s < 0 || s >= nativeBook.spine.length) return null;
-          const html = await nativeBook.getSectionRawHtml(s);
-          let doc = new DOMParser().parseFromString(html || '', 'application/xhtml+xml');
-          if (doc.querySelector('parsererror')) {
-            doc = new DOMParser().parseFromString(html || '', 'text/html');
-          }
-          const idx = EpubAnchor.buildTextIndex(doc.body || doc.documentElement);
-          chapterIndexCache.set(s, idx);
-          return idx;
-        };
-
         try {
           if (canParseBooks) {
             const fileRec = await storage.getFile(bookId);
@@ -227,115 +228,15 @@
               nativeBook = await EpubBook.open(blob);
             }
           }
-
-          if (legacyHls.length > 0 && nativeBook) {
-            const nextHls = [];
-            for (const hl of hls) {
-              if (Number.isInteger(hl.s) && Number.isInteger(hl.o) && Number.isInteger(hl.e)) {
-                nextHls.push(hl);
-                continue;
-              }
-              const cfiInfo = this.parseLegacyCfiInfo(hl.legacyCfi || hl.cfi);
-              let s = cfiInfo ? Math.min(nativeBook.spine.length - 1, cfiInfo.s) : 0;
-              let idx = await getChapterIndex(s);
-              const queryText = String(hl.text || '');
-              const _findMatchInIndex = (indexObj) => {
-                if (!indexObj || !queryText) return null;
-                const matches = [];
-                let pos = -1;
-                while ((pos = indexObj.text.indexOf(queryText, pos + 1)) !== -1) {
-                  matches.push({ o: pos, e: pos + queryText.length });
-                }
-                if (matches.length === 0) {
-                  const norm = queryText.replace(/\s+/g, ' ').trim();
-                  if (norm) {
-                    const re = new RegExp(norm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '\\s+'), 'g');
-                    let m;
-                    while ((m = re.exec(indexObj.text)) !== null) {
-                      matches.push({ o: m.index, e: m.index + m[0].length });
-                    }
-                  }
-                }
-                if (matches.length === 1) return matches[0];
-                if (matches.length > 1) {
-                  const targetRatio = cfiInfo ? Math.min(1, cfiInfo.stepHint / 40) : 0;
-                  const targetOff = targetRatio * indexObj.totalLength;
-                  return matches.reduce((best, cand) =>
-                    Math.abs(cand.o - targetOff) < Math.abs(best.o - targetOff) ? cand : best
-                  );
-                }
-                return null;
-              };
-
-              let matched = _findMatchInIndex(idx);
-              if (!matched && queryText) {
-                for (let altS = 0; altS < nativeBook.spine.length; altS++) {
-                  if (altS === s) continue;
-                  const raw = await nativeBook.getSectionRawHtml(altS);
-                  if (!raw || !raw.includes(queryText.slice(0, Math.min(queryText.length, 24)))) continue;
-                  const altIdx = await getChapterIndex(altS);
-                  const altMatch = _findMatchInIndex(altIdx);
-                  if (altMatch) {
-                    s = altS;
-                    idx = altIdx;
-                    matched = altMatch;
-                    break;
-                  }
-                }
-              }
-
-              if (matched) {
-                const quote = EpubAnchor.extractQuote(idx, matched.o, matched.e);
-                const id = EpubAnchor.encodeRange(s, matched.o, matched.e);
-                nextHls.push({
-                  ...hl,
-                  bookId,
-                  id,
-                  s,
-                  o: matched.o,
-                  e: matched.e,
-                  text: quote.text || hl.text,
-                  prefix: quote.prefix,
-                  suffix: quote.suffix,
-                  legacyCfi: hl.legacyCfi || hl.cfi,
-                  cfi: id
-                });
-                convertedHighlights++;
-              } else {
-                nextHls.push(hl);
-              }
-            }
-            await storage.saveHighlights(bookId, nextHls);
+          if (!nativeBook) {
+            hasUnmigratedEvicted = true;
+            continue;
           }
-
-          if (legacyBms.length > 0 && nativeBook) {
-            const nextBms = [];
-            for (const bm of bms) {
-              if (Number.isInteger(bm.s) && Number.isInteger(bm.o)) {
-                nextBms.push(bm);
-                continue;
-              }
-              const cfiInfo = this.parseLegacyCfiInfo(bm.legacyCfi || bm.cfi);
-              const pct = Number.isFinite(Number(bm.progress)) ? Number(bm.progress) / 100 : 0;
-              const fallback = nativeBook.anchorFromProgress(pct);
-              const s = cfiInfo ? Math.min(nativeBook.spine.length - 1, cfiInfo.s) : fallback.s;
-              const idx = await getChapterIndex(s);
-              const o = idx ? Math.floor(idx.totalLength * (cfiInfo ? Math.min(0.95, cfiInfo.stepHint / 40) : fallback.ratio)) : 0;
-              const id = EpubAnchor.encodePoint(s, o);
-              nextBms.push({
-                ...bm,
-                bookId,
-                id,
-                s,
-                o,
-                legacyCfi: bm.legacyCfi || bm.cfi,
-                cfi: id
-              });
-              convertedBookmarks++;
-            }
-            await storage.saveBookmarks(bookId, nextBms);
-          }
+          const res = await this._migrateSingleBookAnchors(storage, bookId, nativeBook, hls, bms);
+          convertedHighlights += res.convertedHighlights;
+          convertedBookmarks += res.convertedBookmarks;
         } catch (err) {
+          hasUnmigratedEvicted = true;
           console.warn('[LegacyMigration] anchor migration failed for book:', bookId, err);
         } finally {
           if (nativeBook && typeof nativeBook.destroy === 'function') {
@@ -344,11 +245,213 @@
         }
       }
 
-      await storage.setKv(KV_KEY_MIGRATED_ANCHOR_V1, true);
+      this._anchorCheckedInSession = true;
+      if (!hasUnmigratedEvicted) {
+        await storage.setKv(KV_KEY_MIGRATED_ANCHOR_V1, true);
+      }
+      return { skipped: false, convertedHighlights, convertedBookmarks, hasUnmigratedEvicted };
+    },
+
+    async migrateBookAnchorsIfNeeded(storage, bookId, nativeBook) {
+      if (!storage || !bookId || !nativeBook) return { skipped: true };
+      if (typeof EpubAnchor === 'undefined' || typeof DOMParser !== 'function') return { skipped: true };
+      const [hls, bms] = await Promise.all([
+        storage.getHighlights(bookId),
+        storage.getBookmarks(bookId)
+      ]);
+      const hasLegacyHls = (hls || []).some((h) => !Number.isInteger(h.s) || !Number.isInteger(h.o));
+      const hasLegacyBms = (bms || []).some((b) => !Number.isInteger(b.s) || !Number.isInteger(b.o));
+      if (!hasLegacyHls && !hasLegacyBms) return { skipped: true };
+      return this._migrateSingleBookAnchors(storage, bookId, nativeBook, hls, bms);
+    },
+
+    async _migrateSingleBookAnchors(storage, bookId, nativeBook, hls, bms) {
+      const legacyHls = (hls || []).filter((h) => !Number.isInteger(h.s) || !Number.isInteger(h.o));
+      const legacyBms = (bms || []).filter((b) => !Number.isInteger(b.s) || !Number.isInteger(b.o));
+      if (legacyHls.length === 0 && legacyBms.length === 0) {
+        return { skipped: true, convertedHighlights: 0, convertedBookmarks: 0 };
+      }
+
+      const chapterIndexCache = new Map();
+      const getChapterIndex = async (s) => {
+        if (chapterIndexCache.has(s)) return chapterIndexCache.get(s);
+        if (!nativeBook || s < 0 || s >= nativeBook.spine.length) return null;
+        const html = await nativeBook.getSectionRawHtml(s);
+        let doc = new DOMParser().parseFromString(html || '', 'application/xhtml+xml');
+        if (doc.querySelector('parsererror')) {
+          doc = new DOMParser().parseFromString(html || '', 'text/html');
+        }
+        if (typeof doc.querySelectorAll === 'function') {
+          doc.querySelectorAll('script, style, noscript, template').forEach((el) => el.remove?.());
+        }
+        const idx = EpubAnchor.buildTextIndex(doc.body || doc.documentElement);
+        chapterIndexCache.set(s, idx);
+        return idx;
+      };
+
+      const _allocUniqueId = (baseId, usedIds) => {
+        if (!usedIds.has(baseId)) {
+          usedIds.add(baseId);
+          return baseId;
+        }
+        let n = 2;
+        while (usedIds.has(`${baseId}#${n}`)) n++;
+        const unique = `${baseId}#${n}`;
+        usedIds.add(unique);
+        return unique;
+      };
+
+      let convertedHighlights = 0;
+      let convertedBookmarks = 0;
+
+      if (legacyHls.length > 0) {
+        const convertedByOrigKey = new Map();
+        const usedIds = new Set();
+        for (const hl of hls) {
+          if (Number.isInteger(hl.s) && Number.isInteger(hl.o) && Number.isInteger(hl.e)) {
+            if (hl.id) usedIds.add(hl.id);
+          }
+        }
+        for (const hl of legacyHls) {
+          const origKey = hl.id || hl.cfi || hl.legacyCfi;
+          const cfiInfo = this.parseLegacyCfiInfo(hl.legacyCfi || hl.cfi);
+          let s = cfiInfo ? Math.min(nativeBook.spine.length - 1, cfiInfo.s) : 0;
+          let idx = await getChapterIndex(s);
+          const queryText = String(hl.text || '');
+          const _findMatchInIndex = (indexObj) => {
+            if (!indexObj || !queryText) return null;
+            const matches = [];
+            let pos = -1;
+            while ((pos = indexObj.text.indexOf(queryText, pos + 1)) !== -1) {
+              matches.push({ o: pos, e: pos + queryText.length });
+            }
+            if (matches.length === 0) {
+              const norm = queryText.replace(/\s+/g, ' ').trim();
+              if (norm) {
+                const re = new RegExp(norm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '\\s+'), 'g');
+                let m;
+                while ((m = re.exec(indexObj.text)) !== null) {
+                  matches.push({ o: m.index, e: m.index + m[0].length });
+                }
+              }
+            }
+            if (matches.length === 1) return matches[0];
+            if (matches.length > 1) {
+              const targetRatio = cfiInfo ? Math.min(1, cfiInfo.stepHint / 40) : 0;
+              const targetOff = targetRatio * indexObj.totalLength;
+              return matches.reduce((best, cand) =>
+                Math.abs(cand.o - targetOff) < Math.abs(best.o - targetOff) ? cand : best
+              );
+            }
+            return null;
+          };
+
+          let matched = _findMatchInIndex(idx);
+          if (!matched && queryText) {
+            for (let altS = 0; altS < nativeBook.spine.length; altS++) {
+              if (altS === s) continue;
+              const raw = await nativeBook.getSectionRawHtml(altS);
+              if (!raw || !raw.includes(queryText.slice(0, Math.min(queryText.length, 24)))) continue;
+              const altIdx = await getChapterIndex(altS);
+              const altMatch = _findMatchInIndex(altIdx);
+              if (altMatch) {
+                s = altS;
+                idx = altIdx;
+                matched = altMatch;
+                break;
+              }
+            }
+          }
+
+          if (matched) {
+            const quote = EpubAnchor.extractQuote(idx, matched.o, matched.e);
+            const anchorId = EpubAnchor.encodeRange(s, matched.o, matched.e);
+            const id = _allocUniqueId(anchorId, usedIds);
+            convertedByOrigKey.set(origKey, {
+              ...hl,
+              bookId,
+              id,
+              s,
+              o: matched.o,
+              e: matched.e,
+              text: quote.text || hl.text,
+              prefix: quote.prefix,
+              suffix: quote.suffix,
+              legacyCfi: hl.legacyCfi || hl.cfi,
+              cfi: anchorId
+            });
+            convertedHighlights++;
+          }
+        }
+        if (convertedHighlights > 0) {
+          if (typeof storage.updateHighlights === 'function') {
+            await storage.updateHighlights(bookId, (current) =>
+              current.map((item) => {
+                const key = item.id || item.cfi || item.legacyCfi;
+                return convertedByOrigKey.get(key) || item;
+              })
+            );
+          } else {
+            await storage.saveHighlights(bookId, hls.map((item) => {
+              const key = item.id || item.cfi || item.legacyCfi;
+              return convertedByOrigKey.get(key) || item;
+            }));
+          }
+        }
+      }
+
+      if (legacyBms.length > 0) {
+        const convertedByOrigKey = new Map();
+        const usedIds = new Set();
+        for (const bm of bms) {
+          if (Number.isInteger(bm.s) && Number.isInteger(bm.o)) {
+            if (bm.id) usedIds.add(bm.id);
+          }
+        }
+        for (const bm of legacyBms) {
+          const origKey = bm.id || bm.cfi || bm.legacyCfi;
+          const cfiInfo = this.parseLegacyCfiInfo(bm.legacyCfi || bm.cfi);
+          const rawProg = Number(bm.progress);
+          const pct = Number.isFinite(rawProg) ? (rawProg > 1 ? rawProg / 100 : rawProg) : 0;
+          const fallback = nativeBook.anchorFromProgress(pct);
+          const s = cfiInfo ? Math.min(nativeBook.spine.length - 1, cfiInfo.s) : fallback.s;
+          const idx = await getChapterIndex(s);
+          const o = idx ? Math.floor(idx.totalLength * (cfiInfo ? Math.min(0.95, cfiInfo.stepHint / 40) : fallback.ratio)) : 0;
+          const anchorId = EpubAnchor.encodePoint(s, o);
+          const id = _allocUniqueId(anchorId, usedIds);
+          convertedByOrigKey.set(origKey, {
+            ...bm,
+            bookId,
+            id,
+            s,
+            o,
+            legacyCfi: bm.legacyCfi || bm.cfi,
+            cfi: anchorId
+          });
+          convertedBookmarks++;
+        }
+        if (convertedBookmarks > 0) {
+          if (typeof storage.updateBookmarks === 'function') {
+            await storage.updateBookmarks(bookId, (current) =>
+              current.map((item) => {
+                const key = item.id || item.cfi || item.legacyCfi;
+                return convertedByOrigKey.get(key) || item;
+              })
+            );
+          } else {
+            await storage.saveBookmarks(bookId, bms.map((item) => {
+              const key = item.id || item.cfi || item.legacyCfi;
+              return convertedByOrigKey.get(key) || item;
+            }));
+          }
+        }
+      }
+
       return { skipped: false, convertedHighlights, convertedBookmarks };
     },
 
     async ensureMigrated(storage) {
+      if (this._migratedV5) return { skipped: true };
       if (!storage || typeof storage._connectRaw !== 'function') return { skipped: true };
       if (this._pending) return this._pending;
       const task = this._runMigration(storage).finally(() => {
@@ -362,6 +465,7 @@
       const db = await storage._connectRaw();
       const alreadyMigrated = await storage._kvGet(db, KV_KEY_MIGRATED_V5);
       if (alreadyMigrated === true) {
+        this._migratedV5 = true;
         return { skipped: true };
       }
 
@@ -526,42 +630,56 @@
         if (db.objectStoreNames.contains('locations')) storeNames.push('locations');
       }
 
-      await new Promise((resolve, reject) => {
+      const skippedByRace = await new Promise((resolve, reject) => {
+        let raced = false;
         const tx = db.transaction(storeNames, 'readwrite');
         const kvStore = tx.objectStore('kv');
         const booksStore = tx.objectStore('books');
         const hlStore = tx.objectStore('highlights');
         const bmStore = tx.objectStore('bookmarks');
 
-        if (allChrome.preferences && typeof allChrome.preferences === 'object' && !Array.isArray(allChrome.preferences)) {
-          kvStore.put({ key: 'preferences', value: allChrome.preferences });
-        }
-        if (backupSnapshot) {
-          kvStore.put({ key: KV_KEY_BACKUP_V4, value: backupSnapshot });
-        }
-        kvStore.put({ key: KV_KEY_MIGRATED_V5, value: true });
+        const checkReq = kvStore.get(KV_KEY_MIGRATED_V5);
+        checkReq.onsuccess = () => {
+          if (checkReq.result?.value === true) {
+            raced = true;
+            return;
+          }
 
-        for (const rec of bookRecords.values()) {
-          booksStore.put(rec);
-        }
-        for (const rec of highlightRecords) {
-          hlStore.put(rec);
-        }
-        for (const rec of bookmarkRecords) {
-          bmStore.put(rec);
-        }
+          if (allChrome.preferences && typeof allChrome.preferences === 'object' && !Array.isArray(allChrome.preferences)) {
+            kvStore.put({ key: 'preferences', value: allChrome.preferences });
+          }
+          if (backupSnapshot) {
+            kvStore.put({ key: KV_KEY_BACKUP_V4, value: backupSnapshot });
+          }
+          kvStore.put({ key: KV_KEY_MIGRATED_V5, value: true });
 
-        // 清理已标记删除墓碑在 IDB 中的孤立二进制/封面/locations
-        for (const deletedId of deletedSet) {
-          if (storeNames.includes('files')) tx.objectStore('files').delete(deletedId);
-          if (storeNames.includes('covers')) tx.objectStore('covers').delete(deletedId);
-          if (storeNames.includes('locations')) tx.objectStore('locations').delete(deletedId);
-        }
+          for (const rec of bookRecords.values()) {
+            booksStore.put(rec);
+          }
+          for (const rec of highlightRecords) {
+            hlStore.put(rec);
+          }
+          for (const rec of bookmarkRecords) {
+            bmStore.put(rec);
+          }
 
-        tx.oncomplete = () => resolve();
+          // 清理已标记删除墓碑在 IDB 中的孤立二进制/封面/locations
+          for (const deletedId of deletedSet) {
+            if (storeNames.includes('files')) tx.objectStore('files').delete(deletedId);
+            if (storeNames.includes('covers')) tx.objectStore('covers').delete(deletedId);
+            if (storeNames.includes('locations')) tx.objectStore('locations').delete(deletedId);
+          }
+        };
+
+        tx.oncomplete = () => resolve(raced);
         tx.onerror = () => reject(tx.error || new Error('[LegacyMigration] migration transaction failed'));
         tx.onabort = () => reject(tx.error || new Error('[LegacyMigration] migration transaction aborted'));
       });
+
+      this._migratedV5 = true;
+      if (skippedByRace) {
+        return { skipped: true };
+      }
 
       return {
         skipped: false,

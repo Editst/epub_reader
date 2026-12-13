@@ -157,12 +157,15 @@ const Utils = {
    * 验证并标准化 CSS 颜色值，防止 CSS 注入。
    *
    * @param {string} colorStr
-   * @returns {string} 合法的颜色值，或默认值 '#ffeb3b'
+   * @returns {string} 合法的十六进制颜色值或 'transparent'，无效/空值返回默认值 '#ffeb3b'
    */
   sanitizeColor(colorStr) {
-    if (!colorStr || colorStr === 'transparent') return colorStr || 'transparent';
-    return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(colorStr)
-      ? colorStr
+    if (typeof colorStr !== 'string') return '#ffeb3b';
+    const trimmed = colorStr.trim();
+    if (!trimmed) return '#ffeb3b';
+    if (trimmed === 'transparent') return 'transparent';
+    return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed)
+      ? trimmed
       : '#ffeb3b';
   },
 

@@ -16,6 +16,7 @@
     _loadSeq: 0,
     _cachedBookId: '',
     _cachedBookmarks: null,
+    _syncUnsub: null,
 
     init() {
       this.panel = document.getElementById('bookmarks-panel');
@@ -69,9 +70,43 @@
       this.panelController = context.panelController || null;
       this.bookEpoch = context.bookEpoch || '';
       this.setBook(context.bookId, context.renderer);
+      if (this._syncUnsub) {
+        this._syncUnsub();
+        this._syncUnsub = null;
+      }
+      if (typeof EpubStorage !== 'undefined' && typeof EpubStorage.subscribeSync === 'function') {
+        this._syncUnsub = EpubStorage.subscribeSync((msg) => {
+          if (msg && msg.type === 'bookmarks' && msg.bookId && msg.bookId === this.bookId) {
+            this._syncFromStorage().catch((err) => {
+              console.warn('[Bookmarks] cross-tab sync failed:', err);
+            });
+          }
+        });
+      }
+    },
+
+    async _syncFromStorage() {
+      const bookId = this.bookId;
+      if (!bookId) return;
+      await this.loadBookmarks();
+      if (bookId !== this.bookId) return;
+      const loc = this.renderer?.getCurrentLocation?.();
+      if (loc && loc.anchor && this.panelController?.updateBookmarkButtonState) {
+        const progress = Number.isFinite(loc.percentage) ? Math.min(1, Math.max(0, loc.percentage / 100)) : null;
+        const tocItem = typeof ReaderRuntime !== 'undefined' ? ReaderRuntime.findTocItem(this.renderer?.book?.toc || [], loc.href || '') : null;
+        const chapterName = typeof ReaderRuntime !== 'undefined' ? ReaderRuntime.getTocItemLabel(tocItem) : '';
+        const active = await this.isBookmarked(loc.anchor, chapterName, progress);
+        if (bookId === this.bookId) {
+          this.panelController.updateBookmarkButtonState(active);
+        }
+      }
     },
 
     unmount() {
+      if (this._syncUnsub) {
+        this._syncUnsub();
+        this._syncUnsub = null;
+      }
       this.reset();
     },
 

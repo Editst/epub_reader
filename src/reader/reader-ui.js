@@ -98,7 +98,6 @@
     let _dragOverHandler = null;
     let _dragLeaveHandler = null;
     let _dropHandler = null;
-    let _storageOnChangedHandler = null;
     let _syncUnsubscribe = null;
     let _visibilityHandler = null;
     let _eventAbortController = null;
@@ -955,14 +954,6 @@
         });
       }
       _bindVisibilitySync();
-
-      if (typeof chrome !== 'undefined' && chrome.storage?.onChanged?.addListener) {
-        _storageOnChangedHandler = (changes, area) => {
-          if (area !== 'local' || !changes.preferences?.newValue) return;
-          _applyExternalPreferences(changes.preferences.newValue);
-        };
-        chrome.storage.onChanged.addListener(_storageOnChangedHandler);
-      }
     }
 
     // ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -1014,14 +1005,6 @@
         _syncUnsubscribe = null;
       }
       _visibilityHandler = null;
-      if (_storageOnChangedHandler && typeof chrome !== 'undefined' && chrome.storage?.onChanged?.removeListener) {
-        try {
-          chrome.storage.onChanged.removeListener(_storageOnChangedHandler);
-        } catch (e) {
-          console.warn('[ReaderUi] remove storage.onChanged listener failed:', e);
-        }
-        _storageOnChangedHandler = null;
-      }
       state.isResizing = false;
       state.isRestoringPosition = false;
     }

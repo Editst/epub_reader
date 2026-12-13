@@ -19,6 +19,7 @@
   let _isMouseDownBound = false;
   let _contextSeq = 0;
   let _rendererUnsubs = [];
+  let _syncUnsub = null;
 
   let toolbar = null;
   let btnAddNote = null;
@@ -389,12 +390,43 @@
 
   function mount(context) {
     init();
+    if (_syncUnsub) {
+      _syncUnsub();
+      _syncUnsub = null;
+    }
     if (!context) return;
     setBookDetails(context.bookId, context.renderer, context.bookEpoch || '');
+    if (typeof EpubStorage !== 'undefined' && typeof EpubStorage.subscribeSync === 'function') {
+      _syncUnsub = EpubStorage.subscribeSync((msg) => {
+        if (msg && msg.type === 'highlights' && msg.bookId && msg.bookId === _bookId) {
+          _reloadHighlightsFromStorage().catch((err) => {
+            console.warn('[Highlights] cross-tab sync failed:', err);
+          });
+        }
+      });
+    }
+  }
+
+  async function _reloadHighlightsFromStorage() {
+    const contextSeq = _contextSeq;
+    const bookId = _bookId;
+    const renderer = _renderer;
+    if (!bookId || !renderer) return;
+    const loaded = await EpubStorage.getHighlights(bookId) || [];
+    if (!isCurrentContext(contextSeq, bookId, renderer)) return;
+    highlights = loaded.map((h) => ({
+      ...h,
+      color: h.color === 'transparent' ? 'transparent' : Utils.resolveDisplayColor(h.color)
+    }));
+    _repaintRenderer();
   }
 
   function unmount() {
     _contextSeq++;
+    if (_syncUnsub) {
+      _syncUnsub();
+      _syncUnsub = null;
+    }
     _clearRendererSubscriptions();
     _bookId = '';
     _bookEpoch = '';

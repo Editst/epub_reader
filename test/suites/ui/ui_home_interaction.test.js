@@ -158,7 +158,13 @@ function loadHomeInSandbox({ mockStorage = {}, mockPrefs = {} } = {}) {
     }
   };
 
-  const storageListeners = [];
+  const syncListeners = [];
+  if (typeof defaultStorage.subscribeSync !== 'function') {
+    defaultStorage.subscribeSync = (fn) => {
+      syncListeners.push(fn);
+      return () => {};
+    };
+  }
   const homeCode = fs.readFileSync('src/home/home.js', 'utf8');
   const context = vm.createContext({
     ...windowMock,
@@ -185,8 +191,9 @@ function loadHomeInSandbox({ mockStorage = {}, mockPrefs = {} } = {}) {
     btnSortTime,
     savedPreferences,
     windowMock,
-    triggerStorageChanged: (changes) => {
-      storageListeners.forEach((fn) => fn(changes, 'local'));
+    triggerStorageChanged: (msg) => {
+      const payload = msg && msg.type ? msg : { type: 'shelf' };
+      syncListeners.forEach((fn) => fn(payload));
     },
     dispatchReady: async () => {
       document.dispatchEvent('DOMContentLoaded');
@@ -373,10 +380,12 @@ test.describe('Home 书架页 UI 交互行为测试', () => {
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(storageReadCount, initialCount, '存储未变脏时不应重复加载');
 
-    // 2. 模拟 storage 变更标记为脏
-    triggerStorageChanged({ recentBooks: { newValue: [] } });
+    // 2. 模拟切到后台后接收同步事件标记为脏
+    document.visibilityState = 'hidden';
+    triggerStorageChanged({ type: 'shelf' });
 
     // 3. 再次切到 visible 时应触发重新加载
+    document.visibilityState = 'visible';
     document.dispatchEvent('visibilitychange');
     await new Promise((r) => setTimeout(r, 20));
     assert.ok(storageReadCount > initialCount, '存储变脏后切到 visible 应重新加载');

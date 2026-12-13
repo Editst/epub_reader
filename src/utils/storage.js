@@ -102,6 +102,14 @@
       }
 
       const connectionPromise = new Promise((resolve, reject) => {
+        let blockedTimer = null;
+        const clearBlockedTimer = () => {
+          if (blockedTimer !== null) {
+            clearTimeout(blockedTimer);
+            blockedTimer = null;
+          }
+        };
+
         request.onupgradeneeded = (e) => {
           const db = e.target.result;
           const oldVersion = e.oldVersion || 0;
@@ -138,6 +146,7 @@
         };
 
         request.onsuccess = (e) => {
+          clearBlockedTimer();
           const db = e.target.result;
           const invalidateConnection = () => {
             if (this._dbPromise === connectionPromise) this._dbPromise = null;
@@ -157,9 +166,18 @@
 
         request.onblocked = () => {
           console.warn('[Storage] IDB open blocked by open connections in other tabs');
+          if (blockedTimer === null) {
+            blockedTimer = setTimeout(() => {
+              blockedTimer = null;
+              if (this._dbPromise === connectionPromise) this._dbPromise = null;
+              this._recordConnectionFailure();
+              reject(new Error('[Storage] IDB open blocked timeout'));
+            }, 5000);
+          }
         };
 
         request.onerror = (e) => {
+          clearBlockedTimer();
           if (this._dbPromise === connectionPromise) this._dbPromise = null;
           this._recordConnectionFailure();
           reject(e.target.error);
@@ -245,8 +263,11 @@
     subscribeBookDeletion(callback) {
       if (typeof callback !== 'function') return () => {};
       return this.subscribeSync((msg) => {
-        if (msg && msg.type === 'book-deleted' && msg.bookId) {
+        if (!msg) return;
+        if (msg.type === 'book-deleted' && msg.bookId) {
           callback(msg.bookId);
+        } else if (msg.type === 'shelf' && msg.cleared === true) {
+          callback('*');
         }
       });
     },
@@ -408,6 +429,14 @@
       });
     },
 
+    async touchBookOpened(bookId, expectedEpoch = undefined) {
+      if (!bookId) return undefined;
+      return this._mutateBookRecord(bookId, expectedEpoch, (current) => {
+        current.lastOpened = Date.now();
+        return current;
+      }, false);
+    },
+
     async saveBookIdentity(bookId, identity, expectedEpoch = undefined) {
       if (!bookId || !this._isRecord(identity)) return undefined;
       return this._mutateBookRecord(bookId, expectedEpoch, (current) => {
@@ -530,7 +559,7 @@
     async flushSessionBundle(bookId, bundle = {}, expectedEpoch = undefined) {
       if (!bookId || !this._isRecord(bundle)) return undefined;
       const { pos, readingSeconds, speedSample, speedPatch } = bundle;
-      return this._mutateBookRecord(bookId, expectedEpoch, (current) => {
+      const updated = await this._mutateBookRecord(bookId, expectedEpoch, (current) => {
         const anchor = pos && (pos.anchor || pos.cfi);
         if (pos && typeof anchor === 'string' && anchor && !this._isStalePositionWrite(current, pos.observedAt)) {
           current.pos = {
@@ -548,6 +577,10 @@
           if (delta > 0) current.time = (Number.isFinite(current.time) ? current.time : 0) + delta;
         }
 
+        if (pos || (Number.isFinite(readingSeconds) && readingSeconds > 0) || speedSample || speedPatch) {
+          current.lastOpened = Date.now();
+        }
+
         const currentSpeed = current.speed || this._createDefaultSpeed();
         if (
           speedSample &&
@@ -559,16 +592,22 @@
             sampledSeconds: currentSpeed.sampledSeconds + speedSample.sampledSeconds,
             sampledProgress: currentSpeed.sampledProgress + speedSample.sampledProgress
           };
-        } else if (speedPatch && this._isRecord(speedPatch)) {
+        }
+        if (speedPatch && this._isRecord(speedPatch)) {
+          const baseSpeed = current.speed || currentSpeed;
           current.speed = {
-            sampledSeconds:     speedPatch.sampledSeconds     ?? currentSpeed.sampledSeconds,
-            sampledProgress:    speedPatch.sampledProgress    ?? currentSpeed.sampledProgress,
-            contentUnitCount:   speedPatch.contentUnitCount   ?? currentSpeed.contentUnitCount,
-            contentUnitVersion: speedPatch.contentUnitVersion ?? currentSpeed.contentUnitVersion
+            sampledSeconds:     speedPatch.sampledSeconds     ?? baseSpeed.sampledSeconds,
+            sampledProgress:    speedPatch.sampledProgress    ?? baseSpeed.sampledProgress,
+            contentUnitCount:   speedPatch.contentUnitCount   ?? baseSpeed.contentUnitCount,
+            contentUnitVersion: speedPatch.contentUnitVersion ?? baseSpeed.contentUnitVersion
           };
         }
         return current;
       });
+      if (updated) {
+        this._broadcast({ type: 'shelf', bookId });
+      }
+      return updated;
     },
 
     async removeBookMeta(bookId) {
@@ -704,6 +743,7 @@
       }
       tx.objectStore(STORES.covers).put({ bookId, blob });
       await done;
+      this._broadcast({ type: 'cover', bookId });
     },
 
     async getCover(bookId) {
@@ -927,6 +967,7 @@
       }
 
       await done;
+      this._broadcast({ type: 'shelf', evicted: toEvict.map((item) => item.id) });
     },
 
     // ── Atomic Delete & Backup ───────────────────────────────────────────────
@@ -963,6 +1004,7 @@
         tx.objectStore(s).clear();
       }
       await done;
+      this._broadcast({ type: 'book-deleted', bookId: '*', cleared: true });
       this._broadcast({ type: 'shelf', cleared: true });
     },
 
@@ -1052,7 +1094,36 @@
       return updated;
     },
 
-    async _replaceBookChildRecords(storeName, bookId, records, expectedEpoch, eventType) {
+    _enqueueChildWrite(storeName, bookId, taskFn) {
+      const queueKey = `${storeName}:${bookId}`;
+      const prev = this._childWriteQueues.get(queueKey) || Promise.resolve();
+      const next = prev
+        .catch((err) => {
+          console.warn('[Storage] previous child write failed:', queueKey, err);
+        })
+        .then(taskFn);
+      const tail = next.then(
+        () => undefined,
+        (err) => {
+          console.warn('[Storage] child write failed:', queueKey, err);
+        }
+      ).finally(() => {
+        if (this._childWriteQueues.get(queueKey) === tail) {
+          this._childWriteQueues.delete(queueKey);
+        }
+      });
+      this._childWriteQueues.set(queueKey, tail);
+      return next;
+    },
+
+    _replaceBookChildRecords(storeName, bookId, records, expectedEpoch, eventType) {
+      if (!bookId || !Array.isArray(records)) return Promise.resolve(undefined);
+      return this._enqueueChildWrite(storeName, bookId, () =>
+        this._replaceBookChildRecordsTx(storeName, bookId, records, expectedEpoch, eventType)
+      );
+    },
+
+    async _replaceBookChildRecordsTx(storeName, bookId, records, expectedEpoch, eventType) {
       const db = await this.connect();
       const stores = expectedEpoch !== undefined ? [STORES.books, storeName] : [storeName];
       const tx = db.transaction(stores, 'readwrite');
@@ -1081,38 +1152,57 @@
 
     _updateBookChildRecords(storeName, bookId, mutator, expectedEpoch, eventType) {
       if (!bookId || typeof mutator !== 'function') return Promise.resolve(undefined);
-      const queueKey = `${storeName}:${bookId}`;
-      const prev = this._childWriteQueues.get(queueKey) || Promise.resolve();
-      const next = prev
-        .catch((err) => {
-          console.warn('[Storage] previous child write failed:', queueKey, err);
-        })
-        .then(async () => {
-          const db = await this.connect();
-          if (expectedEpoch !== undefined) {
-            const book = await this.getBookMeta(bookId);
-            if (!book || book.epoch !== expectedEpoch) return undefined;
+      return this._enqueueChildWrite(storeName, bookId, async () => {
+        const db = await this.connect();
+        const stores = expectedEpoch !== undefined ? [STORES.books, storeName] : [storeName];
+        const tx = db.transaction(stores, 'readwrite');
+        const done = _txDone(tx, `updateChild:${storeName}:${bookId}`);
+
+        if (expectedEpoch !== undefined) {
+          const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
+          if (!book || book.epoch !== expectedEpoch) {
+            await done;
+            return undefined;
           }
-          const readTx = db.transaction(storeName, 'readonly');
-          const existingRaw = await _reqToPromise(readTx.objectStore(storeName).index('by_bookId').getAll(bookId));
-          const existing = (Array.isArray(existingRaw) ? existingRaw : [])
-            .map((r) => this._normalizeRecordWithKey(r, bookId))
-            .filter(Boolean);
-
-          const mutable = existing.slice();
-          const mutated = await mutator(mutable);
-          if (mutated === false) return existing;
-
-          const targetList = Array.isArray(mutated) ? mutated : mutable;
-          return this._replaceBookChildRecords(storeName, bookId, targetList, expectedEpoch, eventType);
-        });
-      const tail = next.catch(() => undefined).finally(() => {
-        if (this._childWriteQueues.get(queueKey) === tail) {
-          this._childWriteQueues.delete(queueKey);
         }
+
+        const store = tx.objectStore(storeName);
+        const existingRaw = await _reqToPromise(store.index('by_bookId').getAll(bookId));
+        const existing = (Array.isArray(existingRaw) ? existingRaw : [])
+          .map((r) => this._normalizeRecordWithKey(r, bookId))
+          .filter(Boolean);
+
+        const mutable = existing.slice();
+        const mutated = mutator(mutable);
+
+        // 异步 mutator：在原只读阶段完成后 await 并开启新事务写入（同步 mutator 全程单事务 ACID）
+        if (mutated && typeof mutated.then === 'function') {
+          await done;
+          const resolved = await mutated;
+          if (resolved === false) return existing;
+          const targetList = Array.isArray(resolved) ? resolved : mutable;
+          return this._replaceBookChildRecordsTx(storeName, bookId, targetList, expectedEpoch, eventType);
+        }
+
+        if (mutated === false) {
+          await done;
+          return existing;
+        }
+
+        const targetList = Array.isArray(mutated) ? mutated : mutable;
+        await this._deleteByBookIdIndex(store, bookId);
+        const normalized = [];
+        for (const r of targetList) {
+          const norm = this._normalizeRecordWithKey(r, bookId);
+          if (norm) {
+            store.put(norm);
+            normalized.push(norm);
+          }
+        }
+        await done;
+        this._broadcast({ type: eventType, bookId });
+        return normalized;
       });
-      this._childWriteQueues.set(queueKey, tail);
-      return next;
     },
 
     _deleteByBookIdIndex(store, bookId) {

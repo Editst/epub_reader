@@ -114,8 +114,8 @@ test.describe('LegacyMigration v4 → v5 迁移器', () => {
   });
 
   test.it('parseLegacyCfiInfo 准确提取 spine 序号与 stepHint', () => {
-    assert.deepEqual(LegacyMigration.parseLegacyCfiInfo('epubcfi(/6/4!/4/2:0)'), { s: 1, stepHint: 4.02 });
-    assert.deepEqual(LegacyMigration.parseLegacyCfiInfo('epubcfi(/6/2!/4/10:12)'), { s: 0, stepHint: 4.1 });
+    assert.deepEqual(LegacyMigration.parseLegacyCfiInfo('epubcfi(/6/4!/4/2:0)'), { s: 1, stepHint: 2 });
+    assert.deepEqual(LegacyMigration.parseLegacyCfiInfo('epubcfi(/6/2!/4/10:12)'), { s: 0, stepHint: 10 });
     assert.equal(LegacyMigration.parseLegacyCfiInfo('r:0:1:5'), null);
   });
 
@@ -181,19 +181,18 @@ test.describe('LegacyMigration v4 → v5 迁移器', () => {
 
       const migratedBms = await EpubStorage.getBookmarks('book-mig');
       assert.equal(migratedBms.length, 1);
-      assert.equal(migratedBms[0].id, 'p:0:3');
-      assert.equal(migratedBms[0].cfi, 'p:0:3');
+      assert.equal(migratedBms[0].id, 'p:0:1');
+      assert.equal(migratedBms[0].cfi, 'p:0:1');
       assert.equal(migratedBms[0].legacyCfi, 'epubcfi(/6/2!/4/2:0)');
       assert.equal(migratedBms[0].s, 0);
-      assert.equal(migratedBms[0].o, 3);
+      assert.equal(migratedBms[0].o, 1);
 
-      // 无文件的已淘汰书籍应完整保留原高亮数据，不丢数据
+      // 无文件的已淘汰书籍应完整保留原高亮数据，不丢数据，且不得提前置全局 migrated_anchor_v1 = true
       const evictedHls = await EpubStorage.getHighlights('book-evicted');
       assert.equal(evictedHls.length, 1);
       assert.equal(evictedHls[0].cfi, 'epubcfi(/6/4!/4/2:0)');
 
-      // 验证备份快照与幂等标记
-      assert.equal(await EpubStorage.getKv('migrated_anchor_v1'), true);
+      assert.equal(await EpubStorage.getKv('migrated_anchor_v1'), undefined);
       const backup = await EpubStorage.getKv('backup_anchor_v1_snapshot');
       assert.ok(backup && Array.isArray(backup.books));
 

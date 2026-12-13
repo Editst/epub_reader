@@ -38,9 +38,9 @@
 
     // ── Position ─────────────────────────────────────────────────────────────
 
-    function _savePositionSafely(bookId, anchor, percent, observedAt, expectedEpoch = state.bookEpoch) {
+    function _savePositionSafely(bookId, anchor, percent, observedAt, expectedEpoch = state.bookEpoch || undefined) {
       state.lastPositionSave = Utils.safeWrite(
-        () => EpubStorage.savePosition(bookId, anchor, percent, undefined, observedAt, expectedEpoch),
+        () => EpubStorage.savePosition(bookId, anchor, percent, undefined, observedAt, expectedEpoch || undefined),
         '[Persistence] save position failed:'
       );
       return state.lastPositionSave;
@@ -66,13 +66,13 @@
       if (!bookId || pendingSeconds <= 0) {
         return state.lastReadingTimeSave || Promise.resolve();
       }
-      const expectedEpoch = state.bookEpoch;
+      const expectedEpoch = state.bookEpoch || undefined;
 
       // 在 await 前转移本批次所有权；写入期间新产生的秒数留给下一批。
       const write = Promise.resolve()
         .then(() => EpubStorage.addReadingTime(bookId, pendingSeconds, expectedEpoch))
         .then((storedSeconds) => {
-          if (bookId === state.currentBookId && expectedEpoch === state.bookEpoch && Number.isFinite(storedSeconds)) {
+          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && Number.isFinite(storedSeconds)) {
             state.activeReadingSeconds = Math.max(
               Number.isFinite(state.activeReadingSeconds) ? state.activeReadingSeconds : 0,
               storedSeconds + _getPendingReadingSeconds()
@@ -81,7 +81,7 @@
           return storedSeconds;
         })
         .catch((e) => {
-          if (bookId === state.currentBookId && expectedEpoch === state.bookEpoch) {
+          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined)) {
             state.pendingReadingSeconds = _getPendingReadingSeconds() + pendingSeconds;
           }
           console.warn('[Persistence] save reading time failed:', e);
@@ -99,7 +99,7 @@
       return newPercent !== null && newPercent !== undefined && newPercent !== oldPercent;
     }
 
-    function schedulePositionSave(bookId, anchor, percent, observedAt, expectedEpoch = state.bookEpoch) {
+    function schedulePositionSave(bookId, anchor, percent, observedAt, expectedEpoch = state.bookEpoch || undefined) {
       clearTimeout(state.posTimer);
       _pendingPositionSave = { bookId, anchor, percent, observedAt, expectedEpoch };
       state.posTimer = setTimeout(() => {
@@ -108,7 +108,7 @@
         _pendingPositionSave = null;
         if (!pending) return;
         if (state.currentBookId && pending.bookId !== state.currentBookId) return;
-        if (pending.expectedEpoch !== state.bookEpoch) return;
+        if ((pending.expectedEpoch || undefined) !== (state.bookEpoch || undefined)) return;
         _savePositionSafely(
           pending.bookId,
           pending.anchor,
@@ -160,13 +160,22 @@
           pos.anchor,
           pos.percentage,
           pos.observedAt,
-          state.bookEpoch
+          state.bookEpoch || undefined
         );
       }
       return state.lastPositionSave || Promise.resolve();
     }
 
     // ── Speed Session ─────────────────────────────────────────────────────────
+
+    function _getSessionActiveSeconds(sessionStart, now = Date.now()) {
+      if (!sessionStart) return 0;
+      if (Number.isFinite(sessionStart.activeSeconds) && sessionStart.activeSeconds > 0) {
+        return sessionStart.activeSeconds;
+      }
+      const wallSeconds = (now - sessionStart.timestamp) / 1000;
+      return Math.max(0, Math.min(7200, wallSeconds));
+    }
 
     function _extractFlushSpeedPayload(newStartProgress = null) {
       if (!state.sessionStart || !state.currentBookId || !state.isBookLoaded) return null;
@@ -175,11 +184,11 @@
       const prevSession = { ...sessionStart };
       const now = Date.now();
       const deltaProgress = state.lastProgress - sessionStart.progress;
-      const deltaSeconds  = (now - sessionStart.timestamp) / 1000;
+      const deltaSeconds  = _getSessionActiveSeconds(sessionStart, now);
 
       // 在任何 await 前转移会话所有权；迟到的旧写入不得清除后来建立的新会话。
       state.sessionStart = (newStartProgress !== null && Number.isFinite(newStartProgress))
-        ? { progress: newStartProgress, timestamp: now }
+        ? { progress: newStartProgress, timestamp: now, activeSeconds: 0 }
         : null;
 
       let sample = null;
@@ -200,7 +209,7 @@
      */
     async function flushSpeedSession(newStartProgress = null) {
       const bookId = state.currentBookId;
-      const expectedEpoch = state.bookEpoch;
+      const expectedEpoch = state.bookEpoch || undefined;
       if (!bookId || !state.isBookLoaded) return;
       const speedPayload = _extractFlushSpeedPayload(newStartProgress);
       const sample = speedPayload?.sample;
@@ -215,11 +224,11 @@
             sample.sampledProgress,
             expectedEpoch
           );
-          if (bookId === state.currentBookId && expectedEpoch === state.bookEpoch && storedSpeed) {
+          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && storedSpeed) {
             state.cachedSpeed = { ...state.cachedSpeed, ...storedSpeed };
           }
         } catch (e) {
-          if (bookId === state.currentBookId && expectedEpoch === state.bookEpoch && speedPayload?.prevSession && !state.sessionStart) {
+          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && speedPayload?.prevSession && !state.sessionStart) {
             state.sessionStart = speedPayload.prevSession;
           }
           console.warn('[Persistence] Failed to save speed sample:', e);
@@ -262,7 +271,7 @@
 
         // 惰性补建 sessionStart (M-C4)
         if (!state.sessionStart && !(typeof document !== 'undefined' && document.hidden)) {
-          state.sessionStart = { progress, timestamp: Date.now() };
+          state.sessionStart = { progress, timestamp: Date.now(), activeSeconds: 0 };
         } else if (state.sessionStart && Math.abs(progress - state.lastProgress) > JUMP_DETECTION_THRESHOLD) {
           flushSpeedSession(progress).catch((e) => {
             console.warn('[Persistence] flushSpeedSession failed:', e);
@@ -300,7 +309,7 @@
             state.currentStableAnchor,
             state.lastPercent,
             state.currentStableObservedAt,
-            state.bookEpoch
+            state.bookEpoch || undefined
           );
         } else if (percent !== null) {
           state.lastPercent = percent;
@@ -318,7 +327,7 @@
       if (!loc || !loc.anchor) return;
       const bookmarkSeq = ++_bookmarkStateSeq;
       const bookId = state.currentBookId;
-      const expectedEpoch = state.bookEpoch;
+      const expectedEpoch = state.bookEpoch || undefined;
       const findTocFn = typeof ReaderRuntime !== 'undefined' ? ReaderRuntime.findTocItem : null;
       const getLabelFn = typeof ReaderRuntime !== 'undefined' ? ReaderRuntime.getTocItemLabel : null;
       const tocItem = findTocFn ? findTocFn(state.book?.toc || [], loc.href || '') : null;
@@ -326,7 +335,7 @@
       const progress = _extractProgressFromLocation(loc);
       try {
         const isBookmarked = await Bookmarks.isBookmarked(loc.anchor, chapterName, progress);
-        if (bookmarkSeq !== _bookmarkStateSeq || bookId !== state.currentBookId || expectedEpoch !== state.bookEpoch) return;
+        if (bookmarkSeq !== _bookmarkStateSeq || bookId !== state.currentBookId || expectedEpoch !== (state.bookEpoch || undefined)) return;
         ui.updateBookmarkButtonState(isBookmarked);
       } catch (e) {
         console.warn('[Persistence] bookmark state check failed:', e);
@@ -361,7 +370,7 @@
           session: state.sessionStart ? {
             startProgress: state.sessionStart.progress,
             lastProgress:  state.lastProgress,
-            deltaSeconds:  (Date.now() - state.sessionStart.timestamp) / 1000
+            deltaSeconds:  _getSessionActiveSeconds(state.sessionStart)
           } : null
         });
 
@@ -386,6 +395,9 @@
         if (!document.hidden && hasFocus && state.currentBookId && state.isBookLoaded) {
           state.activeReadingSeconds++;
           state.pendingReadingSeconds = _getPendingReadingSeconds() + 1;
+          if (state.sessionStart) {
+            state.sessionStart.activeSeconds = (Number(state.sessionStart.activeSeconds) || 0) + 1;
+          }
           if (_getPendingReadingSeconds() >= READING_TIME_FLUSH_INTERVAL_S) {
             flushReadingTime();
           }
@@ -396,7 +408,7 @@
 
     function flushSessionBundle(bookId = state.currentBookId) {
       if (!bookId) return state.lastPositionSave || Promise.resolve();
-      const expectedEpoch = state.bookEpoch;
+      const expectedEpoch = state.bookEpoch || undefined;
       const pos = _extractFlushPositionPayload();
       const readingSeconds = _extractFlushReadingTimePayload();
       const speedPayload = _extractFlushSpeedPayload(null);
@@ -409,7 +421,7 @@
       const write = Promise.resolve()
         .then(() => EpubStorage.flushSessionBundle(bookId, { pos, readingSeconds, speedSample }, expectedEpoch))
         .then((meta) => {
-          if (bookId === state.currentBookId && expectedEpoch === state.bookEpoch && meta) {
+          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && meta) {
             if (Number.isFinite(meta.time)) {
               state.activeReadingSeconds = Math.max(
                 Number.isFinite(state.activeReadingSeconds) ? state.activeReadingSeconds : 0,
@@ -423,10 +435,10 @@
           return meta;
         })
         .catch((e) => {
-          if (bookId === state.currentBookId && expectedEpoch === state.bookEpoch && readingSeconds > 0) {
+          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && readingSeconds > 0) {
             state.pendingReadingSeconds = _getPendingReadingSeconds() + readingSeconds;
           }
-          if (bookId === state.currentBookId && expectedEpoch === state.bookEpoch && speedPayload?.prevSession && !state.sessionStart) {
+          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && speedPayload?.prevSession && !state.sessionStart) {
             state.sessionStart = speedPayload.prevSession;
           }
           console.warn('[Persistence] flush session bundle failed:', e);
@@ -451,7 +463,7 @@
           state.lastProgress >= 0 &&
           state.lastProgress <= 1
         ) {
-          state.sessionStart = { progress: state.lastProgress, timestamp: Date.now() };
+          state.sessionStart = { progress: state.lastProgress, timestamp: Date.now(), activeSeconds: 0 };
         }
       }
     }
@@ -468,6 +480,7 @@
       document.addEventListener('visibilitychange', _onVisibilityChange);
       if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('beforeunload', _onBeforeUnload);
+        window.addEventListener('pagehide', _onBeforeUnload);
       }
     }
 
@@ -481,8 +494,13 @@
       document.removeEventListener('visibilitychange', _onVisibilityChange);
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
         window.removeEventListener('beforeunload', _onBeforeUnload);
+        window.removeEventListener('pagehide', _onBeforeUnload);
       }
-      flushPositionSave();
+      if (state.currentBookId && state.isBookLoaded) {
+        flushSessionBundle();
+      } else {
+        flushPositionSave();
+      }
     }
 
     return {

@@ -3460,18 +3460,7 @@ test.describe('Reader 模块基础行为', () => {
       'search-panel', 'sidebar-overlay'
     ];
     const { document } = createMockDocument(elements);
-    const storageListeners = [];
-    const chromeMock = {
-      storage: {
-        local: {
-          get: async () => ({}),
-          set: async () => ({})
-        },
-        onChanged: {
-          addListener(fn) { storageListeners.push(fn); }
-        }
-      }
-    };
+    const syncListeners = [];
 
     let spreadSet = null;
     const mockRenderer = {
@@ -3492,8 +3481,13 @@ test.describe('Reader 模块基础行为', () => {
       document,
       window: { document, focus() {}, addEventListener() {}, requestAnimationFrame(cb) { cb(); } },
       requestAnimationFrame: (cb) => cb(),
-      chrome: chromeMock,
-      EpubStorage: { async savePreferences() {} }
+      EpubStorage: {
+        async savePreferences() {},
+        subscribeSync(fn) {
+          syncListeners.push(fn);
+          return () => {};
+        }
+      }
     });
 
     const ui = ReaderUi.createReaderUi({ state, persistence: { onRelocated() {} } });
@@ -3501,17 +3495,17 @@ test.describe('Reader 模块基础行为', () => {
       setLayout: async (l) => { capturedLayout = l; }
     });
 
-    assert.equal(storageListeners.length, 1, '应注册 storage.onChanged 监听');
-    const listener = storageListeners[0];
+    assert.equal(syncListeners.length, 1, '应注册 EpubStorage.subscribeSync 监听');
+    const listener = syncListeners[0];
 
-    listener({ preferences: { newValue: { ...state.prefs, homeTheme: 'dark' } } }, 'local');
+    listener({ type: 'prefs', prefs: { ...state.prefs, homeTheme: 'dark' } });
     assert.equal(capturedLayout, null);
     assert.equal(spreadSet, null);
 
-    listener({ preferences: { newValue: { ...state.prefs, layout: 'scrolled' } } }, 'local');
+    listener({ type: 'prefs', prefs: { ...state.prefs, layout: 'scrolled' } });
     assert.equal(capturedLayout, 'scrolled', '跨标签页 layout 变化应触发 runtime.setLayout');
 
-    listener({ preferences: { newValue: { ...state.prefs, spread: 'none' } } }, 'local');
+    listener({ type: 'prefs', prefs: { ...state.prefs, spread: 'none' } });
     assert.equal(spreadSet, 'none', '跨标签页 spread 变化应调用 renderer.setSpread');
 
     state.isResizing = true;

@@ -306,7 +306,7 @@ test.describe('Utils 业务逻辑 (速度模型与 ETA)', () => {
     assert.equal(Utils.sanitizeColor('#ff0000'), '#ff0000');
     assert.equal(Utils.sanitizeColor('#ff000080'), '#ff000080');
     assert.equal(Utils.sanitizeColor('transparent'), 'transparent');
-    assert.equal(Utils.sanitizeColor(null), 'transparent');
+    assert.equal(Utils.sanitizeColor(null), '#ffeb3b');
     assert.equal(Utils.sanitizeColor('#12345'), '#ffeb3b');
     assert.equal(Utils.sanitizeColor('#1234567'), '#ffeb3b');
     assert.equal(Utils.sanitizeColor('red; background: url(evil)'), '#ffeb3b'); // 拦截并返回默认
@@ -399,7 +399,7 @@ test.describe('安全与注入防护 (Utils)', () => {
     assert.equal(Utils.sanitizeColor('#123456789'), '#ffeb3b');
     assert.equal(Utils.sanitizeColor('rgba(0,0,0,0)'), '#ffeb3b');
     assert.equal(Utils.sanitizeColor('hsl(0, 100%, 50%)'), '#ffeb3b');
-    assert.equal(Utils.sanitizeColor(''), 'transparent');
+    assert.equal(Utils.sanitizeColor(''), '#ffeb3b');
   });
 
 });

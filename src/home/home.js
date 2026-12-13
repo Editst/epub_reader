@@ -702,19 +702,46 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   let _needsRefresh = false;
+  let _syncRefreshTimer = null;
+
+  function _scheduleSyncRefresh() {
+    _cachedRawHighlights = null;
+    _cachedShelfBooks = null;
+    if (_syncRefreshTimer !== null) {
+      clearTimeout(_syncRefreshTimer);
+    }
+    _syncRefreshTimer = setTimeout(() => {
+      _syncRefreshTimer = null;
+      _needsRefresh = false;
+      loadBookshelfSafely();
+      if (document.getElementById('pane-annotations')?.classList.contains('active') || _annotationsLoaded) {
+        const activeFilter = document.querySelector('.filter-btn.active');
+        loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
+      }
+    }, 100);
+  }
+
   if (typeof EpubStorage.subscribeSync === 'function') {
     EpubStorage.subscribeSync((msg) => {
-      if (msg && (msg.type === 'shelf' || msg.type === 'book-deleted' || msg.type === 'highlights')) {
-        _needsRefresh = true;
+      if (!msg) return;
+      if (msg.type === 'prefs' && msg.prefs) {
+        const nextTheme = msg.prefs.homeTheme || (msg.prefs.theme === 'dark' ? 'dark' : 'light');
+        if (nextTheme !== currentTheme) {
+          currentTheme = nextTheme;
+          setTheme(currentTheme);
+        }
+        const nextView = msg.prefs.homeView === 'list' ? 'list' : 'grid';
+        if (nextView !== currentView) {
+          currentView = nextView;
+          setView(currentView);
+        }
       }
-    });
-  }
-  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
-    chrome.storage.onChanged.addListener((changes, areaName) => {
-      if (areaName !== 'local') return;
-      const keys = Object.keys(changes || {});
-      if (keys.some((k) => k === 'recentBooks' || k.startsWith('highlights_') || k.startsWith('bookMeta_'))) {
-        _needsRefresh = true;
+      if (msg.type === 'shelf' || msg.type === 'book-deleted' || msg.type === 'highlights' || msg.type === 'cover') {
+        if (document.visibilityState === 'visible') {
+          _scheduleSyncRefresh();
+        } else {
+          _needsRefresh = true;
+        }
       }
     });
   }

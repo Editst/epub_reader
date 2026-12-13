@@ -311,7 +311,23 @@
           _attemptStorage('load bookmarks for legacy target', () => EpubStorage.getBookmarks(bookId), [])
         ]);
         const entries = [...(Array.isArray(hls) ? hls : []), ...(Array.isArray(bms) ? bms : [])];
-        return resolveTargetToNative(book, rawTarget, entries);
+        const resolved = resolveTargetToNative(book, rawTarget, entries);
+        if (
+          resolved &&
+          !targetArg &&
+          Number.isFinite(savedPos?.percentage) &&
+          savedPos.percentage > 0 &&
+          typeof book?.anchorFromProgress === 'function'
+        ) {
+          const parsed = typeof EpubAnchor !== 'undefined' ? EpubAnchor.parse(resolved) : null;
+          if (parsed && parsed.o === 0) {
+            const pctTarget = book.anchorFromProgress(savedPos.percentage / 100);
+            if (pctTarget && pctTarget.s === parsed.s && Number.isFinite(pctTarget.ratio) && pctTarget.ratio > 0) {
+              return { spineIndex: pctTarget.s, ratio: pctTarget.ratio };
+            }
+          }
+        }
+        return resolved;
       }
       return resolveTargetToNative(book, rawTarget);
     }
@@ -382,6 +398,11 @@
       state.book = nativeBook;
 
       ui.setBookTitle(nativeBook.metadata?.title || state.currentFileName);
+      if (typeof EpubStorage.touchBookOpened === 'function') {
+        EpubStorage.touchBookOpened(bookId, state.bookEpoch || undefined).catch((err) => {
+          console.warn('[Runtime] touchBookOpened failed:', err);
+        });
+      }
       EpubStorage.saveBookIdentity(
         bookId,
         {
@@ -396,6 +417,14 @@
       }).catch((err) => {
         console.warn('[Runtime] store book identity failed:', err);
       });
+      if (typeof LegacyMigration !== 'undefined' && typeof LegacyMigration.migrateBookAnchorsIfNeeded === 'function') {
+        await _attemptStorage(
+          'migrate single-book legacy anchors',
+          () => LegacyMigration.migrateBookAnchorsIfNeeded(EpubStorage, bookId, nativeBook),
+          null
+        );
+        _assertOpenActive(openLifecycleSeq);
+      }
 
       const openedLayout = state.prefs.layout === 'scrolled' ? 'scrolled' : 'paginated';
       const themeColors = typeof ui.getActiveThemeColors === 'function'
@@ -506,7 +535,7 @@
           if (!isMounted || state.book !== nativeBook || state.currentBookId !== bookId) return;
           const blob = await nativeBook.getCoverBlob();
           if (blob && isMounted && state.currentBookId === bookId) {
-            await EpubStorage.saveCover(bookId, blob);
+            await EpubStorage.saveCover(bookId, blob, state.bookEpoch || undefined);
           }
         } catch (err) {
           console.warn('[Runtime] cover extraction failed:', err);
@@ -516,7 +545,7 @@
       if (typeof nativeBook.ensureMetricsAndCorpus === 'function') {
         nativeBook.ensureMetricsAndCorpus().then((res) => {
           if (!isMounted || state.book !== nativeBook || state.currentBookId !== bookId) return;
-          if (res && Number.isFinite(res.totalUnits) && res.totalUnits > 0) {
+          if (res && Number.isFinite(res.totalUnits) && res.totalUnits >= 0) {
             state.contentUnitStatus = 'ready';
             state.cachedSpeed = {
               ...(state.cachedSpeed || {}),
@@ -575,10 +604,19 @@
         ui.showLoading(true);
         let record = await EpubStorage.getFile(bookId);
         if (!record) {
-          if (await EpubStorage.isBookDeleted(bookId)) {
+          const meta = typeof EpubStorage.getBookMeta === 'function'
+            ? await EpubStorage.getBookMeta(bookId).catch(() => undefined)
+            : undefined;
+          if (meta === null || (meta === undefined && await EpubStorage.isBookDeleted(bookId))) {
             if (sessionSeq !== openSessionSeq) return;
             ui.showLoading(false);
             ui.showLoadError('该书籍已从书架移除。如需继续阅读，请重新导入 EPUB 文件。');
+            return;
+          }
+          if (meta && meta.hasFile === false) {
+            if (sessionSeq !== openSessionSeq) return;
+            ui.showLoading(false);
+            ui.showLoadError('该书籍本地缓存已被自动清理，请通过"打开文件"重新导入以恢复进度和笔记。');
             return;
           }
           for (let attempt = 0; attempt < FILE_LOAD_RETRY_ATTEMPTS; attempt++) {
@@ -787,7 +825,8 @@
     }
 
     function discardDeletedBook(bookId) {
-      if (!bookId || state.currentBookId !== bookId) return false;
+      if (!bookId || (bookId !== '*' && state.currentBookId !== bookId)) return false;
+      if (!state.currentBookId && !state.book && !state.renderer) return false;
       lifecycleSeq++;
       layoutSeq++;
       navigationSeq++;
