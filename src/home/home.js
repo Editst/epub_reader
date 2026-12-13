@@ -74,33 +74,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
   window.addEventListener('pagehide', clearRenderedBookCards);
 
-  function showToast(message) {
-    let container = document.getElementById('toast-container');
-    if (!container) {
-      container = document.createElement('div');
-      container.id = 'toast-container';
-      container.className = 'toast-container';
-      document.body.appendChild(container);
+  function showToast(message, type = 'info') {
+    if (typeof Utils !== 'undefined' && typeof Utils.showToast === 'function') {
+      return Utils.showToast(message, type);
     }
-    const toast = document.createElement('div');
-    toast.className = 'toast';
-    toast.textContent = message;
-    container.appendChild(toast);
-    if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => toast.classList.add('show'));
-    } else {
-      toast.classList.add('show');
-    }
-    const safeSetTimeout = typeof window !== 'undefined' && typeof window.setTimeout === 'function'
-      ? window.setTimeout
-      : (typeof setTimeout === 'function' ? setTimeout : (fn) => fn());
-    safeSetTimeout(() => {
-      toast.classList.remove('show');
-      safeSetTimeout(() => {
-        if (typeof toast.remove === 'function') toast.remove();
-        else if (toast.parentNode) toast.parentNode.removeChild(toast);
-      }, 300);
-    }, 2500);
+    return null;
   }
 
   // ── Filter & Sort & Tabs ─────────────────────────────────────────────────
@@ -275,7 +253,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const epubFiles = files.filter((f) => f && f.name && f.name.toLowerCase().endsWith('.epub'));
     const skippedCount = files.length - epubFiles.length;
     if (files.length > 0 && epubFiles.length === 0) {
-      alert('所选文件非 .epub 格式，请选择有效的 EPUB 电子书。');
+      showToast('所选文件非 .epub 格式，请选择有效的 EPUB 电子书。', 'warn');
       return;
     }
     if (epubFiles.length === 0) return;
@@ -287,7 +265,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const isQuotaError = (err) => Boolean(err && (err.name === 'QuotaExceededError' || /quota/i.test(String(err.message || ''))));
     try {
-      const { imported, failed } = await EpubStorage.importEpubFiles(epubFiles, { maxCachedFiles: 10 });
+      const { imported, failed } = await EpubStorage.importEpubFiles(epubFiles);
       const successCount = imported.length;
       const failCount = failed.length;
       const hasQuotaFailure = failed.some((f) => isQuotaError(f?.error));
@@ -304,19 +282,20 @@ document.addEventListener('DOMContentLoaded', async () => {
           const quotaHint = hasQuotaFailure ? '（存储空间不足）' : '';
           showToast(`成功导入 ${successCount} 本，${failCount} 本失败${quotaHint}${skippedHint}`);
         } else {
-          showToast((successCount === 1 ? `已成功导入《${lastBookLabel}》` : `已成功导入 ${successCount} 本书籍`) + skippedHint);
+          const restoredSingle = successCount === 1 && Boolean(imported[0]?.restoredEvicted);
+          showToast((restoredSingle ? `已恢复《${lastBookLabel}》本地缓存，进度与笔记已同步恢复` : (successCount === 1 ? `已成功导入《${lastBookLabel}》` : `已成功导入 ${successCount} 本书籍`)) + skippedHint, 'success');
         }
       } else if (hasQuotaFailure) {
-        alert('浏览器存储空间不足，请清理部分书籍缓存或释放磁盘空间后重试。');
+        showToast('浏览器存储空间不足，请清理部分书籍缓存或释放磁盘空间后重试。', 'error');
       } else {
-        alert('无法导入所选文件，请检查文件是否损坏或符合 EPUB 规范。');
+        showToast('无法导入所选文件，请检查文件是否损坏或符合 EPUB 规范。', 'error');
       }
     } catch (err) {
       console.error(`[Home] Failed to import files from ${sourceLabel}:`, err);
       if (isQuotaError(err)) {
-        alert('浏览器存储空间不足，请清理部分书籍缓存或释放磁盘空间后重试。');
+        showToast('浏览器存储空间不足，请清理部分书籍缓存或释放磁盘空间后重试。', 'error');
       } else {
-        alert('无法导入文件: ' + (err.message || '未知错误'));
+        showToast('无法导入文件: ' + (err.message || '未知错误'), 'error');
       }
     } finally {
       _isImporting = false;
@@ -716,7 +695,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             md += '\n\n';
           }
         }
-        if (!hasData) { alert('此时还没有可以导出的笔记！'); return; }
+        if (!hasData) { showToast('此时还没有可以导出的笔记！', 'info'); return; }
         const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
         _triggerBlobDownload(blob, `epub_notes_${_formatLocalDateYmd()}.md`);
       } catch (err) {

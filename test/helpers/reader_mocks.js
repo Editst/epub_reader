@@ -245,6 +245,7 @@ function createReaderUiHarness(overrides = {}) {
   const clock = overrides.clock || null;
   const win = overrides.window || createWindowMock(clock);
   const alerts = [];
+  const toasts = [];
   const locationCalls = [];
   const historyCalls = [];
   const storageStub = overrides.EpubStorage || {
@@ -273,7 +274,13 @@ function createReaderUiHarness(overrides = {}) {
     },
     chrome: overrides.chrome || global.chrome,
     EpubStorage: storageStub,
-    Utils: overrides.Utils || global.Utils,
+    Utils: overrides.Utils || {
+      ...(global.Utils || {}),
+      showToast(message, type = 'info') {
+        toasts.push({ message: String(message ?? ''), type });
+        return null;
+      }
+    },
     Highlights: overrides.Highlights,
     Annotations: overrides.Annotations,
     Bookmarks: overrides.Bookmarks,
@@ -301,6 +308,7 @@ function createReaderUiHarness(overrides = {}) {
     window: win,
     EpubStorage: storageStub,
     alerts,
+    toasts,
     locationCalls,
     historyCalls
   };

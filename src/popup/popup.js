@@ -76,7 +76,8 @@ document.addEventListener('DOMContentLoaded', () => {
       Promise.resolve(EpubStorage.removeBook(bookId))
         .catch((err) => {
           console.warn('[Popup] remove recent book failed:', err);
-          if (typeof alert === 'function') alert('删除失败，请重试');
+          if (typeof Utils !== 'undefined' && typeof Utils.showToast === 'function') Utils.showToast('删除失败，请重试', 'error');
+          else if (typeof alert === 'function') alert('删除失败，请重试');
         })
         .finally(() => {
           removingBookIds.delete(bookId);
@@ -179,16 +180,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (fragment) recentList.appendChild(fragment);
 
-    // 仅按需并行加载前 6 张可见封面
-    const visibleSlice = itemEls.slice(0, MAX_POPUP_COVERS);
-    const covers = await Promise.all(
-      visibleSlice.map(({ book }) => EpubStorage.getCover(book.id).catch(() => null))
-    );
-    if (renderSeq !== recentBooksRenderSeq) return;
-
-    visibleSlice.forEach(({ item, iconEl }, idx) => {
-      const coverBlob = covers[idx];
-      if (!coverBlob) return;
+    const renderSingleCover = async ({ book, item, iconEl }) => {
+      if (!book || item.dataset.coverLoaded === '1') return;
+      item.dataset.coverLoaded = '1';
+      const coverBlob = await EpubStorage.getCover(book.id).catch(() => null);
+      if (!coverBlob || renderSeq !== recentBooksRenderSeq) return;
       try {
         const coverObjectUrl = URL.createObjectURL(coverBlob);
         item.dataset.coverUrl = coverObjectUrl;
@@ -204,7 +200,33 @@ document.addEventListener('DOMContentLoaded', () => {
         releaseCoverObjectUrl(item);
         console.warn('[Popup] render cover failed:', coverErr);
       }
-    });
+    };
+
+    // 首屏立即可见前 6 张并行加载，其余通过 IntersectionObserver 懒加载全部 20 项封面
+    const visibleSlice = itemEls.slice(0, MAX_POPUP_COVERS);
+    await Promise.all(visibleSlice.map(renderSingleCover));
+    if (renderSeq !== recentBooksRenderSeq) return;
+
+    const restSlice = itemEls.slice(MAX_POPUP_COVERS);
+    if (restSlice.length > 0 && typeof IntersectionObserver === 'function') {
+      const entryMap = new WeakMap();
+      const observer = new IntersectionObserver((entries) => {
+        if (renderSeq !== recentBooksRenderSeq) {
+          observer.disconnect();
+          return;
+        }
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const meta = entryMap.get(entry.target);
+          observer.unobserve(entry.target);
+          if (meta) renderSingleCover(meta);
+        }
+      }, { root: recentList, rootMargin: '80px 0px' });
+      for (const entry of restSlice) {
+        entryMap.set(entry.item, entry);
+        observer.observe(entry.item);
+      }
+    }
   }
 
   loadRecentBooksSafely();

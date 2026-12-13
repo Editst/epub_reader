@@ -252,7 +252,7 @@ test.describe('Popup 弹出页安全契约与交互行为', () => {
       }
     };
 
-    const { recentList, alerts, createdTabs, dispatchReady } = loadPopupInSandbox({
+    const { document, recentList, createdTabs, dispatchReady } = loadPopupInSandbox({
       mockStorage,
       confirmImpl: () => confirmResult
     });
@@ -274,7 +274,7 @@ test.describe('Popup 弹出页安全契约与交互行为', () => {
       removeBtn.click();
       await flushAsync();
       assert.equal(removeCalls, 1);
-      assert.ok(alerts.some((m) => m.includes('删除失败')));
+      assert.ok(document.getElementById('app-toast-container').textContent.includes('删除失败'));
       assert.equal(removeBtn.disabled, false);
 
       // 迟到快照被新 renderSeq 丢弃，同时验证防双击重入锁

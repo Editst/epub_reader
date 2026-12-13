@@ -913,8 +913,12 @@
         : (files && typeof files[Symbol.iterator] === 'function' ? Array.from(files) : [files]);
       const fileList = rawList.filter((f) => f && f.name && f.name.toLowerCase().endsWith('.epub'));
       if (fileList.length === 0) {
-        if (rawList.length > 0 && typeof alert === 'function') {
-          alert('请选择有效的 .epub 格式电子书文件。');
+        if (rawList.length > 0) {
+          if (typeof Utils !== 'undefined' && typeof Utils.showToast === 'function') {
+            Utils.showToast('请选择有效的 .epub 格式电子书文件。', 'warn');
+          } else if (typeof alert === 'function') {
+            alert('请选择有效的 .epub 格式电子书文件。');
+          }
         }
         return;
       }
@@ -931,16 +935,21 @@
         let firstResult = null;
         let hasQuotaFailure = false;
         if (typeof EpubStorage.importEpubFiles === 'function') {
-          const batch = await EpubStorage.importEpubFiles(fileList, { maxCachedFiles: 10, pinFirst: true });
+          const batch = await EpubStorage.importEpubFiles(fileList, { pinFirst: true });
           if (batch.imported && batch.imported.length > 0) {
             const first = batch.imported[0];
             firstResult = { res: first, file: first.fileData || fileList[0] };
           }
           hasQuotaFailure = Array.isArray(batch.failed) && batch.failed.some((f) => isQuotaErr(f?.error));
           const failedCount = (batch.failed?.length || 0) + (batch.invalidCount || 0);
-          if (firstResult && failedCount > 0 && typeof alert === 'function') {
+          if (firstResult && failedCount > 0) {
             const quotaHint = hasQuotaFailure ? '（存储空间不足）' : '';
-            alert(`已打开首本电子书，另有 ${failedCount} 个文件导入失败或格式无效${quotaHint}。`);
+            const msg = `已打开首本电子书，另有 ${failedCount} 个文件导入失败或格式无效${quotaHint}。`;
+            if (typeof Utils !== 'undefined' && typeof Utils.showToast === 'function') {
+              Utils.showToast(msg, 'warn');
+            } else if (typeof alert === 'function') {
+              alert(msg);
+            }
           }
         } else {
           for (const file of fileList) {

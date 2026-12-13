@@ -170,7 +170,7 @@ test.describe('ReaderUi 界面与交互模块', () => {
     });
     await flushAsync();
     assert.equal(importedOpts?.pinFirst, true);
-    assert.ok(h3.alerts.length >= 1);
+    assert.ok(h3.toasts.length >= 1);
     assert.deepEqual(dropCalls, ['cancelPending', ['open', 'b0']]);
     ui3.unmount();
   });

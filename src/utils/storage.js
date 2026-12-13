@@ -897,6 +897,7 @@
       const fileSize = Number.isFinite(file.size) && file.size >= 0 ? Math.floor(file.size) : 0;
       const now = Date.now();
 
+      let restoredEvicted = false;
       await this._runReadWriteTx([STORES.files, STORES.books], `importBookFile:${bookId}`, async (tx) => {
         const filesStore = tx.objectStore(STORES.files);
         const booksStore = tx.objectStore(STORES.books);
@@ -904,6 +905,9 @@
         filesStore.put({ bookId, filename, blob: file, size: fileSize, timestamp: now });
 
         const existing = await _reqToPromise(booksStore.get(bookId));
+        if (existing && existing.hasFile === false) {
+          restoredEvicted = true;
+        }
         const base = this._normalizeBookRecord(existing, bookId) || this._createDefaultBookRecord(bookId);
         const defaultTitle = filename.replace(/\.epub$/i, '') || '未知书名';
         const title = (existing?.title && existing.title !== '未知书名') ? existing.title : defaultTitle;
@@ -928,7 +932,7 @@
         await this.enforceFileLRU(options?.lruOptions ?? null);
       }
       this._broadcast({ type: 'shelf', bookId });
-      return { bookId, filename, fileData: file };
+      return { bookId, filename, fileData: file, restoredEvicted };
     },
 
     async importEpubFiles(rawFiles, options = {}) {

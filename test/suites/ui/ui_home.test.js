@@ -486,10 +486,10 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
       preventDefault() {},
       dataTransfer: { files: [{ name: 'second.epub', size: 10 }] }
     });
-    assert.ok(document.getElementById('toast-container').textContent.includes('正在导入'));
+    assert.ok(document.getElementById('app-toast-container').textContent.includes('正在导入'));
     releaseImport();
     await flushAsync();
-    assert.ok(document.getElementById('toast-container').textContent.includes('已跳过 1 个非 EPUB 文件'));
+    assert.ok(document.getElementById('app-toast-container').textContent.includes('已跳过 1 个非 EPUB 文件'));
 
     // 多文件上传真正渲染新卡并留在本页
     mode = 'normal';
@@ -503,19 +503,19 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
     alerts.length = 0;
     document.dispatchEvent('drop', { preventDefault() {}, dataTransfer: { files: [{ name: 'bad.pdf', size: 10 }] } });
     await flushAsync();
-    assert.ok(alerts.some((m) => m.includes('非 .epub 格式')));
+    assert.ok(document.getElementById('app-toast-container').textContent.includes('非 .epub 格式'));
 
     mode = 'fail-all';
     alerts.length = 0;
     document.dispatchEvent('drop', { preventDefault() {}, dataTransfer: { files: [{ name: 'corrupt.epub', size: 10 }] } });
     await flushAsync();
-    assert.ok(alerts.some((m) => m.includes('无法导入所选文件')));
+    assert.ok(document.getElementById('app-toast-container').textContent.includes('无法导入所选文件'));
 
     mode = 'quota-all';
     alerts.length = 0;
     document.dispatchEvent('drop', { preventDefault() {}, dataTransfer: { files: [{ name: 'huge.epub', size: 10 }] } });
     await flushAsync();
-    assert.ok(alerts.some((m) => m.includes('存储空间不足')));
+    assert.ok(document.getElementById('app-toast-container').textContent.includes('存储空间不足'));
 
     mode = 'quota-partial';
     document.dispatchEvent('drop', {
@@ -523,7 +523,7 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
       dataTransfer: { files: [{ name: 'valid.epub', size: 10 }, { name: 'huge2.epub', size: 10 }] }
     });
     await flushAsync();
-    assert.ok(document.getElementById('toast-container').textContent.includes('存储空间不足'));
+    assert.ok(document.getElementById('app-toast-container').textContent.includes('存储空间不足'));
   });
 
   test.it('偏好读取挂起期间拖放与文件选择事件仍被同步绑定并完成导入', async () => {
@@ -556,7 +556,7 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
     });
     await flushAsync();
     assert.deepEqual(importedNames, ['dropped.epub'], '拖放事件在偏好返回前已被接收');
-    assert.ok(document.getElementById('toast-container').textContent.includes('已成功导入'));
+    assert.ok(document.getElementById('app-toast-container').textContent.includes('已成功导入'));
 
     fileInput.files = [{ name: 'picked.epub', size: 20 }];
     fileInput.dispatch('change', { target: fileInput });
@@ -658,7 +658,7 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
     shouldFailClear = true;
     btnClearAll.click();
     await flushAsync();
-    assert.ok(document.getElementById('toast-container').textContent.includes('部分书籍删除失败'));
+    assert.ok(document.getElementById('app-toast-container').textContent.includes('部分书籍删除失败'));
 
     shouldFailClear = false;
     btnClearAll.click();
@@ -710,7 +710,7 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
 
     document.getElementById('annotations-container').querySelector('.annotation-book').click();
     assert.equal(windowMock.location.href, '');
-    assert.ok(document.getElementById('toast-container').textContent.includes('重新导入'));
+    assert.ok(document.getElementById('app-toast-container').textContent.includes('重新导入'));
 
     tabBooks.click();
     const beforeSyncFetch = highlightFetchCount;
@@ -768,7 +768,7 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
     hasHighlights = false;
     elements.get('btn-export-all').click();
     await flushAsync();
-    assert.ok(alerts.some((m) => m.includes('还没有可以导出的笔记')));
+    assert.ok(document.getElementById('app-toast-container').textContent.includes('还没有可以导出的笔记'));
   });
 
   test.it('备份导出/恢复（同步应用偏好、延迟释放 URL、失败 Toast）', async () => {
@@ -809,7 +809,7 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
       }
     });
     await flushAsync();
-    assert.ok(document.getElementById('toast-container').textContent.includes('备份恢复成功'));
+    assert.ok(document.getElementById('app-toast-container').textContent.includes('备份恢复成功'));
     assert.equal(document.documentElement.attrs['data-theme'], 'dark');
     assert.equal(elements.get('books-container').classList.contains('list-view'), true);
 
@@ -817,6 +817,6 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
       target: { files: [{ text: async () => '{"fail":true}' }], value: 'bad.json' }
     });
     await flushAsync();
-    assert.ok(document.getElementById('toast-container').textContent.includes('备份恢复失败'));
+    assert.ok(document.getElementById('app-toast-container').textContent.includes('备份恢复失败'));
   });
 });
