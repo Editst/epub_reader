@@ -180,7 +180,7 @@
       return Math.max(0, Math.min(7200, wallSeconds));
     }
 
-    function _extractFlushSpeedPayload(newStartProgress = null) {
+    function _extractFlushSpeedPayload(newStartProgress = null, options = {}) {
       if (!state.sessionStart || !state.currentBookId || !state.isBookLoaded) return null;
 
       const sessionStart = state.sessionStart;
@@ -188,21 +188,33 @@
       const now = Date.now();
       const deltaProgress = state.lastProgress - sessionStart.progress;
       const deltaSeconds  = _getSessionActiveSeconds(sessionStart, now);
+      const preserveUnqualified = Boolean(options?.preserveUnqualified);
+      const isQualifiedSample =
+        deltaProgress > SPEED_MIN_PROGRESS_DELTA &&
+        deltaProgress < SPEED_MAX_PROGRESS_DELTA &&
+        deltaSeconds >= SPEED_MIN_SESSION_SECONDS;
+
+      // 定期刷盘时若当前会话尚未攒够有效采样阈值（如大书 30s 推进不足 0.1%），
+      // 保留原 sessionStart 继续累加，避免每 30s 清零导致永远无法产出速度样本。
+      if (preserveUnqualified && !isQualifiedSample && deltaProgress < SPEED_MAX_PROGRESS_DELTA) {
+        return null;
+      }
 
       // 在任何 await 前转移会话所有权；迟到的旧写入不得清除后来建立的新会话。
-      state.sessionStart = (newStartProgress !== null && Number.isFinite(newStartProgress))
+      const nextSession = (newStartProgress !== null && Number.isFinite(newStartProgress))
         ? { progress: newStartProgress, timestamp: now, activeSeconds: 0 }
         : null;
+      state.sessionStart = nextSession;
 
       let sample = null;
-      if (deltaProgress > SPEED_MIN_PROGRESS_DELTA && deltaProgress < SPEED_MAX_PROGRESS_DELTA && deltaSeconds > SPEED_MIN_SESSION_SECONDS) {
+      if (isQualifiedSample) {
         const weight = Utils.computeSessionWeight(deltaProgress, deltaSeconds);
         sample = {
           sampledSeconds: deltaSeconds * weight,
           sampledProgress: deltaProgress * weight
         };
       }
-      return { sample, prevSession };
+      return { sample, prevSession, nextSession };
     }
 
     /**
@@ -410,7 +422,10 @@
             state.sessionStart.activeSeconds = (Number(state.sessionStart.activeSeconds) || 0) + 1;
           }
           if (_getPendingReadingSeconds() >= READING_TIME_FLUSH_INTERVAL_S) {
-            flushSessionBundle(undefined, { nextStartProgress: state.lastProgress });
+            flushSessionBundle(undefined, {
+              nextStartProgress: state.lastProgress,
+              preserveUnqualifiedSession: true
+            });
           }
           if (state.activeReadingSeconds % READING_STATS_UPDATE_INTERVAL_S === 0) updateReadingStats();
         }
@@ -425,7 +440,9 @@
         : null;
       const pos = _extractFlushPositionPayload();
       const readingSeconds = _extractFlushReadingTimePayload();
-      const speedPayload = _extractFlushSpeedPayload(nextStartProgress);
+      const speedPayload = _extractFlushSpeedPayload(nextStartProgress, {
+        preserveUnqualified: Boolean(options?.preserveUnqualifiedSession)
+      });
       const speedSample = speedPayload?.sample || null;
 
       if (!pos && readingSeconds <= 0 && !speedSample) {
@@ -452,8 +469,18 @@
           if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && readingSeconds > 0) {
             state.pendingReadingSeconds = _getPendingReadingSeconds() + readingSeconds;
           }
-          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && speedPayload?.prevSession && !state.sessionStart) {
-            state.sessionStart = speedPayload.prevSession;
+          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && speedPayload?.prevSession) {
+            if (!state.sessionStart) {
+              state.sessionStart = speedPayload.prevSession;
+            } else if (speedPayload.nextSession && state.sessionStart === speedPayload.nextSession) {
+              const extraActive = Number.isFinite(state.sessionStart.activeSeconds)
+                ? Math.max(0, state.sessionStart.activeSeconds)
+                : 0;
+              state.sessionStart = {
+                ...speedPayload.prevSession,
+                activeSeconds: (Number(speedPayload.prevSession.activeSeconds) || 0) + extraActive
+              };
+            }
           }
           console.warn('[Persistence] flush session bundle failed:', e);
         });

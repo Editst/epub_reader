@@ -569,6 +569,30 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
     assert.equal(document.documentElement.attrs['data-theme'], 'dark');
   });
 
+  test.it('偏好读取挂起期间用户主动切换主题或视图，偏好返回后不覆盖用户选择', async () => {
+    let resolvePrefs;
+    const pendingPrefs = new Promise((resolve) => { resolvePrefs = resolve; });
+    const {
+      document, btnTheme, btnView, booksContainer, dispatchReady
+    } = loadHomeInSandbox({
+      mockStorage: {
+        async getPreferences() { return pendingPrefs; }
+      }
+    });
+
+    await dispatchReady();
+    btnTheme.click();
+    btnView.click();
+    assert.equal(document.documentElement.attrs['data-theme'], 'dark');
+    assert.equal(booksContainer.classList.contains('list-view'), true);
+
+    // 异步返回的旧偏好为 light / grid，不应覆盖用户刚点击的 dark / list
+    resolvePrefs({ homeTheme: 'light', theme: 'light', homeView: 'grid' });
+    await flushAsync();
+    assert.equal(document.documentElement.attrs['data-theme'], 'dark');
+    assert.equal(booksContainer.classList.contains('list-view'), true);
+  });
+
   test.it('单删/清空书架支持确认取消、异常 Toast、刷新活跃标注与淘汰卡拦截', async () => {
     let confirmResult = false;
     let shouldFailClear = false;

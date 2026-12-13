@@ -28,6 +28,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   let currentPrefs = {};
   let currentTheme = 'light';
   let currentView  = 'grid';
+  let _userChangedTheme = false;
+  let _userChangedView = false;
   let bookshelfRenderSeq = 0;
   let annotationsRenderSeq = 0;
   let currentSort = 'desc';
@@ -142,12 +144,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   btnTheme.addEventListener('click', () => {
+    _userChangedTheme = true;
     currentTheme = currentTheme === 'light' ? 'dark' : 'light';
     setTheme(currentTheme);
     savePreferencesSafely({ homeTheme: currentTheme });
   });
 
   btnView.addEventListener('click', () => {
+    _userChangedView = true;
     currentView = currentView === 'grid' ? 'list' : 'grid';
     setView(currentView);
     savePreferencesSafely({ homeView: currentView });
@@ -776,10 +780,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   } catch (err) {
     console.warn('[Home] get preferences failed:', err);
   }
-  currentTheme = currentPrefs.homeTheme || (currentPrefs.theme === 'dark' ? 'dark' : 'light');
-  currentView  = currentPrefs.homeView === 'list' ? 'list' : 'grid';
-  setTheme(currentTheme);
-  setView(currentView);
+  if (!_userChangedTheme) {
+    currentTheme = currentPrefs.homeTheme || (currentPrefs.theme === 'dark' ? 'dark' : 'light');
+    setTheme(currentTheme);
+  }
+  if (!_userChangedView) {
+    currentView = currentPrefs.homeView === 'list' ? 'list' : 'grid';
+    setView(currentView);
+  }
 
   await loadBookshelfSafely();
   if (document.getElementById('pane-annotations')?.classList.contains('active')) {

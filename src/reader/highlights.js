@@ -21,6 +21,7 @@
   let _contextSeq = 0;
   let _rendererUnsubs = [];
   let _syncUnsub = null;
+  const _itemWriteSeq = new Map();
 
   let toolbar = null;
   let btnAddNote = null;
@@ -46,19 +47,62 @@
     _rendererUnsubs = [];
   }
 
-  function _snapshotHighlights() {
-    return highlights.map((h) => ({ ...h }));
+  function _beginItemWrite(hlId) {
+    const existing = highlights.find((h) => (h.id || h.cfi) === hlId);
+    const prevRecord = existing ? { ...existing } : null;
+    const writeSeq = (_itemWriteSeq.get(hlId) || 0) + 1;
+    _itemWriteSeq.set(hlId, writeSeq);
+    return { prevRecord, writeSeq };
   }
 
-  function _restoreHighlights(snapshot, contextSeq, bookId, renderer) {
-    if (!Array.isArray(snapshot) || !isCurrentContext(contextSeq, bookId, renderer)) return false;
-    highlights = snapshot.map((h) => ({ ...h }));
+  function _rollbackItemWrite(hlId, rollbackCtx, contextSeq, bookId, renderer) {
+    if (!rollbackCtx || !isCurrentContext(contextSeq, bookId, renderer)) return false;
+    // 仅当该条记录没有更新的并发写覆盖时才回滚，避免旧失败覆盖新乐观更新。
+    if (_itemWriteSeq.get(hlId) !== rollbackCtx.writeSeq) return false;
+    const idx = highlights.findIndex((h) => (h.id || h.cfi) === hlId);
+    if (rollbackCtx.prevRecord) {
+      if (idx >= 0) highlights[idx] = { ...rollbackCtx.prevRecord };
+      else highlights.push({ ...rollbackCtx.prevRecord });
+    } else if (idx >= 0) {
+      highlights.splice(idx, 1);
+    }
     _repaintRenderer();
     return true;
   }
 
-  async function syncHighlightSafely(bookId, hlId, rollbackSnapshot = null) {
+  function _applyRepairsWithDedup(list, byOldId) {
+    const seenIds = new Set();
+    const out = [];
+    let changed = false;
+    for (const raw of list) {
+      const rec = { ...raw };
+      const curId = rec.id || rec.cfi;
+      const repair = byOldId.get(curId);
+      if (repair) {
+        rec.id = repair.newId;
+        rec.cfi = repair.newId;
+        rec.o = repair.o;
+        rec.e = repair.e;
+        changed = true;
+      }
+      const finalId = rec.id || rec.cfi;
+      if (finalId && seenIds.has(finalId)) {
+        const existing = out.find((item) => (item.id || item.cfi) === finalId);
+        if (existing && !existing.note && rec.note) {
+          existing.note = rec.note;
+        }
+        changed = true;
+        continue;
+      }
+      if (finalId) seenIds.add(finalId);
+      out.push(rec);
+    }
+    return { list: out, changed };
+  }
+
+  async function syncHighlightSafely(bookId, hlId, rollbackCtx = null) {
     const contextSeq = _contextSeq;
+    const renderer = _renderer;
     const epoch = _bookEpoch || (_getBookEpoch && bookId === _bookId ? _getBookEpoch() : '') || undefined;
     const desiredRecord = highlights.find((h) => (h.id || h.cfi) === hlId);
     const desired = desiredRecord ? { ...desiredRecord } : null;
@@ -78,20 +122,21 @@
       }, epoch);
     } catch (e) {
       console.warn('[Highlights] save highlights failed:', e);
-      if (rollbackSnapshot) {
-        _restoreHighlights(rollbackSnapshot, contextSeq, bookId, _renderer);
-      }
+      _rollbackItemWrite(hlId, rollbackCtx, contextSeq, bookId, renderer);
       return undefined;
     }
     // epoch 失配时 storage 返回 undefined；必须回滚乐观更新，避免 UI 与 IDB 分叉。
     if (updated === undefined) {
-      if (rollbackSnapshot) {
-        _restoreHighlights(rollbackSnapshot, contextSeq, bookId, _renderer);
-      }
+      _rollbackItemWrite(hlId, rollbackCtx, contextSeq, bookId, renderer);
       console.warn('[Highlights] highlight write rejected by epoch guard:', bookId, hlId);
       return undefined;
     }
-    if (contextSeq === _contextSeq && bookId === _bookId && Array.isArray(updated)) {
+    if (
+      contextSeq === _contextSeq &&
+      bookId === _bookId &&
+      Array.isArray(updated) &&
+      (!rollbackCtx || _itemWriteSeq.get(hlId) === rollbackCtx.writeSeq)
+    ) {
       highlights = updated;
     }
     return updated;
@@ -267,17 +312,17 @@
         const hasActiveRecord = Boolean(_activeHighlightId && highlights.some((h) => (h.id || h.cfi) === _activeHighlightId));
         if (hasActiveRecord) {
           const targetId = _activeHighlightId;
-          const previous = _snapshotHighlights();
+          const rollbackCtx = _beginItemWrite(targetId);
           const idx = highlights.findIndex((h) => (h.id || h.cfi) === targetId);
           if (idx >= 0) {
             highlights[idx].color = color;
             _repaintRenderer();
-            await syncHighlightSafely(bookId, targetId, previous);
+            await syncHighlightSafely(bookId, targetId, rollbackCtx);
           }
         } else if (_currentSelection) {
           const sel = _currentSelection;
-          const previous = _snapshotHighlights();
           const id = sel.anchor;
+          const rollbackCtx = _beginItemWrite(id);
           const existingIdx = highlights.findIndex((h) => (h.id || h.cfi) === id);
           if (existingIdx >= 0) {
             highlights[existingIdx].color = color;
@@ -297,7 +342,7 @@
             });
           }
           _repaintRenderer();
-          await syncHighlightSafely(bookId, id, previous);
+          await syncHighlightSafely(bookId, id, rollbackCtx);
           if (!isCurrentContext(contextSeq, bookId, renderer)) return;
           _renderer?.clearNativeSelection?.();
         }
@@ -331,10 +376,10 @@
       const bookId = _bookId;
       const renderer = _renderer;
       const activeId = _activeHighlightId;
-      const previous = _snapshotHighlights();
+      const rollbackCtx = _beginItemWrite(activeId);
       highlights = highlights.filter((h) => (h.id || h.cfi) !== activeId);
       _repaintRenderer();
-      await syncHighlightSafely(bookId, activeId, previous);
+      await syncHighlightSafely(bookId, activeId, rollbackCtx);
       if (!isCurrentContext(contextSeq, bookId, renderer)) return;
       _activeHighlightId = null;
       _pendingSelection = null;
@@ -367,7 +412,7 @@
     }
 
     const existingIdx = highlights.findIndex((h) => (h.id || h.cfi) === targetId);
-    const previous = _snapshotHighlights();
+    const rollbackCtx = _beginItemWrite(targetId);
     if (existingIdx >= 0) {
       const existing = highlights[existingIdx];
       if (!noteText && isNoteOnlyHighlight(existing)) {
@@ -376,7 +421,7 @@
         existing.note = noteText;
       }
       _repaintRenderer();
-      await syncHighlightSafely(bookId, targetId, previous);
+      await syncHighlightSafely(bookId, targetId, rollbackCtx);
     } else if (noteText && _pendingSelection) {
       const sel = _pendingSelection;
       highlights.push({
@@ -393,7 +438,7 @@
         timestamp: Date.now()
       });
       _repaintRenderer();
-      await syncHighlightSafely(bookId, targetId, previous);
+      await syncHighlightSafely(bookId, targetId, rollbackCtx);
     }
     if (!isCurrentContext(contextSeq, bookId, renderer)) return;
     _renderer?.clearNativeSelection?.();
@@ -425,30 +470,15 @@
       if (repair && repair.oldId) byOldId.set(repair.oldId, repair);
     }
     if (byOldId.size === 0) return;
-    let changed = false;
-    for (const hl of highlights) {
-      const repair = byOldId.get(hl.id || hl.cfi);
-      if (!repair) continue;
-      hl.id = repair.newId;
-      hl.cfi = repair.newId;
-      hl.o = repair.o;
-      hl.e = repair.e;
-      changed = true;
-    }
-    if (!changed) return;
+    const memResult = _applyRepairsWithDedup(highlights, byOldId);
+    if (!memResult.changed) return;
+    highlights = memResult.list;
+    _repaintRenderer();
 
     const epoch = _bookEpoch || (_getBookEpoch && bookId === _bookId ? _getBookEpoch() : '') || undefined;
     try {
       await EpubStorage.updateHighlights(bookId, (current) => {
-        for (const rec of current) {
-          const repair = byOldId.get(rec.id || rec.cfi);
-          if (!repair) continue;
-          rec.id = repair.newId;
-          rec.cfi = repair.newId;
-          rec.o = repair.o;
-          rec.e = repair.e;
-        }
-        return current;
+        return _applyRepairsWithDedup(current, byOldId).list;
       }, epoch);
     } catch (e) {
       console.warn('[Highlights] persist repaired highlight anchors failed:', e);
@@ -458,6 +488,7 @@
 
   async function setBookDetails(bookId, renderer, bookEpoch = '') {
     _clearRendererSubscriptions();
+    _itemWriteSeq.clear();
     const contextSeq = ++_contextSeq;
     _bookId = bookId || '';
     _bookEpoch = bookEpoch || '';
@@ -561,6 +592,7 @@
 
   function unmount() {
     _contextSeq++;
+    _itemWriteSeq.clear();
     if (_syncUnsub) {
       _syncUnsub();
       _syncUnsub = null;

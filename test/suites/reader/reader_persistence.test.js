@@ -609,4 +609,66 @@ test.describe('ReaderPersistence', () => {
       percent: 42
     }]);
   });
+
+  test.it('30s 定期刷盘：进度不足 0.1% 保留 sessionStart 继续累计，达标后产出速度样本且失败回滚不丢秒数', async () => {
+    const origSetInterval = global.setInterval;
+    const origClearInterval = global.clearInterval;
+    let tickFn = null;
+    global.setInterval = (fn) => { tickFn = fn; return 1; };
+    global.clearInterval = () => {};
+
+    const flushedBundles = [];
+    let shouldRejectNext = false;
+    const { state, persistence } = createHarness();
+    state.lastProgress = 0.1;
+    state.sessionStart = { progress: 0.1, timestamp: Date.now(), activeSeconds: 0 };
+    EpubStorage.flushSessionBundle = async (bookId, bundle) => {
+      flushedBundles.push({ bookId, bundle });
+      if (shouldRejectNext) {
+        shouldRejectNext = false;
+        throw new Error('tx boom');
+      }
+      return { time: state.activeReadingSeconds, speed: state.cachedSpeed };
+    };
+
+    try {
+      persistence.startReadingTimer();
+      assert.equal(typeof tickFn, 'function');
+
+      // 前 30s 慢读仅推进 0.0006（< 0.001）：刷盘时长但不得重置 sessionStart
+      state.lastProgress = 0.1006;
+      for (let i = 0; i < 30; i++) tickFn();
+      await Promise.resolve();
+      assert.equal(flushedBundles.length, 1);
+      assert.equal(flushedBundles[0].bundle.readingSeconds, 30);
+      assert.equal(flushedBundles[0].bundle.speedSample, null);
+      assert.equal(state.sessionStart.progress, 0.1, '未达标时应保留原起点');
+      assert.equal(state.sessionStart.activeSeconds, 30, '未达标时应保留已累计活跃秒');
+
+      // 再读 30s 累计推进 0.002（> 0.001）且累计 60s（>= 30s）：正常产出速度样本并续期起点
+      state.lastProgress = 0.102;
+      for (let i = 0; i < 30; i++) tickFn();
+      await Promise.resolve();
+      assert.equal(flushedBundles.length, 2);
+      assert.ok(flushedBundles[1].bundle.speedSample, '累计达标后应产出速度样本');
+      assert.equal(flushedBundles[1].bundle.speedSample.sampledSeconds, 60);
+      assert.ok(Math.abs(flushedBundles[1].bundle.speedSample.sampledProgress - 0.002) < 1e-9);
+      assert.equal(state.sessionStart.progress, 0.102);
+      assert.equal(state.sessionStart.activeSeconds, 0);
+
+      // 下一轮恰好 30s 且推进 0.003（>= 30s && > 0.001），模拟写失败应恢复原会话并合并新增活跃秒
+      shouldRejectNext = true;
+      state.lastProgress = 0.105;
+      for (let i = 0; i < 30; i++) tickFn();
+      tickFn(); // 写盘异步拒绝前又多读了 1s
+      await new Promise((r) => setImmediate(r));
+      assert.equal(flushedBundles.length, 3);
+      assert.ok(flushedBundles[2].bundle.speedSample, '恰好 30s 且进度达标应产出样本');
+      assert.equal(state.sessionStart.progress, 0.102, '失败后应恢复原起点');
+      assert.equal(state.sessionStart.activeSeconds, 31, '失败后应合并原 30s 与期间新增 1s');
+    } finally {
+      global.setInterval = origSetInterval;
+      global.clearInterval = origClearInterval;
+    }
+  });
 });

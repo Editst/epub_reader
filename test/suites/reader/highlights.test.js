@@ -263,6 +263,85 @@ test.describe('Highlights 高亮与笔记模块', () => {
     assert.equal(renderer.highlights[0].id, 'r:0:2:6');
   });
 
+  test.it('高亮自愈 newId 与现有记录冲突时去重且保留非空笔记', async () => {
+    const saved = [
+      { id: 'r:0:1:5', cfi: 'r:0:1:5', s: 0, o: 1, e: 5, color: '#ffeb3b', text: 'hello', note: '旧位置笔记', timestamp: 10 },
+      { id: 'r:0:2:6', cfi: 'r:0:2:6', s: 0, o: 2, e: 6, color: '#a5d6a7', text: 'hello', note: '', timestamp: 20 }
+    ];
+    const { Highlights } = createHighlightsHarness({
+      EpubStorage: {
+        async getHighlights() { return saved.map((x) => ({ ...x })); },
+        async updateHighlights(_bookId, mutator) {
+          const next = mutator(saved.map((x) => ({ ...x })));
+          if (next === false) return saved;
+          saved.splice(0, saved.length, ...next);
+          return saved;
+        },
+        subscribeSync: () => () => {}
+      }
+    });
+    Highlights.init();
+    const renderer = createMockRenderer();
+    await Highlights.setBookDetails('book-1', renderer, 'epoch-1');
+
+    renderer.emit('highlights-repaired', [
+      { oldId: 'r:0:1:5', newId: 'r:0:2:6', s: 0, o: 2, e: 6 }
+    ]);
+    await flushAsync();
+
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].id, 'r:0:2:6');
+    assert.equal(saved[0].note, '旧位置笔记');
+    assert.equal(Highlights.getHighlights().length, 1);
+  });
+
+  test.it('连续快速改色时旧写失败不覆盖后一次新颜色乐观更新', async () => {
+    const origWarn = console.warn;
+    console.warn = () => {};
+    const pendingWrites = [];
+    const initial = [{ id: 'r:0:1:5', cfi: 'r:0:1:5', s: 0, o: 1, e: 5, color: '#ffeb3b', text: 'hello', note: '', timestamp: 10 }];
+    try {
+      const { Highlights, colorButtons } = createHighlightsHarness({
+        EpubStorage: {
+          async getHighlights() { return initial.map((x) => ({ ...x })); },
+          updateHighlights(_bookId, mutator) {
+            return new Promise((resolve, reject) => {
+              pendingWrites.push({ mutator, resolve, reject });
+            });
+          },
+          subscribeSync: () => () => {}
+        }
+      });
+      Highlights.init();
+      const renderer = createMockRenderer();
+      await Highlights.setBookDetails('book-1', renderer, 'epoch-1');
+
+      // 选中已有高亮，第一次改绿色（写盘挂起），紧接着改蓝色（第二次写盘）
+      renderer.emit('highlight-click', {
+        highlight: initial[0],
+        rect: { top: 200, bottom: 220, left: 60, width: 80 }
+      });
+      colorButtons[1].click(); // #a5d6a7
+      colorButtons[2].click(); // #90caf9
+      assert.equal(pendingWrites.length, 2);
+      assert.equal(Highlights.getHighlights()[0].color, '#90caf9');
+
+      // 第一次写盘失败，不得把当前已更新的蓝色回滚成初始黄色
+      pendingWrites[0].reject(new Error('first write failed'));
+      await flushAsync();
+      assert.equal(Highlights.getHighlights()[0].color, '#90caf9');
+      assert.equal(renderer.highlights[0].color, '#90caf9');
+
+      // 第二次写盘成功提交
+      const nextList = pendingWrites[1].mutator(initial.map((x) => ({ ...x })));
+      pendingWrites[1].resolve(nextList);
+      await flushAsync();
+      assert.equal(Highlights.getHighlights()[0].color, '#90caf9');
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
   test.it('删除高亮触发重绘；保存失败仅告警不抛未捕获异常', async () => {
     const warnings = [];
     const origWarn = console.warn;
