@@ -26,13 +26,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   const btnSortTime          = document.getElementById('btn-sort-time');
 
   let currentPrefs = {};
-  try {
-    currentPrefs = await EpubStorage.getPreferences() || {};
-  } catch (err) {
-    console.warn('[Home] get preferences failed:', err);
-  }
-  let currentTheme = currentPrefs.homeTheme || (currentPrefs.theme === 'dark' ? 'dark' : 'light');
-  let currentView  = currentPrefs.homeView === 'list' ? 'list' : 'grid';
+  let currentTheme = 'light';
+  let currentView  = 'grid';
   let bookshelfRenderSeq = 0;
   let annotationsRenderSeq = 0;
   let currentSort = 'desc';
@@ -774,6 +769,17 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   // ── Init & Cross-Tab Sync ────────────────────────────────────────────────
+
+  // 交互监听已同步绑定；偏好异步载入仅影响初始主题/视图，不阻塞拖放与导入。
+  try {
+    currentPrefs = await EpubStorage.getPreferences() || {};
+  } catch (err) {
+    console.warn('[Home] get preferences failed:', err);
+  }
+  currentTheme = currentPrefs.homeTheme || (currentPrefs.theme === 'dark' ? 'dark' : 'light');
+  currentView  = currentPrefs.homeView === 'list' ? 'list' : 'grid';
+  setTheme(currentTheme);
+  setView(currentView);
 
   await loadBookshelfSafely();
   if (document.getElementById('pane-annotations')?.classList.contains('active')) {

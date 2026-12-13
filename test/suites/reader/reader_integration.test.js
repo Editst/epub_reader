@@ -33,6 +33,7 @@ function runReaderEntry(options = {}) {
   const uiMock = {
     bindRuntime() { logs.push('ui:bindRuntime'); },
     mount() { logs.push('ui:mount'); },
+    syncPrefsToControls() { logs.push('ui:syncPrefs'); },
     showLoadError(msg) { showLoadErrorMsg = msg; }
   };
   const persistenceMock = {
@@ -59,6 +60,7 @@ function runReaderEntry(options = {}) {
     Highlights: makeMod('Highlights', options.Highlights),
     EpubStorage: {
       async getPreferences() {
+        if (options.pendingPrefs) return options.pendingPrefs;
         if (options.failPrefs) throw new Error('prefs load error');
         return options.prefs || { theme: 'sepia', fontSize: 20 };
       },
@@ -91,6 +93,7 @@ function runReaderEntry(options = {}) {
         return {
           async mount() { logs.push('runtime:mount'); },
           async loadFileByBookId(bookId, opts) { loadedBooks.push({ bookId, opts }); },
+          hasPendingOpen() { return false; },
           discardDeletedBook(id) {
             discardedId = id;
             return id === 'book-active';
@@ -129,7 +132,7 @@ test.describe('Reader 入口装配与生命周期集成', () => {
     env.document.dispatchEvent('DOMContentLoaded');
     await flushAsync();
 
-    assert.deepEqual(env.logs.slice(0, 12), [
+    assert.deepEqual(env.logs.slice(0, 14), [
       'ImageViewer:init',
       'Annotations:init',
       'TOC:init',
@@ -137,17 +140,47 @@ test.describe('Reader 入口装配与生命周期集成', () => {
       'Bookmarks:init',
       'Highlights:init',
       'runtime:createState',
-      'ui:create:sepia',
+      'ui:create:light',
       'persistence:create',
       'runtime:create',
       'ui:bindRuntime',
-      'ui:mount'
+      'ui:mount',
+      'persistence:mount',
+      'runtime:mount'
     ]);
     assert.ok(env.logs.includes('persistence:mount'));
     assert.ok(env.logs.includes('runtime:mount'));
+    assert.ok(env.logs.includes('ui:syncPrefs'), '偏好返回后应同步到已绑定的控件');
+    assert.equal(env.stateMock.prefs.theme, 'sepia');
     assert.equal(env.loadedBooks.length, 1);
     assert.equal(env.loadedBooks[0].bookId, 'book-42');
     assert.equal(env.loadedBooks[0].opts.targetCfi, 'p:2:100');
+    assert.equal(env.errors.length, 0);
+  });
+
+  test.it('偏好读取挂起时先完成交互绑定，返回后再消费 URL ?bookId=', async () => {
+    let resolvePrefs;
+    const pendingPrefs = new Promise((resolve) => { resolvePrefs = resolve; });
+    const env = runReaderEntry({
+      search: '?bookId=book-pending',
+      pendingPrefs
+    });
+    env.document.dispatchEvent('DOMContentLoaded');
+    await flushAsync();
+
+    assert.ok(env.logs.includes('ui:bindRuntime'), '偏好返回前必须已绑定按钮与拖放');
+    assert.ok(env.logs.includes('ui:mount'));
+    assert.ok(env.logs.includes('persistence:mount'));
+    assert.ok(env.logs.includes('runtime:mount'));
+    assert.equal(env.loadedBooks.length, 0, '偏好挂起不阻塞装配，但 URL 启动仍需等待偏好');
+
+    resolvePrefs({ theme: 'dark' });
+    await flushAsync();
+
+    assert.ok(env.logs.includes('ui:syncPrefs'));
+    assert.equal(env.stateMock.prefs.theme, 'dark');
+    assert.equal(env.loadedBooks.length, 1);
+    assert.equal(env.loadedBooks[0].bookId, 'book-pending');
     assert.equal(env.errors.length, 0);
   });
 

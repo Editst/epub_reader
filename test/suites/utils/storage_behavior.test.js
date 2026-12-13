@@ -857,6 +857,54 @@ test.describe('EpubStorage 行为覆盖 (IDB v6)', () => {
     await assert.rejects(() => EpubStorage.importBackupJson('{"schema":"other"}'), /backup|schema|books/i);
   });
 
+  test.it('importBackupJson 将恶意偏好与高亮颜色收敛到白名单默认值', async () => {
+    const summary = await EpubStorage.importBackupJson({
+      schema: 'epub-reader-backup-v5',
+      books: [],
+      bookmarks: [],
+      highlights: [{
+        bookId: 'evil-book',
+        id: 'evil-hl',
+        s: 0,
+        o: 1,
+        e: 2,
+        text: 'x',
+        color: 'red;background:url(https://evil.example/p.png)'
+      }],
+      preferences: {
+        theme: 'xss',
+        homeTheme: 'xss',
+        fontSize: 999,
+        lineHeight: 99,
+        fontFamily: 'url(https://evil.example/f.woff)',
+        paragraphIndent: 'yes',
+        layout: 'weird',
+        spread: 'weird',
+        customBg: 'red;background:url(https://evil.example/bg.png)',
+        customText: '#ABC',
+        homeView: 'weird'
+      }
+    });
+    assert.equal(summary.highlightsRestored, 1);
+
+    const prefs = await EpubStorage.getPreferences();
+    assert.equal(prefs.theme, 'light');
+    assert.equal(prefs.homeTheme, null);
+    assert.equal(prefs.fontSize, 32, '越界字号收敛到上限');
+    assert.equal(prefs.lineHeight, 3, '越界行距收敛到上限');
+    assert.equal(prefs.fontFamily, '');
+    assert.equal(prefs.paragraphIndent, true);
+    assert.equal(prefs.layout, 'paginated');
+    assert.equal(prefs.spread, 'auto');
+    assert.equal(prefs.customBg, '#ffffff');
+    assert.equal(prefs.customText, '#aabbcc');
+    assert.equal(prefs.homeView, 'grid');
+
+    const hls = await EpubStorage.getHighlights('evil-book');
+    assert.equal(hls[0].color, '#ffeb3b', '非法颜色回退默认可见色');
+    assert.ok(!JSON.stringify(hls[0]).includes('evil.example'));
+  });
+
   test.it('BroadcastChannel 关闭抛 InvalidStateError 时 _broadcast 自动重建通道并重试', async () => {
     const ch = EpubStorage._ensureSyncChannel();
     const received = [];

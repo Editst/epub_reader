@@ -158,6 +158,111 @@ test.describe('Highlights 高亮与笔记模块', () => {
     assert.equal(savedByBook.get('book-3')[0].color, '#a5d6a7');
   });
 
+  test.it('高亮写入 reject 或 epoch 失配返回 undefined 时回滚内存与渲染器', async () => {
+    const warnings = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => warnings.push(a.join(' '));
+    try {
+      const { Highlights, document, colorButtons, EpubStorage } = createHighlightsHarness();
+      EpubStorage._items = [{ id: 'r:0:1:5', cfi: 'r:0:1:5', s: 0, o: 1, e: 5, color: '#ffeb3b', text: 'test' }];
+      const renderer = createMockRenderer();
+      Highlights.init();
+      await Highlights.setBookDetails('book-1', renderer, 'epoch-1');
+      assert.equal(renderer.highlights.length, 1);
+
+      // epoch 失配：storage 返回 undefined，删除操作必须回滚
+      EpubStorage.updateHighlights = async () => undefined;
+      renderer.emit('highlight-click', {
+        highlight: EpubStorage._items[0],
+        rect: { top: 100, bottom: 120, left: 50, width: 30 }
+      });
+      document.getElementById('btn-clear-hl').dispatch('click');
+      await flushAsync();
+      assert.equal(renderer.highlights.length, 1, '删除失败后应回滚为变更前列表');
+      assert.equal(renderer.highlights[0].id, 'r:0:1:5');
+
+      // 写入异常：新建高亮必须回滚
+      EpubStorage.updateHighlights = async () => { throw new Error('epoch conflict'); };
+      renderer.emit('selected', {
+        anchor: 'r:0:5:10',
+        s: 0,
+        o: 5,
+        e: 10,
+        text: 'hello',
+        rect: { top: 80, bottom: 100, left: 40, width: 30 }
+      });
+      await colorButtons[0].dispatch('click');
+      await flushAsync();
+      assert.equal(renderer.highlights.length, 1, '写入异常后不得留下幽灵高亮');
+      assert.equal(renderer.highlights[0].id, 'r:0:1:5');
+      assert.ok(warnings.some((w) => /save highlights failed/i.test(w)));
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  test.it('getHighlights 延迟返回期间 selected 事件仍即时弹出划词工具条', async () => {
+    let resolveLoad;
+    const { Highlights, document } = createHighlightsHarness({
+      EpubStorage: {
+        getHighlights() {
+          return new Promise((resolve) => { resolveLoad = resolve; });
+        },
+        async updateHighlights() { return []; },
+        subscribeSync: () => () => {}
+      }
+    });
+    Highlights.init();
+    const renderer = createMockRenderer();
+    const loading = Highlights.setBookDetails('book-1', renderer, 'epoch-1');
+    assert.equal(renderer.listenerCount('selected'), 1, '加载前必须先绑定订阅');
+
+    renderer.emit('selected', {
+      anchor: 'r:0:1:5',
+      s: 0,
+      o: 1,
+      e: 5,
+      text: 'early select',
+      rect: { top: 200, bottom: 220, left: 60, width: 80 }
+    });
+    assert.equal(document.getElementById('selection-toolbar').classList.contains('show'), true);
+
+    resolveLoad([]);
+    await loading;
+  });
+
+  test.it('高亮自愈事件更新内存主键并批量回写存储，保留笔记与颜色', async () => {
+    const saved = [{ id: 'r:0:1:5', cfi: 'r:0:1:5', s: 0, o: 1, e: 5, color: '#ffeb3b', text: 'hello', note: '我的笔记', timestamp: 10 }];
+    const { Highlights } = createHighlightsHarness({
+      EpubStorage: {
+        async getHighlights() { return saved.map((x) => ({ ...x })); },
+        async updateHighlights(_bookId, mutator) {
+          const next = mutator(saved.map((x) => ({ ...x })));
+          if (next === false) return saved;
+          saved.splice(0, saved.length, ...next);
+          return saved;
+        },
+        subscribeSync: () => () => {}
+      }
+    });
+    Highlights.init();
+    const renderer = createMockRenderer();
+    await Highlights.setBookDetails('book-1', renderer, 'epoch-1');
+
+    renderer.emit('highlights-repaired', [
+      { oldId: 'r:0:1:5', newId: 'r:0:2:6', s: 0, o: 2, e: 6 }
+    ]);
+    await flushAsync();
+
+    assert.equal(saved[0].id, 'r:0:2:6');
+    assert.equal(saved[0].cfi, 'r:0:2:6');
+    assert.equal(saved[0].o, 2);
+    assert.equal(saved[0].e, 6);
+    assert.equal(saved[0].note, '我的笔记');
+    assert.equal(saved[0].color, '#ffeb3b');
+    assert.equal(renderer.highlights[0].id, 'r:0:2:6');
+  });
+
   test.it('删除高亮触发重绘；保存失败仅告警不抛未捕获异常', async () => {
     const warnings = [];
     const origWarn = console.warn;

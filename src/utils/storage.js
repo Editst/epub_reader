@@ -971,7 +971,10 @@
           if (this._isRecord(data.preferences)) {
             const existingPrefRec = await _reqToPromise(kvStore.get('preferences'));
             const currentPrefs = this._isRecord(existingPrefRec?.value) ? existingPrefRec.value : DEFAULT_PREFERENCES;
-            nextPrefs = { ...DEFAULT_PREFERENCES, ...currentPrefs, ...data.preferences };
+            const mergedPrefs = { ...DEFAULT_PREFERENCES, ...currentPrefs, ...data.preferences };
+            nextPrefs = typeof Utils !== 'undefined' && typeof Utils.normalizePreferences === 'function'
+              ? Utils.normalizePreferences(mergedPrefs)
+              : mergedPrefs;
             kvStore.put({ key: 'preferences', value: nextPrefs });
           }
 
@@ -993,6 +996,9 @@
             if (!this._isRecord(rawHl) || typeof rawHl.bookId !== 'string' || !rawHl.bookId) continue;
             const normHl = this._normalizeRecordWithKey(rawHl, rawHl.bookId);
             if (normHl) {
+              normHl.color = typeof Utils !== 'undefined' && typeof Utils.sanitizeColor === 'function'
+                ? Utils.sanitizeColor(normHl.color)
+                : normHl.color;
               hlStore.put(normHl);
               highlightsRestored++;
             }

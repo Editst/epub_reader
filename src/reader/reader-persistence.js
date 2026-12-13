@@ -121,7 +121,7 @@
     }
 
     function _refreshStablePositionFromRenderer() {
-      if (state.isRestoringPosition || state.isResizing || state.isRestoreAnchorProtected) return;
+      if (state.isRestoringPosition || state.isResizing) return;
       if (!state.renderer || typeof state.renderer.getCurrentLocation !== 'function') return;
       const loc = state.renderer.getCurrentLocation();
       if (!loc || !loc.anchor) return;
@@ -171,9 +171,11 @@
 
     function _getSessionActiveSeconds(sessionStart, now = Date.now()) {
       if (!sessionStart) return 0;
-      if (Number.isFinite(sessionStart.activeSeconds) && sessionStart.activeSeconds > 0) {
-        return sessionStart.activeSeconds;
+      if (Number.isFinite(sessionStart.activeSeconds)) {
+        return Math.max(0, sessionStart.activeSeconds);
       }
+      // 仅兼容缺少 activeSeconds 字段的历史夹具；新会话始终初始化 0，
+      // 避免标签打开却未聚焦时用挂钟时间污染阅读速度。
       const wallSeconds = (now - sessionStart.timestamp) / 1000;
       return Math.max(0, Math.min(7200, wallSeconds));
     }
@@ -305,7 +307,7 @@
         if (typeof TOC !== 'undefined' && TOC.setActive) TOC.setActive(currentHref);
       }
 
-      if (!state.isRestoringPosition && !state.isRestoreAnchorProtected) {
+      if (!state.isRestoringPosition) {
         const anchorChanged = _isPositionChanged(anchor, state.currentStableAnchor);
         const percentChanged = _isPercentChanged(percent, state.lastPercent);
 
@@ -323,7 +325,7 @@
         } else if (percent !== null) {
           state.lastPercent = percent;
         }
-      } else if (state.isRestoringPosition && !state.isRestoreAnchorProtected && percent !== null) {
+      } else if (percent !== null) {
         state.lastPercent = percent;
       }
 
@@ -408,19 +410,22 @@
             state.sessionStart.activeSeconds = (Number(state.sessionStart.activeSeconds) || 0) + 1;
           }
           if (_getPendingReadingSeconds() >= READING_TIME_FLUSH_INTERVAL_S) {
-            flushReadingTime();
+            flushSessionBundle(undefined, { nextStartProgress: state.lastProgress });
           }
           if (state.activeReadingSeconds % READING_STATS_UPDATE_INTERVAL_S === 0) updateReadingStats();
         }
       }, READING_TIMER_INTERVAL_MS);
     }
 
-    function flushSessionBundle(bookId = state.currentBookId) {
+    function flushSessionBundle(bookId = state.currentBookId, options = {}) {
       if (!bookId) return state.lastPositionSave || Promise.resolve();
       const expectedEpoch = state.bookEpoch || undefined;
+      const nextStartProgress = Number.isFinite(options?.nextStartProgress)
+        ? options.nextStartProgress
+        : null;
       const pos = _extractFlushPositionPayload();
       const readingSeconds = _extractFlushReadingTimePayload();
-      const speedPayload = _extractFlushSpeedPayload(null);
+      const speedPayload = _extractFlushSpeedPayload(nextStartProgress);
       const speedSample = speedPayload?.sample || null;
 
       if (!pos && readingSeconds <= 0 && !speedSample) {

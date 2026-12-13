@@ -232,8 +232,9 @@ test.describe('ReaderPersistence', () => {
     assert.ok(state.sessionStart);
     assert.equal(state.sessionStart.progress, 0.1);
 
-    // 模拟已正常阅读 2% 达 40s 后突然跳跃 13%
+    // 模拟已正常聚焦阅读 2% 达 40s（仅 activeSeconds 代表真实阅读时长）后突然跳跃 13%
     state.sessionStart.timestamp = Date.now() - 40_000;
+    state.sessionStart.activeSeconds = 40;
     persistence.onRelocated({ anchor: 'p:0:120', spineIndex: 0, offset: 120, href: 'ch1.xhtml', percentage: 12 });
     persistence.onRelocated({ anchor: 'p:2:100', spineIndex: 2, offset: 100, href: 'ch2.xhtml', percentage: 25 });
     await new Promise((r) => setImmediate(r));
@@ -241,6 +242,28 @@ test.describe('ReaderPersistence', () => {
     assert.equal(speedWrites.length, 1);
     assert.equal(speedWrites[0].epoch, 'epoch-1');
     assert.equal(state.sessionStart.progress, 0.25);
+  });
+
+  test.it('挂机 300s 但 activeSeconds 仍为 0 时不产出速度样本', async () => {
+    const { document, state, persistence } = createHarness();
+    global.document = document;
+    global.TOC = { setActive() {} };
+    global.Bookmarks = { async isBookmarked() { return false; } };
+
+    const speedWrites = [];
+    EpubStorage.addReadingSpeedSample = async (_id, s, p, epoch) => {
+      speedWrites.push({ s, p, epoch });
+      return { sampledSeconds: s, sampledProgress: p };
+    };
+
+    persistence.onRelocated({ anchor: 'p:0:100', spineIndex: 0, offset: 100, href: 'ch1.xhtml', percentage: 10 });
+    state.sessionStart.timestamp = Date.now() - 300_000;
+    state.sessionStart.activeSeconds = 0;
+    persistence.onRelocated({ anchor: 'p:1:120', spineIndex: 1, offset: 120, href: 'ch2.xhtml', percentage: 30 });
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(speedWrites.length, 0, '未聚焦挂钟时间不得污染阅读速度样本');
+    assert.equal(state.sessionStart.progress, 0.3);
   });
 
   test.it('onRelocated 忽略切书后延迟返回的书签查询结果', async () => {
@@ -283,6 +306,27 @@ test.describe('ReaderPersistence', () => {
     assert.match(uiCalls.statsTexts[0], /阅读时长: /);
     assert.match(uiCalls.statsTexts[0], /阅读速度: .*字\/分钟/);
     assert.match(uiCalls.statsTexts[0], /预计剩余: /);
+  });
+
+  test.it('字数统计失败后阅读速度显示 -- 而非永久估算中', () => {
+    const { document, state, uiCalls, persistence } = createHarness();
+    global.document = document;
+
+    state.activeReadingSeconds = 600;
+    state.cachedSpeed = {
+      sampledSeconds: 300,
+      sampledProgress: 0.2,
+      contentUnitCount: 50000,
+      contentUnitVersion: 1
+    };
+    state.contentUnitStatus = 'failed';
+    state._mockLocation = { anchor: 'p:1:500', spineIndex: 1, offset: 500, href: 'ch2.xhtml', percentage: 50 };
+
+    persistence.updateReadingStats();
+
+    assert.equal(uiCalls.statsTexts.length, 1);
+    assert.match(uiCalls.statsTexts[0], /阅读速度: --/);
+    assert.doesNotMatch(uiCalls.statsTexts[0], /估算中/);
   });
 
   test.it('visibilitychange 与 beforeunload 原子刷盘并支持失败回滚', async () => {

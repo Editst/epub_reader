@@ -33,7 +33,6 @@
       isBookLoaded: false,
       isLayoutStable: false,
       isRestoringPosition: false,
-      isRestoreAnchorProtected: false,
       currentStableAnchor: null,
       currentStableObservedAt: null,
       isResizing: false,
@@ -76,7 +75,6 @@
     }
     state.bookEpoch = '';
     state.isRestoringPosition = false;
-    state.isRestoreAnchorProtected = false;
     state.currentStableAnchor = null;
     state.currentStableObservedAt = null;
     state.isResizing = false;
@@ -156,6 +154,7 @@
     let openSessionSeq = 0;
     let isMounted = true;
     let openBookQueue = Promise.resolve();
+    let openPendingCount = 0;
     let appliedLayout = null;
     let rendererOffs = [];
     const lifecycleAbortWaiters = new Set();
@@ -582,7 +581,12 @@
             ).catch((err) => console.warn('[Runtime] saveReadingSpeed failed:', err));
             persistence.updateReadingStats?.();
           }
-        }).catch((err) => console.warn('[Runtime] ensureMetricsAndCorpus failed:', err));
+        }).catch((err) => {
+          console.warn('[Runtime] ensureMetricsAndCorpus failed:', err);
+          if (!isMounted || state.book !== nativeBook || state.currentBookId !== bookId) return;
+          state.contentUnitStatus = 'failed';
+          persistence.updateReadingStats?.();
+        });
       }
     }
 
@@ -664,6 +668,7 @@
 
     function openBook(fileData, bookId, fileName, targetCfi = null) {
       const openLifecycleSeq = lifecycleSeq;
+      openPendingCount++;
       const task = openBookQueue.then(() => {
         _assertOpenActive(openLifecycleSeq);
         return _openBook(fileData, bookId, fileName, targetCfi, openLifecycleSeq);
@@ -671,7 +676,13 @@
       openBookQueue = task.catch((e) => {
         console.warn('[Runtime] previous open task failed:', e);
       });
-      return task;
+      return task.finally(() => {
+        openPendingCount = Math.max(0, openPendingCount - 1);
+      });
+    }
+
+    function hasPendingOpen() {
+      return openPendingCount > 0;
     }
 
     function cancelPendingLoad() {
@@ -745,7 +756,6 @@
 
       const navId = ++navigationSeq;
       state.navLock = true;
-      state.isRestoreAnchorProtected = false;
 
       const run = navQueue.then(async () => {
         if (navId !== navigationSeq || !state.renderer || !state.isLayoutStable) {
@@ -966,6 +976,7 @@
       mount,
       unmount,
       openBook,
+      hasPendingOpen,
       cancelPendingLoad,
       loadFileByBookId,
       discardDeletedBook,

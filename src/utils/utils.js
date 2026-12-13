@@ -16,6 +16,91 @@ const HTML5_VOID_TAGS = new Set([
   'link', 'meta', 'param', 'source', 'track', 'wbr'
 ]);
 const REMOTE_URL_PATTERN = /^(?:(?:https?|ftp|wss?):|\/\/)/i;
+const VALID_THEMES = new Set(['light', 'dark', 'sepia', 'green', 'custom']);
+const VALID_LAYOUTS = new Set(['paginated', 'scrolled']);
+const VALID_SPREADS = new Set(['auto', 'none']);
+const VALID_FONT_FAMILIES = new Set([
+  '',
+  "'Noto Serif SC', 'Source Han Serif CN', serif",
+  "'Noto Sans SC', 'Source Han Sans CN', sans-serif",
+  "'LXGW WenKai', '楷体', KaiTi, serif",
+  'serif',
+  'sans-serif'
+]);
+const DEFAULT_CUSTOM_BG = '#ffffff';
+const DEFAULT_CUSTOM_TEXT = '#333333';
+
+function _normalizeNumber(value, fallback, min, max) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
+
+const PREF_SCHEMA = Object.freeze({
+  theme: {
+    default: 'light',
+    sanitize: (v) => (VALID_THEMES.has(v) ? v : 'light'),
+    category: 'theme'
+  },
+  homeTheme: {
+    default: null,
+    sanitize: (v) => (v === 'light' || v === 'dark' ? v : null),
+    category: 'theme'
+  },
+  customBg: {
+    default: DEFAULT_CUSTOM_BG,
+    sanitize: (v) => Utils.normalizeHexColor(v) || DEFAULT_CUSTOM_BG,
+    category: 'theme'
+  },
+  customText: {
+    default: DEFAULT_CUSTOM_TEXT,
+    sanitize: (v) => Utils.normalizeHexColor(v) || DEFAULT_CUSTOM_TEXT,
+    category: 'theme'
+  },
+  fontFamily: {
+    default: '',
+    sanitize: (v) => (VALID_FONT_FAMILIES.has(v) ? v : ''),
+    category: 'typography'
+  },
+  fontSize: {
+    default: 18,
+    sanitize: (v) => _normalizeNumber(v, 18, 12, 32),
+    category: 'typography'
+  },
+  lineHeight: {
+    default: 1.8,
+    sanitize: (v) => _normalizeNumber(v, 1.8, 1.2, 3),
+    category: 'typography'
+  },
+  paragraphIndent: {
+    default: true,
+    sanitize: (v) => (typeof v === 'boolean' ? v : true),
+    category: 'typography'
+  },
+  layout: {
+    default: 'paginated',
+    sanitize: (v) => (VALID_LAYOUTS.has(v) ? v : 'paginated'),
+    category: 'layout'
+  },
+  spread: {
+    default: 'auto',
+    sanitize: (v) => (VALID_SPREADS.has(v) ? v : 'auto'),
+    category: 'spread'
+  },
+  homeView: {
+    default: 'grid',
+    sanitize: (v) => (v === 'list' ? 'list' : 'grid'),
+    category: 'layout'
+  }
+});
+
+function normalizePreferences(prefs) {
+  const source = prefs && typeof prefs === 'object' && !Array.isArray(prefs) ? prefs : {};
+  const out = { ...source };
+  for (const [key, spec] of Object.entries(PREF_SCHEMA)) {
+    out[key] = spec.sanitize(source[key]);
+  }
+  return out;
+}
 
 function _splitCssTopLevel(str, delimiter) {
   const parts = [];
@@ -468,6 +553,21 @@ const Utils = {
   },
 
   /**
+   * 将 3/6 位十六进制颜色归一化为小写 6 位形式，非法输入返回 null。
+   * @param {*} input
+   * @returns {string|null}
+   */
+  normalizeHexColor(input) {
+    if (typeof input !== 'string') return null;
+    const val = input.trim();
+    if (!/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(val)) return null;
+    if (val.length === 4) {
+      return '#' + val.slice(1).split('').map((ch) => ch + ch).join('').toLowerCase();
+    }
+    return val.toLowerCase();
+  },
+
+  /**
    * 判断资源引用是否为会触发网络请求的远程 URL（含协议相对 //）。
    * 单斜杠 ZIP 根路径（/OEBPS/...）、相对路径、blob:、data:、#fragment 均返回 false。
    *
@@ -547,7 +647,10 @@ const Utils = {
     });
 
     return result.replace(/\/\*__REMOTE_CSS_CMT_(\d+)__\*\//g, (_, idxStr) => comments[Number(idxStr)] || '');
-  }
+  },
+
+  PREF_SCHEMA,
+  normalizePreferences
 };
 
 window.Utils = Utils;

@@ -526,6 +526,49 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
     assert.ok(document.getElementById('toast-container').textContent.includes('存储空间不足'));
   });
 
+  test.it('偏好读取挂起期间拖放与文件选择事件仍被同步绑定并完成导入', async () => {
+    let resolvePrefs;
+    const pendingPrefs = new Promise((resolve) => { resolvePrefs = resolve; });
+    const importedNames = [];
+    const {
+      document, fileInput, windowMock, dispatchReady
+    } = loadHomeInSandbox({
+      mockStorage: {
+        async getPreferences() { return pendingPrefs; },
+        async importEpubFiles(rawFiles) {
+          const files = Array.from(rawFiles || []);
+          importedNames.push(...files.map((f) => f.name));
+          return {
+            imported: files.map((f, i) => ({ bookId: `pending-${i}`, filename: f.name })),
+            failed: [],
+            invalidCount: 0
+          };
+        }
+      }
+    });
+
+    await dispatchReady();
+    assert.equal(document.documentElement.attrs['data-theme'], 'light', '偏好未返回前使用默认主题');
+
+    document.dispatchEvent('drop', {
+      preventDefault() {},
+      dataTransfer: { files: [{ name: 'dropped.epub', size: 10 }] }
+    });
+    await flushAsync();
+    assert.deepEqual(importedNames, ['dropped.epub'], '拖放事件在偏好返回前已被接收');
+    assert.ok(document.getElementById('toast-container').textContent.includes('已成功导入'));
+
+    fileInput.files = [{ name: 'picked.epub', size: 20 }];
+    fileInput.dispatch('change', { target: fileInput });
+    await flushAsync();
+    assert.deepEqual(importedNames, ['dropped.epub', 'picked.epub'], '文件选择事件同样已绑定');
+    assert.equal(windowMock.location.href, '', '导入流程不离开当前页');
+
+    resolvePrefs({ theme: 'dark', homeView: 'list' });
+    await flushAsync();
+    assert.equal(document.documentElement.attrs['data-theme'], 'dark');
+  });
+
   test.it('单删/清空书架支持确认取消、异常 Toast、刷新活跃标注与淘汰卡拦截', async () => {
     let confirmResult = false;
     let shouldFailClear = false;

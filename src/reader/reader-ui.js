@@ -17,22 +17,9 @@
 
   const RESIZE_DEBOUNCE_MS = 250;
   const TYPOGRAPHY_REFLOW_DEBOUNCE_MS = 200;
-  const DEFAULT_THEME = 'light';
   const DEFAULT_CUSTOM_BG = '#ffffff';
   const DEFAULT_CUSTOM_TEXT = '#333333';
-  const DEFAULT_FONT_SIZE = 18;
-  const DEFAULT_LINE_HEIGHT = 1.8;
-  const VALID_THEMES = new Set(['light', 'dark', 'sepia', 'green', 'custom']);
-  const VALID_LAYOUTS = new Set(['paginated', 'scrolled']);
-  const VALID_SPREADS = new Set(['auto', 'none']);
-  const VALID_FONT_FAMILIES = new Set([
-    '',
-    "'Noto Serif SC', 'Source Han Serif CN', serif",
-    "'Noto Sans SC', 'Source Han Sans CN', sans-serif",
-    "'LXGW WenKai', '楷体', KaiTi, serif",
-    'serif',
-    'sans-serif'
-  ]);
+  const PREF_SCHEMA = Utils.PREF_SCHEMA;
 
   function normalizeHexColor(input) {
     if (typeof input !== 'string') return null;
@@ -44,22 +31,9 @@
     return val.toLowerCase();
   }
 
-  function normalizeNumber(value, fallback, min, max) {
-    if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
-    return Math.min(max, Math.max(min, value));
+  function normalizePreferences(prefs) {
+    return Utils.normalizePreferences(prefs);
   }
-
-  const PREF_SCHEMA = Object.freeze({
-    theme:           { default: DEFAULT_THEME, sanitize: (v) => (VALID_THEMES.has(v) ? v : DEFAULT_THEME), category: 'theme' },
-    customBg:        { default: DEFAULT_CUSTOM_BG, sanitize: (v) => normalizeHexColor(v) || DEFAULT_CUSTOM_BG, category: 'theme' },
-    customText:      { default: DEFAULT_CUSTOM_TEXT, sanitize: (v) => normalizeHexColor(v) || DEFAULT_CUSTOM_TEXT, category: 'theme' },
-    fontFamily:      { default: '', sanitize: (v) => (VALID_FONT_FAMILIES.has(v) ? v : ''), category: 'typography' },
-    fontSize:        { default: DEFAULT_FONT_SIZE, sanitize: (v) => normalizeNumber(v, DEFAULT_FONT_SIZE, 12, 32), category: 'typography' },
-    lineHeight:      { default: DEFAULT_LINE_HEIGHT, sanitize: (v) => normalizeNumber(v, DEFAULT_LINE_HEIGHT, 1.2, 3), category: 'typography' },
-    paragraphIndent: { default: true, sanitize: (v) => (typeof v === 'boolean' ? v : true), category: 'typography' },
-    layout:          { default: 'paginated', sanitize: (v) => (VALID_LAYOUTS.has(v) ? v : 'paginated'), category: 'layout' },
-    spread:          { default: 'auto', sanitize: (v) => (VALID_SPREADS.has(v) ? v : 'auto'), category: 'spread' }
-  });
 
   // isolated 测试沙箱可能没有全局定时器；浏览器环境始终走 window.setTimeout。
   function _safeSetTimeout(fn, ms) {
@@ -372,15 +346,6 @@
       });
     }
 
-    function normalizePreferences(prefs) {
-      const source = prefs && typeof prefs === 'object' ? prefs : {};
-      const out = { ...source };
-      for (const [key, spec] of Object.entries(PREF_SCHEMA)) {
-        out[key] = spec.sanitize(source[key]);
-      }
-      return out;
-    }
-
     function luminance(hexColor) {
       const [r, g, b] = [1, 3, 5]
         .map((idx) => parseInt(hexColor.slice(idx, idx + 2), 16) / 255)
@@ -449,7 +414,7 @@
      * @param {boolean} save   是否持久化到 storage
      */
     function applyTheme(theme, save = true) {
-      const normalizedTheme = VALID_THEMES.has(theme) ? theme : DEFAULT_THEME;
+      const normalizedTheme = PREF_SCHEMA.theme.sanitize(theme);
       document.documentElement.setAttribute('data-theme', normalizedTheme);
       state.prefs.theme = normalizedTheme;
       document.querySelectorAll('.theme-btn').forEach((btn) => {
@@ -507,8 +472,6 @@
       _reflowOwner = null;
       _typographyToken = null;
       state.isResizing = false;
-      state.isRestoringPosition = false;
-      dom.readerMain?.classList.remove('reader-reflowing');
       if (_resizeTimer !== null) {
         _safeClearTimeout(_resizeTimer);
         _resizeTimer = null;
@@ -688,10 +651,10 @@
     // ── Event Binding ─────────────────────────────────────────────────────────
 
     function bindNavigation() {
-      dom.btnPrev?.addEventListener('click', () => _runtime && _runtime.prev());
-      dom.btnNext?.addEventListener('click', () => _runtime && _runtime.next());
+      _listen(dom.btnPrev, 'click', () => _runtime && _runtime.prev());
+      _listen(dom.btnNext, 'click', () => _runtime && _runtime.next());
 
-      dom.readerMain?.addEventListener('wheel', (e) => {
+      _listen(dom.readerMain, 'wheel', (e) => {
         if (!state.isBookLoaded || !state.renderer) return;
         if (state.prefs.layout === 'scrolled') return;
         e.preventDefault();
@@ -700,7 +663,7 @@
         else _runtime.prev();
       }, { passive: false });
 
-      dom.readerMain?.addEventListener('click', () => ensureFocus());
+      _listen(dom.readerMain, 'click', () => ensureFocus());
 
       _listen(document, 'keydown', (e) => _handleKeyNav(e, _runtime));
     }
@@ -710,16 +673,16 @@
       const clearScrubbing = () => {
         state.isScrubbing = false;
       };
-      dom.progressSlider.addEventListener('input', (e) => {
+      _listen(dom.progressSlider, 'input', (e) => {
         state.isScrubbing = true;
         if (dom.progressCurrent) {
           dom.progressCurrent.textContent = parseFloat(e.target.value).toFixed(1) + '%';
         }
       });
-      dom.progressSlider.addEventListener('pointerup', clearScrubbing);
-      dom.progressSlider.addEventListener('keyup', clearScrubbing);
-      dom.progressSlider.addEventListener('blur', clearScrubbing);
-      dom.progressSlider.addEventListener('change', (e) => {
+      _listen(dom.progressSlider, 'pointerup', clearScrubbing);
+      _listen(dom.progressSlider, 'keyup', clearScrubbing);
+      _listen(dom.progressSlider, 'blur', clearScrubbing);
+      _listen(dom.progressSlider, 'change', (e) => {
         state.isScrubbing = false;
         if (!state.book) {
           const resetPercent = state.lastProgress != null ? (state.lastProgress * 100).toFixed(1) : '0.0';
@@ -733,7 +696,7 @@
         if (_runtime) _runtime.displayPercentage(parseFloat(e.target.value));
         dom.progressSlider.blur?.();
       });
-      dom.progressSlider.addEventListener('keydown', (e) => {
+      _listen(dom.progressSlider, 'keydown', (e) => {
         if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
           e.preventDefault();
           e.stopImmediatePropagation();
@@ -745,7 +708,7 @@
 
     function bindLayoutSettings() {
       document.querySelectorAll('.layout-btn').forEach((btn) => {
-        btn.addEventListener('click', () => {
+        _listen(btn, 'click', () => {
           if (!_runtime) return;
           const targetLayout = btn.dataset.layout;
           if (dom.spreadSettingsGroup) {
@@ -760,18 +723,18 @@
 
     function _bindCustomColor(inputEl, prefKey, fallbackHex) {
       if (!inputEl) return;
-      inputEl.addEventListener('input', (e) => {
+      _listen(inputEl, 'input', (e) => {
         state.prefs[prefKey] = normalizeHexColor(e.target.value) || fallbackHex;
         if (state.prefs.theme === 'custom') applyThemeToRenderer('custom');
       });
-      inputEl.addEventListener('change', (e) => {
+      _listen(inputEl, 'change', (e) => {
         _savePreferencesSafely({ [prefKey]: normalizeHexColor(e.target.value) || fallbackHex });
       });
     }
 
     function bindTheme() {
       document.querySelectorAll('.theme-btn').forEach((btn) => {
-        btn.addEventListener('click', () => applyTheme(btn.dataset.theme));
+        _listen(btn, 'click', () => applyTheme(btn.dataset.theme));
       });
       if (dom.customBgColor && dom.customTextColor) {
         _bindCustomColor(dom.customBgColor, 'customBg', DEFAULT_CUSTOM_BG);
@@ -832,7 +795,7 @@
     function bindTypography() {
       if (!dom.fontSizeSlider) return;
 
-      dom.fontSizeSlider.addEventListener('input', (e) => {
+      _listen(dom.fontSizeSlider, 'input', (e) => {
         const size = PREF_SCHEMA.fontSize.sanitize(Number(e.target.value));
         e.target.value = size;
         if (dom.fontSizeValue) dom.fontSizeValue.textContent = size + 'px';
@@ -840,12 +803,12 @@
         _typographyToken = _beginReflow('typography');
         _scheduleTypographyReflow(_typographyToken);
       });
-      dom.fontSizeSlider.addEventListener('change', (e) => {
+      _listen(dom.fontSizeSlider, 'change', (e) => {
         _flushTypographyReflow();
         _savePreferencesSafely({ fontSize: PREF_SCHEMA.fontSize.sanitize(Number(e.target.value)) });
       });
 
-      dom.lineHeightSlider?.addEventListener('input', (e) => {
+      _listen(dom.lineHeightSlider, 'input', (e) => {
         const val = PREF_SCHEMA.lineHeight.sanitize(Number(e.target.value) / 10);
         e.target.value = Math.round(val * 10);
         if (dom.lineHeightValue) dom.lineHeightValue.textContent = val.toFixed(1);
@@ -853,22 +816,22 @@
         _typographyToken = _beginReflow('typography');
         _scheduleTypographyReflow(_typographyToken);
       });
-      dom.lineHeightSlider?.addEventListener('change', (e) => {
+      _listen(dom.lineHeightSlider, 'change', (e) => {
         _flushTypographyReflow();
         _savePreferencesSafely({ lineHeight: PREF_SCHEMA.lineHeight.sanitize(Number(e.target.value) / 10) });
       });
 
-      dom.fontFamilySelect?.addEventListener('change', (e) => {
+      _listen(dom.fontFamilySelect, 'change', (e) => {
         const fontFamily = PREF_SCHEMA.fontFamily.sanitize(e.target.value);
         e.target.value = fontFamily;
         _applyImmediateTypography('fontFamily', 'fontFamily', fontFamily);
       });
 
-      dom.paragraphIndentCheckbox?.addEventListener('change', (e) => {
+      _listen(dom.paragraphIndentCheckbox, 'change', (e) => {
         _applyImmediateTypography('paragraphIndent', 'paragraphIndent', Boolean(e.target.checked));
       });
 
-      dom.spreadSelect?.addEventListener('change', (e) => {
+      _listen(dom.spreadSelect, 'change', (e) => {
         const spread = PREF_SCHEMA.spread.sanitize(e.target.value);
         state.prefs.spread = spread;
         e.target.value = spread;
@@ -888,9 +851,9 @@
     }
 
     function bindPanelState() {
-      document.getElementById('btn-settings')?.addEventListener('click', () => toggleSettings());
-      document.getElementById('btn-settings-close')?.addEventListener('click', () => closeSettings());
-      document.getElementById('btn-bookmark')?.addEventListener('click', () => _toggleBookmarkAtCurrent());
+      _listen(document.getElementById('btn-settings'), 'click', () => toggleSettings());
+      _listen(document.getElementById('btn-settings-close'), 'click', () => closeSettings());
+      _listen(document.getElementById('btn-bookmark'), 'click', () => _toggleBookmarkAtCurrent());
 
       _listen(document, 'click', (e) => {
         const isInsidePanel = e.target.closest('#settings-panel') ||
@@ -1045,17 +1008,17 @@
       if (_isRuntimeBound) return;
       _isRuntimeBound = true;
 
-      document.getElementById('welcome-open-btn')?.addEventListener('click', () => {
+      _listen(document.getElementById('welcome-open-btn'), 'click', () => {
         dom.fileInput && dom.fileInput.click();
       });
-      document.getElementById('btn-open')?.addEventListener('click', () => {
+      _listen(document.getElementById('btn-open'), 'click', () => {
         dom.fileInput && dom.fileInput.click();
       });
-      document.getElementById('btn-home')?.addEventListener('click', () => {
+      _listen(document.getElementById('btn-home'), 'click', () => {
         chrome.tabs.create({ url: chrome.runtime.getURL('home/home.html') });
       });
 
-      dom.fileInput?.addEventListener('change', async (e) => {
+      _listen(dom.fileInput, 'change', async (e) => {
         const files = e.target.files;
         if (!files || files.length === 0) return;
         if (_runtime) await openLocalFiles(files, _runtime);
@@ -1116,7 +1079,6 @@
       _reflowOwner = null;
       _typographyToken = null;
       state.isResizing = false;
-      state.isRestoringPosition = false;
     }
 
     return {

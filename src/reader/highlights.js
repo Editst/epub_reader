@@ -46,13 +46,25 @@
     _rendererUnsubs = [];
   }
 
-  async function syncHighlightSafely(bookId, hlId) {
+  function _snapshotHighlights() {
+    return highlights.map((h) => ({ ...h }));
+  }
+
+  function _restoreHighlights(snapshot, contextSeq, bookId, renderer) {
+    if (!Array.isArray(snapshot) || !isCurrentContext(contextSeq, bookId, renderer)) return false;
+    highlights = snapshot.map((h) => ({ ...h }));
+    _repaintRenderer();
+    return true;
+  }
+
+  async function syncHighlightSafely(bookId, hlId, rollbackSnapshot = null) {
     const contextSeq = _contextSeq;
     const epoch = _bookEpoch || (_getBookEpoch && bookId === _bookId ? _getBookEpoch() : '') || undefined;
     const desiredRecord = highlights.find((h) => (h.id || h.cfi) === hlId);
     const desired = desiredRecord ? { ...desiredRecord } : null;
-    const updated = await Utils.safeWrite(
-      () => EpubStorage.updateHighlights(bookId, (current) => {
+    let updated;
+    try {
+      updated = await EpubStorage.updateHighlights(bookId, (current) => {
         if (contextSeq !== _contextSeq || bookId !== _bookId) return false;
         const index = current.findIndex((h) => (h.id || h.cfi) === hlId);
         if (!desired) {
@@ -63,9 +75,22 @@
           current.push({ ...desired });
         }
         return current;
-      }, epoch),
-      '[Highlights] save highlights failed:'
-    );
+      }, epoch);
+    } catch (e) {
+      console.warn('[Highlights] save highlights failed:', e);
+      if (rollbackSnapshot) {
+        _restoreHighlights(rollbackSnapshot, contextSeq, bookId, _renderer);
+      }
+      return undefined;
+    }
+    // epoch 失配时 storage 返回 undefined；必须回滚乐观更新，避免 UI 与 IDB 分叉。
+    if (updated === undefined) {
+      if (rollbackSnapshot) {
+        _restoreHighlights(rollbackSnapshot, contextSeq, bookId, _renderer);
+      }
+      console.warn('[Highlights] highlight write rejected by epoch guard:', bookId, hlId);
+      return undefined;
+    }
     if (contextSeq === _contextSeq && bookId === _bookId && Array.isArray(updated)) {
       highlights = updated;
     }
@@ -242,14 +267,16 @@
         const hasActiveRecord = Boolean(_activeHighlightId && highlights.some((h) => (h.id || h.cfi) === _activeHighlightId));
         if (hasActiveRecord) {
           const targetId = _activeHighlightId;
+          const previous = _snapshotHighlights();
           const idx = highlights.findIndex((h) => (h.id || h.cfi) === targetId);
           if (idx >= 0) {
             highlights[idx].color = color;
             _repaintRenderer();
-            await syncHighlightSafely(bookId, targetId);
+            await syncHighlightSafely(bookId, targetId, previous);
           }
         } else if (_currentSelection) {
           const sel = _currentSelection;
+          const previous = _snapshotHighlights();
           const id = sel.anchor;
           const existingIdx = highlights.findIndex((h) => (h.id || h.cfi) === id);
           if (existingIdx >= 0) {
@@ -270,7 +297,7 @@
             });
           }
           _repaintRenderer();
-          await syncHighlightSafely(bookId, id);
+          await syncHighlightSafely(bookId, id, previous);
           if (!isCurrentContext(contextSeq, bookId, renderer)) return;
           _renderer?.clearNativeSelection?.();
         }
@@ -304,9 +331,10 @@
       const bookId = _bookId;
       const renderer = _renderer;
       const activeId = _activeHighlightId;
+      const previous = _snapshotHighlights();
       highlights = highlights.filter((h) => (h.id || h.cfi) !== activeId);
       _repaintRenderer();
-      await syncHighlightSafely(bookId, activeId);
+      await syncHighlightSafely(bookId, activeId, previous);
       if (!isCurrentContext(contextSeq, bookId, renderer)) return;
       _activeHighlightId = null;
       _pendingSelection = null;
@@ -339,6 +367,7 @@
     }
 
     const existingIdx = highlights.findIndex((h) => (h.id || h.cfi) === targetId);
+    const previous = _snapshotHighlights();
     if (existingIdx >= 0) {
       const existing = highlights[existingIdx];
       if (!noteText && isNoteOnlyHighlight(existing)) {
@@ -347,7 +376,7 @@
         existing.note = noteText;
       }
       _repaintRenderer();
-      await syncHighlightSafely(bookId, targetId);
+      await syncHighlightSafely(bookId, targetId, previous);
     } else if (noteText && _pendingSelection) {
       const sel = _pendingSelection;
       highlights.push({
@@ -364,7 +393,7 @@
         timestamp: Date.now()
       });
       _repaintRenderer();
-      await syncHighlightSafely(bookId, targetId);
+      await syncHighlightSafely(bookId, targetId, previous);
     }
     if (!isCurrentContext(contextSeq, bookId, renderer)) return;
     _renderer?.clearNativeSelection?.();
@@ -387,6 +416,46 @@
     closeNotePopup();
   }
 
+  async function _persistRepairedHighlights(bookId, repairs) {
+    if (!Array.isArray(repairs) || repairs.length === 0) return;
+    const contextSeq = _contextSeq;
+    if (bookId !== _bookId) return;
+    const byOldId = new Map();
+    for (const repair of repairs) {
+      if (repair && repair.oldId) byOldId.set(repair.oldId, repair);
+    }
+    if (byOldId.size === 0) return;
+    let changed = false;
+    for (const hl of highlights) {
+      const repair = byOldId.get(hl.id || hl.cfi);
+      if (!repair) continue;
+      hl.id = repair.newId;
+      hl.cfi = repair.newId;
+      hl.o = repair.o;
+      hl.e = repair.e;
+      changed = true;
+    }
+    if (!changed) return;
+
+    const epoch = _bookEpoch || (_getBookEpoch && bookId === _bookId ? _getBookEpoch() : '') || undefined;
+    try {
+      await EpubStorage.updateHighlights(bookId, (current) => {
+        for (const rec of current) {
+          const repair = byOldId.get(rec.id || rec.cfi);
+          if (!repair) continue;
+          rec.id = repair.newId;
+          rec.cfi = repair.newId;
+          rec.o = repair.o;
+          rec.e = repair.e;
+        }
+        return current;
+      }, epoch);
+    } catch (e) {
+      console.warn('[Highlights] persist repaired highlight anchors failed:', e);
+    }
+    if (contextSeq !== _contextSeq) return;
+  }
+
   async function setBookDetails(bookId, renderer, bookEpoch = '') {
     _clearRendererSubscriptions();
     const contextSeq = ++_contextSeq;
@@ -399,19 +468,8 @@
     highlights = [];
 
     if (!bookId || !renderer) return;
-    let loaded = [];
-    try {
-      loaded = await EpubStorage.getHighlights(bookId) || [];
-    } catch (e) {
-      console.warn('[Highlights] load highlights failed:', e);
-    }
-    if (!isCurrentContext(contextSeq, bookId, renderer)) return;
-    highlights = loaded.map((h) => ({
-      ...h,
-      color: h.color === 'transparent' ? 'transparent' : Utils.resolveDisplayColor(h.color)
-    }));
-    _repaintRenderer();
 
+    // 先绑定选区与弹层订阅，避免 getHighlights 加载空窗期划词无响应。
     if (typeof renderer.on === 'function') {
       _rendererUnsubs.push(
         renderer.on('selected', (sel) => {
@@ -428,9 +486,36 @@
         }),
         renderer.on('scroll-activity', () => {
           if (isCurrentContext(contextSeq, bookId, renderer)) closePanels();
+        }),
+        renderer.on('highlights-repaired', (repairs) => {
+          if (isCurrentContext(contextSeq, bookId, renderer)) {
+            _persistRepairedHighlights(bookId, repairs).catch((err) => {
+              console.warn('[Highlights] repaired highlight sync failed:', err);
+            });
+          }
         })
       );
     }
+
+    let loaded = [];
+    try {
+      loaded = await EpubStorage.getHighlights(bookId) || [];
+    } catch (e) {
+      console.warn('[Highlights] load highlights failed:', e);
+    }
+    if (!isCurrentContext(contextSeq, bookId, renderer)) return;
+
+    const merged = loaded.map((h) => ({
+      ...h,
+      color: h.color === 'transparent' ? 'transparent' : Utils.resolveDisplayColor(h.color)
+    }));
+    // 合并加载期间用户新建的本地高亮，避免异步读取覆盖空窗期操作。
+    for (const local of highlights) {
+      const localId = local.id || local.cfi;
+      if (!merged.some((h) => (h.id || h.cfi) === localId)) merged.push(local);
+    }
+    highlights = merged;
+    _repaintRenderer();
   }
 
   function setBookEpoch(bookEpoch = '', bookId = '') {

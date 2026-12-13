@@ -64,14 +64,6 @@ const _RE = Object.freeze({
 
 const _FN_DATA_ATTR = 'data-footnote-href';
 const _FN_CSS_CLASS = '__epub-fn-ref';
-const _FN_STYLE_ID  = '__epub-fn-styles';
-const _FN_STYLE_CSS = `
-  a.__epub-fn-ref {
-    cursor: pointer !important;
-    text-decoration: none !important;
-    border-bottom: 1px dotted currentColor !important;
-  }
-`;
 const _BLOCK_TAGS = new Set([
   'p', 'div', 'li', 'aside', 'section', 'blockquote',
   'dd', 'dt', 'figure', 'figcaption', 'article'
@@ -517,7 +509,6 @@ function _findSpineItemByPath(book, targetPath) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const Annotations = {
-  overlay  : null,
   popup    : null,
   body     : null,
   titleEl  : null,
@@ -1312,20 +1303,6 @@ const Annotations = {
     // Phase 0 ────────────────────────────────────────────────────────────────
     const ctx = this._buildDocContext(root, contents, context.book);
     if (ctx.isGlobalTocDoc) return;
-
-    // Inject per-iframe styles ───────────────────────────────────────────────
-    if (doc && typeof doc.getElementById === 'function' && typeof doc.createElement === 'function') {
-      try {
-        if (!doc.getElementById(_FN_STYLE_ID)) {
-          const styleEl = doc.createElement('style');
-          styleEl.id          = _FN_STYLE_ID;
-          styleEl.textContent = _FN_STYLE_CSS;
-          (doc.head || doc.documentElement).appendChild(styleEl);
-        }
-      } catch (err) {
-        console.warn('[Annotations] Failed to inject footnote stylesheet:', err);
-      }
-    }
 
     // Stamp footnote reference links (read-before-write) ──────────────────────
     const links = root.querySelectorAll('a[href]');

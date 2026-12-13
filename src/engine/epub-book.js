@@ -660,7 +660,7 @@
                 const coverDoc = _parseXml(coverHtml);
                 const img = coverDoc.querySelector('img[src], image[href], image');
                 const rawSrc = img ? (img.getAttribute('src') || img.getAttribute('href') || img.getAttribute('xlink:href') || '') : '';
-                if (rawSrc && !/^(data:|blob:|https?:)/i.test(rawSrc)) {
+                if (rawSrc && !(Utils.isRemoteResourceUrl(rawSrc) || /^(data:|blob:)/i.test(rawSrc))) {
                   const resPath = resolveHref(guideRes.zipPath, rawSrc).zipPath;
                   const b = await zip.readBlob(resPath, _guessMime(resPath));
                   if (b) return b;
@@ -675,7 +675,7 @@
           const firstDoc = _parseXml(firstHtml);
           const img = firstDoc.querySelector('img[src], image[href], image');
           const rawSrc = img ? (img.getAttribute('src') || img.getAttribute('href') || img.getAttribute('xlink:href') || '') : '';
-          if (rawSrc && !/^(data:|blob:|https?:)/i.test(rawSrc)) {
+          if (rawSrc && !(Utils.isRemoteResourceUrl(rawSrc) || /^(data:|blob:)/i.test(rawSrc))) {
             const resPath = resolveHref(spine[0].zipPath, rawSrc).zipPath;
             const b = await zip.readBlob(resPath, _guessMime(resPath));
             if (b) return b;

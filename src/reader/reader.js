@@ -53,16 +53,6 @@
     // ── 状态实例化 ────────────────────────────────────────────────────────────
     const state = ReaderRuntime.createReaderState();
 
-    // ── 加载偏好到 state.prefs ────────────────────────────────────────────────
-    try {
-      const prefs = await EpubStorage.getPreferences();
-      if (prefs && typeof prefs === 'object') {
-        state.prefs = { ...state.prefs, ...prefs };
-      }
-    } catch (e) {
-      console.warn('[Reader] load preferences failed:', e);
-    }
-
     // ── 子层实例化（依赖注入，state 作为唯一数据总线） ─────────────────────────
     const ui          = ReaderUi.createReaderUi({ state });
     const persistence = ReaderPersistence.createReaderPersistence({ state, ui });
@@ -73,13 +63,22 @@
       moduleLifecycle: createModuleLifecycle()
     });
 
-    // ── 绑定 runtime（注册所有 DOM 事件监听） ─────────────────────────────────
+    // ── 先同步绑定全部交互（按钮 / 拖放 / 文件选择），再异步加载偏好 ──────────
     ui.bindRuntime(runtime, persistence);
-
-    // ── 各层 mount ────────────────────────────────────────────────────────────
     ui.mount();
     persistence.mount();
     await runtime.mount();
+
+    try {
+      const prefs = await EpubStorage.getPreferences();
+      if (prefs && typeof prefs === 'object') {
+        state.prefs = { ...state.prefs, ...prefs };
+        // 用户在偏好返回前已触发打开流程时，不覆盖其预加载状态。
+        if (!state.currentBookId) ui.syncPrefsToControls();
+      }
+    } catch (e) {
+      console.warn('[Reader] load preferences failed:', e);
+    }
 
     let unsubscribeDeletion = null;
     const attachDeletionSub = () => {
@@ -106,7 +105,7 @@
     const bookIdParam = params.get('bookId');
     const targetCfi   = params.get('target');
 
-    if (bookIdParam) {
+    if (bookIdParam && !state.currentBookId && !runtime.hasPendingOpen()) {
       await runtime.loadFileByBookId(bookIdParam, { targetCfi });
     }
   }

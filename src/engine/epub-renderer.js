@@ -193,7 +193,7 @@
       if (el.hasAttribute('target')) el.removeAttribute('target');
       for (const attr of Array.from(el.attributes)) {
         const name = attr.name.toLowerCase();
-        if (name.startsWith('on')) {
+        if (name.startsWith('on') || name === 'ping') {
           el.removeAttribute(attr.name);
         } else if ((name === 'href' || name === 'src' || name === 'xlink:href' || name === 'poster') && /^\s*javascript:/i.test(attr.value)) {
           el.removeAttribute(attr.name);
@@ -255,6 +255,35 @@
           svgImg.removeAttribute('xlink:href');
           if (typeof svgImg.removeAttributeNS === 'function') {
             svgImg.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+          }
+        }
+      })());
+    }
+
+    // SVG 外联引用：<use> / <feImage> 的 href 同样可发起远程请求或泄露本地信息。
+    for (const svgRef of Array.from(srcDoc.querySelectorAll('use, feImage'))) {
+      const href = svgRef.getAttribute('href') || svgRef.getAttributeNS?.('http://www.w3.org/1999/xlink', 'href') || '';
+      if (!href || href.trim().startsWith('#')) continue;
+      const stripRef = () => {
+        svgRef.removeAttribute('href');
+        svgRef.removeAttribute('xlink:href');
+        if (typeof svgRef.removeAttributeNS === 'function') {
+          svgRef.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+        }
+      };
+      if (_isRemoteUrl(href)) {
+        stripRef();
+        continue;
+      }
+      if (/^(data:|blob:)/i.test(href)) continue;
+      const resPath = book.resolveHref(chapterZipPath, href).zipPath;
+      urlTasks.push((async () => {
+        const url = await book.getAssetBlobUrl(resPath);
+        if (url) {
+          svgRef.setAttribute('href', url);
+          svgRef.removeAttribute('xlink:href');
+          if (typeof svgRef.removeAttributeNS === 'function') {
+            svgRef.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
           }
         }
       })());
@@ -452,6 +481,7 @@
         renderedHighlightRanges = [];
 
         const bucketSets = new Map();
+        const repairedList = [];
         for (const hl of activeHighlights) {
           const s = Number(hl.s);
           const entry = chapterIndices.get(s);
@@ -465,8 +495,16 @@
           });
           if (!resolved) continue;
           if (resolved.repaired) {
+            const oldId = hl.id || hl.cfi;
             hl.o = resolved.o;
             hl.e = resolved.e;
+            repairedList.push({
+              oldId,
+              newId: EpubAnchor.encodeRange(s, resolved.o, resolved.e),
+              s,
+              o: resolved.o,
+              e: resolved.e
+            });
           }
           const range = EpubAnchor.offsetToRange(doc, entry.textIndex, resolved.o, resolved.e);
           if (!range) continue;
@@ -486,6 +524,7 @@
           win.CSS.highlights.set(bucketName, hlObj);
         }
         _reapplySearchHighlight();
+        if (repairedList.length > 0) emit('highlights-repaired', repairedList);
       }
 
       function _reapplySearchHighlight() {

@@ -217,6 +217,56 @@ test.describe('ReaderUi 界面与交互模块', () => {
     ui.unmount();
   });
 
+  test.it('unmount 后重新 bindRuntime 不重复触发按钮、书签与主题监听', async () => {
+    const nextCalls = [];
+    const bookmarkToggles = [];
+    const savedPrefs = [];
+    const { ReaderUi, document } = createReaderUiHarness({
+      EpubStorage: {
+        async savePreferences(p) { savedPrefs.push(p); },
+        async getPreferences() { return { theme: 'light' }; }
+      },
+      Bookmarks: {
+        async toggle(anchor) { bookmarkToggles.push(anchor); },
+        async isBookmarked() { return false; }
+      },
+      ReaderRuntime: {
+        findTocItem() { return null; },
+        getTocItemLabel() { return '章节'; }
+      }
+    });
+    const themeBtn = document.createElement('button');
+    themeBtn.classList.add('theme-btn');
+    themeBtn.dataset.theme = 'dark';
+    document.body.appendChild(themeBtn);
+
+    const state = {
+      prefs: { theme: 'light' },
+      isBookLoaded: true,
+      book: { toc: [] },
+      renderer: {
+        getCurrentLocation() { return { anchor: 'p:0:1', href: 'c1.xhtml', percentage: 10 }; }
+      }
+    };
+    const ui = ReaderUi.createReaderUi({ state });
+    const runtime = { next() { nextCalls.push('next'); }, prev() {} };
+
+    ui.bindRuntime(runtime, {});
+    ui.unmount();
+    ui.bindRuntime(runtime, {});
+
+    document.getElementById('btn-next').click();
+    document.getElementById('btn-bookmark').click();
+    themeBtn.click();
+    await flushAsync();
+
+    assert.deepEqual(nextCalls, ['next'], '重新绑定后下一页监听只触发一次');
+    assert.deepEqual(bookmarkToggles, ['p:0:1'], '重新绑定后书签监听只触发一次');
+    assert.equal(document.documentElement.attrs['data-theme'], 'dark');
+    assert.equal(savedPrefs.filter((p) => p.theme === 'dark').length, 1, '重新绑定后主题持久化只触发一次');
+    ui.unmount();
+  });
+
   test.it('字号与行距滑块双轨防抖/change flush、切字体 _reflowOwner 锁保护、resize 防抖与 unmount 清理', async () => {
     const clock = createFakeClock();
     const appliedTypo = [];

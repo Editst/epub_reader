@@ -861,7 +861,7 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
 
       const book = createFakeBook([{
         href: 'ch0.xhtml',
-        html: `<html><head><title/><link rel="preload" as="font" href="https://fastly.jsdelivr.net/font.woff2"/><style>@import url("https://cdn.example.com/ext.css"); @font-face { font-family: "RemoteOnly"; src: url("https://fastly.jsdelivr.net/f.woff2"); } @font-face { font-family: CustomF; src: url(f.woff2); } p.scoped { color: green; }</style></head><body><p>Tom & Jerry overlap word test</p><span style="background-image: url(https://tracker.example.com/px.png);">S</span><img id="remote-img" src="https://tracker.example.com/x.png" srcset="https://tracker.example.com/2x.png 2x, local.png 1x"/><img id="local-img" src="fig.png"/><svg><image id="svg-img" href="chart.svg"/></svg><video poster="//cdn.example.com/p.jpg" src="https://cdn.example.com/v.mp4"></video><a id="wrap-a" href="#sec3"><img id="wrap-img" src="icon.png"/></a><a id="ext-a" href="https://example.com/ref">Ext</a></body></html>`
+        html: `<html><head><title/><link rel="preload" as="font" href="https://fastly.jsdelivr.net/font.woff2"/><style>@import url("https://cdn.example.com/ext.css"); @font-face { font-family: "RemoteOnly"; src: url("https://fastly.jsdelivr.net/f.woff2"); } @font-face { font-family: CustomF; src: url(f.woff2); } p.scoped { color: green; }</style></head><body><p>Tom & Jerry overlap word test</p><span style="background-image: url(https://tracker.example.com/px.png);">S</span><img id="remote-img" src="https://tracker.example.com/x.png" srcset="https://tracker.example.com/2x.png 2x, local.png 1x"/><img id="local-img" src="fig.png"/><svg><image id="svg-img" href="chart.svg"/><use id="remote-use" href="https://evil.example/x.svg#a"/><use id="local-use" href="#local-symbol"/><feImage id="remote-fe" xlink:href="//evil.example/x.png"/></svg><video poster="//cdn.example.com/p.jpg" src="https://cdn.example.com/v.mp4"></video><a id="wrap-a" href="#sec3"><img id="wrap-img" src="icon.png"/></a><a id="ping-a" href="#sec3" ping="https://evil.example/ping">Ping</a><a id="ext-a" href="https://example.com/ref">Ext</a></body></html>`
       }]);
 
       await renderer.loadBook(book, {
@@ -884,6 +884,10 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       assert.equal(sec.querySelector('#remote-img').getAttribute('src'), null);
       assert.equal(sec.querySelector('#remote-img').getAttribute('srcset'), 'blob:mock/OEBPS/local.png 1x');
       assert.equal(sec.querySelector('video').getAttribute('src'), null);
+      assert.equal(sec.querySelector('#ping-a').getAttribute('ping'), null, '<a ping> 远程探测必须剥离');
+      assert.equal(sec.querySelector('#remote-use').getAttribute('href'), null, '远程 SVG <use> 必须剥离');
+      assert.equal(sec.querySelector('#local-use').getAttribute('href'), '#local-symbol', '同文档 <use> 引用必须保留');
+      assert.equal(sec.querySelector('#remote-fe').getAttribute('xlink:href'), null, '远程 <feImage> 必须剥离');
 
       // 重叠高亮内层优先
       renderer.setHighlights([

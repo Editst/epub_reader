@@ -680,12 +680,6 @@ html, body {
   opacity: 0;
 }
 
-.reader-reflowing {
-  opacity: 0.15;
-  pointer-events: none;
-  transition: opacity 0.15s ease-out;
-}
-
 /* JS-controlled visibility helpers */
 .welcome-screen.is-hidden  { display: none !important; }
 .reader-main.is-visible    { display: flex !important; }
@@ -693,8 +687,6 @@ html, body {
 .loading-overlay.is-hidden { display: none !important; }
 .custom-theme-options.is-visible { display: block !important; }
 #btn-clear-hl.is-hidden    { display: none !important; }
-.annotation-overlay        { display: none; }
-.annotation-overlay.is-visible { display: block !important; }
 .annotation-popup          { display: none; }
 .annotation-popup.is-visible   { display: flex !important; }
 
@@ -1387,10 +1379,6 @@ html, body {
 
 body.image-viewer-open {
   overflow: hidden;
-}
-
-.image-viewer-zoomable {
-  cursor: zoom-in !important;
 }
 
 /* Touch device optimization: prevent invisible click obstruction */
