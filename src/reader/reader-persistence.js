@@ -157,7 +157,6 @@
       }
       if (state.currentStableAnchor) {
         return {
-          cfi: state.currentStableAnchor,
           anchor: state.currentStableAnchor,
           percentage: state.lastPercent,
           observedAt: state.currentStableObservedAt

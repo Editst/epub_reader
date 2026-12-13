@@ -305,7 +305,7 @@
     }
 
     function _resolveInitialTarget(book, targetArg, savedPos) {
-      const rawTarget = targetArg || savedPos?.anchor || savedPos?.cfi || null;
+      const rawTarget = targetArg || savedPos?.anchor || null;
       if (!rawTarget) return null;
       return resolveTargetToNative(book, rawTarget);
     }
@@ -375,16 +375,7 @@
           ? { structureSnapshot: nativeBook.exportStructureSnapshot(meta?.contentHash || '') }
           : {})
       };
-      const recordOpenedPromise = typeof EpubStorage.recordBookOpened === 'function'
-        ? EpubStorage.recordBookOpened(bookId, identity, state.bookEpoch || undefined)
-        : (() => {
-          if (typeof EpubStorage.touchBookOpened === 'function') {
-            EpubStorage.touchBookOpened(bookId, state.bookEpoch || undefined).catch((err) => {
-              console.warn('[Runtime] touchBookOpened failed:', err);
-            });
-          }
-          return EpubStorage.saveBookIdentity(bookId, identity, state.bookEpoch || undefined);
-        })();
+      const recordOpenedPromise = EpubStorage.recordBookOpened(bookId, identity, state.bookEpoch || undefined);
       recordOpenedPromise.then((storedMeta) => {
         if (storedMeta?.epoch && state.currentBookId === bookId && !state.bookEpoch) {
           state.bookEpoch = storedMeta.epoch;

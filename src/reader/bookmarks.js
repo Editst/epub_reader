@@ -46,11 +46,11 @@
               ? this._cachedBookmarks
               : (await EpubStorage.getBookmarks(bookId) || []);
             if (bookId !== this.bookId) return;
-            bms = base.filter((b) => (b.id || b.cfi) !== id);
+            bms = base.filter((b) => b.id !== id);
           } else {
             bms = await EpubStorage.updateBookmarks(
               bookId,
-              (current) => (bookId === this.bookId ? current.filter((b) => (b.id || b.cfi) !== id) : false),
+              (current) => (bookId === this.bookId ? current.filter((b) => b.id !== id) : false),
               epoch
             );
             if (bookId !== this.bookId || !Array.isArray(bms)) return;
@@ -156,7 +156,7 @@
     },
 
     _findBookmarkIndex(bookmarks, anchor, chapterName, percent) {
-      const exact = bookmarks.findIndex((b) => (b.id || b.cfi) === anchor);
+      const exact = bookmarks.findIndex((b) => b.id === anchor);
       if (exact >= 0) return exact;
       if (!Number.isFinite(percent)) return -1;
       return bookmarks.findIndex((b) =>
@@ -182,14 +182,13 @@
           if (bookId !== this.bookId) return;
           const existing = this._findBookmarkIndex(base, anchor, chapterName, progressPercent);
           if (existing >= 0) {
-            const targetId = base[existing].id || base[existing].cfi;
+            const targetId = base[existing].id;
             const ok = await EpubStorage.deleteBookmark(bookId, targetId, epoch);
             if (bookId !== this.bookId || !ok) return;
             base.splice(existing, 1);
           } else {
             const rec = {
               id: anchor,
-              cfi: anchor,
               s: parsed ? parsed.s : 0,
               o: parsed ? parsed.o : 0,
               chapter: chapterName,
@@ -211,8 +210,7 @@
             } else {
               current.push({
                 id: anchor,
-                cfi: anchor,
-                s: parsed ? parsed.s : 0,
+                  s: parsed ? parsed.s : 0,
                 o: parsed ? parsed.o : 0,
                 chapter: chapterName,
                 progress: safeProgress,
@@ -284,7 +282,7 @@
       Utils.renderList(this.listEl, list, (bm) => {
         const item = document.createElement('div');
         item.className = 'bookmark-item';
-        item.dataset.bmId = bm.id || bm.cfi || '';
+        item.dataset.bmId = bm.id || '';
 
         const info = document.createElement('div');
         info.className = 'bookmark-item-info';

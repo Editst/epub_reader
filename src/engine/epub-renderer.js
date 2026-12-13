@@ -580,7 +580,7 @@
           });
           if (!resolved) continue;
           if (resolved.repaired) {
-            const oldId = hl.id || hl.cfi;
+            const oldId = hl.id;
             hl.o = resolved.o;
             hl.e = resolved.e;
             repairedList.push({

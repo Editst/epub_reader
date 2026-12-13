@@ -200,7 +200,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       e.stopPropagation();
       const item = deleteBtn.closest('.annotation-item');
       const bookId = item?.dataset?.bookId;
-      const hlKey = item?.dataset?.hlId || item?.dataset?.cfi;
+      const hlKey = item?.dataset?.hlId;
       const rawTs = item?.dataset?.timestamp || '';
       if (!bookId || !hlKey) return;
       if (typeof confirm === 'function' && !confirm('确定要删除这条标注吗？')) return;
@@ -208,7 +208,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       try {
         await EpubStorage.updateHighlights(bookId, (highlights) =>
           (highlights || []).filter((h) => {
-            const k = h.id || h.cfi;
+            const k = h.id;
             return !(k === hlKey && (rawTs ? String(h.timestamp ?? '') === String(rawTs) : true));
           })
         );
@@ -226,7 +226,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (bookLink) {
       const item = bookLink.closest('.annotation-item');
       const bookId = item?.dataset?.bookId;
-      const target = item?.dataset?.hlId || item?.dataset?.cfi || '';
+      const target = item?.dataset?.hlId || '';
       if (item?.dataset?.evicted === 'true') {
         showToast('文件缓存已清理，请先在书架重新导入原 EPUB 再定位标注');
         return;
@@ -540,8 +540,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const item = document.createElement('div');
     item.className = 'annotation-item';
     item.dataset.bookId = hl._bookId || '';
-    item.dataset.hlId = hl.id || hl.cfi || '';
-    item.dataset.cfi = hl.cfi || hl.id || '';
+    item.dataset.hlId = hl.id || '';
     item.dataset.timestamp = String(hl.timestamp || '');
     if (isEvictedBook) item.dataset.evicted = 'true';
     item.innerHTML = `

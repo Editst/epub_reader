@@ -49,7 +49,7 @@
   }
 
   function _beginItemWrite(hlId) {
-    const existing = highlights.find((h) => (h.id || h.cfi) === hlId);
+    const existing = highlights.find((h) => h.id === hlId);
     const prevRecord = existing ? { ...existing } : null;
     const writeSeq = (_itemWriteSeq.get(hlId) || 0) + 1;
     _itemWriteSeq.set(hlId, writeSeq);
@@ -60,7 +60,7 @@
     if (!rollbackCtx || !isCurrentContext(contextSeq, bookId, renderer)) return false;
     // 仅当该条记录没有更新的并发写覆盖时才回滚，避免旧失败覆盖新乐观更新。
     if (_itemWriteSeq.get(hlId) !== rollbackCtx.writeSeq) return false;
-    const idx = highlights.findIndex((h) => (h.id || h.cfi) === hlId);
+    const idx = highlights.findIndex((h) => h.id === hlId);
     if (rollbackCtx.prevRecord) {
       if (idx >= 0) highlights[idx] = { ...rollbackCtx.prevRecord };
       else highlights.push({ ...rollbackCtx.prevRecord });
@@ -77,18 +77,17 @@
     let changed = false;
     for (const raw of list) {
       const rec = { ...raw };
-      const curId = rec.id || rec.cfi;
+      const curId = rec.id;
       const repair = byOldId.get(curId);
       if (repair) {
         rec.id = repair.newId;
-        rec.cfi = repair.newId;
         rec.o = repair.o;
         rec.e = repair.e;
         changed = true;
       }
-      const finalId = rec.id || rec.cfi;
+      const finalId = rec.id;
       if (finalId && seenIds.has(finalId)) {
-        const existing = out.find((item) => (item.id || item.cfi) === finalId);
+        const existing = out.find((item) => item.id === finalId);
         if (existing && !existing.note && rec.note) {
           existing.note = rec.note;
         }
@@ -105,7 +104,7 @@
     const contextSeq = _contextSeq;
     const renderer = _renderer;
     const epoch = _bookEpoch || (_getBookEpoch && bookId === _bookId ? _getBookEpoch() : '') || undefined;
-    const desiredRecord = highlights.find((h) => (h.id || h.cfi) === hlId);
+    const desiredRecord = highlights.find((h) => h.id === hlId);
     const desired = desiredRecord ? { ...desiredRecord } : null;
     let updated;
     try {
@@ -117,7 +116,7 @@
       } else {
         updated = await EpubStorage.updateHighlights(bookId, (current) => {
           if (contextSeq !== _contextSeq || bookId !== _bookId) return false;
-          const index = current.findIndex((h) => (h.id || h.cfi) === hlId);
+          const index = current.findIndex((h) => h.id === hlId);
           if (!desired) {
             if (index >= 0) current.splice(index, 1);
           } else if (index >= 0) {
@@ -200,7 +199,7 @@
     toolbar?.classList.remove('flip');
     toolbar.style.top = `${top}px`;
     toolbar.style.left = `${left}px`;
-    const hl = highlights.find((h) => (h.id || h.cfi) === targetId);
+    const hl = highlights.find((h) => h.id === targetId);
     if (hl) {
       colorBtns.forEach((b) => b.classList.toggle('active', b.dataset.color === hl.color));
     }
@@ -260,8 +259,8 @@
 
   function handleHighlightClick(payload) {
     if (!payload?.highlight || !payload?.rect) return;
-    const id = payload.highlight.id || payload.highlight.cfi;
-    const hl = highlights.find((h) => (h.id || h.cfi) === id);
+    const id = payload.highlight.id;
+    const hl = highlights.find((h) => h.id === id);
     if (!hl) return;
 
     _activeHighlightId = id;
@@ -317,11 +316,11 @@
         const bookId = _bookId;
         const renderer = _renderer;
 
-        const hasActiveRecord = Boolean(_activeHighlightId && highlights.some((h) => (h.id || h.cfi) === _activeHighlightId));
+        const hasActiveRecord = Boolean(_activeHighlightId && highlights.some((h) => h.id === _activeHighlightId));
         if (hasActiveRecord) {
           const targetId = _activeHighlightId;
           const rollbackCtx = _beginItemWrite(targetId);
-          const idx = highlights.findIndex((h) => (h.id || h.cfi) === targetId);
+          const idx = highlights.findIndex((h) => h.id === targetId);
           if (idx >= 0) {
             highlights[idx].color = color;
             _repaintRenderer();
@@ -331,13 +330,12 @@
           const sel = _currentSelection;
           const id = sel.anchor;
           const rollbackCtx = _beginItemWrite(id);
-          const existingIdx = highlights.findIndex((h) => (h.id || h.cfi) === id);
+          const existingIdx = highlights.findIndex((h) => h.id === id);
           if (existingIdx >= 0) {
             highlights[existingIdx].color = color;
           } else {
             highlights.push({
               id,
-              cfi: id,
               s: sel.s,
               o: sel.o,
               e: sel.e,
@@ -385,7 +383,7 @@
       const renderer = _renderer;
       const activeId = _activeHighlightId;
       const rollbackCtx = _beginItemWrite(activeId);
-      highlights = highlights.filter((h) => (h.id || h.cfi) !== activeId);
+      highlights = highlights.filter((h) => h.id !== activeId);
       _repaintRenderer();
       await syncHighlightSafely(bookId, activeId, rollbackCtx);
       if (!isCurrentContext(contextSeq, bookId, renderer)) return;
@@ -399,7 +397,7 @@
     e?.stopPropagation?.();
     const targetId = _activeHighlightId || _currentSelection?.anchor;
     if (!targetId) return;
-    const hl = highlights.find((h) => (h.id || h.cfi) === targetId);
+    const hl = highlights.find((h) => h.id === targetId);
     const tbRect = toolbar.getBoundingClientRect();
     showNotePopup(hl || { note: '' }, {
       top: tbRect.top,
@@ -419,12 +417,12 @@
       return;
     }
 
-    const existingIdx = highlights.findIndex((h) => (h.id || h.cfi) === targetId);
+    const existingIdx = highlights.findIndex((h) => h.id === targetId);
     const rollbackCtx = _beginItemWrite(targetId);
     if (existingIdx >= 0) {
       const existing = highlights[existingIdx];
       if (!noteText && isNoteOnlyHighlight(existing)) {
-        highlights = highlights.filter((h) => (h.id || h.cfi) !== targetId);
+        highlights = highlights.filter((h) => h.id !== targetId);
       } else {
         existing.note = noteText;
       }
@@ -434,7 +432,6 @@
       const sel = _pendingSelection;
       highlights.push({
         id: targetId,
-        cfi: targetId,
         s: sel.s,
         o: sel.o,
         e: sel.e,
@@ -489,7 +486,7 @@
       if (byOldId.size === 1 && memResult.list.length === prevLen && typeof EpubStorage.replaceHighlightId === 'function') {
         const [[oldId, repair]] = byOldId.entries();
         const repairedId = repair.newId || oldId;
-        const repairedItem = highlights.find((h) => (h.id || h.cfi) === repairedId);
+        const repairedItem = highlights.find((h) => h.id === repairedId);
         if (repairedItem) {
           await EpubStorage.replaceHighlightId(bookId, oldId, repairedItem, epoch);
           if (contextSeq !== _contextSeq) return;
@@ -569,8 +566,8 @@
     }));
     // 合并加载期间用户新建的本地高亮，避免异步读取覆盖空窗期操作。
     for (const local of highlights) {
-      const localId = local.id || local.cfi;
-      if (!merged.some((h) => (h.id || h.cfi) === localId)) merged.push(local);
+      const localId = local.id;
+      if (!merged.some((h) => h.id === localId)) merged.push(local);
     }
     highlights = merged;
     _repaintRenderer();

@@ -255,7 +255,6 @@ test.describe('Highlights 高亮与笔记模块', () => {
     await flushAsync();
 
     assert.equal(saved[0].id, 'r:0:2:6');
-    assert.equal(saved[0].cfi, 'r:0:2:6');
     assert.equal(saved[0].o, 2);
     assert.equal(saved[0].e, 6);
     assert.equal(saved[0].note, '我的笔记');
