@@ -48,11 +48,9 @@
           this.renderList(bms);
           const loc = this.renderer?.getCurrentLocation?.();
           if (loc && this.panelController?.updateBookmarkButtonState) {
-            const tocItem = typeof ReaderRuntime !== 'undefined' && ReaderRuntime.findTocItem
-              ? ReaderRuntime.findTocItem(this.book?.toc || this.renderer?.book?.toc || [], loc.href || '')
+            const tocItem = typeof Utils !== 'undefined' && Utils.findTocItem ? Utils.findTocItem(this.book?.toc || [], loc.href || '')
               : null;
-            const chapterName = tocItem && ReaderRuntime.getTocItemLabel
-              ? ReaderRuntime.getTocItemLabel(tocItem)
+            const chapterName = tocItem && typeof Utils !== 'undefined' && Utils.getTocItemLabel ? Utils.getTocItemLabel(tocItem)
               : '';
             const progress = typeof loc.percentage === 'number' ? loc.percentage / 100 : null;
             const active = await this.isBookmarked(loc.anchor, chapterName, progress);
@@ -111,10 +109,10 @@
       const loc = this.renderer?.getCurrentLocation?.();
       if (loc && loc.anchor && this.panelController?.updateBookmarkButtonState) {
         const progress = Number.isFinite(loc.percentage) ? Math.min(1, Math.max(0, loc.percentage / 100)) : null;
-        const tocItem = typeof ReaderRuntime !== 'undefined'
-          ? ReaderRuntime.findTocItem(this.book?.toc || this.renderer?.book?.toc || [], loc.href || '')
+        const tocItem = typeof Utils !== 'undefined' && Utils.findTocItem
+          ? Utils.findTocItem(this.book?.toc || this.renderer?.book?.toc || [], loc.href || '')
           : null;
-        const chapterName = typeof ReaderRuntime !== 'undefined' ? ReaderRuntime.getTocItemLabel(tocItem) : '';
+        const chapterName = typeof Utils !== 'undefined' && Utils.getTocItemLabel ? Utils.getTocItemLabel(tocItem) : '';
         const active = await this.isBookmarked(loc.anchor, chapterName, progress);
         if (bookId === this.bookId) {
           this.panelController.updateBookmarkButtonState(active);
@@ -279,7 +277,9 @@
     },
 
     _navigateTo(target) {
-      return ReaderRuntime.safeNavigate(this.navigate, this.renderer, target, 'Bookmarks');
+      if (typeof Utils !== 'undefined' && typeof Utils.safeNavigate === 'function') return Utils.safeNavigate(this.navigate, this.renderer, target, 'Bookmarks');
+      const fn = typeof this.navigate === 'function' ? this.navigate : (t) => this.renderer?.display?.(t);
+      return typeof fn === 'function' ? Promise.resolve().then(() => fn(target)).catch((err) => console.warn('[Bookmarks] navigate failed:', target, err)) : Promise.resolve();
     },
 
     reset() {

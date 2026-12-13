@@ -153,4 +153,11 @@ test.describe('项目工程完整性检查', () => {
     const storageSrc = fs.readFileSync('src/utils/storage.js', 'utf8');
     assert.ok(!storageSrc.includes('0x06054b50'), 'storage.js 不应包含手写 ZIP EOCD 解析');
   });
+
+  test.it('功能模块不得反向引用 ReaderRuntime', () => {
+    for (const file of ['src/reader/toc.js', 'src/reader/search.js', 'src/reader/bookmarks.js', 'src/reader/highlights.js', 'src/reader/annotations.js']) {
+      const src = fs.readFileSync(file, 'utf8');
+      assert.ok(!/\bReaderRuntime\./.test(src), `${file} 不应反向引用 ReaderRuntime`);
+    }
+  });
 });

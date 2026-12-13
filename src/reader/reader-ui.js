@@ -34,7 +34,9 @@
     else Utils.safeClearTimeout(id);
   }
 
-  function createReaderUi({ state }) {
+  function createReaderUi({ state, featureHooks = {} }) {
+    const _hooks = featureHooks || {};
+    const _registeredPanels = new Map();
     let _runtime = null;
     let _isRuntimeBound = false;
     let _openLocalFileQueue = Promise.resolve();
@@ -489,18 +491,20 @@
 
     function openExclusivePanel(panelElement) {
       if (!panelElement) return;
-      if (typeof Highlights !== 'undefined' && Highlights.closePanels) {
-        Highlights.closePanels();
-      }
-      _sharedSidebarPanels().forEach((panel) => {
+      _hooks.closeFloatingPanels?.();
+      const panels = new Set([..._sharedSidebarPanels(), ..._registeredPanels.keys()]);
+      panels.forEach((panel) => {
         if (panel !== panelElement && panel.classList.contains('open')) {
           panel.classList.remove('open');
-          if (panel === dom.searchPanel && typeof Search !== 'undefined' && Search.closePanel) {
-            Search.closePanel();
-          } else if (panel === dom.tocSidebar && typeof TOC !== 'undefined' && TOC.close) {
-            TOC.close();
-          } else if (panel === dom.bookmarksPanel && typeof Bookmarks !== 'undefined' && Bookmarks.closePanel) {
-            Bookmarks.closePanel();
+          const reg = _registeredPanels.get(panel);
+          if (reg && typeof reg.onClose === 'function') {
+            reg.onClose();
+          } else if (panel === dom.searchPanel) {
+            _hooks.closeSearch?.();
+          } else if (panel === dom.tocSidebar) {
+            _hooks.closeToc?.();
+          } else if (panel === dom.bookmarksPanel) {
+            _hooks.closeBookmarks?.();
           }
         }
       });
@@ -516,10 +520,11 @@
 
     function closeAllPanels() {
       closeSettings();
-      if (typeof TOC !== 'undefined' && TOC.close) TOC.close();
-      if (typeof Bookmarks !== 'undefined' && Bookmarks.closePanel) Bookmarks.closePanel();
-      if (typeof Search !== 'undefined' && Search.closePanel) Search.closePanel();
-      if (typeof Highlights !== 'undefined' && Highlights.closePanels) Highlights.closePanels();
+      for (const reg of _registeredPanels.values()) reg.onClose?.();
+      _hooks.closeToc?.();
+      _hooks.closeBookmarks?.();
+      _hooks.closeSearch?.();
+      _hooks.closeFloatingPanels?.();
       dom.sidebarOverlay?.classList.remove('visible');
     }
 
@@ -541,6 +546,7 @@
       if (e.altKey) return;
       const key = e.key;
       const keyLower = String(key || '').toLowerCase();
+      const isRtlTurn = state.book?.writingMode === 'vertical-rl' || state.book?.direction === 'rtl';
       switch (keyLower) {
         case 'escape':
           e.preventDefault(); closeAllPanels(); break;
@@ -552,7 +558,11 @@
             _lastRepeatNavAt = now;
           }
           e.preventDefault(); e.stopImmediatePropagation();
-          if (runtime) runtime.prev(); break;
+          if (runtime) {
+            if (keyLower === 'arrowleft' && isRtlTurn) runtime.next();
+            else runtime.prev();
+          }
+          break;
         case 'arrowright': case 'pagedown': case ' ':
           if (e.shiftKey || e.ctrlKey || e.metaKey) return;
           if (e.repeat) {
@@ -561,7 +571,11 @@
             _lastRepeatNavAt = now;
           }
           e.preventDefault(); e.stopImmediatePropagation();
-          if (runtime) runtime.next(); break;
+          if (runtime) {
+            if (keyLower === 'arrowright' && isRtlTurn) runtime.prev();
+            else runtime.next();
+          }
+          break;
         case 'o':
           if (!e.ctrlKey && !e.metaKey) dom.fileInput && dom.fileInput.click(); break;
         case 's':
@@ -585,8 +599,8 @@
         const tocItem = ReaderRuntime.findTocItem(state.book?.toc || [], loc.href || '');
         const chapterName = ReaderRuntime.getTocItemLabel(tocItem);
         const progress = Number.isFinite(loc.percentage) ? Math.min(1, Math.max(0, loc.percentage / 100)) : 0;
-        await Bookmarks.toggle(loc.anchor, chapterName, progress);
-        const isBookmarked = await Bookmarks.isBookmarked(loc.anchor, chapterName, progress);
+        await _hooks.toggleBookmark?.(loc.anchor, chapterName, progress);
+        const isBookmarked = await _hooks.isBookmarked?.(loc.anchor, chapterName, progress);
         updateBookmarkButtonState(isBookmarked);
       } catch (err) {
         console.warn('[ReaderUi] toggle bookmark failed:', err);
@@ -1085,6 +1099,7 @@
       handleKeyNav: (e) => _handleKeyNav(e, _runtime),
       hasAnyPanelOpen,
       closeAllPanels,
+      registerPanel(panelEl, handlers) { if (panelEl) _registeredPanels.set(panelEl, handlers || {}); },
       openExclusivePanel,
       closePanelWithOverlayCheck,
       syncPrefsToControls

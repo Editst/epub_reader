@@ -25,7 +25,8 @@
   const READING_TIME_FLUSH_INTERVAL_S   = 30;
   const READING_STATS_UPDATE_INTERVAL_S = 60;
 
-  function createReaderPersistence({ state, ui }) {
+  function createReaderPersistence({ state, ui, featureHooks = {} }) {
+    const _hooks = featureHooks || {};
     let _bookmarkStateSeq = 0;
     let _pendingPositionSave = null;
     let _lastTocBookId = '';
@@ -316,7 +317,7 @@
         const getLabelFn = typeof ReaderRuntime !== 'undefined' ? ReaderRuntime.getTocItemLabel : null;
         const tocItem = findTocFn ? findTocFn(tocList, currentHref) : null;
         ui.updateChapterTitle(getLabelFn ? getLabelFn(tocItem) : '');
-        if (typeof TOC !== 'undefined' && TOC.setActive) TOC.setActive(currentHref);
+        _hooks.onChapterChange?.(currentHref);
       }
 
       if (!state.isRestoringPosition) {
@@ -357,7 +358,7 @@
       const chapterName = getLabelFn ? getLabelFn(tocItem) : '';
       const progress = _extractProgressFromLocation(loc);
       try {
-        const isBookmarked = await Bookmarks.isBookmarked(loc.anchor, chapterName, progress);
+        const isBookmarked = await _hooks.isBookmarked?.(loc.anchor, chapterName, progress);
         if (bookmarkSeq !== _bookmarkStateSeq || bookId !== state.currentBookId || expectedEpoch !== (state.bookEpoch || undefined)) return;
         ui.updateBookmarkButtonState(isBookmarked);
       } catch (e) {

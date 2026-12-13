@@ -146,7 +146,8 @@
   // ── Runtime Factory ───────────────────────────────────────────────────────
 
   function createReaderRuntime(deps) {
-    const { state, ui, persistence, moduleLifecycle } = deps;
+    const { state, ui, persistence, moduleLifecycle, featureHooks = {} } = deps;
+    const _hooks = featureHooks || {};
     let navigationSeq = 0;
     let navQueue = Promise.resolve();
     let layoutSeq = 0;
@@ -430,14 +431,14 @@
           if (key === 't' && !e.ctrlKey && !e.metaKey && !e.altKey) {
             if (typeof Utils === 'undefined' || !Utils.isEditableTarget?.(e.target)) {
               e.preventDefault?.();
-              if (typeof TOC !== 'undefined' && TOC.toggle) TOC.toggle();
+              _hooks.toggleToc?.();
               return;
             }
           }
           if (key === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey) {
             if (typeof Utils === 'undefined' || !Utils.isEditableTarget?.(e.target)) {
               e.preventDefault?.();
-              if (typeof Search !== 'undefined' && Search.togglePanel) Search.togglePanel();
+              _hooks.toggleSearch?.();
               return;
             }
           }

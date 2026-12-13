@@ -38,7 +38,14 @@ function createHarness(overrides = {}) {
     updateReadingStatsText(txt) { uiCalls.statsTexts.push(txt); }
   };
 
-  const persistence = ReaderPersistence.createReaderPersistence({ state, ui });
+  const persistence = ReaderPersistence.createReaderPersistence({
+      state,
+      ui,
+      featureHooks: {
+        onChapterChange: (href) => global.TOC?.setActive?.(href),
+        isBookmarked: (a, c, pr) => global.Bookmarks?.isBookmarked ? global.Bookmarks.isBookmarked(a, c, pr) : false
+      }
+    });
   return { document, state, ui, uiCalls, persistence };
 }
 

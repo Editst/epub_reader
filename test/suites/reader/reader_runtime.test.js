@@ -50,7 +50,16 @@ function createHarness(overrides = {}) {
     unmount() { this.unmounts++; },
     ...(overrides.moduleLifecycle || {})
   };
-  const runtime = ReaderRuntime.createReaderRuntime({ state, ui, persistence, moduleLifecycle });
+  const runtime = ReaderRuntime.createReaderRuntime({
+    state,
+    ui,
+    persistence,
+    moduleLifecycle,
+    featureHooks: {
+      toggleToc: () => global.TOC?.toggle?.(),
+      toggleSearch: () => global.Search?.togglePanel?.()
+    }
+  });
   return { state, ui, persistence, moduleLifecycle, runtime };
 }
 

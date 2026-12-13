@@ -725,9 +725,14 @@ const Utils = {
       ? navigateFn
       : (t) => renderer?.display?.(t);
     if (typeof fn !== 'function') return Promise.resolve();
-    return Promise.resolve().then(() => fn(target)).catch((err) => {
+    try {
+      return Promise.resolve(fn(target)).catch((err) => {
+        console.warn(`[${tag}] navigate failed:`, target, err);
+      });
+    } catch (err) {
       console.warn(`[${tag}] navigate failed:`, target, err);
-    });
+      return Promise.resolve();
+    }
   },
 
   safeSetTimeout(fn, ms) {

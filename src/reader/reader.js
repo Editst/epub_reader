@@ -53,13 +53,33 @@
     // ── 状态实例化 ────────────────────────────────────────────────────────────
     const state = ReaderRuntime.createReaderState();
 
+    // ── 单向 FeatureHooks 依赖注入（消除三层内核对业务模块的反向硬耦合） ─────
+    const featureHooks = {
+      onChapterChange: (href) => typeof TOC !== 'undefined' && TOC.setActive?.(href),
+      isBookmarked: (anchor, chapter, progress) =>
+        typeof Bookmarks !== 'undefined' && Bookmarks.isBookmarked
+          ? Bookmarks.isBookmarked(anchor, chapter, progress)
+          : false,
+      toggleBookmark: (anchor, chapter, progress) =>
+        typeof Bookmarks !== 'undefined' && Bookmarks.toggle
+          ? Bookmarks.toggle(anchor, chapter, progress)
+          : undefined,
+      toggleToc: () => typeof TOC !== 'undefined' && TOC.toggle?.(),
+      closeToc: () => typeof TOC !== 'undefined' && TOC.close?.(),
+      toggleSearch: () => typeof Search !== 'undefined' && Search.togglePanel?.(),
+      closeSearch: () => typeof Search !== 'undefined' && Search.closePanel?.(),
+      closeBookmarks: () => typeof Bookmarks !== 'undefined' && Bookmarks.closePanel?.(),
+      closeFloatingPanels: () => typeof Highlights !== 'undefined' && Highlights.closePanels?.()
+    };
+
     // ── 子层实例化（依赖注入，state 作为唯一数据总线） ─────────────────────────
-    const ui          = ReaderUi.createReaderUi({ state });
-    const persistence = ReaderPersistence.createReaderPersistence({ state, ui });
+    const ui          = ReaderUi.createReaderUi({ state, featureHooks });
+    const persistence = ReaderPersistence.createReaderPersistence({ state, ui, featureHooks });
     const runtime     = ReaderRuntime.createReaderRuntime({
       state,
       ui,
       persistence,
+      featureHooks,
       moduleLifecycle: createModuleLifecycle()
     });
 

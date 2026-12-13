@@ -96,8 +96,7 @@
         ({ item, level }) => {
           const el = document.createElement('div');
           el.className = `toc-item toc-item-level-${level}`;
-          el.textContent = typeof ReaderRuntime !== 'undefined' && ReaderRuntime.getTocItemLabel
-            ? ReaderRuntime.getTocItemLabel(item)
+          el.textContent = typeof Utils !== 'undefined' && Utils.getTocItemLabel ? Utils.getTocItemLabel(item)
             : (item?.label || '');
           const rawHref = item.href || '';
           el.dataset.href = rawHref;
@@ -136,7 +135,7 @@
       const items = this.container.querySelectorAll('.toc-item');
       items.forEach((item) => {
         item.classList.remove('active');
-        if (!activeItem && typeof ReaderRuntime !== 'undefined' && ReaderRuntime.isTocHrefMatch?.(item.dataset.href, href)) {
+        if (!activeItem && typeof Utils !== 'undefined' && Utils.isTocHrefMatch?.(item.dataset.href, href)) {
           activeItem = item;
         }
       });
@@ -175,7 +174,9 @@
     },
 
     _navigateTo(target) {
-      return ReaderRuntime.safeNavigate(this.navigate, this.renderer, target, 'TOC');
+      if (typeof Utils !== 'undefined' && typeof Utils.safeNavigate === 'function') return Utils.safeNavigate(this.navigate, this.renderer, target, 'TOC');
+      const fn = typeof this.navigate === 'function' ? this.navigate : (t) => this.renderer?.display?.(t);
+      return typeof fn === 'function' ? Promise.resolve().then(() => fn(target)).catch((err) => console.warn('[TOC] navigate failed:', target, err)) : Promise.resolve();
     },
 
     reset() {

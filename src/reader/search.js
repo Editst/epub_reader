@@ -198,11 +198,9 @@
 
         const ch = corpus[c];
         const chLower = String(ch.lower || '').replace(/\u00a0/g, ' ');
-        const tocItem = typeof ReaderRuntime !== 'undefined' && ReaderRuntime.findTocItem
-          ? ReaderRuntime.findTocItem(activeBook?.toc || [], ch.href || '')
+        const tocItem = typeof Utils !== 'undefined' && Utils.findTocItem ? Utils.findTocItem(activeBook?.toc || [], ch.href || '')
           : null;
-        const chapterLabel = tocItem && typeof ReaderRuntime !== 'undefined' && ReaderRuntime.getTocItemLabel
-          ? ReaderRuntime.getTocItemLabel(tocItem)
+        const chapterLabel = tocItem && typeof Utils !== 'undefined' && Utils.getTocItemLabel ? Utils.getTocItemLabel(tocItem)
           : '';
         const hits = [];
         let pos = -1;
@@ -310,7 +308,9 @@
   }
 
   function navigateTo(target) {
-    return ReaderRuntime.safeNavigate(navigate, renderer, target, 'Search');
+    if (typeof Utils !== 'undefined' && typeof Utils.safeNavigate === 'function') return Utils.safeNavigate(navigate, renderer, target, 'Search');
+      const fn = typeof navigate === 'function' ? navigate : (t) => renderer?.display?.(t);
+      return typeof fn === 'function' ? Promise.resolve().then(() => fn(target)).catch((err) => console.warn('[Search] navigate failed:', target, err)) : Promise.resolve();
   }
 
   function mount(context) {

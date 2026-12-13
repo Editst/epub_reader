@@ -9,13 +9,16 @@ const { createReaderUiHarness, createMockRenderer } = require('../../helpers/rea
 test.describe('ReaderUi 界面与交互模块', () => {
   test.it('集中维护共享侧栏互斥与遮罩状态，切换时调用被隐藏面板关闭回调', () => {
     const calls = [];
-    const { ReaderUi, document } = createReaderUiHarness({
-      Search: { closePanel() { calls.push('search-closed'); } },
-      Bookmarks: { closePanel() { calls.push('bookmarks-closed'); } },
-      TOC: { close() { calls.push('toc-closed'); } },
-      Highlights: { closePanels() { calls.push('hl-closed'); } }
+    const { ReaderUi, document } = createReaderUiHarness();
+    const ui = ReaderUi.createReaderUi({
+      state: { prefs: {} },
+      featureHooks: {
+        closeSearch: () => calls.push('search-closed'),
+        closeBookmarks: () => calls.push('bookmarks-closed'),
+        closeToc: () => calls.push('toc-closed'),
+        closeFloatingPanels: () => calls.push('hl-closed')
+      }
     });
-    const ui = ReaderUi.createReaderUi({ state: { prefs: {} } });
     const sidebar = document.getElementById('sidebar');
     const bookmarksPanel = document.getElementById('bookmarks-panel');
     const searchPanel = document.getElementById('search-panel');
@@ -248,7 +251,13 @@ test.describe('ReaderUi 界面与交互模块', () => {
         getCurrentLocation() { return { anchor: 'p:0:1', href: 'c1.xhtml', percentage: 10 }; }
       }
     };
-    const ui = ReaderUi.createReaderUi({ state });
+    const ui = ReaderUi.createReaderUi({
+      state,
+      featureHooks: {
+        toggleBookmark: async (anchor) => { bookmarkToggles.push(anchor); },
+        isBookmarked: async () => false
+      }
+    });
     const runtime = { next() { nextCalls.push('next'); }, prev() {} };
 
     ui.bindRuntime(runtime, {});
@@ -556,7 +565,13 @@ test.describe('ReaderUi 界面与交互模块', () => {
         renderer,
         book: { toc: [] }
       };
-      const ui = ReaderUi.createReaderUi({ state });
+      const ui = ReaderUi.createReaderUi({
+        state,
+        featureHooks: {
+          toggleBookmark: async () => { throw new Error('bookmark failed'); },
+          isBookmarked: async () => false
+        }
+      });
       ui.bindRuntime({ next() {}, prev() {}, setLayout() {}, displayPercentage() {} }, {});
       ui.syncPrefsToControls();
 
@@ -586,5 +601,25 @@ test.describe('ReaderUi 界面与交互模块', () => {
     } finally {
       console.warn = origWarn;
     }
+  });
+
+  test.it('vertical-rl 竖排模式下左右方向键自动反转为 ArrowLeft=next / ArrowRight=prev', () => {
+    const calls = [];
+    const { ReaderUi } = createReaderUiHarness();
+    const state = {
+      prefs: { theme: 'light' },
+      isBookLoaded: true,
+      book: { writingMode: 'vertical-rl' }
+    };
+    const ui = ReaderUi.createReaderUi({ state });
+    ui.bindRuntime({ next() { calls.push('next'); }, prev() { calls.push('prev'); } }, {});
+    const mkEvt = (key) => ({ key, preventDefault() {}, stopImmediatePropagation() {} });
+
+    ui.handleKeyNav(mkEvt('ArrowLeft'));
+    ui.handleKeyNav(mkEvt('ArrowRight'));
+    ui.handleKeyNav(mkEvt('PageDown'));
+    ui.handleKeyNav(mkEvt('PageUp'));
+    assert.deepEqual(calls, ['next', 'prev', 'next', 'prev']);
+    ui.unmount();
   });
 });
