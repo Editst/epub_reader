@@ -839,4 +839,43 @@ test.describe('ReaderPersistence', () => {
       global.clearInterval = origClearInterval;
     }
   });
+
+  test.it('非 Leader 标签页收到同书 shelf 同步广播时刷新阅读时长、速度与底部统计文案', async () => {
+    const { document } = require('../../helpers/browser_env.js').createMockDocument([]);
+    document.hidden = false;
+    const origDoc = global.document;
+    const origSub = EpubStorage.subscribeSync;
+    const origGetMeta = EpubStorage.getBookMeta;
+    global.document = document;
+    let syncCb = null;
+    try {
+      const { state, uiCalls, persistence } = createHarness();
+      state.activeReadingSeconds = 10;
+      state.lastProgress = 0.2;
+      state.contentUnitStatus = 'ready';
+      state.cachedSpeed = { sampledSeconds: 0, sampledProgress: 0, contentUnitCount: 6000, contentUnitVersion: 1 };
+      EpubStorage.subscribeSync = (cb) => { syncCb = cb; return () => { syncCb = null; }; };
+      EpubStorage.getBookMeta = async () => ({
+        time: 185,
+        speed: { sampledSeconds: 180, sampledProgress: 0.3, contentUnitCount: 6000, contentUnitVersion: 1 }
+      });
+
+      persistence.mount();
+      assert.equal(state.readingTimer, null, '非 Leader 标签无活跃计时器');
+      assert.equal(typeof syncCb, 'function');
+
+      syncCb({ type: 'shelf', bookId: state.currentBookId });
+      await new Promise((r) => setImmediate(r));
+
+      assert.equal(state.activeReadingSeconds, 185);
+      assert.ok(uiCalls.statsTexts.length >= 1, '应刷新底部统计文案');
+      assert.match(uiCalls.statsTexts.at(-1), /阅读时长: 3分钟/);
+      assert.match(uiCalls.statsTexts.at(-1), /600字\/分钟/);
+      persistence.unmount();
+    } finally {
+      global.document = origDoc;
+      EpubStorage.subscribeSync = origSub;
+      EpubStorage.getBookMeta = origGetMeta;
+    }
+  });
 });

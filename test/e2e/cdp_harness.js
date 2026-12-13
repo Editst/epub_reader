@@ -344,15 +344,41 @@ async function launchExtensionSession(options = {}) {
       await pClient.send('Page.addScriptToEvaluateOnNewDocument', { source: options.addScriptOnNewDoc });
     }
 
+    const extraClients = [];
+    async function openTab(url) {
+      const { targetId } = await bClient.send('Target.createTarget', { url });
+      let tabTarget = null;
+      await waitUntil(async () => {
+        const list = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
+        tabTarget = list.find((t) => t.id === targetId && t.webSocketDebuggerUrl);
+        return !!tabTarget;
+      }, 10000, 40);
+      const client = await CDPClient.connect(tabTarget.webSocketDebuggerUrl);
+      extraClients.push(client);
+      await client.send('Page.enable');
+      await client.send('Runtime.enable');
+      await client.send('Log.enable');
+      return {
+        targetId,
+        client,
+        async closeTab() {
+          client.close();
+          try { await bClient.send('Target.closeTarget', { targetId }); } catch (_) { /* ignore */ }
+        }
+      };
+    }
+
     return {
       extId,
       urls,
       bClient,
       pClient,
+      openTab,
       assertCleanRuntime(label, opts) {
         pClient.assertCleanRuntime(label, opts);
       },
       async close() {
+        for (const c of extraClients) { try { c.close(); } catch (_) { /* ignore */ } }
         if (pClient) pClient.close();
         if (bClient) bClient.close();
         try { proc.kill(); } catch (err) { console.warn('[CDP] kill error:', err); }

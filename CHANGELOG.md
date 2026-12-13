@@ -4,6 +4,14 @@
 
 ---
 
+## [3.4.3] - 2026-12-13
+
+### Fixed & Improved
+- **多标签阅读统计实时同步**：`reader-persistence.js` 在收到同书 `shelf` 跨标签广播时自动拉取最新 `meta.time` / `meta.speed` 并刷新底部 `#progress-time`，消除多开同书标签页的阅读时长与速度展示陈旧问题。
+- **E2E 假绿治理与双标签全链路验证**：
+  - 修复 `test/e2e/run_e2e.js` Scenario 7 划词高亮改色/写笔记假绿，改为真实 CDP 鼠标点击已有高亮、点击绿色按钮并经由 `#btn-add-note` / `#note-textarea` / `#btn-save-note` 完整 UI 闭环落盘（移除直接写 IDB 绕过）。
+  - 在 `test/e2e/cdp_harness.js` 新增多标签 `openTab(url)` 能力，并在 `test/e2e/run_e2e.js` 新增 Scenario 11，真浏览器验证 `pageshow(persisted)` bfcache 恢复、双标签 Web Locks 单 Leader 互斥（`heldLocks === 1`）、跨标签阅读时长同步及跨标签删书即时提示。
+
 ## [3.4.2] - 2026-12-13
 
 ### Fixed

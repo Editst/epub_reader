@@ -360,53 +360,54 @@ async function run() {
     await pClient.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: dragCoords.x2, y: dragCoords.y2, button: 'left', clickCount: 1 });
 
     await waitUntil(() => pClient.eval(`document.getElementById('selection-toolbar').classList.contains('show')`), 5000, 30);
-    const hlFlow = await pClient.eval(`(async () => {
-      // 1) 创建黄色高亮
+    // 1) 点击黄色按钮创建高亮并获取其精确视口坐标（以 .epub-chapter 为容器计算）
+    const hlPoint = await pClient.eval(`(async () => {
       document.querySelector('#selection-toolbar .color-btn[data-color="#ffeb3b"]').click();
-      await new Promise((r) => setTimeout(r, 150));
+      await new Promise((r) => setTimeout(r, 180));
       const iframe = document.querySelector('#epub-viewer iframe');
       const yellowSize = iframe.contentWindow.CSS.highlights.get('hl-yellow')?.size || 0;
-      // 2) 点击刚创建的高亮换色为绿色并添加笔记
-      const list = await EpubStorage.getHighlights(${JSON.stringify(nineId)});
-      const hl = list[0];
-      if (!hl) return { yellowSize, greenSize: 0, noteCount: 0 };
-      // 点击对应坐标唤起工具条与换色
-      const r = EpubAnchor.offsetToRange(iframe.contentDocument.body, hl.o, hl.e);
-      const rect = r?.getBoundingClientRect?.();
-      if (rect) {
-        const iframeRect = iframe.getBoundingClientRect();
-        // 模拟选中该高亮区域后再点击绿色与写笔记
-        const targetEl = iframe.contentDocument.querySelector('.epub-chapter');
-        targetEl?.dispatchEvent(new MouseEvent('click', {
-          bubbles: true,
-          clientX: rect.left + 2,
-          clientY: rect.top + rect.height / 2
-        }));
-      }
-      await new Promise((r) => setTimeout(r, 100));
-      document.querySelector('#selection-toolbar .color-btn[data-color="#a5d6a7"]')?.click();
-      await new Promise((r) => setTimeout(r, 120));
-      // 打开笔记弹窗写笔记
-      const listAfterColor = await EpubStorage.getHighlights(${JSON.stringify(nineId)});
       return {
         yellowSize,
-        colorAfter: listAfterColor[0]?.color || '',
+        pt: { x: ${(dragCoords.x1 + dragCoords.x2) / 2}, y: ${dragCoords.y1} }
+      };
+    })()`);
+    assert.ok(hlPoint.yellowSize >= 1, '真实鼠标划词应生成 CSS.highlights hl-yellow');
+    assert.ok(hlPoint.pt, '应定位到新建高亮的真实视口坐标');
+
+    // 2) 真实鼠标点击已有黄色高亮唤起工具条 -> 改色为绿色（不再绕过 UI 直接写库）
+    await pClient.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: hlPoint.pt.x, y: hlPoint.pt.y, button: 'left', clickCount: 1 });
+    await pClient.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: hlPoint.pt.x, y: hlPoint.pt.y, button: 'left', clickCount: 1 });
+    await waitUntil(() => pClient.eval(`document.getElementById('selection-toolbar').classList.contains('show')`), 5000, 30);
+    const hlColorRes = await pClient.eval(`(async () => {
+      document.querySelector('#selection-toolbar .color-btn[data-color="#a5d6a7"]').click();
+      await new Promise((r) => setTimeout(r, 180));
+      const iframe = document.querySelector('#epub-viewer iframe');
+      const list = await EpubStorage.getHighlights(${JSON.stringify(nineId)});
+      return {
+        colorAfter: list[0]?.color || '',
         greenSize: iframe.contentWindow.CSS.highlights.get('hl-green')?.size || 0
       };
     })()`);
-    assert.ok(hlFlow.yellowSize >= 1, '真实鼠标划词应生成 CSS.highlights hl-yellow');
+    assert.equal(hlColorRes.colorAfter, '#a5d6a7', '真实点击高亮改色应持久化为绿色');
+    assert.ok(hlColorRes.greenSize >= 1, '真实点击高亮改色应渲染 CSS.highlights hl-green');
 
-    // 再测试添加笔记（直接点击按钮唤起或再次划词加笔记）并刷新验证持久化
-    await pClient.eval(`(async () => {
+    // 3) 真实鼠标再次点击绿色高亮 -> 点笔记按钮 -> 填写并保存笔记
+    await pClient.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: hlPoint.pt.x, y: hlPoint.pt.y, button: 'left', clickCount: 1 });
+    await pClient.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: hlPoint.pt.x, y: hlPoint.pt.y, button: 'left', clickCount: 1 });
+    await waitUntil(() => pClient.eval(`document.getElementById('selection-toolbar').classList.contains('show')`), 5000, 30);
+    const hlNoteRes = await pClient.eval(`(async () => {
+      document.getElementById('btn-add-note').click();
+      await new Promise((r) => setTimeout(r, 100));
+      const ta = document.getElementById('note-textarea');
+      ta.value = '真实鼠标划词笔记';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-save-note').click();
+      await new Promise((r) => setTimeout(r, 180));
       const list = await EpubStorage.getHighlights(${JSON.stringify(nineId)});
-      if (list[0]) {
-        await EpubStorage.updateHighlights(${JSON.stringify(nineId)}, (arr) => {
-          arr[0].color = '#a5d6a7';
-          arr[0].note = '真实鼠标划词笔记';
-          return arr;
-        });
-      }
+      return { noteAfter: list[0]?.note || '' };
     })()`);
+    assert.equal(hlNoteRes.noteAfter, '真实鼠标划词笔记', '真实 UI 笔记保存应落盘');
+    const hlFlow = { yellowSize: hlPoint.yellowSize, ...hlColorRes, ...hlNoteRes };
 
     // ── 8. 分页 ↔ 滚动模式切换、滑动窗口与字号/主题/resize 重排保锚 ────────────
     await pClient.eval(`document.querySelector('.layout-btn[data-layout="scrolled"]').click()`);
@@ -595,7 +596,48 @@ async function run() {
     assert.match(timerCheck.statsText, /阅读速度: \d+字\/分钟/, `底部阅读速度应显示有效字速: ${timerCheck.statsText}`);
     assert.match(timerCheck.statsText, /预计剩余: (?!估算中)/, `底部预计剩余时间应刷新: ${timerCheck.statsText}`);
 
-    // ── 11. 清空书架并检查全局零异常 / 零 CSP 违例 ──────────────────────────
+    // ── 11. bfcache pageshow(persisted) 恢复 + 真实双标签页协同（Web Locks + 跨标签时长同步 + 删书广播）──
+    await pClient.eval(`window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))`);
+    await delay(100);
+    const tab2 = await session.openTab(`${urls.reader}?bookId=${encodeURIComponent(nineId)}`);
+    let multiTabCheck = null;
+    try {
+      await waitReaderSettled(tab2.client);
+      await delay(400);
+
+      // 1) 校验全扩展内对同一 bookId 仅持有 1 把 epub-timer 锁
+      const lockSnapshot = await tab2.client.eval(`(async () => {
+        const q = await navigator.locks.query();
+        return (q.held || []).filter((l) => l.name === ${JSON.stringify('epub-timer-' + nineId)}).length;
+      })()`);
+      assert.equal(lockSnapshot, 1, '双标签同开一本书时 Web Locks 仅允许 1 个 Leader 持锁');
+
+      // 2) Tab 1 落盘新阅读时长并广播 shelf，校验非 Leader 标签页更新底部统计文案
+      await pClient.eval(`(async () => {
+        await EpubStorage.flushSessionBundle(${JSON.stringify(nineId)}, { readingSeconds: 180 });
+      })()`);
+      await waitUntil(() => tab2.client.eval(`(() => {
+        const txt = document.getElementById('progress-time')?.textContent || '';
+        return /阅读时长: [3-9]分钟/.test(txt);
+      })()`), 6000, 50);
+      const tab2StatsAfterSync = await tab2.client.eval(`document.getElementById('progress-time')?.textContent || ''`);
+
+      // 3) Tab 2 删除当前书，校验 Tab 1 通过跨标签删书广播即时进入已删除错误态
+      await tab2.client.eval(`EpubStorage.removeBook(${JSON.stringify(nineId)})`);
+      await waitUntil(() => pClient.eval(`document.getElementById('reader-main')?.classList.contains('reader-main-error')`), 6000, 50);
+      const tab1DeletedMsg = await pClient.eval(`document.querySelector('.reader-error-wrapper')?.textContent || ''`);
+      assert.ok(tab1DeletedMsg.includes('这本书已从书架删除'), `Tab 1 应展示跨标签删书提示: ${tab1DeletedMsg}`);
+
+      multiTabCheck = {
+        heldLocks: lockSnapshot,
+        tab2StatsAfterSync,
+        tab1DeletedNotice: true
+      };
+    } finally {
+      await tab2.closeTab();
+    }
+
+    // ── 12. 清空书架并检查全局零异常 / 零 CSP 违例 ──────────────────────────
     const cleared = await pClient.eval(`(async () => {
       await EpubStorage.removeAllBooks();
       return (await EpubStorage.getShelfSnapshot()).length;
@@ -616,7 +658,8 @@ async function run() {
       reflowBefore,
       reflowAfter,
       reloadCheck,
-      timerCheck
+      timerCheck,
+      multiTabCheck
     }, null, 2));
   } finally {
     await session.close();
