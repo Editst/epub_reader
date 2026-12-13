@@ -670,8 +670,8 @@
         };
       }
 
-      function _emitRelocated() {
-        const loc = getCurrentLocation();
+      function _emitRelocated(precomputedLoc = null) {
+        const loc = precomputedLoc || getCurrentLocation();
         if (loc) emit('relocated', loc);
       }
 

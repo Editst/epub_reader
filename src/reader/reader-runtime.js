@@ -794,10 +794,14 @@
           if (navId === navigationSeq) {
             if (coalesce) {
               state.navLock = false;
+            } else if (typeof requestAnimationFrame === 'function') {
+              requestAnimationFrame(() => {
+                if (navId === navigationSeq) state.navLock = false;
+              });
             } else {
               setTimeout(() => {
                 if (navId === navigationSeq) state.navLock = false;
-              }, NAV_DEBOUNCE_MS);
+              }, 0);
             }
           }
         }

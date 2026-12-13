@@ -13,6 +13,7 @@
     navigate: null,
     panelController: null,
     _zipPathItemMap: new Map(),
+    _activeEl: null,
     _boundDocument: null,
     _keydownHandler: null,
     _isKeyDownBound: false,
@@ -132,13 +133,22 @@
         }
         if (!activeItem) activeItem = candidates[0].el;
       }
-      const items = this.container.querySelectorAll('.toc-item');
-      items.forEach((item) => {
-        item.classList.remove('active');
-        if (!activeItem && typeof Utils !== 'undefined' && Utils.isTocHrefMatch?.(item.dataset.href, href)) {
-          activeItem = item;
+      if (!activeItem) {
+        const items = this.container.querySelectorAll('.toc-item');
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          if (typeof Utils !== 'undefined' && Utils.isTocHrefMatch?.(item.dataset.href, href)) {
+            activeItem = item;
+            break;
+          }
         }
-      });
+      }
+      if (this._activeEl && this._activeEl !== activeItem) {
+        this._activeEl.classList.remove('active');
+      } else if (!this._activeEl) {
+        this.container.querySelector('.toc-item.active')?.classList.remove('active');
+      }
+      this._activeEl = activeItem || null;
       if (activeItem) {
         activeItem.classList.add('active');
         if (this.sidebar?.classList.contains('open') && typeof activeItem.scrollIntoView === 'function') {

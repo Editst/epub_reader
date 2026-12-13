@@ -26,13 +26,14 @@
     const nodes = [];
     const starts = [];
     const parts = [];
+    const nodeToIdx = new Map();
     let totalLength = 0;
 
-    if (!root) return { nodes, starts, text: '', totalLength: 0 };
+    if (!root) return { nodes, starts, nodeToIdx, text: '', totalLength: 0 };
     const doc = root.ownerDocument || (root.nodeType === 9 ? root : null);
     if (!doc || typeof doc.createTreeWalker !== 'function') {
       const txt = root.textContent || '';
-      return { nodes: [], starts: [], text: txt, totalLength: txt.length };
+      return { nodes: [], starts: [], nodeToIdx, text: txt, totalLength: txt.length };
     }
 
     const walker = doc.createTreeWalker(root, 4 /* NodeFilter.SHOW_TEXT */);
@@ -40,6 +41,7 @@
     while ((node = walker.nextNode())) {
       const val = node.data || '';
       if (!val.length || _isSkippedTextNode(node, root)) continue;
+      nodeToIdx.set(node, nodes.length);
       nodes.push(node);
       starts.push(totalLength);
       parts.push(val);
@@ -49,6 +51,7 @@
     return {
       nodes,
       starts,
+      nodeToIdx,
       text: parts.join(''),
       totalLength
     };
@@ -90,7 +93,7 @@
   function _resolvePointToOffset(index, container, offset) {
     if (!index || !index.nodes.length || !container) return null;
     if (container.nodeType === 3) {
-      const idx = index.nodes.indexOf(container);
+      const idx = index.nodeToIdx ? (index.nodeToIdx.has(container) ? index.nodeToIdx.get(container) : -1) : index.nodes.indexOf(container);
       if (idx >= 0) {
         return index.starts[idx] + Math.max(0, Math.min(container.data.length, offset));
       }
@@ -352,20 +355,62 @@
         ? (r) => (r.left >= baseRight - 2 ? -1 : (r.right <= baseLeft + 2 ? 1 : 0))
         : (r) => (r.right <= baseLeft + 2 ? -1 : (r.left >= baseRight - 2 ? 1 : 0)));
 
-    for (let i = 0; i < index.nodes.length; i++) {
-      const node = index.nodes[i];
-      if (!node.data || !node.data.trim()) continue;
+    // 2. O(log N) binary search over non-whitespace text nodes
+    const probeNode = (idx) => {
+      const node = index.nodes[idx];
+      if (!node || !node.data || !node.data.trim()) return null;
       try {
         const nr = doc.createRange();
         nr.selectNodeContents(node);
         const nRect = nr.getBoundingClientRect();
-        if (nRect && classifyRect(nRect) === 0) {
-          const localOff = _firstVisibleOffsetInTextNode(doc, node, classifyRect);
-          return index.starts[i] + localOff;
-        }
+        return nRect ? classifyRect(nRect) : null;
       } catch (err) {
         console.warn('[EpubAnchor] node rect probe failed:', err);
+        return null;
       }
+    };
+
+    let lo = 0;
+    let hi = index.nodes.length - 1;
+    let firstVisibleIdx = -1;
+    let lastBeforeIdx = -1;
+    while (lo <= hi) {
+      let mid = (lo + hi) >> 1;
+      let pos = probeNode(mid);
+      if (pos === null) {
+        let found = -1;
+        for (let d = 1; mid - d >= lo || mid + d <= hi; d++) {
+          if (mid + d <= hi) {
+            const pR = probeNode(mid + d);
+            if (pR !== null) { found = mid + d; pos = pR; break; }
+          }
+          if (mid - d >= lo) {
+            const pL = probeNode(mid - d);
+            if (pL !== null) { found = mid - d; pos = pL; break; }
+          }
+        }
+        if (found < 0) break;
+        mid = found;
+      }
+      if (pos === 0) {
+        firstVisibleIdx = mid;
+        hi = mid - 1;
+      } else if (pos < 0) {
+        lastBeforeIdx = Math.max(lastBeforeIdx, mid);
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    if (firstVisibleIdx >= 0) {
+      const localOff = _firstVisibleOffsetInTextNode(doc, index.nodes[firstVisibleIdx], classifyRect);
+      return index.starts[firstVisibleIdx] + localOff;
+    }
+    // Image-only page fallback: preserve progress at end of last preceding text node
+    if (lastBeforeIdx >= 0) {
+      const prevNode = index.nodes[lastBeforeIdx];
+      return index.starts[lastBeforeIdx] + (prevNode?.data?.length || 0);
     }
     return 0;
   }

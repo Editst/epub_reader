@@ -342,12 +342,12 @@
         state.lastPercent = percent;
       }
 
-      _updateBookmarkButtonState();
+      _updateBookmarkButtonState(location);
     }
 
-    async function _updateBookmarkButtonState() {
+    async function _updateBookmarkButtonState(locOverride = null) {
       if (!state.renderer || !state.isBookLoaded) return;
-      const loc = state.renderer.getCurrentLocation?.();
+      const loc = locOverride || state.renderer.getCurrentLocation?.();
       if (!loc || !loc.anchor) return;
       const bookmarkSeq = ++_bookmarkStateSeq;
       const bookId = state.currentBookId;
@@ -368,7 +368,7 @@
 
     // ── Reading Stats ─────────────────────────────────────────────────────────
 
-    function updateReadingStats() {
+    function updateReadingStats(locOverride = null) {
       if (!state.renderer || !state.book) return;
 
       const readStr = Utils.formatDuration(state.activeReadingSeconds);
@@ -381,9 +381,9 @@
         : (speedEstimate.isEstimating ? '估算中' : '--');
 
       let remainingStr = '--';
-      const loc = typeof state.renderer.getCurrentLocation === 'function'
+      const loc = locOverride || (typeof state.renderer.getCurrentLocation === 'function'
         ? state.renderer.getCurrentLocation()
-        : null;
+        : null);
       const progress = loc ? _extractProgressFromLocation(loc) : (Number.isFinite(state.lastProgress) ? state.lastProgress : null);
 
       if (progress !== null) {
