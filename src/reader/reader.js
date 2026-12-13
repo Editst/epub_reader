@@ -121,7 +121,10 @@
       }
     });
     window.addEventListener('pageshow', (e) => {
-      if (e?.persisted) attachDeletionSub();
+      if (e?.persisted) {
+        attachDeletionSub();
+        persistence.ensureReadingTimer?.();
+      }
     });
 
     if (typeof EpubStorage.replayPendingFlushes === 'function') {

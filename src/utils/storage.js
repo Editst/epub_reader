@@ -639,6 +639,14 @@
         const prevBundle = prev && this._isRecord(prev.bundle) ? prev.bundle : {};
         const prevSec = Number.isFinite(prevBundle.readingSeconds) ? prevBundle.readingSeconds : 0;
         const nextSec = Number.isFinite(bundle.readingSeconds) ? bundle.readingSeconds : 0;
+        const prevSp = this._isRecord(prevBundle.speedSample) ? prevBundle.speedSample : null;
+        const nextSp = this._isRecord(bundle.speedSample) ? bundle.speedSample : null;
+        const mergedSpeedSample = (prevSp && nextSp)
+          ? {
+            sampledSeconds: (Number(prevSp.sampledSeconds) || 0) + (Number(nextSp.sampledSeconds) || 0),
+            sampledProgress: (Number(prevSp.sampledProgress) || 0) + (Number(nextSp.sampledProgress) || 0)
+          }
+          : (nextSp || prevSp || null);
         const token = `${Date.now()}_${++this._pendingFlushSeq}`;
         map[bookId] = {
           bookId,
@@ -648,7 +656,7 @@
           bundle: {
             pos: bundle.pos || prevBundle.pos || null,
             readingSeconds: prevSec + nextSec,
-            speedSample: bundle.speedSample || prevBundle.speedSample || null
+            speedSample: mergedSpeedSample
           }
         };
         localStorage.setItem(PENDING_FLUSH_KEY, JSON.stringify(map));
@@ -684,35 +692,42 @@
       if (typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function') {
         return { replayed: 0, failed: 0 };
       }
-      let map = null;
-      try {
-        const raw = localStorage.getItem(PENDING_FLUSH_KEY);
-        if (!raw) return { replayed: 0, failed: 0 };
-        const parsed = JSON.parse(raw);
-        if (!this._isRecord(parsed)) return { replayed: 0, failed: 0 };
-        map = parsed;
-      } catch (_err) {
-        try { localStorage.removeItem(PENDING_FLUSH_KEY); } catch (_removeErr) { /* ignore storage cleanup error */ }
-        return { replayed: 0, failed: 0 };
-      }
-
-      let replayed = 0;
-      let failed = 0;
-      for (const [bookId, entry] of Object.entries(map)) {
-        if (!this._isRecord(entry) || !this._isRecord(entry.bundle)) {
-          this.clearPendingFlushSync(bookId);
-          continue;
-        }
+      const runReplay = async () => {
+        let map = null;
         try {
-          await this.flushSessionBundle(bookId, entry.bundle, entry.expectedEpoch);
-          this.clearPendingFlushSync(bookId);
-          replayed++;
-        } catch (err) {
-          console.warn('[Storage] replayPendingFlushes failed for', bookId, err);
-          failed++;
+          const raw = localStorage.getItem(PENDING_FLUSH_KEY);
+          if (!raw) return { replayed: 0, failed: 0 };
+          const parsed = JSON.parse(raw);
+          if (!this._isRecord(parsed)) return { replayed: 0, failed: 0 };
+          map = parsed;
+        } catch (_err) {
+          try { localStorage.removeItem(PENDING_FLUSH_KEY); } catch (_removeErr) { /* ignore storage cleanup error */ }
+          return { replayed: 0, failed: 0 };
         }
+
+        let replayed = 0;
+        let failed = 0;
+        for (const [bookId, entry] of Object.entries(map)) {
+          if (!this._isRecord(entry) || !this._isRecord(entry.bundle)) {
+            this.clearPendingFlushSync(bookId);
+            continue;
+          }
+          try {
+            await this.flushSessionBundle(bookId, entry.bundle, entry.expectedEpoch);
+            this.clearPendingFlushSync(bookId, entry.token ?? null);
+            replayed++;
+          } catch (err) {
+            console.warn('[Storage] replayPendingFlushes failed for', bookId, err);
+            failed++;
+          }
+        }
+        return { replayed, failed };
+      };
+
+      if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+        return navigator.locks.request('epub-replay-pending-flushes', runReplay);
       }
-      return { replayed, failed };
+      return runReplay();
     },
 
     // ── Highlights ───────────────────────────────────────────────────────────

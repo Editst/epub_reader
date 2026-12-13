@@ -23,6 +23,7 @@
   const JUMP_DETECTION_THRESHOLD        = 0.05;
   const READING_TIMER_INTERVAL_MS       = 1000;
   const READING_TIME_FLUSH_INTERVAL_S   = 30;
+  const READING_STATS_FAST_UPDATE_INTERVAL_S = 10;
   const READING_STATS_UPDATE_INTERVAL_S = 60;
 
   function createReaderPersistence({ state, ui, featureHooks = {} }) {
@@ -253,6 +254,7 @@
           );
           if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && storedSpeed) {
             state.cachedSpeed = { ...state.cachedSpeed, ...storedSpeed };
+            updateReadingStats();
           }
         } catch (e) {
           if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && speedPayload?.prevSession && !state.sessionStart) {
@@ -308,6 +310,7 @@
         state.lastProgress = progress;
       }
 
+      _ensureReadingTimer();
       updateReadingStats(location);
 
       if (typeof ui.updateProgressLocation === 'function') {
@@ -439,9 +442,19 @@
     // ── Reading Timer (M6 single-leader lock + background idle pause) ─────────
 
     let _timerLockRelease = null;
+    let _timerLockDonePromise = null;
     let _timerLockBookId = null;
     let _timerLockSeq = 0;
     let _timerSyncUnsub = null;
+    let _blurCheckTimer = null;
+    let _isMounted = false;
+
+    function _cancelBlurCheck() {
+      if (_blurCheckTimer) {
+        clearTimeout(_blurCheckTimer);
+        _blurCheckTimer = null;
+      }
+    }
 
     function _releaseTimerLock(notifyPeers = true) {
       _timerLockSeq++;
@@ -450,14 +463,18 @@
       if (_timerLockRelease) {
         const rel = _timerLockRelease;
         _timerLockRelease = null;
+        const done = _timerLockDonePromise;
         try { rel(); } catch (_) { /* ignore */ }
         if (notifyPeers && prevBookId && typeof EpubStorage !== 'undefined' && typeof EpubStorage._broadcast === 'function') {
-          EpubStorage._broadcast({ type: 'timer-released', bookId: prevBookId });
+          const broadcast = () => EpubStorage._broadcast({ type: 'timer-released', bookId: prevBookId });
+          if (done) done.then(broadcast);
+          else broadcast();
         }
       }
     }
 
     function _stopReadingTimer(notifyPeers = true) {
+      _cancelBlurCheck();
       if (state.readingTimer) {
         clearInterval(state.readingTimer);
         state.readingTimer = null;
@@ -481,39 +498,76 @@
               preserveUnqualifiedSession: true
             });
           }
-          if (state.activeReadingSeconds % READING_STATS_UPDATE_INTERVAL_S === 0) updateReadingStats();
+          const refreshStep = state.activeReadingSeconds < READING_STATS_UPDATE_INTERVAL_S
+            ? READING_STATS_FAST_UPDATE_INTERVAL_S
+            : READING_STATS_UPDATE_INTERVAL_S;
+          if (state.activeReadingSeconds % refreshStep === 0) updateReadingStats();
         }
       }, READING_TIMER_INTERVAL_MS);
     }
 
     function startReadingTimer() {
-      _stopReadingTimer(false);
-      const hasFocus = typeof document.hasFocus !== 'function' || document.hasFocus();
-      if (document.hidden || !hasFocus) return;
+      _cancelBlurCheck();
+      if (document.hidden) {
+        _stopReadingTimer(false);
+        return;
+      }
 
       const bookId = state.currentBookId;
-      if (
+      const hasLocksApi = Boolean(
         bookId &&
         typeof navigator !== 'undefined' &&
         navigator.locks &&
         typeof navigator.locks.request === 'function'
-      ) {
+      );
+
+      // 幂等复用：已持有当前书的计时锁时直接确保 interval 存活，避免释放再抢锁的微任务竞态
+      if (hasLocksApi && _timerLockBookId === bookId && _timerLockRelease) {
+        if (!state.readingTimer) _startTimerInterval();
+        return;
+      }
+      if (!hasLocksApi && state.readingTimer) {
+        return;
+      }
+
+      const switchingBook = Boolean(_timerLockBookId && _timerLockBookId !== bookId);
+      _stopReadingTimer(switchingBook);
+
+      if (hasLocksApi) {
+        const prevRelease = _timerLockDonePromise;
         const seq = ++_timerLockSeq;
-        navigator.locks.request(`epub-timer-${bookId}`, { ifAvailable: true }, (lock) => {
-          if (!lock || seq !== _timerLockSeq || document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus())) {
-            return;
-          }
-          _timerLockBookId = bookId;
-          _startTimerInterval();
-          return new Promise((resolve) => {
-            _timerLockRelease = resolve;
+        const acquire = () => {
+          if (seq !== _timerLockSeq || document.hidden || state.currentBookId !== bookId) return;
+          const req = navigator.locks.request(`epub-timer-${bookId}`, { ifAvailable: true }, (lock) => {
+            if (!lock || seq !== _timerLockSeq || document.hidden || state.currentBookId !== bookId) {
+              return;
+            }
+            _timerLockBookId = bookId;
+            _startTimerInterval();
+            return new Promise((resolve) => {
+              _timerLockRelease = resolve;
+            });
+          }).catch(() => {
+            if (seq === _timerLockSeq && !document.hidden && state.currentBookId === bookId) {
+              _startTimerInterval();
+            }
           });
-        }).catch(() => {
-          if (seq === _timerLockSeq && !document.hidden) _startTimerInterval();
-        });
+          _timerLockDonePromise = req;
+        };
+        if (prevRelease) {
+          prevRelease.then(acquire);
+        } else {
+          acquire();
+        }
         return;
       }
       _startTimerInterval();
+    }
+
+    function _ensureReadingTimer() {
+      if (_isMounted && !document.hidden && state.currentBookId && state.isBookLoaded && !state.readingTimer) {
+        startReadingTimer();
+      }
     }
 
     function flushSessionBundle(bookId = state.currentBookId, options = {}) {
@@ -553,6 +607,7 @@
             if (meta.speed) {
               state.cachedSpeed = { ...(state.cachedSpeed || {}), ...meta.speed };
             }
+            updateReadingStats();
           }
           return meta;
         })
@@ -614,13 +669,28 @@
     }
 
     function _onWindowBlur() {
-      _stopReadingTimer(true);
+      _cancelBlurCheck();
+      // 切出浏览器或切到其他应用时 document.hasFocus() 立即为 false，直接停表省电；
+      // 若仍为 true（如点击书页 <iframe id="epub-frame">），延迟一个宏任务复检，
+      // 避免把焦点切入子 iframe 误判为窗口失焦。
+      if (typeof document.hasFocus === 'function' && !document.hasFocus()) {
+        _stopReadingTimer(true);
+        return;
+      }
+      _blurCheckTimer = setTimeout(() => {
+        _blurCheckTimer = null;
+        if (typeof document.hasFocus === 'function' && document.hasFocus()) return;
+        _stopReadingTimer(true);
+      }, 0);
     }
 
     function _onWindowFocus() {
-      if (!document.hidden && state.currentBookId && state.isBookLoaded && !state.readingTimer) {
-        startReadingTimer();
-      }
+      _cancelBlurCheck();
+      _ensureReadingTimer();
+    }
+
+    function _onUserActivity() {
+      _ensureReadingTimer();
     }
 
     // ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -631,7 +701,11 @@
     }
 
     function mount() {
+      _isMounted = true;
       document.addEventListener('visibilitychange', _onVisibilityChange);
+      document.addEventListener('focusin', _onUserActivity);
+      document.addEventListener('pointerdown', _onUserActivity);
+      document.addEventListener('keydown', _onUserActivity);
       if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('beforeunload', _onBeforeUnload);
         window.addEventListener('pagehide', _onBeforeUnload);
@@ -651,6 +725,7 @@
     }
 
     function unmount() {
+      _isMounted = false;
       _bookmarkStateSeq++;
       _resetTocCache();
       _stopReadingTimer(true);
@@ -659,6 +734,9 @@
         _timerSyncUnsub = null;
       }
       document.removeEventListener('visibilitychange', _onVisibilityChange);
+      document.removeEventListener('focusin', _onUserActivity);
+      document.removeEventListener('pointerdown', _onUserActivity);
+      document.removeEventListener('keydown', _onUserActivity);
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
         window.removeEventListener('beforeunload', _onBeforeUnload);
         window.removeEventListener('pagehide', _onBeforeUnload);
@@ -683,6 +761,7 @@
       flushSessionBundle,
       updateReadingStats,
       startReadingTimer,
+      ensureReadingTimer: _ensureReadingTimer,
       clearAnchorCache: _resetTocCache
     };
   }

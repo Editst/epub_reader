@@ -435,6 +435,7 @@
           navigateTo(href);
         }, bookSigOpt),
         renderer.on('keydown', (e) => {
+          persistence.ensureReadingTimer?.();
           if (typeof document.querySelector === 'function' && document.querySelector('dialog[open]')) return;
           const key = String(e?.key || '').toLowerCase();
           if (key === 't' && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -454,14 +455,22 @@
           if (typeof ui.handleKeyNav === 'function') ui.handleKeyNav(e);
         }),
         renderer.on('wheel', ({ deltaX = 0, deltaY = 0 } = {}) => {
+          persistence.ensureReadingTimer?.();
           if (state.prefs.layout === 'scrolled') return;
           if (deltaY > 0 || deltaX > 0) next();
           else prev();
         }, bookSigOpt),
         renderer.on('blank-click', () => {
+          persistence.ensureReadingTimer?.();
           if (typeof ui.hasAnyPanelOpen === 'function' && ui.hasAnyPanelOpen()) {
             ui.closeAllPanels?.();
           }
+        }, bookSigOpt),
+        renderer.on('selected', () => {
+          persistence.ensureReadingTimer?.();
+        }, bookSigOpt),
+        renderer.on('scroll-activity', () => {
+          persistence.ensureReadingTimer?.();
         }, bookSigOpt),
         renderer.on('external-link-click', ({ href } = {}) => {
           if (typeof href !== 'string') return;
@@ -556,6 +565,7 @@
       if (typeof ui.setReaderDimmed === 'function') ui.setReaderDimmed(false);
       state.isBookLoaded = true;
       appliedLayout = openedLayout;
+      persistence.startReadingTimer();
 
       setTimeout(() => {
         if (!isMounted || state.book !== nativeBook || state.renderer !== renderer) return;

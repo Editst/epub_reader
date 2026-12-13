@@ -90,6 +90,11 @@ document.addEventListener('DOMContentLoaded', () => {
   recentList.addEventListener('click', onRecentListClick);
 
   async function loadRecentBooks(renderSeq) {
+    if (typeof EpubStorage.replayPendingFlushes === 'function') {
+      await EpubStorage.replayPendingFlushes().catch((err) => {
+        console.warn('[Popup] replayPendingFlushes failed:', err);
+      });
+    }
     const books = (await EpubStorage.getShelfSnapshot()).slice(0, 20);
     const metaMap = {};
     for (const b of books) metaMap[b.id] = b;

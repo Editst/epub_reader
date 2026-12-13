@@ -556,7 +556,46 @@ async function run() {
     assert.ok(reloadCheck.hlGreenSize >= 1, `刷新重开后 hl-green 高亮应真实渲染: ${JSON.stringify(reloadCheck)}`);
     assert.equal(reloadCheck.noteRestored, '真实鼠标划词笔记');
 
-    // ── 10. 清空书架并检查全局零异常 / 零 CSP 违例 ──────────────────────────
+    // ── 10. 阅读时长与阅读速度生命周期（点击 iframe 焦点不杀计时器 + 落盘与 UI 刷新）─
+    await pClient.eval(`(async () => {
+      await EpubStorage.saveReadingSpeed(${JSON.stringify(nineId)}, {
+        sampledSeconds: 130,
+        sampledProgress: 0.05
+      });
+    })()`);
+    await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(nineId)}` });
+    await waitReaderSettled(pClient);
+    await delay(400);
+
+    const frameRect = await pClient.eval(`(() => {
+      const r = document.getElementById('epub-frame').getBoundingClientRect();
+      return { cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
+    })()`);
+    const timeBefore = await pClient.eval(`(async () => (await EpubStorage.getBookMeta(${JSON.stringify(nineId)}))?.time || 0)()`);
+
+    // 真实鼠标点击 #epub-frame 内部（父窗口会触发 blur 但 document.hasFocus() 为 true）
+    await pClient.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: frameRect.cx, y: frameRect.cy, button: 'left', clickCount: 1 });
+    await pClient.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: frameRect.cx, y: frameRect.cy, button: 'left', clickCount: 1 });
+    await delay(2600);
+
+    // 触发 pagehide 刷盘并校验时长累加与底部速度/ETA 展示
+    const timerCheck = await pClient.eval(`(async () => {
+      const activeId = document.activeElement?.id || '';
+      const hasFocus = document.hasFocus();
+      window.dispatchEvent(new Event('pagehide'));
+      await new Promise((r) => setTimeout(r, 300));
+      const meta = await EpubStorage.getBookMeta(${JSON.stringify(nineId)});
+      const statsText = document.getElementById('progress-time')?.textContent || '';
+      return { activeId, hasFocus, timeAfter: meta?.time || 0, statsText };
+    })()`);
+    assert.equal(timerCheck.hasFocus, true, '点击 #epub-frame 后 document.hasFocus() 应保持 true');
+    assert.equal(timerCheck.activeId, 'epub-frame', '焦点应位于 #epub-frame 内');
+    assert.ok(timerCheck.timeAfter >= timeBefore + 2, `点击书页阅读 2.6s 后时长应递增: before=${timeBefore}, after=${timerCheck.timeAfter}`);
+    assert.match(timerCheck.statsText, /阅读时长: (?!0秒)/, `底部阅读时长不应停留在 0秒: ${timerCheck.statsText}`);
+    assert.match(timerCheck.statsText, /阅读速度: \d+字\/分钟/, `底部阅读速度应显示有效字速: ${timerCheck.statsText}`);
+    assert.match(timerCheck.statsText, /预计剩余: (?!估算中)/, `底部预计剩余时间应刷新: ${timerCheck.statsText}`);
+
+    // ── 11. 清空书架并检查全局零异常 / 零 CSP 违例 ──────────────────────────
     const cleared = await pClient.eval(`(async () => {
       await EpubStorage.removeAllBooks();
       return (await EpubStorage.getShelfSnapshot()).length;
@@ -576,7 +615,8 @@ async function run() {
       spreadAndBackCheck,
       reflowBefore,
       reflowAfter,
-      reloadCheck
+      reloadCheck,
+      timerCheck
     }, null, 2));
   } finally {
     await session.close();

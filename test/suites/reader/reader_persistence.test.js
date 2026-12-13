@@ -642,10 +642,11 @@ test.describe('ReaderPersistence', () => {
     }
   });
 
-  test.it('navigator.locks 单 Leader 锁防双标签重复计时，blur/focus 自动暂停与恢复计时', async () => {
+  test.it('navigator.locks 单 Leader 锁防双标签重复计时，区分 iframe 失焦与真切出，且重入不丢失锁', async () => {
     const { document } = require('../../helpers/browser_env.js').createMockDocument([]);
     document.hidden = false;
-    document.hasFocus = () => true;
+    let docFocused = true;
+    document.hasFocus = () => docFocused;
     const winListeners = new Map();
     const mockWin = {
       addEventListener(type, fn) {
@@ -698,11 +699,24 @@ test.describe('ReaderPersistence', () => {
       tickFn();
       assert.equal(state.activeReadingSeconds, 1);
 
-      // 失焦暂停计时并释放定时唤醒，重新聚焦恢复计时
+      // 1. 同一 bookId 重复调用 startReadingTimer 应幂等复用锁，不因微任务释放竞态丢失计时器
+      persistence.startReadingTimer();
+      await new Promise((r) => setImmediate(r));
+      assert.ok(tickFn, '重复 startReadingTimer 不得丢失 Web Lock');
+
+      // 2. 点击子 iframe 时父窗口触发 blur 但 document.hasFocus() 仍为 true -> 不得停表
+      mockWin.dispatchEvent('blur');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(tickFn, '焦点切入子 iframe 时不得停止阅读计时');
+
+      // 3. 真切出浏览器（document.hasFocus() === false）-> 立即暂停并释放锁；切回后恢复计时
+      docFocused = false;
       mockWin.dispatchEvent('blur');
       await new Promise((r) => setImmediate(r));
-      assert.equal(tickFn, null, 'blur 后应停止计时器避免后台空转');
+      assert.equal(tickFn, null, '真失焦后应停止计时器避免后台空转');
       assert.ok(cleared >= 1);
+
+      docFocused = true;
       mockWin.dispatchEvent('focus');
       await new Promise((r) => setImmediate(r));
       assert.ok(tickFn, 'focus 后应重新恢复计时');
@@ -748,5 +762,81 @@ test.describe('ReaderPersistence', () => {
 
     await persistence.flushPositionSave();
     assert.deepEqual(saved, [{ anchor: 'p:1:420', percent: 22.5 }], 'anchorDirty 须强制同步补采精确锚点落盘');
+  });
+
+  test.it('flushSessionBundle / flushSpeedSession 落盘后立即刷新底部统计文案，前 60 秒每 10 秒刷新', async () => {
+    const origSetInterval = global.setInterval;
+    const origClearInterval = global.clearInterval;
+    let tickFn = null;
+    global.setInterval = (fn) => { tickFn = fn; return 77; };
+    global.clearInterval = () => { tickFn = null; };
+    try {
+      const { state, uiCalls, persistence } = createHarness();
+      state.activeReadingSeconds = 0;
+      state.lastProgress = 0.0;
+      state.cachedSpeed = { sampledSeconds: 115, sampledProgress: 0.02, contentUnitCount: 6000, contentUnitVersion: 1 };
+      state.contentUnitStatus = 'ready';
+      state.sessionStart = { progress: 0.0, timestamp: Date.now(), activeSeconds: 0 };
+      EpubStorage.flushSessionBundle = async (_id, bundle) => ({
+        time: bundle.readingSeconds,
+        speed: {
+          sampledSeconds: 115 + (bundle.speedSample ? bundle.speedSample.sampledSeconds : 0),
+          sampledProgress: 0.02 + (bundle.speedSample ? bundle.speedSample.sampledProgress : 0),
+          contentUnitCount: 6000,
+          contentUnitVersion: 1
+        }
+      });
+
+      persistence.startReadingTimer();
+      for (let i = 0; i < 10; i++) tickFn();
+      assert.ok(uiCalls.statsTexts.some((t) => /10秒/.test(t)), '前 60 秒应每 10 秒刷新一次时长展示');
+
+      state.lastProgress = 0.005;
+      for (let i = 0; i < 20; i++) tickFn();
+      await new Promise((r) => setImmediate(r));
+      assert.ok(uiCalls.statsTexts.at(-1).includes('字/分钟'), '30s 刷盘拿到新速度样本后应立即刷新统计展示');
+
+      // 跳跃触发 flushSpeedSession 后也立即刷新统计
+      EpubStorage.addReadingSpeedSample = async () => ({
+        sampledSeconds: 180,
+        sampledProgress: 0.3,
+        contentUnitCount: 6000,
+        contentUnitVersion: 1
+      });
+      state.sessionStart = { progress: 0.05, timestamp: Date.now(), activeSeconds: 30 };
+      state.lastProgress = 0.10;
+      const beforeCount = uiCalls.statsTexts.length;
+      await persistence.flushSpeedSession(0.10);
+      assert.ok(uiCalls.statsTexts.length > beforeCount, 'flushSpeedSession 完成后应刷新统计');
+      assert.match(uiCalls.statsTexts.at(-1), /600字\/分钟/);
+    } finally {
+      global.setInterval = origSetInterval;
+      global.clearInterval = origClearInterval;
+    }
+  });
+
+  test.it('已挂载且可见状态下翻页或交互自动拉起已停止的计时器', async () => {
+    const { document } = require('../../helpers/browser_env.js').createMockDocument([]);
+    document.hidden = false;
+    document.hasFocus = () => true;
+    const origDoc = global.document;
+    const origSetInterval = global.setInterval;
+    const origClearInterval = global.clearInterval;
+    let intervalCount = 0;
+    global.document = document;
+    global.setInterval = () => ++intervalCount;
+    global.clearInterval = () => {};
+    try {
+      const { state, persistence } = createHarness();
+      persistence.mount();
+      assert.equal(state.readingTimer, null);
+      persistence.onRelocated({ anchor: 'p:0:10', spineIndex: 0, offset: 10, href: 'ch1.xhtml', percentage: 10 });
+      assert.ok(state.readingTimer, 'onRelocated 应自动拉起已停止的计时器');
+      persistence.unmount();
+    } finally {
+      global.document = origDoc;
+      global.setInterval = origSetInterval;
+      global.clearInterval = origClearInterval;
+    }
   });
 });

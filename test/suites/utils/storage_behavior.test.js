@@ -1144,4 +1144,34 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       peer.close();
     }
   });
+
+  test.it('savePendingFlushSync 合并连续 speedSample，replayPendingFlushes 按 token 精准清理防误删新写入', async () => {
+    const store = new Map();
+    const origLS = global.localStorage;
+    global.localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); },
+      removeItem: (k) => { store.delete(k); }
+    };
+    try {
+      const bookId = 'book_pending_merge';
+      await EpubStorage.addRecentBook(bookId, 'merge.epub');
+      EpubStorage.savePendingFlushSync(bookId, {
+        readingSeconds: 20,
+        speedSample: { sampledSeconds: 20, sampledProgress: 0.01 }
+      });
+      EpubStorage.savePendingFlushSync(bookId, {
+        readingSeconds: 30,
+        speedSample: { sampledSeconds: 30, sampledProgress: 0.02 }
+      });
+      const res = await EpubStorage.replayPendingFlushes();
+      assert.equal(res.replayed, 1);
+      const meta = await EpubStorage.getBookMeta(bookId);
+      assert.equal(meta.time, 50);
+      assert.equal(meta.speed.sampledSeconds, 50);
+      assert.ok(Math.abs(meta.speed.sampledProgress - 0.03) < 1e-9);
+    } finally {
+      global.localStorage = origLS;
+    }
+  });
 });
