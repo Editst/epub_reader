@@ -740,6 +740,80 @@ const Utils = {
   },
 
   /**
+   * 统一 DOM 子树安全清洗入口（单一安全边界）。
+   * - profile='chapter'：用于沙箱 iframe 内正文（保留 MathML/SVG 排版，剥离脚本/逃逸标签、on*、ping、target、javascript: 协议）
+   * - profile='footnote'（默认最严格）：用于宿主页注释弹窗（封禁全部媒体/表单/脚本/样式标签并替换为纯文本占位符，剥离全部元素属性）
+   * @param {Document|DocumentFragment|Element} root
+   * @param {'chapter'|'footnote'} [profile='footnote']
+   */
+  sanitizeSubtree(root, profile = 'footnote') {
+    if (!root || typeof root.querySelectorAll !== 'function') return root;
+    if (profile === 'chapter') {
+      root.querySelectorAll('script, base, meta[http-equiv="refresh" i], object, embed, iframe').forEach((el) => el.remove());
+      for (const el of root.querySelectorAll('*')) {
+        if (typeof el.hasAttribute === 'function' && el.hasAttribute('target')) el.removeAttribute('target');
+        for (const attr of Array.from(el.attributes || [])) {
+          const name = String(attr.name || '').toLowerCase();
+          if (name.startsWith('on') || name === 'ping') {
+            el.removeAttribute(attr.name);
+          } else if (
+            (name === 'href' || name === 'src' || name === 'xlink:href' || name === 'poster') &&
+            /^\s*javascript:/i.test(String(attr.value || ''))
+          ) {
+            el.removeAttribute(attr.name);
+          }
+        }
+      }
+      return root;
+    }
+
+    const FOOTNOTE_MEDIA_PLACEHOLDERS = {
+      img: '[插图]',
+      picture: '[插图]',
+      svg: '[插图]',
+      math: '[公式]',
+      video: '[媒体]',
+      audio: '[媒体]'
+    };
+    const FOOTNOTE_BLOCKED_TAGS = new Set([
+      'script', 'style', 'template', 'iframe', 'frame', 'frameset', 'object', 'embed',
+      'applet', 'link', 'meta', 'base', 'form', 'input', 'button', 'textarea',
+      'select', 'option', 'img', 'picture', 'source', 'video', 'audio', 'track',
+      'svg', 'math', 'canvas', 'marquee',
+      'title', 'xmp', 'noembed', 'noframes', 'plaintext', 'noscript'
+    ]);
+    const removedBlocked = new Set();
+    root.querySelectorAll('*').forEach((el) => {
+      let anc = el.parentNode;
+      while (anc && anc !== root) {
+        if (removedBlocked.has(anc)) return;
+        anc = anc.parentNode;
+      }
+      const tagName = String(el.tagName || '').toLowerCase();
+      if (FOOTNOTE_BLOCKED_TAGS.has(tagName)) {
+        removedBlocked.add(el);
+        const placeholder = FOOTNOTE_MEDIA_PLACEHOLDERS[tagName];
+        const ownerDoc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+        const textNode = placeholder && ownerDoc && typeof ownerDoc.createTextNode === 'function'
+          ? ownerDoc.createTextNode(placeholder)
+          : null;
+        if (textNode && typeof el.replaceWith === 'function') {
+          el.replaceWith(textNode);
+        } else if (textNode && el.parentNode && typeof el.parentNode.replaceChild === 'function') {
+          el.parentNode.replaceChild(textNode, el);
+        } else {
+          el.remove();
+        }
+        return;
+      }
+      Array.from(el.attributes || []).forEach((attr) => {
+        el.removeAttribute(attr.name);
+      });
+    });
+    return root;
+  },
+
+  /**
    * 统一非阻塞 Toast 提示（自动复用容器、按时长自动销毁）
    * @param {string} message
    * @param {'info'|'success'|'warn'|'error'} [type='info']

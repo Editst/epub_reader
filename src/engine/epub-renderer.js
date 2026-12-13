@@ -184,22 +184,15 @@
       srcDoc = parser.parseFromString(fallbackHtml, 'text/html');
     }
 
-    // 剥离 iframe 内潜在劫持/逃逸元素（保留 MathML 命名空间）
-    srcDoc.querySelectorAll('script, base, meta[http-equiv="refresh" i], object, embed, iframe').forEach((el) => el.remove());
-
-    const allEls = srcDoc.querySelectorAll('*');
+    // 统一经由 Utils.sanitizeSubtree('chapter') 剥离脚本/逃逸标签与危险属性（保留 MathML 命名空间）
+    if (typeof Utils !== 'undefined' && typeof Utils.sanitizeSubtree === 'function') {
+      Utils.sanitizeSubtree(srcDoc, 'chapter');
+    }
     const urlTasks = [];
-    for (const el of allEls) {
-      if (el.hasAttribute('target')) el.removeAttribute('target');
-      for (const attr of Array.from(el.attributes)) {
-        const name = attr.name.toLowerCase();
-        if (name.startsWith('on') || name === 'ping') {
-          el.removeAttribute(attr.name);
-        } else if ((name === 'href' || name === 'src' || name === 'xlink:href' || name === 'poster') && /^\s*javascript:/i.test(attr.value)) {
-          el.removeAttribute(attr.name);
-        }
+    if (!opts.skipMediaUrls) {
+      for (const el of srcDoc.querySelectorAll('[style]')) {
+        _sanitizeInlineStyleUrls(el, chapterZipPath, book, urlTasks);
       }
-      if (!opts.skipMediaUrls) _sanitizeInlineStyleUrls(el, chapterZipPath, book, urlTasks);
     }
 
     const cssUrls = [];

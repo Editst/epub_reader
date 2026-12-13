@@ -234,6 +234,81 @@ test.describe('Utils 基础工具函数与 DOM 原语', () => {
     assert.ok(out.includes('<script>var x = "<p/>";</script>'));
     assert.ok(out.includes('<style>/* <div/> */</style>'));
   });
+
+  test.it('Utils.sanitizeSubtree 按 chapter 与 footnote 两种安全档位精准清洗子树', () => {
+    function makeNode(tagName, attrs = {}) {
+      const map = new Map(Object.entries(attrs));
+      return {
+        tagName: tagName.toUpperCase(),
+        parentNode: null,
+        children: [],
+        get attributes() {
+          return Array.from(map.entries()).map(([name, value]) => ({ name, value }));
+        },
+        hasAttribute(k) { return map.has(k); },
+        getAttribute(k) { return map.has(k) ? map.get(k) : null; },
+        removeAttribute(k) { map.delete(k); },
+        appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
+        remove() {
+          if (!this.parentNode) return;
+          const idx = this.parentNode.children.indexOf(this);
+          if (idx >= 0) this.parentNode.children.splice(idx, 1);
+          this.parentNode = null;
+        },
+        replaceWith(other) {
+          if (!this.parentNode) return;
+          const idx = this.parentNode.children.indexOf(this);
+          other.parentNode = this.parentNode;
+          if (idx >= 0) this.parentNode.children.splice(idx, 1, other);
+          this.parentNode = null;
+        },
+        querySelectorAll(sel) {
+          const all = [];
+          const walk = (n) => {
+            for (const c of n.children || []) {
+              if (c.tagName) all.push(c);
+              walk(c);
+            }
+          };
+          walk(this);
+          if (sel === '*') return all;
+          const tags = new Set(sel.split(',').map((s) => s.trim().split('[')[0].toLowerCase()));
+          return all.filter((n) => tags.has(n.tagName.toLowerCase()));
+        },
+        ownerDocument: { createTextNode: (t) => ({ nodeType: 3, textContent: t, children: [] }) }
+      };
+    }
+
+    const chRoot = makeNode('div');
+    const sc = makeNode('script');
+    const link = makeNode('a', {
+      href: 'javascript:alert(1)',
+      target: '_blank',
+      onclick: 'evil()',
+      ping: 'https://track.example',
+      class: 'keep-cls'
+    });
+    chRoot.appendChild(sc);
+    chRoot.appendChild(link);
+    Utils.sanitizeSubtree(chRoot, 'chapter');
+    assert.equal(chRoot.querySelectorAll('script').length, 0);
+    assert.equal(link.getAttribute('href'), null);
+    assert.equal(link.getAttribute('target'), null);
+    assert.equal(link.getAttribute('onclick'), null);
+    assert.equal(link.getAttribute('ping'), null);
+    assert.equal(link.getAttribute('class'), 'keep-cls');
+
+    const fnRoot = makeNode('div');
+    const p = makeNode('p', { class: 'drop-cls', style: 'color:red' });
+    const img = makeNode('img', { src: 'x.png' });
+    fnRoot.appendChild(p);
+    fnRoot.appendChild(img);
+    Utils.sanitizeSubtree(fnRoot);
+    assert.equal(p.getAttribute('class'), null);
+    assert.equal(p.getAttribute('style'), null);
+    assert.equal(fnRoot.querySelectorAll('img').length, 0);
+    assert.equal(fnRoot.children[1].textContent, '[插图]');
+  });
 });
 
 test.describe('Utils 业务逻辑 (速度模型与 ETA)', () => {

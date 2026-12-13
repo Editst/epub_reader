@@ -80,21 +80,6 @@ const _EMPTY_ANCHOR_BOUNDARY_TAGS = new Set(['hr', 'h1', 'h2', 'h3', 'h4', 'h5',
 const _FOOTNOTE_SECTION_CACHE_LIMIT = 5;
 const _DOCUMENT_POSITION_DISCONNECTED = 1;
 const _DOCUMENT_POSITION_PRECEDING = 2;
-const _MEDIA_PLACEHOLDERS = Object.freeze({
-  img: '[插图]',
-  picture: '[插图]',
-  svg: '[插图]',
-  math: '[公式]',
-  video: '[媒体]',
-  audio: '[媒体]'
-});
-const _POPUP_BLOCKED_TAGS = new Set([
-  'script', 'style', 'template', 'iframe', 'frame', 'frameset', 'object', 'embed',
-  'applet', 'link', 'meta', 'base', 'form', 'input', 'button', 'textarea',
-  'select', 'option', 'img', 'picture', 'source', 'video', 'audio', 'track',
-  'svg', 'math', 'canvas', 'marquee',
-  'title', 'xmp', 'noembed', 'noframes', 'plaintext', 'noscript'
-]);
 
 const _hookedSections = new WeakSet();
 const _docContextCache = new WeakMap();
@@ -425,35 +410,9 @@ function _sanitizePopupHtml(html) {
 
   template.innerHTML = stripped;
   const root = template.content;
-  const removedBlocked = new Set();
-  root.querySelectorAll('*').forEach((el) => {
-    let anc = el.parentNode;
-    while (anc && anc !== root) {
-      if (removedBlocked.has(anc)) return;
-      anc = anc.parentNode;
-    }
-    const tagName = String(el.tagName || '').toLowerCase();
-    if (_POPUP_BLOCKED_TAGS.has(tagName)) {
-      removedBlocked.add(el);
-      const placeholder = _MEDIA_PLACEHOLDERS[tagName];
-      const ownerDoc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
-      const textNode = placeholder && ownerDoc && typeof ownerDoc.createTextNode === 'function'
-        ? ownerDoc.createTextNode(placeholder)
-        : null;
-      if (textNode && typeof el.replaceWith === 'function') {
-        el.replaceWith(textNode);
-      } else if (textNode && el.parentNode && typeof el.parentNode.replaceChild === 'function') {
-        el.parentNode.replaceChild(textNode, el);
-      } else {
-        el.remove();
-      }
-      return;
-    }
-    Array.from(el.attributes || []).forEach((attr) => {
-      // 注释只保留排版标签与文本；书内属性在扩展宿主页没有可信语义。
-      el.removeAttribute(attr.name);
-    });
-  });
+  if (typeof Utils !== 'undefined' && typeof Utils.sanitizeSubtree === 'function') {
+    Utils.sanitizeSubtree(root, 'footnote');
+  }
   return root.nodeType === 11 ? root : template.innerHTML;
 }
 
