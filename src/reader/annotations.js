@@ -8,7 +8,7 @@
  *    Phase 0  _buildDocContext()  Scan chapter container ONCE; cache into WeakSets.
  *    Phase 1  isBackLink()        Is this link a "return to text" anchor?
  *    Phase 2  isFootnoteLink()    Is this link a forward footnote reference?
- *    Stamp    removeAttribute('href') / data-footnote-href / CSS class
+ *    Stamp    data-footnote-href / CSS class (href preserved for fallback navigation)
  *    Trigger  renderer 'link-click' → showFootnote() on footnote click
  *    Guard    _contextSeq + cancelToken abort in-flight async lookups on book switch
  *
@@ -1049,14 +1049,14 @@ const Annotations = {
         const t = p.tagName?.toLowerCase();
         if (t && _BLOCK_TAGS.has(t))
           return _limitFootnoteHtml(
-            p.innerHTML || new XMLSerializer().serializeToString(p),
+            p.innerHTML || (typeof XMLSerializer !== 'undefined' ? new XMLSerializer().serializeToString(p) : (p.textContent || '')),
             p.textContent
           );
       }
     }
 
     return _limitFootnoteHtml(
-      el.innerHTML || new XMLSerializer().serializeToString(el),
+      el.innerHTML || (typeof XMLSerializer !== 'undefined' ? new XMLSerializer().serializeToString(el) : (el.textContent || '')),
       el.textContent
     );
   },

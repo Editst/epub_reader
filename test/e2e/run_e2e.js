@@ -161,12 +161,14 @@ async function run() {
     assert.equal(xssCheck.scriptCount, 0);
     assert.notEqual(xssCheck.bodyBg, 'rgb(255, 0, 0)');
     assert.ok(xssCheck.bodyText.includes('安全正文内容'));
+    pClient.resetEvents(); // 清除恶意 XSS 夹具在 DOMParser 阶段触发的预期 CSP 拦截日志
 
     // ── 4. PDCA2 回归：脚注弹窗、窄视口 420x800 约束 & NBSP 搜索 ──────────────
     await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(importAndBackup.ids.pdca2)}` });
-    await waitUntil(() => pClient.eval(`Boolean(document.querySelector('#epub-viewer iframe')?.contentDocument?.querySelector('a.__epub-fn-ref'))`), 15000, 50);
+    await waitReaderSettled(pClient);
+    await waitUntil(() => pClient.eval(`Boolean(document.querySelector('#epub-viewer iframe')?.contentDocument?.querySelector('a[href="ch2.xhtml#fn1"]'))`), 15000, 50);
     const fnCheck = await pClient.eval(`(async () => {
-      const link = document.querySelector('#epub-viewer iframe').contentDocument.querySelector('a.__epub-fn-ref');
+      const link = document.querySelector('#epub-viewer iframe').contentDocument.querySelector('a[href="ch2.xhtml#fn1"]');
       link.click();
       const deadline = Date.now() + 5000;
       while (Date.now() < deadline) {
@@ -466,7 +468,7 @@ async function run() {
     assert.equal(xmlHits, 0);
 
     const seymourRes = await pClient.eval(`(async () => {
-      document.getElementById('search-input').value = '西摩';
+      document.getElementById('search-input').value = ${JSON.stringify(hasLocalNine ? '西摩' : '电子书阅读器')};
       document.getElementById('btn-do-search').click();
       const deadline = Date.now() + 8000;
       while (Date.now() < deadline) {
@@ -476,11 +478,16 @@ async function run() {
       const first = document.querySelector('#search-results-list .search-result-item');
       const count = document.querySelectorAll('#search-results-list .search-result-item').length;
       if (first) first.click();
-      await new Promise((r) => setTimeout(r, 250));
-      const hitSize = document.querySelector('#epub-viewer iframe')?.contentWindow?.CSS?.highlights?.get('search-hit')?.size || 0;
+      const hitDeadline = Date.now() + 5000;
+      let hitSize = 0;
+      while (Date.now() < hitDeadline) {
+        hitSize = document.querySelector('#epub-viewer iframe')?.contentWindow?.CSS?.highlights?.get('search-hit')?.size || 0;
+        if (hitSize >= 1) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
       return { count, hitSize };
     })()`);
-    assert.ok(seymourRes.count > 0 && seymourRes.hitSize >= 1);
+    assert.ok(seymourRes.count > 0 && seymourRes.hitSize >= 1, `seymourRes=${JSON.stringify(seymourRes)}`);
 
     const panelMutex = await pClient.eval(`(() => {
       document.getElementById('btn-settings').click();
@@ -535,14 +542,18 @@ async function run() {
     const reloadCheck = await pClient.eval(`(async () => {
       const iframe = document.querySelector('#epub-viewer iframe');
       const hls = await EpubStorage.getHighlights(${JSON.stringify(nineId)});
+      const sec = iframe?.contentDocument?.querySelector('.epub-chapter');
       return {
         bmActive: document.getElementById('btn-bookmark').classList.contains('active'),
         hlGreenSize: iframe?.contentWindow?.CSS?.highlights?.get('hl-green')?.size || 0,
-        noteRestored: hls[0]?.note || ''
+        noteRestored: hls[0]?.note || '',
+        hlsCount: hls.length,
+        hl0: hls[0] ? { id: hls[0].id, s: hls[0].s, color: hls[0].color } : null,
+        curSpine: sec?.dataset?.spineIndex
       };
     })()`);
     assert.equal(reloadCheck.bmActive, true);
-    assert.ok(reloadCheck.hlGreenSize >= 1, '刷新重开后 hl-green 高亮应真实渲染');
+    assert.ok(reloadCheck.hlGreenSize >= 1, `刷新重开后 hl-green 高亮应真实渲染: ${JSON.stringify(reloadCheck)}`);
     assert.equal(reloadCheck.noteRestored, '真实鼠标划词笔记');
 
     // ── 10. 清空书架并检查全局零异常 / 零 CSP 违例 ──────────────────────────

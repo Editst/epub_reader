@@ -1484,7 +1484,9 @@
             .map((r) => this._normalizeRecordWithKey(r, bookId))
             .filter(Boolean);
 
-          const mutable = existing.slice();
+          const prevJsonMap = new Map();
+          for (const prev of existing) prevJsonMap.set(prev.id, JSON.stringify(prev));
+          const mutable = existing.map((r) => ({ ...r }));
           const mutated = mutator(mutable);
 
           // 异步 mutator：先释放当前只读快照，等待 async 结果后再用新事务原子替换
@@ -1497,8 +1499,6 @@
           }
 
           const targetList = Array.isArray(mutated) ? mutated : mutable;
-          const prevMap = new Map();
-          for (const prev of existing) prevMap.set(prev.id, prev);
           const nextMap = new Map();
           const nextOut = [];
           try {
@@ -1507,12 +1507,12 @@
               if (!norm) continue;
               nextMap.set(norm.id, norm);
               nextOut.push(norm);
-              const prev = prevMap.get(norm.id);
-              if (!prev || JSON.stringify(prev) !== JSON.stringify(norm)) {
+              const prevJson = prevJsonMap.get(norm.id);
+              if (prevJson === undefined || prevJson !== JSON.stringify(norm)) {
                 store.put(norm);
               }
             }
-            for (const oldId of prevMap.keys()) {
+            for (const oldId of prevJsonMap.keys()) {
               if (!nextMap.has(oldId)) {
                 store.delete([bookId, oldId]);
               }

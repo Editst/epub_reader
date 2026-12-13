@@ -1021,6 +1021,16 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     assert.equal(bundle.highlights[0].id, 'r:0:2:6');
     assert.equal(bundle.bookmarks.length, 1);
     assert.equal(bundle.bookmarks[0].id, 'p:0:20');
+
+    // 回归：updateHighlights 原地修改数组项字段（in-place mutator）必须正确触发 diff 写回 IDB
+    await EpubStorage.updateHighlights('b-o1', (arr) => {
+      arr[0].color = '#a5d6a7';
+      arr[0].note = '原地修改笔记';
+      return arr;
+    });
+    const afterInPlace = await EpubStorage.getHighlights('b-o1');
+    assert.equal(afterInPlace[0].color, '#a5d6a7');
+    assert.equal(afterInPlace[0].note, '原地修改笔记');
   });
 
   test.it('importBackupJson 将恶意偏好与高亮颜色收敛到白名单默认值', async () => {

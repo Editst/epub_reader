@@ -5,6 +5,11 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const events = require('node:events');
+
+if (typeof events.setMaxListeners === 'function') {
+  events.setMaxListeners(64);
+}
 
 // ── Chrome Extension API Mock ────────────────────────────────────────────────
 const _mockChrome = {
