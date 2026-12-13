@@ -478,6 +478,8 @@
         bookId: state.currentBookId,
         bookEpoch: state.bookEpoch,
         getBookEpoch: () => state.bookEpoch,
+        initialHighlights: Array.isArray(preflightData?.initialHighlights) ? preflightData.initialHighlights : null,
+        initialBookmarks: Array.isArray(preflightData?.initialBookmarks) ? preflightData.initialBookmarks : null,
         navigate: navigateTo,
         panelController: ui
       });
@@ -664,9 +666,10 @@
       let prefs;
       let meta;
       let nativeBook;
+      let openBundle;
       try {
-        [prefs, meta, nativeBook] = await _runWithLifecycleAbort(
-          Promise.all([prefsPromise, metaPromise, bookOpenPromise, preflightMountPromise]),
+        [prefs, meta, nativeBook, , openBundle] = await _runWithLifecycleAbort(
+          Promise.all([prefsPromise, metaPromise, bookOpenPromise, preflightMountPromise, openBundlePromise || Promise.resolve(null)]),
           openLifecycleSeq
         );
         _assertOpenActive(openLifecycleSeq);
@@ -687,7 +690,7 @@
           targetCfi,
           openStartedAt,
           openLifecycleSeq,
-          { nativeBook, prefs, meta, renderer: preflightRenderer }
+          { nativeBook, prefs, meta, renderer: preflightRenderer, initialHighlights: openBundle?.highlights || null, initialBookmarks: openBundle?.bookmarks || null }
         );
       } catch (error) {
         if (preflightRenderer && state.renderer !== preflightRenderer) {

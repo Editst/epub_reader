@@ -477,6 +477,7 @@
       if (repair && repair.oldId) byOldId.set(repair.oldId, repair);
     }
     if (byOldId.size === 0) return;
+    const prevLen = highlights.length;
     const memResult = _applyRepairsWithDedup(highlights, byOldId);
     if (!memResult.changed) return;
     highlights = memResult.list;
@@ -484,6 +485,16 @@
 
     const epoch = _bookEpoch || (_getBookEpoch && bookId === _bookId ? _getBookEpoch() : '') || undefined;
     try {
+      if (byOldId.size === 1 && memResult.list.length === prevLen && typeof EpubStorage.replaceHighlightId === 'function') {
+        const [[oldId, repair]] = byOldId.entries();
+        const repairedId = repair.newId || oldId;
+        const repairedItem = highlights.find((h) => (h.id || h.cfi) === repairedId);
+        if (repairedItem) {
+          await EpubStorage.replaceHighlightId(bookId, oldId, repairedItem, epoch);
+          if (contextSeq !== _contextSeq) return;
+          return;
+        }
+      }
       await EpubStorage.updateHighlights(bookId, (current) => {
         return _applyRepairsWithDedup(current, byOldId).list;
       }, epoch);
@@ -493,7 +504,7 @@
     if (contextSeq !== _contextSeq) return;
   }
 
-  async function setBookDetails(bookId, renderer, bookEpoch = '') {
+  async function setBookDetails(bookId, renderer, bookEpoch = '', initialHighlights = null) {
     _clearRendererSubscriptions();
     _itemWriteSeq.clear();
     const contextSeq = ++_contextSeq;
@@ -536,10 +547,14 @@
     }
 
     let loaded = [];
-    try {
-      loaded = await EpubStorage.getHighlights(bookId) || [];
-    } catch (e) {
-      console.warn('[Highlights] load highlights failed:', e);
+    if (Array.isArray(initialHighlights)) {
+      loaded = initialHighlights;
+    } else {
+      try {
+        loaded = await EpubStorage.getHighlights(bookId) || [];
+      } catch (e) {
+        console.warn('[Highlights] load highlights failed:', e);
+      }
     }
     if (!isCurrentContext(contextSeq, bookId, renderer)) return;
 
@@ -571,7 +586,7 @@
     if (!context) return;
     _getBookEpoch = typeof context.getBookEpoch === 'function' ? context.getBookEpoch : null;
     const initialEpoch = context.bookEpoch || (_getBookEpoch ? _getBookEpoch() : '') || '';
-    setBookDetails(context.bookId, context.renderer, initialEpoch);
+    setBookDetails(context.bookId, context.renderer, initialEpoch, context.initialHighlights);
     if (typeof EpubStorage !== 'undefined' && typeof EpubStorage.subscribeSync === 'function') {
       _syncUnsub = EpubStorage.subscribeSync((msg) => {
         if (msg && msg.type === 'highlights' && msg.bookId && msg.bookId === _bookId) {

@@ -97,7 +97,7 @@
       this.panelController = context.panelController || null;
       this._getBookEpoch = typeof context.getBookEpoch === 'function' ? context.getBookEpoch : null;
       this.bookEpoch = context.bookEpoch || this._getBookEpoch?.() || '';
-      this.setBook(context.bookId, context.renderer);
+      this.setBook(context.bookId, context.renderer, context.initialBookmarks);
       if (this._syncUnsub) {
         this._syncUnsub();
         this._syncUnsub = null;
@@ -140,9 +140,16 @@
       this.reset();
     },
 
-    setBook(bookId, renderer) {
+    setBook(bookId, renderer, initialBookmarks = null) {
       this.bookId = bookId || '';
       this.renderer = renderer || null;
+      if (this.bookId && Array.isArray(initialBookmarks)) {
+        this._loadSeq++;
+        this._cachedBookId = this.bookId;
+        this._cachedBookmarks = initialBookmarks.slice();
+        this.renderList(this._cachedBookmarks);
+        return;
+      }
       this._cachedBookId = '';
       this._cachedBookmarks = null;
       this._loadBookmarksSafely();
