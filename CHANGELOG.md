@@ -4,6 +4,13 @@
 
 ---
 
+## [3.4.1] - 2026-12-13
+
+### Refactored (Low-Risk Code Slimming)
+- **功能模块消费书级 `AbortSignal`**：`Highlights`、`Annotations`、`ImageViewer` 直接消费 `mount({ signal })` 传给 `renderer.on(..., { signal })` 与 `EpubStorage.subscribeSync(..., { signal })`，移除 3 处手写退订数组与清理样板。
+- **跨页封面加载与 SVG 清洗去重**：新增 `Utils.createCoverImg(hostEl, coverBlob)` 统一 `Home` 与 `Popup` 的封面 Blob URL 创建与自动回收（保留两页各自独立 DOM 与懒加载策略）；`EpubRenderer` 将 4 处重复的 SVG `href`/`xlink:href`/`removeAttributeNS` 清理收敛为内部 `_stripSvgHref` / `_rewriteSvgRef`。
+- **历史 `.cfi` 兼容收敛至存储边界**：保持 IndexedDB v7 不变，`storage.js` 在读取与导入边界继续兼容旧 `.cfi` 字段并归一化为 `id`/`anchor`；移除 `epub-renderer.js`、`home.js`、`bookmarks.js`、`highlights.js`、`reader-persistence.js`、`reader-runtime.js` 中 40+ 处散落的 `.cfi` 双轨回退分支，并移除 `reader-runtime.js` 冗余的 `touchBookOpened`/`saveBookIdentity` 降级分支。
+
 ## [3.4.0] - 2026-12-13
 
 ### Performance
