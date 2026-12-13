@@ -1180,4 +1180,43 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       r2.destroy();
     });
   });
+
+  test.it('单槽空闲预取下一章 HTML/CSS 不预分配图片 Blob URL 且命中时零 DOMParser 解析', async () => {
+    const sb = createDomSandbox({ width: 768, height: 600 });
+    let parseCalls = 0;
+    let blobCalls = 0;
+    class CountingDOMParser extends sb.MockDOMParser {
+      parseFromString(str, type) {
+        parseCalls++;
+        return super.parseFromString(str, type);
+      }
+    }
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: CountingDOMParser }, async () => {
+      const book = createFakeBook([
+        { href: 'ch0.xhtml', html: '<body><p>Chapter 0</p></body>' },
+        { href: 'ch1.xhtml', html: '<body><p>Chapter 1</p><img src="img/pic.png"/></body>' }
+      ]);
+      const origBlob = book.getAssetBlobUrl.bind(book);
+      book.getAssetBlobUrl = async (p) => {
+        blobCalls++;
+        return origBlob(p);
+      };
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+      await renderer.display(0);
+      assert.equal(parseCalls, 1);
+      assert.equal(blobCalls, 0);
+
+      // 等待 150ms 空闲预取完成
+      await new Promise((r) => setTimeout(r, 220));
+      assert.equal(parseCalls, 2, '空闲预取应已解析第 1 章 HTML');
+      assert.equal(blobCalls, 0, '空闲预取不得提前分配图片 Blob URL');
+
+      // 实际切换到第 1 章时应命中单槽缓存，零额外 DOMParser 调用，且此时才解析图片 Blob URL
+      await renderer.display({ spineIndex: 1 });
+      assert.equal(parseCalls, 2, '命中单槽预取后不应重复调用 DOMParser');
+      assert.equal(blobCalls, 1, '显示第 1 章时才按需获取图片 Blob URL');
+      renderer.destroy();
+    });
+  });
 });

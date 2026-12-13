@@ -173,7 +173,7 @@
     })());
   }
 
-  function _sanitizeAndRewriteChapter(rawHtml, chapterZipPath, book) {
+  function _sanitizeAndRewriteChapter(rawHtml, chapterZipPath, book, opts = {}) {
     const parser = new DOMParser();
     let srcDoc = parser.parseFromString(rawHtml || '', 'application/xhtml+xml');
     if (srcDoc.querySelector('parsererror')) {
@@ -199,7 +199,7 @@
           el.removeAttribute(attr.name);
         }
       }
-      _sanitizeInlineStyleUrls(el, chapterZipPath, book, urlTasks);
+      if (!opts.skipMediaUrls) _sanitizeInlineStyleUrls(el, chapterZipPath, book, urlTasks);
     }
 
     const cssUrls = [];
@@ -222,6 +222,19 @@
       st.remove();
     }
 
+    if (!opts.skipMediaUrls) {
+      _rewriteChapterMediaUrls(srcDoc, chapterZipPath, book, urlTasks, false);
+    }
+
+    return { srcDoc, cssUrls, inlineStyles, urlTasks };
+  }
+
+  function _rewriteChapterMediaUrls(srcDoc, chapterZipPath, book, urlTasks, includeInlineStyle = true) {
+    if (includeInlineStyle) {
+      for (const el of srcDoc.querySelectorAll('[style]')) {
+        _sanitizeInlineStyleUrls(el, chapterZipPath, book, urlTasks);
+      }
+    }
     for (const img of Array.from(srcDoc.querySelectorAll('img[src]'))) {
       _rewriteUrlAttribute(img, 'src', chapterZipPath, book, urlTasks);
     }
@@ -288,8 +301,6 @@
         }
       })());
     }
-
-    return { srcDoc, cssUrls, inlineStyles, urlTasks };
   }
 
   function _parseFixedViewportMeta(srcDoc) {
@@ -355,6 +366,70 @@
       let activeChapterTarget = null;
       let cancelImageWait = null;
       let imageReflowTimer = null;
+      let prefetchedChapter = null; // single-slot: { bookRef, spineIndex, srcDoc, cssChunks }
+      let prefetchDelayTimer = null;
+      let prefetchIdleId = null;
+
+      function _cancelPrefetch(clearSlot = true) {
+        if (prefetchDelayTimer !== null) {
+          clearTimeout(prefetchDelayTimer);
+          prefetchDelayTimer = null;
+        }
+        if (prefetchIdleId !== null) {
+          if (typeof cancelIdleCallback === 'function') cancelIdleCallback(prefetchIdleId);
+          else clearTimeout(prefetchIdleId);
+          prefetchIdleId = null;
+        }
+        if (clearSlot) prefetchedChapter = null;
+      }
+
+      function _scheduleNextChapterPrefetch(nextIndex, seq) {
+        _cancelPrefetch(false);
+        if (destroyed || !book || layout === 'scrolled' || nextIndex < 0 || nextIndex >= book.spine.length) return;
+        if (prefetchedChapter && prefetchedChapter.bookRef === book && prefetchedChapter.spineIndex === nextIndex) return;
+        const activeBook = book;
+        const runPrefetch = async () => {
+          prefetchIdleId = null;
+          if (destroyed || seq !== renderSeq || book !== activeBook || layout === 'scrolled') return;
+          try {
+            const spineItem = activeBook.spine[nextIndex];
+            if (!spineItem) return;
+            const rawHtml = await activeBook.getSectionRawHtml(nextIndex);
+            if (destroyed || seq !== renderSeq || book !== activeBook || layout === 'scrolled') return;
+            const { srcDoc, cssUrls, inlineStyles } = _sanitizeAndRewriteChapter(rawHtml, spineItem.zipPath, activeBook, { skipMediaUrls: true });
+            const cssChunks = [];
+            for (const cssPath of cssUrls) {
+              let cleanCss = sanitizedCssCache.get(cssPath);
+              if (cleanCss === undefined) {
+                const txt = await activeBook.getRewrittenCss(cssPath);
+                cleanCss = txt ? _sanitizeAuthorCss(txt) : '';
+                sanitizedCssCache.set(cssPath, cleanCss);
+              }
+              if (destroyed || seq !== renderSeq || book !== activeBook) return;
+              if (cleanCss) cssChunks.push(cleanCss);
+            }
+            for (const st of inlineStyles) {
+              const txt = typeof activeBook.rewriteCssText === 'function'
+                ? await activeBook.rewriteCssText(st, spineItem.zipPath)
+                : st;
+              if (destroyed || seq !== renderSeq || book !== activeBook) return;
+              if (txt) cssChunks.push(_sanitizeAuthorCss(txt));
+            }
+            prefetchedChapter = { bookRef: activeBook, spineIndex: nextIndex, srcDoc, cssChunks };
+          } catch (err) {
+            console.warn('[EpubRenderer] idle prefetch next chapter failed:', err);
+          }
+        };
+        prefetchDelayTimer = setTimeout(() => {
+          prefetchDelayTimer = null;
+          if (destroyed || seq !== renderSeq || book !== activeBook || layout === 'scrolled') return;
+          if (typeof requestIdleCallback === 'function') {
+            prefetchIdleId = requestIdleCallback(() => { runPrefetch(); }, { timeout: 500 });
+          } else {
+            prefetchIdleId = setTimeout(() => { runPrefetch(); }, 0);
+          }
+        }, 150);
+      }
 
       function emit(ev, payload) {
         const list = listeners.get(ev);
@@ -721,24 +796,35 @@
 
       async function _buildChapterSection(s) {
         const spineItem = book.spine[s];
-        const rawHtml = await book.getSectionRawHtml(s);
-        const { srcDoc, cssUrls, inlineStyles, urlTasks } = _sanitizeAndRewriteChapter(rawHtml, spineItem.zipPath, book);
-
-        const cssChunks = [];
-        for (const cssPath of cssUrls) {
-          let cleanCss = sanitizedCssCache.get(cssPath);
-          if (cleanCss === undefined) {
-            const txt = await book.getRewrittenCss(cssPath);
-            cleanCss = txt ? _sanitizeAuthorCss(txt) : '';
-            sanitizedCssCache.set(cssPath, cleanCss);
+        let srcDoc;
+        let cssChunks;
+        const urlTasks = [];
+        if (prefetchedChapter && prefetchedChapter.bookRef === book && prefetchedChapter.spineIndex === s) {
+          srcDoc = prefetchedChapter.srcDoc;
+          cssChunks = prefetchedChapter.cssChunks;
+          prefetchedChapter = null;
+          _rewriteChapterMediaUrls(srcDoc, spineItem.zipPath, book, urlTasks, true);
+        } else {
+          const rawHtml = await book.getSectionRawHtml(s);
+          const parsed = _sanitizeAndRewriteChapter(rawHtml, spineItem.zipPath, book);
+          srcDoc = parsed.srcDoc;
+          urlTasks.push(...parsed.urlTasks);
+          cssChunks = [];
+          for (const cssPath of parsed.cssUrls) {
+            let cleanCss = sanitizedCssCache.get(cssPath);
+            if (cleanCss === undefined) {
+              const txt = await book.getRewrittenCss(cssPath);
+              cleanCss = txt ? _sanitizeAuthorCss(txt) : '';
+              sanitizedCssCache.set(cssPath, cleanCss);
+            }
+            if (cleanCss) cssChunks.push(cleanCss);
           }
-          if (cleanCss) cssChunks.push(cleanCss);
-        }
-        for (const st of inlineStyles) {
-          const txt = typeof book.rewriteCssText === 'function'
-            ? await book.rewriteCssText(st, spineItem.zipPath)
-            : st;
-          if (txt) cssChunks.push(_sanitizeAuthorCss(txt));
+          for (const st of parsed.inlineStyles) {
+            const txt = typeof book.rewriteCssText === 'function'
+              ? await book.rewriteCssText(st, spineItem.zipPath)
+              : st;
+            if (txt) cssChunks.push(_sanitizeAuthorCss(txt));
+          }
         }
         await Promise.all(urlTasks);
 
@@ -965,8 +1051,8 @@
         }
         const seq = ++renderSeq;
         currentSpineIndex = s;
+        _cancelPrefetch(!(prefetchedChapter && prefetchedChapter.bookRef === book && prefetchedChapter.spineIndex === s));
         chapterIndices.clear();
-        sanitizedCssCache.clear();
         activeChapterTarget = null;
         const needsReposition = Boolean(
           toEnd ||
@@ -1052,9 +1138,8 @@
           }
         }
 
-        // 异步预热相邻章节 s ± 1
-        if (s + 1 < book.spine.length) book.getSectionRawHtml(s + 1).catch((err) => console.warn('[EpubRenderer] preheat next failed:', err));
-        if (s - 1 >= 0) book.getSectionRawHtml(s - 1).catch((err) => console.warn('[EpubRenderer] preheat prev failed:', err));
+        // 单槽空闲预取下一章 HTML/CSS（不预分配图片 Blob URL）
+        if (s + 1 < book.spine.length) _scheduleNextChapterPrefetch(s + 1, seq);
       }
 
       function _rebuildScrolledAuthorSheet(scopeCssMap) {
@@ -1411,6 +1496,7 @@
       }
 
       function _resetHostDocument() {
+        _cancelPrefetch(true);
         if (stage) {
           stage.replaceChildren();
           stage.className = '';
