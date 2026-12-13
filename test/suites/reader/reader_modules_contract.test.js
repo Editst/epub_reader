@@ -17,7 +17,6 @@ const expectedContracts = [
 ];
 
 const readerElementIds = [
-  'annotation-overlay',
   'annotation-popup',
   'annotation-body',
   'annotation-title',

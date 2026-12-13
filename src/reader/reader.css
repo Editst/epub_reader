@@ -93,7 +93,7 @@ html, body {
 .welcome-hint {
   margin-top: 16px;
   font-size: 13px;
-  color: #6b7280;
+  color: #9aa5c4;
 }
 
 /* --- Loading Overlay --- */
@@ -589,7 +589,7 @@ html, body {
 
 .search-submit-btn {
   padding: 8px 16px;
-  background: var(--text-accent);
+  background: var(--accent-btn-bg, var(--text-accent));
   color: #fff;
   border: none;
   border-radius: 6px;
@@ -624,7 +624,7 @@ html, body {
 }
 
 .search-highlight {
-  background: var(--text-accent);
+  background: var(--accent-btn-bg, var(--text-accent));
   color: #fff;
   padding: 0 2px;
   border-radius: 2px;
@@ -714,7 +714,7 @@ html, body {
   padding: 10px 24px;
   border-radius: 8px;
   border: none;
-  background: linear-gradient(135deg, #e94560, #c23152);
+  background: var(--accent-btn-bg, var(--text-accent));
   color: #fff;
   font-weight: 600;
   cursor: pointer;
@@ -940,14 +940,6 @@ html, body {
 }
 
 /* --- Annotation Popup --- */
-.annotation-overlay {
-  position: fixed;
-  inset: 0;
-  background: var(--bg-overlay);
-  z-index: 400;
-  animation: fadeIn 0.2s ease;
-}
-
 .annotation-popup {
   position: fixed;
   top: 50%;
@@ -1202,6 +1194,15 @@ html, body {
   pointer-events: auto;
 }
 
+.selection-toolbar.flip {
+  transform: translate(-50%, 0);
+  margin-top: 10px;
+}
+
+.selection-toolbar.show.flip {
+  transform: translate(-50%, 0) scale(1);
+}
+
 .color-btn {
   width: 24px;
   height: 24px;
@@ -1319,7 +1320,7 @@ html, body {
 }
 
 .primary-btn-mini {
-  background: var(--text-accent);
+  background: var(--accent-btn-bg, var(--text-accent));
   color: white;
   border: none;
   padding: 6px 14px;

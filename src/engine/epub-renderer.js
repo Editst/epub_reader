@@ -772,15 +772,33 @@
         }
       }
 
-      function _isPointInsideRangeRects(range, clientX, clientY) {
+      function _findHitRangeRect(range, clientX, clientY) {
         const rects = typeof range.getClientRects === 'function' ? Array.from(range.getClientRects()) : [];
         const list = rects.length > 0 ? rects : (range.getBoundingClientRect ? [range.getBoundingClientRect()] : []);
         const tol = 2;
-        return list.some((r) =>
+        return list.find((r) =>
           r && r.width > 0 && r.height > 0 &&
           clientX >= r.left - tol && clientX <= r.right + tol &&
           clientY >= r.top - tol && clientY <= r.bottom + tol
-        );
+        ) || null;
+      }
+
+      function _pickSelectionRect(range) {
+        const rects = typeof range.getClientRects === 'function'
+          ? Array.from(range.getClientRects()).filter((r) => r && r.width >= 1 && r.height >= 1)
+          : [];
+        if (rects.length === 0) return range.getBoundingClientRect();
+        if (rects.length === 1) return rects[0];
+        let best = rects[0];
+        let bestArea = best.width * best.height;
+        for (let i = 1; i < rects.length; i++) {
+          const area = rects[i].width * rects[i].height;
+          if (area < bestArea) {
+            best = rects[i];
+            bestArea = area;
+          }
+        }
+        return best;
       }
 
       function _bindIframeEvents() {
@@ -822,20 +840,19 @@
               const caret = doc.caretRangeFromPoint(e.clientX, e.clientY);
               if (caret && caret.startContainer) {
                 for (const { hl, range } of renderedHighlightRanges) {
-                  if (
-                    range.comparePoint(caret.startContainer, caret.startOffset) === 0 &&
-                    _isPointInsideRangeRects(range, e.clientX, e.clientY)
-                  ) {
-                    const rect = range.getBoundingClientRect();
+                  const hitRect = range.comparePoint(caret.startContainer, caret.startOffset) === 0
+                    ? _findHitRangeRect(range, e.clientX, e.clientY)
+                    : null;
+                  if (hitRect) {
                     const iframeRect = iframe.getBoundingClientRect();
                     emit('highlight-click', {
                       highlight: hl,
                       rect: {
-                        top: iframeRect.top + rect.top,
-                        bottom: iframeRect.top + rect.bottom,
-                        left: iframeRect.left + rect.left,
-                        width: rect.width,
-                        height: rect.height
+                        top: iframeRect.top + hitRect.top,
+                        bottom: iframeRect.top + hitRect.bottom,
+                        left: iframeRect.left + hitRect.left,
+                        width: hitRect.width,
+                        height: hitRect.height
                       }
                     });
                     return;
@@ -865,10 +882,7 @@
             if (!pos) return;
             const quote = EpubAnchor.extractQuote(pos.textIndex, pos.o, pos.e);
             if (!quote.text.trim()) return;
-            const rects = typeof range.getClientRects === 'function'
-              ? Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0)
-              : [];
-            const rect = rects.length === 1 ? rects[0] : range.getBoundingClientRect();
+            const rect = _pickSelectionRect(range);
             const iframeRect = iframe.getBoundingClientRect();
             emit('selected', {
               anchor: EpubAnchor.encodeRange(pos.s, pos.o, pos.e),

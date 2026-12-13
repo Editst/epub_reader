@@ -92,7 +92,8 @@ const _POPUP_BLOCKED_TAGS = new Set([
   'script', 'style', 'template', 'iframe', 'frame', 'frameset', 'object', 'embed',
   'applet', 'link', 'meta', 'base', 'form', 'input', 'button', 'textarea',
   'select', 'option', 'img', 'picture', 'source', 'video', 'audio', 'track',
-  'svg', 'math', 'canvas', 'marquee'
+  'svg', 'math', 'canvas', 'marquee',
+  'title', 'xmp', 'noembed', 'noframes', 'plaintext', 'noscript'
 ]);
 
 const _hookedSections = new WeakSet();
@@ -404,7 +405,9 @@ function _checkFootnoteStructuralSignals(link, ctx, signals) {
     if (_RE.noteCls.test(sameDocTarget.className || '')) return true;
     if (sameDocTarget.closest?.(
       '.footnotes, .endnotes, [epub\\:type~="footnotes"], [epub\\:type~="endnotes"], ' +
-      'body[name="notes"], body[name="comments"]'
+      'body[name="notes"], body[name="comments"], ' +
+      '[data-body-name="notes"], [data-body-name="comments"], ' +
+      'section[data-body-name="notes"], section[data-body-name="comments"]'
     )) return true;
   }
 
@@ -425,12 +428,14 @@ function _sanitizePopupHtml(html) {
     .replace(_RE.cleanFnref, '');
 
   const template = document.createElement('template');
-  if (!template || !('innerHTML' in template)) {
-    return `<p>${Utils.escapeHtml(_stripHtmlToText(stripped))}</p>`;
+  if (!template || !('innerHTML' in template) || !template.content) {
+    const p = document.createElement('p');
+    p.textContent = _stripHtmlToText(stripped);
+    return p;
   }
 
   template.innerHTML = stripped;
-  const root = template.content || template;
+  const root = template.content;
   root.querySelectorAll('*').forEach((el) => {
     const tagName = String(el.tagName || '').toLowerCase();
     if (_POPUP_BLOCKED_TAGS.has(tagName)) {
@@ -442,7 +447,7 @@ function _sanitizePopupHtml(html) {
       el.removeAttribute(attr.name);
     });
   });
-  return template.innerHTML;
+  return root.nodeType === 11 ? root : template.innerHTML;
 }
 
 function _parseSectionHtml(rawHtml) {
@@ -500,11 +505,11 @@ const Annotations = {
   _targetIdIndex: new Map(),
   _rendererOffs: [],
   _chapterCancelTokens: new WeakMap(),
+  _activeCancelToken: null,
 
   // ── Initialisation ──────────────────────────────────────────────────────────
 
   init() {
-    this.overlay = document.getElementById('annotation-overlay');
     this.popup   = document.getElementById('annotation-popup');
     this.body    = document.getElementById('annotation-body');
     this.titleEl = document.getElementById('annotation-title');
@@ -517,7 +522,6 @@ const Annotations = {
 
     document.getElementById('annotation-close')
       ?.addEventListener('click', () => this.close());
-    this.overlay?.addEventListener('click', () => this.close());
     this.popup?.addEventListener('click', (e) => {
       if (e.target === this.popup) this.close();
     });
@@ -574,6 +578,10 @@ const Annotations = {
 
   unmount() {
     this._contextSeq++;
+    if (this._activeCancelToken) {
+      this._activeCancelToken.cancelled = true;
+      this._activeCancelToken = null;
+    }
     this._clearRendererListeners();
     this.book = null;
     this.renderer = null;
@@ -722,7 +730,10 @@ const Annotations = {
         '[epub\\:type~="footnotes"], [epub\\:type~="endnotes"], ' +
         '.footnotes, .endnotes, aside[epub\\:type~="footnote"], ' +
         'body[name="notes"], body[name="comments"], ' +
-        'body[name="notes"] section, body[name="comments"] section'
+        'body[name="notes"] section, body[name="comments"] section, ' +
+        '[data-body-name="notes"], [data-body-name="comments"], ' +
+        '[data-body-name="notes"] section, [data-body-name="comments"] section, ' +
+        'section[data-body-name="notes"], section[data-body-name="comments"]'
       );
       for (let i = 0; i < fnSections.length; i++) {
         const anchors = fnSections[i].querySelectorAll('a[href]');
@@ -1180,8 +1191,18 @@ const Annotations = {
    */
   _displayContent(html, href, context = this._currentContext()) {
     if (!this._isCurrentContext(context)) return;
-    // EPUB 注释内容来自书籍包内，进入宿主扩展页前必须逐属性清洗。
-    this.body.innerHTML = _sanitizePopupHtml(html);
+    // EPUB 注释内容来自书籍包内，进入宿主扩展页前必须逐属性清洗，并直接挂载清洗后节点避免二次序列化。
+    const sanitizedNode = _sanitizePopupHtml(html);
+    if (sanitizedNode && typeof sanitizedNode === 'object') {
+      if (typeof this.body.replaceChildren === 'function') {
+        this.body.replaceChildren(sanitizedNode);
+      } else {
+        this.body.innerHTML = '';
+        this.body.appendChild?.(sanitizedNode);
+      }
+    } else {
+      this.body.innerHTML = String(sanitizedNode || '');
+    }
 
     this.titleEl.textContent = '注释';
 
@@ -1212,7 +1233,6 @@ const Annotations = {
     jumpWrap.appendChild(anchor);
     this.body.appendChild(jumpWrap);
 
-    this.overlay?.classList.add('is-visible');
     this.popup.classList.add('is-visible');
     if (typeof this.popup.showModal === 'function' && !this.popup.open) {
       try {
@@ -1224,7 +1244,6 @@ const Annotations = {
   },
 
   close() {
-    this.overlay?.classList.remove('is-visible');
     this.popup?.classList.remove('is-visible');
     if (this.popup && typeof this.popup.close === 'function' && this.popup.open) {
       try {
@@ -1291,7 +1310,12 @@ const Annotations = {
       link.classList.add(_FN_CSS_CLASS);
     }
 
-    this._chapterCancelTokens.set(sectionEl || doc, { cancelled: false });
+    if (this._activeCancelToken) {
+      this._activeCancelToken.cancelled = true;
+    }
+    const token = { cancelled: false };
+    this._activeCancelToken = token;
+    this._chapterCancelTokens.set(sectionEl || doc, token);
   },
   };
 

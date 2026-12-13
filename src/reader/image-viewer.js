@@ -79,6 +79,8 @@
         this._stopDragging();
       };
 
+      const usePointer = typeof PointerEvent !== 'undefined';
+
       const startDrag = (e) => {
         if (e.button !== 0) return;
         this.isDragging = true;
@@ -88,21 +90,33 @@
         this.startX = e.clientX - this.translateX;
         this.startY = e.clientY - this.translateY;
         e.preventDefault();
-        if (e.pointerId !== undefined && this.container?.setPointerCapture) {
+        if (usePointer && e.pointerId !== undefined && this.container?.setPointerCapture) {
           activePointerId = e.pointerId;
           try { this.container.setPointerCapture(e.pointerId); } catch (err) {
             console.warn('[ImageViewer] setPointerCapture failed:', err);
           }
         }
-        document.addEventListener('pointermove', this._onMouseMove);
-        document.addEventListener('pointerup', this._onMouseUp);
-        document.addEventListener('mousemove', this._onMouseMove);
-        document.addEventListener('mouseup', this._onMouseUp);
+        if (usePointer) {
+          document.addEventListener('pointermove', this._onMouseMove);
+          document.addEventListener('pointerup', this._onMouseUp);
+          document.addEventListener('pointercancel', this._onMouseUp);
+        } else {
+          document.addEventListener('mousemove', this._onMouseMove);
+          document.addEventListener('mouseup', this._onMouseUp);
+        }
       };
 
-      this.container?.addEventListener('pointerdown', startDrag);
-      this.container?.addEventListener('mousedown', (e) => {
-        if (!this.isDragging) startDrag(e);
+      this.container?.addEventListener(usePointer ? 'pointerdown' : 'mousedown', startDrag);
+      this.container?.addEventListener('dblclick', (e) => {
+        if (this.scale > 1.01) {
+          this.resetTransform();
+        } else {
+          this.scale = 2;
+          this.translateX = 0;
+          this.translateY = 0;
+          this.applyTransform();
+        }
+        e.preventDefault();
       });
       this.overlay?.addEventListener('cancel', (e) => {
         e.preventDefault();
@@ -136,6 +150,7 @@
       }
       if (this._onMouseUp) {
         document.removeEventListener('pointerup', this._onMouseUp);
+        document.removeEventListener('pointercancel', this._onMouseUp);
         document.removeEventListener('mouseup', this._onMouseUp);
       }
     },

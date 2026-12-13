@@ -418,7 +418,6 @@ test.describe('Home 书架页 UI 交互行为测试', () => {
   });
 
   test.it('书架卡片在文件缓存已被驱逐时显示需重新导入标识，点击时拦截直接导航并提示', async () => {
-    let alertMessage = null;
     let fileInputClicked = false;
     const mockStorage = {
       async getRecentBooks() {
@@ -428,8 +427,7 @@ test.describe('Home 书架页 UI 交互行为测试', () => {
         return bookId !== 'evicted-book';
       }
     };
-    const { booksContainer, fileInput, windowMock, dispatchReady } = loadHomeInSandbox({ mockStorage });
-    windowMock._alertHandler = (msg) => { alertMessage = msg; };
+    const { booksContainer, fileInput, windowMock, document, dispatchReady } = loadHomeInSandbox({ mockStorage });
     fileInput.click = () => { fileInputClicked = true; };
 
     await dispatchReady();
@@ -445,7 +443,8 @@ test.describe('Home 书架页 UI 交互行为测试', () => {
     await new Promise((r) => setTimeout(r, 20));
 
     assert.equal(windowMock.location.href, '', '已驱逐卡片点击时不应导航到 reader.html');
-    assert.ok(alertMessage && alertMessage.includes('重新导入'), '应弹出友好提示重新导入');
+    const toastText = document.getElementById('toast-container')?.textContent || '';
+    assert.ok(toastText.includes('重新导入'), '应展示非阻塞重新导入 Toast 提示');
     assert.equal(fileInputClicked, true, '应触发文件选择器重新导入');
   });
 

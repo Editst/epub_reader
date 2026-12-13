@@ -453,6 +453,22 @@
           if (href) navigateTo(href);
         }),
         renderer.on('keydown', (e) => {
+          if (typeof document.querySelector === 'function' && document.querySelector('dialog[open]')) return;
+          const key = String(e?.key || '').toLowerCase();
+          if (key === 't' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            if (typeof Utils === 'undefined' || !Utils.isEditableTarget?.(e.target)) {
+              e.preventDefault?.();
+              if (typeof TOC !== 'undefined' && TOC.toggle) TOC.toggle();
+              return;
+            }
+          }
+          if (key === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            if (typeof Utils === 'undefined' || !Utils.isEditableTarget?.(e.target)) {
+              e.preventDefault?.();
+              if (typeof Search !== 'undefined' && Search.togglePanel) Search.togglePanel();
+              return;
+            }
+          }
           if (typeof ui.handleKeyNav === 'function') ui.handleKeyNav(e);
         }),
         renderer.on('wheel', ({ deltaX = 0, deltaY = 0 } = {}) => {
@@ -484,6 +500,7 @@
       const initialTarget = await _resolveInitialTarget(bookId, nativeBook, targetCfi, savedPos);
       _assertOpenActive(openLifecycleSeq);
 
+      let openAborted = false;
       state.isRestoringPosition = true;
       state.isLayoutStable = false;
       try {
@@ -495,21 +512,27 @@
           await renderer.display(null);
         }
         _assertOpenActive(openLifecycleSeq);
+      } catch (openErr) {
+        if (openErr?.name === 'AbortError') openAborted = true;
+        throw openErr;
       } finally {
-        const settledLoc = typeof renderer.getCurrentLocation === 'function'
-          ? renderer.getCurrentLocation()
-          : null;
-        if (settledLoc && settledLoc.anchor) {
-          state.currentStableAnchor = settledLoc.anchor;
-          state.currentStableObservedAt = Date.now();
-          const p = Number.isFinite(settledLoc.percentage)
-            ? Math.min(1, Math.max(0, settledLoc.percentage / 100))
-            : 0;
-          state.lastProgress = p;
-          state.lastPercent = Math.round(settledLoc.percentage * 10) / 10;
-          state.sessionStart = { progress: p, timestamp: Date.now() };
-          // 在 isRestoringPosition = true 期间同步章节标题、TOC 高亮和书签按钮状态，避免多写一次 storage
-          persistence.onRelocated(settledLoc);
+        if (!openAborted && isMounted && openLifecycleSeq === lifecycleSeq) {
+          state.isBookLoaded = true;
+          const settledLoc = typeof renderer.getCurrentLocation === 'function'
+            ? renderer.getCurrentLocation()
+            : null;
+          if (settledLoc && settledLoc.anchor) {
+            state.currentStableAnchor = settledLoc.anchor;
+            state.currentStableObservedAt = Date.now();
+            const p = Number.isFinite(settledLoc.percentage)
+              ? Math.min(1, Math.max(0, settledLoc.percentage / 100))
+              : 0;
+            state.lastProgress = p;
+            state.lastPercent = Math.round(settledLoc.percentage * 10) / 10;
+            state.sessionStart = { progress: p, timestamp: Date.now(), activeSeconds: 0 };
+            // 在 isRestoringPosition = true 期间同步章节标题、TOC 高亮和书签按钮状态，避免多写一次 storage
+            persistence.onRelocated(settledLoc);
+          }
         }
         state.isRestoringPosition = false;
         state.isLayoutStable = true;
@@ -745,14 +768,15 @@
       });
     }
 
-    async function setLayout(rawLayout) {
+    async function setLayout(rawLayout, options = {}) {
       const layout = rawLayout === 'scrolled' ? 'scrolled' : 'paginated';
+      const skipSave = Boolean(options?.skipSave);
       const activeBook = state.book;
       const activeRenderer = state.renderer;
       if (!activeBook || !activeRenderer || !state.isBookLoaded) {
         state.prefs.layout = layout;
         ui.syncPrefsToControls();
-        _saveLayoutPreferenceSafely(layout);
+        if (!skipSave) _saveLayoutPreferenceSafely(layout);
         return false;
       }
 
@@ -782,7 +806,7 @@
             return false;
           }
           appliedLayout = layout;
-          _saveLayoutPreferenceSafely(layout);
+          if (!skipSave) _saveLayoutPreferenceSafely(layout);
           succeeded = true;
           return true;
         } catch (e) {
@@ -815,6 +839,18 @@
         return false;
       });
       return run;
+    }
+
+    function setSpread(rawSpread, options = {}) {
+      const spread = rawSpread === 'none' ? 'none' : 'auto';
+      state.prefs.spread = spread;
+      if (!options?.skipSave) {
+        EpubStorage.savePreferences({ spread }).catch((e) => {
+          console.warn('[Runtime] save spread preference failed:', e);
+        });
+      }
+      if (!state.renderer || !state.isBookLoaded) return Promise.resolve(false);
+      return _runSerializedNav('setSpread', { coalesce: true }, () => state.renderer.setSpread(spread));
     }
 
     // ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -877,7 +913,8 @@
       next,
       prev,
       displayPercentage,
-      setLayout
+      setLayout,
+      setSpread
     };
   }
 

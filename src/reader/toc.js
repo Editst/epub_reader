@@ -40,6 +40,7 @@
       });
 
       this._keydownHandler = (e) => {
+        if (document.querySelector?.('dialog[open]')) return;
         if (e.key && e.key.toLowerCase() === 't' && !e.ctrlKey && !e.metaKey && !e.altKey) {
           if (!Utils.isEditableTarget(e.target)) {
             e.preventDefault();
@@ -93,10 +94,18 @@
           const el = document.createElement('div');
           el.className = `toc-item toc-item-level-${level}`;
           el.textContent = ReaderRuntime.getTocItemLabel(item);
-          el.dataset.href = item.href || '';
-          const zipKey = item.zipPath || String(item.href || '').split('#')[0];
-          if (zipKey && !this._zipPathItemMap.has(zipKey)) {
-            this._zipPathItemMap.set(zipKey, el);
+          const rawHref = item.href || '';
+          el.dataset.href = rawHref;
+          const hashIdx = rawHref.indexOf('#');
+          const fragment = hashIdx >= 0 ? rawHref.slice(hashIdx + 1) : '';
+          const zipKey = item.zipPath || (hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref);
+          if (zipKey) {
+            let list = this._zipPathItemMap.get(zipKey);
+            if (!list) {
+              list = [];
+              this._zipPathItemMap.set(zipKey, list);
+            }
+            list.push({ href: rawHref, fragment, el });
           }
           return el;
         },
@@ -106,12 +115,23 @@
 
     setActive(href) {
       if (!this.container) return;
-      const base = String(href || '').split('#')[0];
-      let activeItem = base ? (this._zipPathItemMap.get(base) || null) : null;
+      const targetStr = String(href || '');
+      const hashIdx = targetStr.indexOf('#');
+      const base = hashIdx >= 0 ? targetStr.slice(0, hashIdx) : targetStr;
+      const targetFragment = hashIdx >= 0 ? targetStr.slice(hashIdx + 1) : '';
+      let activeItem = null;
+      const candidates = base ? this._zipPathItemMap.get(base) : null;
+      if (Array.isArray(candidates) && candidates.length > 0) {
+        if (targetFragment) {
+          const exact = candidates.find((c) => c.fragment === targetFragment || c.href === targetStr);
+          activeItem = exact ? exact.el : null;
+        }
+        if (!activeItem) activeItem = candidates[0].el;
+      }
       const items = this.container.querySelectorAll('.toc-item');
       items.forEach((item) => {
         item.classList.remove('active');
-        if (!activeItem && ReaderRuntime.isTocHrefMatch(href, item.dataset.href)) {
+        if (!activeItem && ReaderRuntime.isTocHrefMatch(item.dataset.href, href)) {
           activeItem = item;
         }
       });

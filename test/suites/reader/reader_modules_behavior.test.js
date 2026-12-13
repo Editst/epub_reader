@@ -290,7 +290,6 @@ test.describe('Reader 模块基础行为', () => {
 
   test.it('Annotations 切书后仍可用 Escape 关闭弹窗', () => {
     const { document } = createMockDocument([
-      'annotation-overlay',
       'annotation-popup',
       'annotation-body',
       'annotation-title',
@@ -307,14 +306,11 @@ test.describe('Reader 模块基础行为', () => {
     Annotations.mount({ book: {}, renderer: createRenderer() });
 
     const popup = document.getElementById('annotation-popup');
-    const overlay = document.getElementById('annotation-overlay');
     popup.classList.add('is-visible');
-    overlay.classList.add('is-visible');
 
     document.dispatchEvent('keydown', { key: 'Escape' });
 
     assert.equal(popup.classList.contains('is-visible'), false);
-    assert.equal(overlay.classList.contains('is-visible'), false);
   });
 
   test.it('Annotations 重复 mount 会先解绑旧 renderer 订阅且同章节容器不重复扫描', () => {
@@ -335,7 +331,6 @@ test.describe('Reader 模块基础行为', () => {
 
   test.it('Annotations 注释弹窗会移除主动内容、样式与书内属性', () => {
     const { document } = createMockDocument([
-      'annotation-overlay',
       'annotation-popup',
       'annotation-body',
       'annotation-title',
@@ -2662,7 +2657,6 @@ test.describe('Reader 模块基础行为', () => {
 
     {
       const { document } = createMockDocument([
-        'annotation-overlay',
         'annotation-popup',
         'annotation-body',
         'annotation-title',
@@ -2674,7 +2668,7 @@ test.describe('Reader 模块基础行为', () => {
       Annotations.init();
 
       assert.equal(count(document.getElementById('annotation-close'), 'click'), 1);
-      assert.equal(count(document.getElementById('annotation-overlay'), 'click'), 1);
+      assert.equal(count(document.getElementById('annotation-popup'), 'click'), 1);
     }
 
     {

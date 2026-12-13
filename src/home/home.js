@@ -40,6 +40,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   let _flatAnnotations = [];
   let _renderedAnnotationCount = 0;
   let _coverObserver = null;
+  let _isImporting = false;
 
   setTheme(currentTheme);
   setView(currentView);
@@ -190,9 +191,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (card && card.dataset?.bookId) {
       if (card.dataset.evicted === 'true') {
         const bookLabel = card.dataset.bookLabel || '该书籍';
-        if (typeof alert === 'function') {
-          alert(`《${bookLabel}》的文件缓存已被自动清理。请重新导入该 EPUB 文件，系统将自动恢复您的所有阅读进度与笔记。`);
-        }
+        showToast(`《${bookLabel}》文件缓存已清理，请选择原 EPUB 重新导入以恢复阅读进度与笔记`);
         fileInput?.click();
         return;
       }
@@ -230,6 +229,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
       } catch (err) {
         console.warn('[Home] remove annotation failed:', err);
+        showToast('删除标注失败，请重试');
       }
       return;
     }
@@ -253,14 +253,20 @@ document.addEventListener('DOMContentLoaded', async () => {
   btnUpload.addEventListener('click', () => fileInput.click());
 
   async function importEpubFiles(rawFiles, sourceLabel) {
+    if (_isImporting) {
+      showToast('正在导入书籍，请稍候');
+      return;
+    }
     const files = Array.from(rawFiles || []);
     const epubFiles = files.filter((f) => f && f.name && f.name.toLowerCase().endsWith('.epub'));
+    const skippedCount = files.length - epubFiles.length;
     if (files.length > 0 && epubFiles.length === 0) {
       alert('所选文件非 .epub 格式，请选择有效的 EPUB 电子书。');
       return;
     }
     if (epubFiles.length === 0) return;
 
+    _isImporting = true;
     const originalBtnText = btnUpload.innerHTML;
     btnUpload.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> 导入中...';
     btnUpload.classList.add('is-importing');
@@ -269,13 +275,16 @@ document.addEventListener('DOMContentLoaded', async () => {
       const { imported, failed } = await EpubStorage.importEpubFiles(epubFiles, { maxCachedFiles: 10 });
       const successCount = imported.length;
       const failCount = failed.length;
+      const skippedHint = skippedCount > 0 ? `（已跳过 ${skippedCount} 个非 EPUB 文件）` : '';
       if (successCount > 0) {
+        _cachedShelfBooks = null;
+        _cachedRawHighlights = null;
         const lastBookLabel = (imported[imported.length - 1].filename || '').replace(/\.epub$/i, '');
         await loadBookshelfSafely();
         if (failCount > 0) {
-          showToast(`成功导入 ${successCount} 本，${failCount} 本失败`);
+          showToast(`成功导入 ${successCount} 本，${failCount} 本失败${skippedHint}`);
         } else {
-          showToast(successCount === 1 ? `已成功导入《${lastBookLabel}》` : `已成功导入 ${successCount} 本书籍`);
+          showToast((successCount === 1 ? `已成功导入《${lastBookLabel}》` : `已成功导入 ${successCount} 本书籍`) + skippedHint);
         }
       } else {
         alert('无法导入所选文件，请检查文件是否损坏或符合 EPUB 规范。');
@@ -284,6 +293,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       console.error(`[Home] Failed to import files from ${sourceLabel}:`, err);
       alert('无法导入文件: ' + (err.message || '未知错误'));
     } finally {
+      _isImporting = false;
       btnUpload.innerHTML = originalBtnText;
       btnUpload.classList.remove('is-importing');
     }
@@ -515,13 +525,21 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  function _resolveAnnotationBadgeClass(color, isNoteOnly) {
+    if (isNoteOnly) return 'badge-note';
+    const c = String(color || '').toLowerCase();
+    if (c === '#a5d6a7' || c === '#8bc34a' || c === '#4caf50') return 'badge-green';
+    if (c === '#90caf9' || c === '#81d4fa' || c === '#64b5f6' || c === '#3b82f6') return 'badge-blue';
+    if (c === '#f48fb1' || c === '#ff8a80' || c === '#ef9a9a' || c === '#e94560') return 'badge-red';
+    return 'badge-yellow';
+  }
+
   function buildAnnotationItemNode(hl) {
     const isNoteOnly = hl.color === 'transparent';
     const annotationColor = isNoteOnly ? '#64748b' : Utils.resolveDisplayColor(hl.color);
     const annotationBorderColor = isNoteOnly ? '#94a3b8' : annotationColor;
-    const annotationBadgeBg = isNoteOnly
-      ? 'rgba(148, 163, 184, 0.1)'
-      : `color-mix(in srgb, ${annotationColor} 20%, transparent)`;
+    const badgeClass = _resolveAnnotationBadgeClass(annotationColor, isNoteOnly);
+    const isEvictedBook = hl._bookContext?.hasFile === false;
     const item = document.createElement('div');
     item.className = 'annotation-item';
     item.dataset.bookId = hl._bookId || '';
@@ -534,8 +552,9 @@ document.addEventListener('DOMContentLoaded', async () => {
           <div class="annotation-book" title="在阅读器中定位">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px;"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
             ${Utils.escapeHtml(hl._bookContext.title || hl._bookContext.filename)}
+            ${isEvictedBook ? '<span class="annotation-evicted-badge">需重导</span>' : ''}
           </div>
-          <div class="annotation-type-badge ${isNoteOnly ? 'type-note' : 'type-hl'}" style="background-color: ${annotationBadgeBg}; color: ${annotationColor};">
+          <div class="annotation-type-badge ${isNoteOnly ? 'type-note' : 'type-hl'} ${badgeClass}">
             ${isNoteOnly ? '📝 笔记' : '🖍 标注'}
           </div>
         </div>

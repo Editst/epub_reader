@@ -122,8 +122,10 @@ document.addEventListener('DOMContentLoaded', () => {
       const book = books[i];
       const meta = metaMap[book.id] || book;
       const item = document.createElement('div');
-      item.className = 'recent-item';
+      const isEvicted = book.hasFile === false;
+      item.className = isEvicted ? 'recent-item is-evicted' : 'recent-item';
       item.dataset.bookId = book.id;
+      if (isEvicted) item.dataset.evicted = 'true';
       const label = book.title || book.filename || '未知书名';
       item.dataset.bookTitle = label;
 
@@ -162,6 +164,13 @@ document.addEventListener('DOMContentLoaded', () => {
         progressEl.className = 'recent-item-progress';
         progressEl.textContent = percent.toFixed(1) + '%';
         item.appendChild(progressEl);
+      }
+
+      if (isEvicted) {
+        const evictedEl = document.createElement('span');
+        evictedEl.className = 'recent-item-evicted';
+        evictedEl.textContent = '需重导';
+        item.appendChild(evictedEl);
       }
 
       item.appendChild(removeBtn);

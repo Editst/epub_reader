@@ -93,6 +93,9 @@
     let _resizeTimer = null;
     let _resizePersistence = null;
     let _typographyDebounceTimer = null;
+    let _typographyToken = null;
+    let _reflowSeq = 0;
+    let _reflowOwner = null;
     let _navKeyDownHandler = null;
     let _documentClickHandler = null;
     let _dragOverHandler = null;
@@ -243,7 +246,7 @@
       const rm = dom.readerMain;
       if (!rm) return;
 
-      // 保留 epub.js 的固定挂载节点，清空残留内容并替换旧错误提示。
+      // 保留固定挂载节点 #epub-viewer，清空残留内容并替换旧错误提示；
       // 用户在错误页重新导入时，runtime 仍需复用同一个 #epub-viewer。
       const epubViewer = document.getElementById('epub-viewer');
       if (epubViewer) epubViewer.replaceChildren();
@@ -301,17 +304,26 @@
       syncPrefsToControls();
       if (!state.renderer || !state.isBookLoaded) return;
 
+      if (changed.theme) {
+        applyThemeToRenderer(state.prefs.theme);
+      }
       if (changed.layout && _runtime && typeof _runtime.setLayout === 'function') {
-        Promise.resolve(_runtime.setLayout(state.prefs.layout)).catch((e) => {
+        Promise.resolve(_runtime.setLayout(state.prefs.layout, { skipSave: true })).then(() => {
+          if (changed.theme) applyThemeToRenderer(state.prefs.theme);
+          if (changed.typography) _applyTypographyToRenderer();
+        }).catch((e) => {
           console.warn('[ReaderUi] cross-tab setLayout failed:', e);
         });
         return;
       }
-      if (changed.spread && typeof state.renderer.setSpread === 'function') {
-        state.renderer.setSpread(state.prefs.spread);
-      }
-      if (changed.theme) {
-        applyThemeToRenderer(state.prefs.theme);
+      if (changed.spread) {
+        if (_runtime && typeof _runtime.setSpread === 'function') {
+          Promise.resolve(_runtime.setSpread(state.prefs.spread, { skipSave: true })).catch((e) => {
+            console.warn('[ReaderUi] cross-tab setSpread failed:', e);
+          });
+        } else if (typeof state.renderer.setSpread === 'function') {
+          state.renderer.setSpread(state.prefs.spread);
+        }
       }
       if (changed.typography) {
         _applyTypographyToRenderer();
@@ -375,17 +387,22 @@
       const bg = normalizeHexColor(themeObj?.bg) || DEFAULT_CUSTOM_BG;
       const fg = normalizeHexColor(themeObj?.color) || DEFAULT_CUSTOM_TEXT;
       const contrast = contrastRatio(bg, fg);
-      if (contrast >= 2.5) return { bg, color: fg };
-      const fallback = luminance(bg) > 0.5 ? '#1f2937' : '#f3f4f6';
-      return { bg, color: fallback };
+      const accent = normalizeHexColor(themeObj?.accent) || (
+        contrastRatio(bg, '#c82342') >= contrastRatio(bg, '#ff6b81') ? '#c82342' : '#ff6b81'
+      );
+      if (contrast >= 4.5) return { bg, color: fg, accent };
+      const darkContrast = contrastRatio(bg, '#1f2937');
+      const lightContrast = contrastRatio(bg, '#f3f4f6');
+      const fallback = darkContrast >= lightContrast ? '#1f2937' : '#f3f4f6';
+      return { bg, color: fallback, accent };
     }
 
     function getActiveThemeColors(theme) {
       const themes = {
-        light:  { bg: '#ffffff',  color: '#2d2d2d' },
-        dark:   { bg: '#1a1a1a',  color: '#d4d0c8' },
-        sepia:  { bg: '#f8f0dc',  color: '#3e2f1c' },
-        green:  { bg: '#c7e6c1',  color: '#2b3a2b' },
+        light:  { bg: '#ffffff',  color: '#2d2d2d', accent: '#c82342' },
+        dark:   { bg: '#1a1a1a',  color: '#d4d0c8', accent: '#ff6b81' },
+        sepia:  { bg: '#f8f0dc',  color: '#3e2f1c', accent: '#9e3826' },
+        green:  { bg: '#c7e6c1',  color: '#2b3a2b', accent: '#235e2c' },
         custom: {
           bg:    state.prefs.customBg,
           color: state.prefs.customText
@@ -394,7 +411,21 @@
       return ensureReadableTheme(themes[theme] || themes.light);
     }
 
+    function _syncCustomHostThemeVars(theme) {
+      const rootStyle = document.documentElement?.style;
+      if (!rootStyle) return;
+      if (theme === 'custom') {
+        const t = getActiveThemeColors('custom');
+        rootStyle.setProperty?.('--reader-bg', t.bg);
+        rootStyle.setProperty?.('--reader-text', t.color);
+      } else {
+        rootStyle.removeProperty?.('--reader-bg');
+        rootStyle.removeProperty?.('--reader-text');
+      }
+    }
+
     function applyThemeToRenderer(theme) {
+      _syncCustomHostThemeVars(theme);
       if (!state.renderer || typeof state.renderer.setThemeVars !== 'function') return;
       const t = getActiveThemeColors(theme);
       state.renderer.setThemeVars(t);
@@ -430,7 +461,39 @@
       });
     }
 
+    function _beginReflow(owner) {
+      if (!state.renderer || !state.isBookLoaded) return null;
+      _reflowSeq += 1;
+      const token = { owner, seq: _reflowSeq };
+      _reflowOwner = owner;
+      state.isResizing = true;
+      return token;
+    }
+
+    function _releaseReflow(token) {
+      if (!token) return false;
+      if (_reflowSeq !== token.seq || _reflowOwner !== token.owner) return false;
+      _reflowOwner = null;
+      state.isResizing = false;
+      return true;
+    }
+
+    function _syncPostReflowLocation() {
+      if (!state.renderer || !state.isBookLoaded) return;
+      const loc = state.renderer.getCurrentLocation?.();
+      if (!loc) return;
+      if (typeof loc.percentage === 'number' && Number.isFinite(loc.percentage) && !state.isScrubbing) {
+        updateProgress(loc.percentage);
+      }
+      if (_resizePersistence && typeof _resizePersistence.onRelocated === 'function') {
+        _resizePersistence.onRelocated(loc);
+      }
+    }
+
     function cancelReflow() {
+      _reflowSeq += 1;
+      _reflowOwner = null;
+      _typographyToken = null;
       state.isResizing = false;
       state.isRestoringPosition = false;
       dom.readerMain?.classList.remove('reader-reflowing');
@@ -456,11 +519,18 @@
       return false;
     }
 
-    function toggleSettings() { dom.settingsPanel?.classList.toggle('open'); }
-    function closeSettings()  { dom.settingsPanel?.classList.remove('open'); }
+    function toggleSettings() {
+      if (!dom.settingsPanel) return;
+      if (dom.settingsPanel.classList.contains('open')) {
+        closeSettings();
+      } else {
+        openExclusivePanel(dom.settingsPanel);
+      }
+    }
+    function closeSettings() { closePanelWithOverlayCheck(dom.settingsPanel); }
 
     function _sharedSidebarPanels() {
-      return [dom.tocSidebar, dom.bookmarksPanel, dom.searchPanel].filter(Boolean);
+      return [dom.tocSidebar, dom.bookmarksPanel, dom.searchPanel, dom.settingsPanel].filter(Boolean);
     }
 
     function openExclusivePanel(panelElement) {
@@ -498,8 +568,13 @@
 
     // ── Keyboard Nav ──────────────────────────────────────────────────────────
 
+    function _hasOpenDialog() {
+      return Boolean(document.querySelector?.('dialog[open]'));
+    }
+
     // _runtime 在 bindRuntime 后注入
     function _handleKeyNav(e, runtime) {
+      if (_hasOpenDialog()) return;
       if (!state.isBookLoaded) return;
       const active = document.activeElement;
       if (Utils.isEditableTarget(e.target, active)) {
@@ -670,36 +745,36 @@
       }
     }
 
-    function _beginTypographyAdjustment() {
-      if (!state.renderer || !state.isBookLoaded) return;
-      state.isResizing = true;
-    }
-
-    function _scheduleTypographyReflow() {
+    function _scheduleTypographyReflow(token) {
       if (_typographyDebounceTimer !== null) {
         _safeClearTimeout(_typographyDebounceTimer);
       }
       _typographyDebounceTimer = _safeSetTimeout(() => {
         _typographyDebounceTimer = null;
+        if (_typographyToken === token) _typographyToken = null;
         try {
           _applyTypographyToRenderer();
         } finally {
-          state.isResizing = false;
+          _releaseReflow(token);
         }
+        _syncPostReflowLocation();
       }, TYPOGRAPHY_REFLOW_DEBOUNCE_MS);
     }
 
     function _flushTypographyReflow() {
+      const pendingToken = _typographyToken;
+      _typographyToken = null;
       if (_typographyDebounceTimer !== null) {
         _safeClearTimeout(_typographyDebounceTimer);
         _typographyDebounceTimer = null;
         try {
           _applyTypographyToRenderer();
         } finally {
-          state.isResizing = false;
+          _releaseReflow(pendingToken);
         }
-      } else {
-        state.isResizing = false;
+        _syncPostReflowLocation();
+      } else if (pendingToken) {
+        _releaseReflow(pendingToken);
       }
     }
 
@@ -711,8 +786,8 @@
         e.target.value = size;
         if (dom.fontSizeValue) dom.fontSizeValue.textContent = size + 'px';
         state.prefs.fontSize = size;
-        _beginTypographyAdjustment();
-        _scheduleTypographyReflow();
+        _typographyToken = _beginReflow('typography');
+        _scheduleTypographyReflow(_typographyToken);
       });
       dom.fontSizeSlider.addEventListener('change', (e) => {
         _flushTypographyReflow();
@@ -726,8 +801,8 @@
         e.target.value = Math.round(val * 10);
         if (dom.lineHeightValue) dom.lineHeightValue.textContent = val.toFixed(1);
         state.prefs.lineHeight = val;
-        _beginTypographyAdjustment();
-        _scheduleTypographyReflow();
+        _typographyToken = _beginReflow('typography');
+        _scheduleTypographyReflow(_typographyToken);
       });
       dom.lineHeightSlider?.addEventListener('change', (e) => {
         _flushTypographyReflow();
@@ -744,7 +819,14 @@
           _safeClearTimeout(_typographyDebounceTimer);
           _typographyDebounceTimer = null;
         }
-        _applyTypographyToRenderer();
+        _typographyToken = null;
+        const token = _beginReflow('fontFamily');
+        try {
+          _applyTypographyToRenderer();
+        } finally {
+          _releaseReflow(token);
+        }
+        _syncPostReflowLocation();
         _savePreferencesSafely({ fontFamily });
       });
 
@@ -755,7 +837,14 @@
           _safeClearTimeout(_typographyDebounceTimer);
           _typographyDebounceTimer = null;
         }
-        _applyTypographyToRenderer();
+        _typographyToken = null;
+        const token = _beginReflow('paragraphIndent');
+        try {
+          _applyTypographyToRenderer();
+        } finally {
+          _releaseReflow(token);
+        }
+        _syncPostReflowLocation();
         _savePreferencesSafely({ paragraphIndent: isChecked });
       });
 
@@ -764,10 +853,16 @@
         state.prefs.spread = spread;
         e.target.value = spread;
         _savePreferencesSafely({ spread });
-        if (state.renderer && typeof state.renderer.setSpread === 'function' && state.isBookLoaded) {
-          Promise.resolve(state.renderer.setSpread(spread)).catch((err) => {
-            console.warn('[ReaderUi] spreadSelect setSpread failed:', err);
-          });
+        if (state.isBookLoaded) {
+          if (_runtime && typeof _runtime.setSpread === 'function') {
+            Promise.resolve(_runtime.setSpread(spread, { skipSave: true })).catch((err) => {
+              console.warn('[ReaderUi] spreadSelect setSpread failed:', err);
+            });
+          } else if (state.renderer && typeof state.renderer.setSpread === 'function') {
+            Promise.resolve(state.renderer.setSpread(spread)).catch((err) => {
+              console.warn('[ReaderUi] spreadSelect setSpread failed:', err);
+            });
+          }
         }
       });
     }
@@ -822,7 +917,7 @@
 
       _resizeHandler = () => {
         if (!state.renderer || !state.isBookLoaded) return;
-        state.isResizing = true;
+        const token = _beginReflow('resize');
         if (_resizeTimer !== null) _safeClearTimeout(_resizeTimer);
         const resizeTimer = _safeSetTimeout(() => {
           if (_resizeTimer === resizeTimer) _resizeTimer = null;
@@ -833,8 +928,9 @@
           } catch (e) {
             console.warn('[Ui] bindResize failed:', e);
           } finally {
-            state.isResizing = false;
+            _releaseReflow(token);
           }
+          _syncPostReflowLocation();
         }, RESIZE_DEBOUNCE_MS);
         _resizeTimer = resizeTimer;
       };
@@ -1005,6 +1101,9 @@
         _syncUnsubscribe = null;
       }
       _visibilityHandler = null;
+      _reflowSeq += 1;
+      _reflowOwner = null;
+      _typographyToken = null;
       state.isResizing = false;
       state.isRestoringPosition = false;
     }

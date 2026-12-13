@@ -13,9 +13,9 @@
   --bg-color: #f8fafc;
   --panel-bg: #ffffff;
   --text-primary: #1e293b;
-  --text-secondary: #64748b;
+  --text-secondary: #475569;
   --border-color: #e2e8f0;
-  --accent-color: #e94560;
+  --accent-color: #c82342;
   --hover-bg: #f1f5f9;
   --card-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -2px rgba(0, 0, 0, 0.05);
   --glass-bg: rgba(255, 255, 255, 0.9);
@@ -25,7 +25,7 @@
   --bg-color: #0f172a;
   --panel-bg: #1e293b;
   --text-primary: #f8fafc;
-  --text-secondary: #94a3b8;
+  --text-secondary: #cbd5e1;
   --border-color: #334155;
   --accent-color: #fb7185;
   --hover-bg: #334155;
@@ -104,10 +104,11 @@ body {
 
 .nav-btn.active {
   color: var(--accent-color);
-  background: rgba(233, 69, 96, 0.1);
+  background: rgba(200, 35, 66, 0.1);
 }
 
 [data-theme="dark"] .nav-btn.active {
+  color: #fda4af;
   background: rgba(251, 113, 133, 0.15);
 }
 
@@ -143,7 +144,7 @@ body {
 }
 
 .primary-btn {
-  background: linear-gradient(135deg, #e94560, #c23152);
+  background: linear-gradient(135deg, #c82342, #9e1b35);
   color: white;
   border: none;
   padding: 10px 24px;
@@ -603,13 +604,71 @@ body {
 }
 
 .type-hl {
-  background: rgba(233, 69, 96, 0.1);
-  color: var(--accent-color);
+  background: #fef3c7;
+  color: #5c4800;
 }
 
-.type-note {
-  background: rgba(59, 130, 246, 0.1);
-  color: #3b82f6;
+.type-note,
+.badge-note {
+  background: #e2e8f0;
+  color: #334155;
+}
+
+.badge-yellow {
+  background: #fef3c7;
+  color: #5c4800;
+}
+
+.badge-green {
+  background: #dcfce7;
+  color: #14532d;
+}
+
+.badge-blue {
+  background: #dbeafe;
+  color: #1e3a8a;
+}
+
+.badge-red {
+  background: #fee2e2;
+  color: #7f1d1d;
+}
+
+.annotation-evicted-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #fee2e2;
+  color: #7f1d1d;
+}
+
+[data-theme="dark"] .type-hl,
+[data-theme="dark"] .badge-yellow {
+  background: #422006;
+  color: #fde047;
+}
+
+[data-theme="dark"] .type-note,
+[data-theme="dark"] .badge-note {
+  background: #334155;
+  color: #e2e8f0;
+}
+
+[data-theme="dark"] .badge-green {
+  background: #052e16;
+  color: #86efac;
+}
+
+[data-theme="dark"] .badge-blue {
+  background: #172554;
+  color: #93c5fd;
+}
+
+[data-theme="dark"] .badge-red,
+[data-theme="dark"] .annotation-evicted-badge {
+  background: #450a0a;
+  color: #fca5a5;
 }
 
 .annotation-footer {

@@ -45,8 +45,16 @@
           this._cachedBookmarks = bms.slice();
           this.renderList(bms);
           const loc = this.renderer?.getCurrentLocation?.();
-          if (loc && loc.anchor === id && this.panelController?.updateBookmarkButtonState) {
-            this.panelController.updateBookmarkButtonState(false);
+          if (loc && this.panelController?.updateBookmarkButtonState) {
+            const tocItem = typeof ReaderRuntime !== 'undefined' && ReaderRuntime.findTocItem
+              ? ReaderRuntime.findTocItem(this.book?.toc || [], loc.href || '')
+              : null;
+            const chapterName = tocItem && ReaderRuntime.getTocItemLabel
+              ? ReaderRuntime.getTocItemLabel(tocItem)
+              : '';
+            const progress = typeof loc.percentage === 'number' ? loc.percentage / 100 : null;
+            const active = await this.isBookmarked(loc.anchor, chapterName, progress);
+            this.panelController.updateBookmarkButtonState(active);
           }
         } catch (err) {
           console.warn('[Bookmarks] remove bookmark failed:', err);

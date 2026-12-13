@@ -77,6 +77,7 @@
     }
 
     _keydownHandler = (e) => {
+      if (document.querySelector?.('dialog[open]')) return;
       if (e.key && e.key.toLowerCase() === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         if (!book) return;
         if (!Utils.isEditableTarget(e.target)) {

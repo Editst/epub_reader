@@ -23,7 +23,8 @@
   --text-primary: #1c1917;
   --text-secondary: #57534e;
   --text-muted: #6e6a66;
-  --text-accent: #e94560;
+  --text-accent: #c82342;
+  --accent-btn-bg: #c82342;
 
   --border-color: color-mix(in srgb, var(--text-primary) 8%, transparent);
   --btn-hover-bg: color-mix(in srgb, var(--text-primary) 5%, transparent);
@@ -54,6 +55,7 @@
   --text-secondary: #a39e93;
   --text-muted: #9a948e;
   --text-accent: #ff6b81;
+  --accent-btn-bg: #c82342;
 
   --border-color: color-mix(in srgb, var(--text-primary) 8%, transparent);
   --btn-hover-bg: color-mix(in srgb, var(--text-primary) 7%, transparent);
@@ -83,7 +85,8 @@
   --text-primary: #3e2f1c;
   --text-secondary: #6b5a42;
   --text-muted: #736248;
-  --text-accent: #c0523e;
+  --text-accent: #9e3826;
+  --accent-btn-bg: #9e3826;
 
   --border-color: color-mix(in srgb, var(--text-primary) 12%, transparent);
   --btn-hover-bg: color-mix(in srgb, var(--text-primary) 7%, transparent);
@@ -113,7 +116,8 @@
   --text-primary: #2b3a2b;
   --text-secondary: #4a5f4a;
   --text-muted: #4e6348;
-  --text-accent: #3a7d44;
+  --text-accent: #235e2c;
+  --accent-btn-bg: #235e2c;
 
   --border-color: color-mix(in srgb, var(--text-primary) 12%, transparent);
   --btn-hover-bg: color-mix(in srgb, var(--text-primary) 7%, transparent);
@@ -143,7 +147,8 @@
   --text-primary: #2d2d2d;
   --text-secondary: #666666;
   --text-muted: #757575;
-  --text-accent: #e94560;
+  --text-accent: #c82342;
+  --accent-btn-bg: #c82342;
 
   --border-color: color-mix(in srgb, var(--text-primary) 10%, transparent);
   --btn-hover-bg: color-mix(in srgb, var(--text-primary) 6%, transparent);
@@ -201,5 +206,5 @@ dialog.annotation-popup {
   max-height: none;
 }
 dialog.image-viewer-overlay:not([open]).is-hidden { display: none !important; }
-dialog.image-viewer-overlay::backdrop { background: rgba(0, 0, 0, 0.88); backdrop-filter: blur(8px); }
+dialog.image-viewer-overlay::backdrop { background: transparent; }
 dialog.annotation-popup::backdrop { background: var(--bg-overlay, rgba(0, 0, 0, 0.4)); }

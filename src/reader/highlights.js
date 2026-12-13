@@ -114,8 +114,13 @@
     const rect = notePopup.getBoundingClientRect();
     _activeHighlightId = targetId;
     closeNotePopup();
-    toolbar.style.top = `${rect.top}px`;
-    toolbar.style.left = `${rect.left + rect.width / 2}px`;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 900;
+    const left = Math.max(122, Math.min(vw - 122, rect.left + rect.width / 2));
+    const top = Math.max(107, Math.min(vh - 12, rect.top));
+    toolbar?.classList.remove('flip');
+    toolbar.style.top = `${top}px`;
+    toolbar.style.left = `${left}px`;
     const hl = highlights.find((h) => (h.id || h.cfi) === targetId);
     if (hl) {
       colorBtns.forEach((b) => b.classList.toggle('active', b.dataset.color === hl.color));
@@ -128,21 +133,39 @@
     const TOOLBAR_WIDTH = 220;
     const TOOLBAR_HEIGHT = 45;
     const HEADER_HEIGHT = 52;
-    let top = preferBelow
-      ? rect.bottom + FLOATING_UI_GAP_PX
-      : rect.top - FLOATING_UI_GAP_PX;
-    let left = rect.left + rect.width / 2;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 900;
 
-    if (!preferBelow && top - TOOLBAR_HEIGHT < HEADER_HEIGHT) {
-      top = rect.bottom + FLOATING_UI_GAP_PX + TOOLBAR_HEIGHT;
-    } else if (preferBelow && top + TOOLBAR_ESTIMATED_HEIGHT_PX > (window.innerHeight || 900)) {
-      top = rect.top - NOTE_POPUP_FLIP_OFFSET_PX;
+    let shouldFlip = Boolean(preferBelow);
+    let top = shouldFlip ? rect.bottom : rect.top;
+
+    if (!shouldFlip && (top - FLOATING_UI_GAP_PX - TOOLBAR_HEIGHT) < HEADER_HEIGHT) {
+      shouldFlip = true;
+      top = rect.bottom;
+    } else if (shouldFlip && (top + FLOATING_UI_GAP_PX + TOOLBAR_ESTIMATED_HEIGHT_PX) > vh) {
+      shouldFlip = false;
+      top = rect.top;
     }
-    left = Math.max(TOOLBAR_WIDTH / 2 + 12, Math.min((window.innerWidth || 1280) - TOOLBAR_WIDTH / 2 - 12, left));
+
+    if (shouldFlip) {
+      top = Math.max(HEADER_HEIGHT + 4, Math.min(vh - TOOLBAR_ESTIMATED_HEIGHT_PX - FLOATING_UI_GAP_PX, top));
+    } else {
+      top = Math.max(HEADER_HEIGHT + TOOLBAR_HEIGHT + FLOATING_UI_GAP_PX, Math.min(vh - 8, top));
+    }
+
+    const left = Math.max(
+      TOOLBAR_WIDTH / 2 + 12,
+      Math.min(vw - TOOLBAR_WIDTH / 2 - 12, rect.left + rect.width / 2)
+    );
+    toolbar.classList.toggle('flip', shouldFlip);
     toolbar.style.top = `${top}px`;
     toolbar.style.left = `${left}px`;
     toolbar.classList.add('show');
-    return { top, left };
+    return {
+      top,
+      bottom: shouldFlip ? top + FLOATING_UI_GAP_PX + TOOLBAR_ESTIMATED_HEIGHT_PX : top,
+      left
+    };
   }
 
   function handleSelection(sel) {
@@ -174,16 +197,26 @@
 
   function showNotePopup(hl, anchorRect) {
     if (!notePopup || !noteTextarea) return;
+    const NOTE_POPUP_HALF_WIDTH = 150;
+    const HEADER_HEIGHT = 52;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 900;
+
     noteTextarea.value = hl.note || '';
+    const flipThreshold = Math.max(NOTE_POPUP_FLIP_THRESHOLD_PX, HEADER_HEIGHT + 175);
     let top = anchorRect.top;
-    if (top < NOTE_POPUP_FLIP_THRESHOLD_PX) {
-      top = anchorRect.top + NOTE_POPUP_FLIP_OFFSET_PX;
+    if (top < flipThreshold) {
+      top = anchorRect.bottom != null ? anchorRect.bottom : anchorRect.top + NOTE_POPUP_FLIP_OFFSET_PX;
+      top = Math.max(HEADER_HEIGHT + 4, Math.min(vh - 185, top));
       notePopup.classList.add('flip');
     } else {
+      top = Math.min(vh - 12, top);
       notePopup.classList.remove('flip');
     }
+    const rawLeft = anchorRect.left != null ? anchorRect.left : vw / 2;
+    const left = Math.max(NOTE_POPUP_HALF_WIDTH + 12, Math.min(vw - NOTE_POPUP_HALF_WIDTH - 12, rawLeft));
     notePopup.style.top = `${top}px`;
-    notePopup.style.left = `${anchorRect.left}px`;
+    notePopup.style.left = `${left}px`;
     toolbar?.classList.remove('show');
     notePopup.classList.add('show');
     noteTextarea.focus();
@@ -285,7 +318,11 @@
     if (!targetId) return;
     const hl = highlights.find((h) => (h.id || h.cfi) === targetId);
     const tbRect = toolbar.getBoundingClientRect();
-    showNotePopup(hl || { note: '' }, tbRect);
+    showNotePopup(hl || { note: '' }, {
+      top: tbRect.top,
+      bottom: tbRect.bottom,
+      left: tbRect.left + tbRect.width / 2
+    });
   }
 
   async function handleSaveNote() {
