@@ -40,14 +40,15 @@ function makeMinimalEpubZip(seed = 1, fileName = 'test.epub', extraOpts = {}) {
   return makeFileFromBuffer(fileBuf, fileName);
 }
 
-test.describe('EpubStorage 行为覆盖 (IDB v6)', () => {
+test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
   test.beforeEach(() => {
     if (global.resetAll) global.resetAll();
   });
 
-  test.it('IDB v6 初始化创建 6 张冷热分离表与索引，升级时清理遗留 locations 表与迁移 kv 键', async () => {
+  test.it('IDB v7 初始化创建 6 张冷热分离表与索引，升级时补齐 by_contentHash 并移除冗余 by_timestamp', async () => {
     const createdStores = [];
     const createdIndexes = [];
+    const deletedIndexes = [];
     const deletedStores = [];
     const deletedKvKeys = [];
 
@@ -57,6 +58,11 @@ test.describe('EpubStorage 行为覆盖 (IDB v6)', () => {
         indexedDB: {
           open() {
             const stores = new Set(['kv', 'books', 'highlights', 'bookmarks', 'covers', 'files', 'locations']);
+            const existingIndexes = {
+              books: new Set(),
+              highlights: new Set(['by_bookId', 'by_timestamp']),
+              bookmarks: new Set(['by_bookId'])
+            };
             const request = { result: null, transaction: null, onupgradeneeded: null, onsuccess: null };
             setImmediate(() => {
               request.result = {
@@ -78,11 +84,24 @@ test.describe('EpubStorage 行为覆盖 (IDB v6)', () => {
               };
               request.transaction = {
                 objectStore(name) {
-                  assert.equal(name, 'kv');
-                  return { delete(key) { deletedKvKeys.push(key); } };
+                  if (name === 'kv') {
+                    return { delete(key) { deletedKvKeys.push(key); } };
+                  }
+                  const idxSet = existingIndexes[name] || new Set();
+                  return {
+                    indexNames: { contains: (idx) => idxSet.has(idx) },
+                    createIndex(indexName, keyPath, opts) {
+                      idxSet.add(indexName);
+                      createdIndexes.push({ name, indexName, keyPath, opts });
+                    },
+                    deleteIndex(indexName) {
+                      idxSet.delete(indexName);
+                      deletedIndexes.push({ name, indexName });
+                    }
+                  };
                 }
               };
-              request.onupgradeneeded({ target: request, oldVersion: 5, newVersion: 6 });
+              request.onupgradeneeded({ target: request, oldVersion: 6, newVersion: 7 });
               request.transaction = null;
               request.onsuccess({ target: request });
             });
@@ -90,6 +109,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v6)', () => {
           }
         }
       }, async () => {
+        assert.equal(EpubStorage.DB_VERSION, 7);
         EpubStorage._dbPromise = null;
         EpubStorage._retryCount = 0;
         await EpubStorage.connect();
@@ -99,6 +119,8 @@ test.describe('EpubStorage 行为覆盖 (IDB v6)', () => {
           deletedKvKeys.sort(),
           ['backup_anchor_v1_snapshot', 'backup_v4_snapshot', 'migrated_anchor_v1', 'migrated_v5']
         );
+        assert.ok(createdIndexes.some((i) => i.name === 'books' && i.indexName === 'by_contentHash'));
+        assert.ok(deletedIndexes.some((i) => i.name === 'highlights' && i.indexName === 'by_timestamp'));
 
         createdStores.length = 0;
         createdIndexes.length = 0;
@@ -122,7 +144,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v6)', () => {
                 deleteObjectStore() {}
               };
               req.transaction = { objectStore: () => ({ delete() {} }) };
-              req.onupgradeneeded({ target: req, oldVersion: 0, newVersion: 6 });
+              req.onupgradeneeded({ target: req, oldVersion: 0, newVersion: 7 });
               req.transaction = null;
               req.onsuccess({ target: req });
             });
@@ -138,9 +160,22 @@ test.describe('EpubStorage 行为覆盖 (IDB v6)', () => {
     }
 
     assert.deepEqual(createdStores.map((s) => s.name), ['kv', 'books', 'highlights', 'bookmarks', 'covers', 'files']);
+    assert.ok(createdIndexes.some((i) => i.name === 'books' && i.indexName === 'by_contentHash'));
     assert.ok(createdIndexes.some((i) => i.name === 'highlights' && i.indexName === 'by_bookId'));
-    assert.ok(createdIndexes.some((i) => i.name === 'highlights' && i.indexName === 'by_timestamp'));
+    assert.ok(!createdIndexes.some((i) => i.name === 'highlights' && i.indexName === 'by_timestamp'));
     assert.ok(createdIndexes.some((i) => i.name === 'bookmarks' && i.indexName === 'by_bookId'));
+  });
+
+  test.it('contentHash 跨文件名识别同一本 EPUB，改名重导复用原 bookId 保留进度与标注', async () => {
+    const first = await EpubStorage.importBookFile(makeMinimalEpubZip(77, 'book_v1.epub'));
+    await EpubStorage.savePosition(first.bookId, 'epub:s=0:o=120', 42);
+    const second = await EpubStorage.importBookFile(makeMinimalEpubZip(77, 'renamed_book_v2.epub'));
+
+    assert.equal(second.bookId, first.bookId);
+    const meta = await EpubStorage.getBookMeta(first.bookId);
+    assert.equal(meta.filename, 'renamed_book_v2.epub');
+    assert.equal(meta.pos.percentage, 42);
+    assert.ok(typeof meta.contentHash === 'string' && meta.contentHash.length === 32);
   });
 
   test.it('连接 versionchange 或 close 后清空缓存，且连续失败达到 _retryLimit 后熔断并在冷却后恢复', async () => {

@@ -169,6 +169,17 @@ class MockObjectStore {
     this.def = storeDef;
     this.keyPath = storeDef.keyPath;
     this.tx = tx;
+    this.indexNames = {
+      contains: (indexName) => this.def.indexes.has(indexName)
+    };
+  }
+
+  createIndex(indexName, keyPath, opts = {}) {
+    this.def.indexes.set(indexName, { name: indexName, keyPath, opts });
+  }
+
+  deleteIndex(indexName) {
+    this.def.indexes.delete(indexName);
   }
 
   _assertActiveSync() {
@@ -465,8 +476,14 @@ function _createDbInstance(name) {
       state.stores.set(storeName, def);
       return {
         keyPath: def.keyPath,
+        indexNames: {
+          contains: (indexName) => def.indexes.has(indexName)
+        },
         createIndex(indexName, keyPath, opts = {}) {
           def.indexes.set(indexName, { name: indexName, keyPath, opts });
+        },
+        deleteIndex(indexName) {
+          def.indexes.delete(indexName);
         }
       };
     },

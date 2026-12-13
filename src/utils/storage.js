@@ -1,11 +1,11 @@
 /**
  * src/utils/storage.js
- * 统一存储抽象层 — 单一 IndexedDB v6 存储引擎，所有持久化操作的唯一入口。
+ * 统一存储抽象层 — 单一 IndexedDB v7 存储引擎，所有持久化操作的唯一入口。
  *
- * IndexedDB Schema (EpubReaderDB, version = 6):
+ * IndexedDB Schema (EpubReaderDB, version = 7):
  *   - kv         (keyPath: 'key')                 preferences
- *   - books      (keyPath: 'id')                  { id, title, author, filename, lastOpened, hasFile, fileTs, epoch, pos, time, speed }
- *   - highlights (keyPath: ['bookId', 'id'], idx: by_bookId, by_timestamp)
+ *   - books      (keyPath: 'id', idx: by_contentHash) { id, title, author, filename, contentHash?, fileSize?, lastOpened, hasFile, fileTs, epoch, pos, time, speed }
+ *   - highlights (keyPath: ['bookId', 'id'], idx: by_bookId)
  *   - bookmarks  (keyPath: ['bookId', 'id'], idx: by_bookId)
  *   - covers     (keyPath: 'bookId')              { bookId, blob }
  *   - files      (keyPath: 'bookId')              { bookId, blob, filename?, timestamp? }
@@ -14,7 +14,7 @@
   'use strict';
 
   const DB_NAME = 'EpubReaderDB';
-  const DB_VERSION = 6;
+  const DB_VERSION = 7;
   const SYNC_CHANNEL_NAME = 'epub-reader-sync';
   const LEGACY_KV_KEYS = Object.freeze([
     'migrated_v5',
@@ -123,13 +123,24 @@
           if (!db.objectStoreNames.contains(STORES.kv)) {
             db.createObjectStore(STORES.kv, { keyPath: 'key' });
           }
+          const upgradeTx = e.target.transaction;
           if (!db.objectStoreNames.contains(STORES.books)) {
-            db.createObjectStore(STORES.books, { keyPath: 'id' });
+            const booksStore = db.createObjectStore(STORES.books, { keyPath: 'id' });
+            booksStore.createIndex('by_contentHash', 'contentHash', { unique: false });
+          } else if (upgradeTx) {
+            const booksStore = upgradeTx.objectStore(STORES.books);
+            if (booksStore.indexNames && !booksStore.indexNames.contains('by_contentHash')) {
+              booksStore.createIndex('by_contentHash', 'contentHash', { unique: false });
+            }
           }
           if (!db.objectStoreNames.contains(STORES.highlights)) {
             const hlStore = db.createObjectStore(STORES.highlights, { keyPath: ['bookId', 'id'] });
             hlStore.createIndex('by_bookId', 'bookId', { unique: false });
-            hlStore.createIndex('by_timestamp', 'timestamp', { unique: false });
+          } else if (upgradeTx) {
+            const hlStore = upgradeTx.objectStore(STORES.highlights);
+            if (hlStore.indexNames && hlStore.indexNames.contains('by_timestamp') && typeof hlStore.deleteIndex === 'function') {
+              hlStore.deleteIndex('by_timestamp');
+            }
           }
           if (!db.objectStoreNames.contains(STORES.bookmarks)) {
             const bmStore = db.createObjectStore(STORES.bookmarks, { keyPath: ['bookId', 'id'] });
@@ -142,7 +153,6 @@
             db.createObjectStore(STORES.files, { keyPath: 'bookId' });
           }
 
-          const upgradeTx = e.target.transaction;
           if (upgradeTx && db.objectStoreNames.contains(STORES.kv)) {
             const kvStore = upgradeTx.objectStore(STORES.kv);
             for (const key of LEGACY_KV_KEYS) {
@@ -784,7 +794,9 @@
         throw new Error('Invalid EPUB archive: missing META-INF/container.xml');
       }
 
-      const bookId = await this.generateBookId(file.name, file);
+      const contentHash = await this.computeContentHash(file);
+      const matchedBook = contentHash ? await this.findBookByContentHash(contentHash) : null;
+      const bookId = matchedBook?.id || await this.generateBookId(file.name, file);
       const filename = file.name || '';
       const now = Date.now();
 
@@ -805,6 +817,7 @@
           title,
           author: base.author || '',
           filename,
+          ...(contentHash ? { contentHash } : {}),
           lastOpened: now,
           hasFile: true,
           fileTs: now,
@@ -1111,6 +1124,73 @@
       return 'book_' + hex;
     },
 
+    async computeContentHash(data) {
+      if (!data) return null;
+      const WINDOW = 65536;
+      let totalSize = 0;
+      let headBytes = null;
+      let tailBytes = null;
+
+      if (typeof data.slice === 'function' && Number.isFinite(data.size)) {
+        totalSize = Math.max(0, Math.floor(data.size));
+        const headSlice = data.slice(0, Math.min(WINDOW, totalSize));
+        headBytes = new Uint8Array(await headSlice.arrayBuffer());
+        if (totalSize > WINDOW) {
+          const tailSlice = data.slice(Math.max(0, totalSize - WINDOW), totalSize);
+          tailBytes = new Uint8Array(await tailSlice.arrayBuffer());
+        } else {
+          tailBytes = new Uint8Array(0);
+        }
+      } else if (data instanceof ArrayBuffer) {
+        totalSize = data.byteLength;
+        headBytes = new Uint8Array(data, 0, Math.min(WINDOW, totalSize));
+        tailBytes = totalSize > WINDOW
+          ? new Uint8Array(data, Math.max(0, totalSize - WINDOW), Math.min(WINDOW, totalSize))
+          : new Uint8Array(0);
+      } else if (ArrayBuffer.isView(data)) {
+        totalSize = data.byteLength;
+        const full = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        headBytes = full.subarray(0, Math.min(WINDOW, totalSize));
+        tailBytes = totalSize > WINDOW ? full.subarray(Math.max(0, totalSize - WINDOW)) : new Uint8Array(0);
+      } else if (typeof data.arrayBuffer === 'function') {
+        const ab = await data.arrayBuffer();
+        return this.computeContentHash(ab);
+      } else {
+        return null;
+      }
+
+      const sizeBytes = new TextEncoder().encode(`v1:${totalSize}:`);
+      const combined = new Uint8Array(sizeBytes.length + headBytes.byteLength + tailBytes.byteLength);
+      combined.set(sizeBytes, 0);
+      combined.set(headBytes, sizeBytes.length);
+      combined.set(tailBytes, sizeBytes.length + headBytes.byteLength);
+      const hashBuffer = await crypto.subtle.digest('SHA-256', combined);
+      return Array.from(new Uint8Array(hashBuffer))
+        .slice(0, 16)
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    },
+
+    async findBookByContentHash(contentHash) {
+      if (typeof contentHash !== 'string' || !contentHash) return null;
+      const db = await this.connect();
+      const tx = db.transaction(STORES.books, 'readonly');
+      const store = tx.objectStore(STORES.books);
+      let matches = [];
+      if (store.indexNames && store.indexNames.contains('by_contentHash')) {
+        matches = await _reqToPromise(store.index('by_contentHash').getAll(contentHash));
+      } else {
+        const all = await _reqToPromise(store.getAll());
+        matches = (Array.isArray(all) ? all : []).filter((b) => b && b.contentHash === contentHash);
+      }
+      const list = (Array.isArray(matches) ? matches : [])
+        .map((r) => this._normalizeBookRecord(r, r?.id))
+        .filter(Boolean);
+      if (list.length === 0) return null;
+      list.sort((a, b) => (b.lastOpened || 0) - (a.lastOpened || 0));
+      return list[0];
+    },
+
     // ── Internal Transaction & Normalization Helpers ─────────────────────────
 
     async _mutateBookRecord(bookId, expectedEpoch, mutator, createIfMissing = true) {
@@ -1380,6 +1460,8 @@
         lastOpened: Number.isFinite(raw.lastOpened) ? raw.lastOpened : 0,
         hasFile: Boolean(raw.hasFile),
         fileTs: Number.isFinite(raw.fileTs) ? raw.fileTs : 0,
+        ...(typeof raw.contentHash === 'string' && raw.contentHash ? { contentHash: raw.contentHash } : {}),
+        ...(Number.isFinite(raw.fileSize) && raw.fileSize >= 0 ? { fileSize: Math.floor(raw.fileSize) } : {}),
         ...(raw.writingMode === 'vertical-rl' || raw.writingMode === 'horizontal-tb' ? { writingMode: raw.writingMode } : {}),
         epoch: typeof raw.epoch === 'string' && raw.epoch ? raw.epoch : (options?.ensureEpoch ? _newEpoch() : ''),
         pos,
