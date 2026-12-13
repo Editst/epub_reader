@@ -4,6 +4,15 @@
 
 ---
 
+## [3.3.1] - 2026-12-13
+
+### Fixed
+- **修复 `updateHighlights` / `updateBookmarks` 原地修改失效缺陷**：在 `_updateBookChildRecords` 调用 `mutator` 前先建立 pre-mutation 快照映射并对传入项浅拷贝，修复调用方原地修改数组项字段时 diff 判定误跳过 `store.put` 的 P0 隐患（由真实 Chromium E2E 回归捕获并新增单测覆盖）。
+- **O(1) 单条标注读写与开书合并事务接线**：`Highlights` 与 `Bookmarks` 默认走 `EpubStorage.putHighlight/deleteHighlight/putBookmark/deleteBookmark`；`ReaderRuntime` 开书通过 `getBookOpenBundle` / `recordBookOpened` 合并冷热读与元数据写入事务。
+- **并发与离线健壮性加固**：`savePendingFlushSync` / `clearPendingFlushSync` 引入唯一 `token` 防并发误清；`Home` 启动自动调用 `replayPendingFlushes()`；`importBackupJson` 默认 `mode = 'merge'` 并按更新时间戳合并标注与更大样本统计；`ReaderPersistence` 在页面失焦/隐藏时停表（零后台唤醒）并通过 `navigator.locks` 单 Leader 锁防多标签重复计时。
+- **统一非阻塞 Toast 与 Popup 封面懒加载**：`Home`、`ReaderUi`、`Popup` 全部迁移至 `Utils.showToast`（零 `alert()` 阻塞，淘汰重导提示恢复）；`Home` 与 `ReaderUi` 移除硬编码 `maxCachedFiles: 10`，全面生效 512 MB 字节预算 LRU；`Popup` 前 6 本首屏直出、其余条目通过 `IntersectionObserver` 懒加载封面。
+- **清理与 E2E 基座升级**：`annotations.js` 为 `XMLSerializer` 增加环境守卫并同步注释；`test/run_tests.js` 提高 `AbortSignal` 监听上限消除测试告警；`test/e2e/cdp_harness.js` 新增零依赖 RFC 6455 WebSocket 回退以支持 Node 18 运行真实 Chromium E2E（10/10 场景全绿），并同步 `README.md` / `docs/architecture.md` / `AGENTS.md` / `docs/ROADMAP.md`。
+
 ## [3.3.0] - 2026-12-13
 
 ### Added

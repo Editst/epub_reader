@@ -33,7 +33,7 @@ node --test-name-pattern="ReaderPersistence" test/run_tests.js  # 按名称过�
 
 - **唯一入口**：业务代码严禁直接调用 `indexedDB`（扩展仅保留 `"unlimitedStorage"` 权限，不再申请 `"storage"`）。
 - **分区（`EpubReaderDB`, v7）**：
-  - `kv`（key 主键）：`preferences`（v6 `onupgradeneeded` 自动清理历史 `locations` 表与旧版迁移/备份键）。
+  - `kv`（key 主键）：`preferences`（v7 `onupgradeneeded` 补齐 `books.by_contentHash`、移除冗余 `highlights.by_timestamp` 并自动清理历史 `locations` 表与旧版迁移/备份键）。
   - `books`（id 主键）：元数据、`hasFile`、`fileTs`、`epoch`、`pos`（`anchor` / `cfi` / `percentage` / `observedAt`）、`time`、`speed`。
   - `highlights`（`[bookId, id]`）、`bookmarks`（`[bookId, id]`）、`covers`（`bookId`）、`files`（`bookId`，仅存 EPUB Blob，书架与 LRU 严禁扫描此表）。
 - **并发与不变量**：

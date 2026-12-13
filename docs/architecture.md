@@ -1,6 +1,6 @@
 # EPUB Reader — 模块与架构参考
 
-版本：v3.3.0
+版本：v3.3.1
 
 更新：2026-12-13
 
@@ -352,7 +352,6 @@ interface IReaderRuntime {
 | 常量名 | 默认值 | 作用与调度策略 |
 |---|---|---|
 | `POST_OPEN_FOCUS_DELAY_MS` | `300ms` | 书籍打开完成后延迟聚焦时间 |
-| `NAV_DEBOUNCE_MS` | `150ms` | 翻页防连击防抖释放时间 |
 | `FILE_LOAD_RETRY_ATTEMPTS` | `5` | 刚导入书籍打开时 IDB 写入未落盘的短暂重试次数 |
 | `CONTENT_UNIT_VERSION` | `1` | 正文统计口径版本号 |
 
