@@ -493,7 +493,10 @@
       // 缓存与资源生命周期
       const sectionHtmlCache = new Map();
       const blobUrls = new Map();
+      const blobUrlMeta = new Map();
+      let blobAccessSeq = 0;
       const pendingBlobUrls = new Map();
+      const PINNED_ASSET_RE = /\.(?:css|woff2?|ttf|otf|eot)$/i;
       const rewrittenCssCache = new Map();
       const pendingCssMap = new Map();
       let unitsResult = null;
@@ -536,7 +539,11 @@
         if (destroyed || !zipPath) return '';
         const norm = (typeof zip.resolveCanonicalPath === 'function' ? zip.resolveCanonicalPath(zipPath) : '') ||
           EpubZip.normalizePath(zipPath);
-        if (blobUrls.has(norm)) return blobUrls.get(norm);
+        if (blobUrls.has(norm)) {
+          const meta = blobUrlMeta.get(norm);
+          if (meta) meta.lastUsed = ++blobAccessSeq;
+          return blobUrls.get(norm);
+        }
         if (pendingBlobUrls.has(norm)) return pendingBlobUrls.get(norm);
 
         const task = (async () => {
@@ -544,13 +551,23 @@
           const mime = manifestMeta?.mediaType || _guessMime(norm);
           const blob = await zip.readBlob(norm, mime);
           if (!blob || destroyed) return '';
-          if (blobUrls.has(norm)) return blobUrls.get(norm);
+          if (blobUrls.has(norm)) {
+            const meta = blobUrlMeta.get(norm);
+            if (meta) meta.lastUsed = ++blobAccessSeq;
+            return blobUrls.get(norm);
+          }
           const url = URL.createObjectURL(blob);
           if (destroyed) {
             try { URL.revokeObjectURL(url); } catch (err) { console.warn('[EpubBook] revokeObjectURL on destroyed failed:', err); }
             return '';
           }
           blobUrls.set(norm, url);
+          blobUrlMeta.set(norm, {
+            url,
+            bytes: Number.isFinite(blob.size) ? blob.size : 0,
+            pinned: PINNED_ASSET_RE.test(norm) || /^font\//i.test(mime) || mime === 'text/css',
+            lastUsed: ++blobAccessSeq
+          });
           return url;
         })().finally(() => {
           if (pendingBlobUrls.get(norm) === task) pendingBlobUrls.delete(norm);
@@ -922,6 +939,32 @@
         getCoverBlob,
         getSectionRawHtml,
         getAssetBlobUrl,
+        releaseChapterAssets(keepUrls = null, maxBytes = 16 * 1024 * 1024) {
+          if (destroyed) return 0;
+          const keepSet = keepUrls instanceof Set ? keepUrls : (Array.isArray(keepUrls) ? new Set(keepUrls) : null);
+          let totalBytes = 0;
+          const evictable = [];
+          for (const [norm, meta] of blobUrlMeta.entries()) {
+            if (meta.pinned) continue;
+            totalBytes += meta.bytes;
+            if (keepSet && (keepSet.has(meta.url) || keepSet.has(norm))) continue;
+            evictable.push({ norm, meta });
+          }
+          if (totalBytes <= maxBytes) return 0;
+          evictable.sort((a, b) => a.meta.lastUsed - b.meta.lastUsed);
+          let revoked = 0;
+          for (const item of evictable) {
+            if (totalBytes <= maxBytes) break;
+            try { URL.revokeObjectURL(item.meta.url); } catch (err) {
+              console.warn('[EpubBook] revokeObjectURL LRU failed:', err);
+            }
+            blobUrls.delete(item.norm);
+            blobUrlMeta.delete(item.norm);
+            totalBytes -= item.meta.bytes;
+            revoked++;
+          }
+          return revoked;
+        },
         rewriteCssText,
         getRewrittenCss,
         progressFromAnchor,
@@ -946,6 +989,7 @@
             }
           }
           blobUrls.clear();
+          blobUrlMeta.clear();
           rewrittenCssCache.clear();
           pendingCssMap.clear();
           sectionHtmlCache.clear();

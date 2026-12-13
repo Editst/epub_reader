@@ -959,8 +959,11 @@
           chapterIndices.set(s, { sectionEl, textIndex });
           _refreshBaseAndUserSheets();
 
-          await _waitForChapterImages(sectionEl, seq);
-          if (destroyed || seq !== renderSeq) return;
+          // Chapter-start renders (needsReposition === false) paint text immediately without blocking on image decode
+          if (needsReposition) {
+            await _waitForChapterImages(sectionEl, seq);
+            if (destroyed || seq !== renderSeq) return;
+          }
 
           if (layout !== 'scrolled') {
             _recalcPagination();
@@ -985,6 +988,17 @@
           }
           activeChapterTarget.stableOffset = getCurrentLocation()?.offset || 0;
           _watchAsyncChapterImages(sectionEl, seq, textIndex);
+        if (typeof book?.releaseChapterAssets === 'function') {
+          const keepUrls = new Set();
+          for (const info of chapterIndices.values()) {
+            if (!info?.sectionEl?.querySelectorAll) continue;
+            for (const media of info.sectionEl.querySelectorAll('img[src^="blob:"], image[href^="blob:"]')) {
+              const u = media.getAttribute('src') || media.getAttribute('href');
+              if (u) keepUrls.add(u);
+            }
+          }
+          book.releaseChapterAssets(keepUrls);
+        }
 
           _reapplyHighlights();
           emit('chapter-rendered', { spineIndex: s, doc, sectionEl, window: win });
