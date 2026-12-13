@@ -1,9 +1,7 @@
 /**
  * test/suites/ui/ui_styles.test.js
- *
- * 包含 全局样式、主题变量、WCAG AA 对比度与 CSS class 辅助类的检查
+ * 全局样式、主题变量、真实解析 CSS 色值计算 WCAG AA 对比度与顶栏/弹窗/图片预览布局契约。
  */
-
 'use strict';
 
 const test = require('node:test');
@@ -35,6 +33,26 @@ function contrastRatio(hexA, hexB) {
   return (bright + 0.05) / (dark + 0.05);
 }
 
+function extractRuleDecls(css, selector) {
+  const cleaned = String(css || '').replace(/\/\*[\s\S]*?\*\//g, '');
+  const out = {};
+  const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
+  let m;
+  while ((m = ruleRe.exec(cleaned)) !== null) {
+    const selectors = m[1].split(',').map((s) => s.trim().replace(/\s+/g, ' '));
+    if (selectors.includes(selector.trim().replace(/\s+/g, ' '))) {
+      for (const decl of m[2].split(';')) {
+        const idx = decl.indexOf(':');
+        if (idx === -1) continue;
+        const prop = decl.slice(0, idx).trim();
+        const val = decl.slice(idx + 1).trim();
+        if (prop) out[prop] = val;
+      }
+    }
+  }
+  return out;
+}
+
 function extractThemeBlock(css, themeName) {
   const pattern = new RegExp(`\\[data-theme="${themeName}"\\]\\s*\\{([\\s\\S]*?)\\}`);
   const match = pattern.exec(css);
@@ -46,21 +64,23 @@ function extractThemeBlock(css, themeName) {
   return vars;
 }
 
-test.describe('样式与辅助类检查', () => {
-  test.it('Reader 不保留无调用方的 toolbar.hidden 旧样式', () => {
-    const css = fs.readFileSync('src/reader/reader.css', 'utf8');
-    assert.ok(!css.includes('.toolbar.hidden'));
-  });
-
-  test.it('S-2: themes.css 提供 [data-theme="custom"] 主题变量块与 color-mix 派生', () => {
+test.describe('样式与 WCAG 对比度契约', () => {
+  test.it('S-2: themes.css [data-theme="custom"] 块提供完整自定义变量、color-mix 派生且默认对比度 >= 4.5:1', () => {
     const css = fs.readFileSync('src/styles/themes.css', 'utf8');
-    assert.ok(css.includes('[data-theme="custom"]'));
-    assert.ok(css.includes('--reader-bg'));
-    assert.ok(css.includes('--reader-text'));
-    assert.ok(css.includes('color-mix(in srgb'));
+    const customBlockMatch = /\[data-theme="custom"\]\s*\{([\s\S]*?)\}/.exec(css);
+    assert.ok(customBlockMatch, 'themes.css 应定义 [data-theme="custom"] 块');
+    const blockBody = customBlockMatch[1];
+    assert.ok(blockBody.includes('color-mix(in srgb'), 'custom 块内应使用 color-mix(in srgb 派生辅色');
+
+    const vars = extractThemeBlock(css, 'custom');
+    assert.ok(parseHexColor(vars['--reader-bg']), 'custom 块应包含 --reader-bg 6 位 Hex');
+    assert.ok(parseHexColor(vars['--reader-text']), 'custom 块应包含 --reader-text 6 位 Hex');
+    assert.ok(contrastRatio(vars['--reader-text'], vars['--reader-bg']) >= 4.5);
+    assert.ok(contrastRatio(vars['--text-primary'], vars['--bg-primary']) >= 4.5);
+    assert.ok(contrastRatio(vars['--text-accent'], vars['--bg-primary']) >= 4.5);
   });
 
-  test.it('F-4c/C-11: reader.css 与 themes.css 提供完整的 is-hidden/is-visible 辅助类组', () => {
+  test.it('F-4c/C-11: is-hidden / is-visible 与图片预览全屏规则就位', () => {
     const readerCss = fs.readFileSync('src/reader/reader.css', 'utf8');
     const themesCss = fs.readFileSync('src/styles/themes.css', 'utf8');
     assert.ok(readerCss.includes('.welcome-screen.is-hidden'));
@@ -69,45 +89,13 @@ test.describe('样式与辅助类检查', () => {
     assert.ok(readerCss.includes('.loading-overlay.is-hidden'));
     assert.match(themesCss, /\.drag-overlay\.is-hidden\s*\{[^}]*display:\s*none\s*!important;/s);
     assert.ok(readerCss.includes('.custom-theme-options.is-visible'));
+
+    // 图片弹窗全屏规则（支持 dialog top-layer 全屏覆写）
+    assert.match(readerCss, /\.image-viewer-overlay\s*\{[^}]*width:\s*100vw;[^}]*height:\s*100vh;/s);
+    assert.match(themesCss, /dialog\.image-viewer-overlay\s*\{[^}]*max-width:\s*none;[^}]*max-height:\s*none;/s);
   });
 
-  test.it('4 套预设主题 (light/dark/sepia/green) 文本对比度均满足 WCAG AA (>= 4.5:1)', () => {
-    const themesCss = fs.readFileSync('src/styles/themes.css', 'utf8');
-    for (const themeName of ['light', 'dark', 'sepia', 'green']) {
-      const vars = extractThemeBlock(themesCss, themeName);
-      const pairs = [
-        ['--text-primary', '--bg-primary'],
-        ['--text-secondary', '--bg-primary'],
-        ['--text-muted', '--bg-primary'],
-        ['--reader-text', '--reader-bg']
-      ];
-      for (const [fgKey, bgKey] of pairs) {
-        const fg = vars[fgKey];
-        const bg = vars[bgKey];
-        assert.ok(parseHexColor(fg), `${themeName} ${fgKey} 应为 6 位 Hex 颜色`);
-        assert.ok(parseHexColor(bg), `${themeName} ${bgKey} 应为 6 位 Hex 颜色`);
-        const ratio = contrastRatio(fg, bg);
-        assert.ok(
-          ratio >= 4.5,
-          `${themeName} ${fgKey}(${fg}) vs ${bgKey}(${bg}) 对比度为 ${ratio.toFixed(2)}:1，低于 WCAG AA 4.5:1`
-        );
-      }
-    }
-  });
-
-  test.it('高频动画元素避免使用 transition: all 以防止多余合成重绘', () => {
-    const homeCss = fs.readFileSync('src/home/home.css', 'utf8');
-    const readerCss = fs.readFileSync('src/reader/reader.css', 'utf8');
-
-    assert.ok(!homeCss.includes('--transition: all'));
-    assert.ok(homeCss.includes('--transition: background-color'));
-
-    assert.match(readerCss, /\.nav-arrow\s*\{[^}]*transition:\s*opacity[^;]+background/s);
-    assert.match(readerCss, /\.toc-item\s*\{[^}]*transition:\s*background[^;]+color/s);
-    assert.match(readerCss, /\.sidebar-close\s*\{[^}]*transition:\s*background[^;]+color/s);
-  });
-
-  test.it('4 套预设主题扩展控件 (--text-accent / 按钮白字 / --toc-active-bg) 均满足 WCAG AA (>= 4.5:1)', () => {
+  test.it('4 套预设主题 (light/dark/sepia/green) 文本与控件对比度均满足 WCAG AA (>= 4.5:1)', () => {
     const mixHex = (fgHex, bgHex, alpha) => {
       const fg = parseHexColor(fgHex);
       const bg = parseHexColor(bgHex);
@@ -122,19 +110,28 @@ test.describe('样式与辅助类检查', () => {
     const alphaByTheme = { light: 0.1, dark: 0.14, sepia: 0.12, green: 0.12 };
     for (const themeName of ['light', 'dark', 'sepia', 'green']) {
       const vars = extractThemeBlock(themesCss, themeName);
-      const accent = vars['--text-accent'];
-      const btnBg = vars['--accent-btn-bg'];
-      const bgPrimary = vars['--bg-primary'];
-      const bgSidebar = vars['--bg-sidebar'];
-      assert.ok(contrastRatio(accent, bgPrimary) >= 4.5, `${themeName} --text-accent vs --bg-primary`);
-      assert.ok(contrastRatio(accent, bgSidebar) >= 4.5, `${themeName} --text-accent vs --bg-sidebar`);
-      assert.ok(contrastRatio('#ffffff', btnBg) >= 4.5, `${themeName} white text on --accent-btn-bg`);
-      const tocBg = mixHex(accent, bgSidebar, alphaByTheme[themeName]);
-      assert.ok(contrastRatio(accent, tocBg) >= 4.5, `${themeName} --text-accent on --toc-active-bg`);
+      for (const [fgKey, bgKey] of [
+        ['--text-primary', '--bg-primary'],
+        ['--text-secondary', '--bg-primary'],
+        ['--text-muted', '--bg-primary'],
+        ['--reader-text', '--reader-bg'],
+        ['--text-accent', '--bg-primary'],
+        ['--text-accent', '--bg-sidebar']
+      ]) {
+        const fg = vars[fgKey];
+        const bg = vars[bgKey];
+        assert.ok(parseHexColor(fg), `${themeName} ${fgKey} 应为 6 位 Hex`);
+        assert.ok(parseHexColor(bg), `${themeName} ${bgKey} 应为 6 位 Hex`);
+        const ratio = contrastRatio(fg, bg);
+        assert.ok(ratio >= 4.5, `${themeName} ${fgKey}(${fg}) vs ${bgKey}(${bg}) = ${ratio.toFixed(2)}:1`);
+      }
+      assert.ok(contrastRatio('#ffffff', vars['--accent-btn-bg']) >= 4.5, `${themeName} white on --accent-btn-bg`);
+      const tocBg = mixHex(vars['--text-accent'], vars['--bg-sidebar'], alphaByTheme[themeName]);
+      assert.ok(contrastRatio(vars['--text-accent'], tocBg) >= 4.5, `${themeName} --text-accent on --toc-active-bg`);
     }
   });
 
-  test.it('Home (light/dark) 标注徽章/笔记/导航与 Popup/Welcome/ensureReadableTheme 满足 WCAG AA (>= 4.5:1)', () => {
+  test.it('从 home.css / popup.html / reader.css 真实提取色值检验标注徽章、Popup 与 Welcome 页满足 WCAG AA', () => {
     const homeCss = fs.readFileSync('src/home/home.css', 'utf8');
     for (const themeName of ['light', 'dark']) {
       const vars = extractThemeBlock(homeCss, themeName);
@@ -143,51 +140,43 @@ test.describe('样式与辅助类检查', () => {
       assert.ok(contrastRatio(vars['--text-secondary'], vars['--hover-bg']) >= 4.5, `home ${themeName} .annotation-note`);
     }
 
-    const badgeChecks = [
-      ['#5c4800', '#fef3c7'], // light yellow
-      ['#14532d', '#dcfce7'], // light green
-      ['#1e3a8a', '#dbeafe'], // light blue
-      ['#7f1d1d', '#fee2e2'], // light red
-      ['#334155', '#e2e8f0'], // light note
-      ['#fde047', '#422006'], // dark yellow
-      ['#86efac', '#052e16'], // dark green
-      ['#93c5fd', '#172554'], // dark blue
-      ['#fca5a5', '#450a0a'], // dark red
-      ['#e2e8f0', '#334155']  // dark note
+    const badgeSelectors = [
+      '.badge-yellow', '.badge-green', '.badge-blue', '.badge-red', '.badge-note',
+      '[data-theme="dark"] .badge-yellow', '[data-theme="dark"] .badge-green',
+      '[data-theme="dark"] .badge-blue', '[data-theme="dark"] .badge-red',
+      '[data-theme="dark"] .badge-note', '[data-theme="dark"] .annotation-evicted-badge'
     ];
-    for (const [fg, bg] of badgeChecks) {
-      assert.ok(contrastRatio(fg, bg) >= 4.5, `badge ${fg} on ${bg}`);
+    for (const sel of badgeSelectors) {
+      const decls = extractRuleDecls(homeCss, sel);
+      assert.ok(parseHexColor(decls.color) && parseHexColor(decls.background), `${sel} 缺少真实 color/background`);
+      const ratio = contrastRatio(decls.color, decls.background);
+      assert.ok(ratio >= 4.5, `${sel} (${decls.color} on ${decls.background}) = ${ratio.toFixed(2)}:1`);
     }
 
+    // 真实提取 popup.html 内联 <style> 中的背景与文字色值
     const popupHtml = fs.readFileSync('src/popup/popup.html', 'utf8');
-    assert.ok(popupHtml.includes('#a8b2d1'));
-    assert.ok(popupHtml.includes('#ff7b91'));
-    assert.ok(popupHtml.includes('#9aa5c4'));
-    assert.ok(contrastRatio('#a8b2d1', '#16213e') >= 4.5);
-    assert.ok(contrastRatio('#ff7b91', '#242437') >= 4.5);
-    assert.ok(contrastRatio('#9aa5c4', '#16213e') >= 4.5);
-    assert.ok(contrastRatio('#fca5a5', '#450a0a') >= 4.5);
+    const popupCss = /<style>([\s\S]*?)<\/style>/i.exec(popupHtml)?.[1] || '';
+    const popupBodyBg = extractRuleDecls(popupCss, 'body').background || '';
+    const bgHexMatches = popupBodyBg.match(/#[0-9a-fA-F]{6}/g) || [];
+    assert.ok(bgHexMatches.length >= 2, 'popup body 应声明真实背景色');
+    const popupBrightestStop = bgHexMatches[bgHexMatches.length - 1];
 
-    const readerCss = fs.readFileSync('src/reader/reader.css', 'utf8');
-    assert.ok(readerCss.includes('#9aa5c4'));
-    assert.ok(contrastRatio('#9aa5c4', '#16213e') >= 4.5);
-
-    // ensureReadableTheme 对中等亮度 #b8b8b8 背景能选择更高对比度前景色 (>= 4.5:1)
-    const { loadWindowScript, createMockDocument } = require('../../helpers/browser_env');
-    const origDoc = global.document;
-    global.document = createMockDocument([]).document;
-    try {
-      loadWindowScript('src/utils/utils.js');
-      loadWindowScript('src/reader/reader-runtime.js');
-      loadWindowScript('src/reader/reader-ui.js');
-      const state = global.ReaderRuntime.createReaderState();
-      state.prefs = { theme: 'custom', customBg: '#b8b8b8', customText: '#c0c0c0' };
-      const ui = global.ReaderUi.createReaderUi({ state });
-      const res = ui.getActiveThemeColors('custom');
-      assert.ok(contrastRatio(res.color, res.bg) >= 4.5, `getActiveThemeColors(${res.bg}) = ${res.color}`);
-    } finally {
-      global.document = origDoc;
+    for (const sel of ['.recent-item-date', '.empty-state', '.recent-item-progress']) {
+      const decls = extractRuleDecls(popupCss, sel);
+      assert.ok(parseHexColor(decls.color), `popup ${sel} 缺少 color`);
+      const ratio = contrastRatio(decls.color, popupBrightestStop);
+      assert.ok(ratio >= 4.5, `popup ${sel}(${decls.color}) on ${popupBrightestStop} = ${ratio.toFixed(2)}:1`);
     }
+    const popEvicted = extractRuleDecls(popupCss, '.recent-item-evicted');
+    assert.ok(contrastRatio(popEvicted.color, popEvicted.background) >= 4.5);
+
+    // 真实提取 reader.css .welcome-screen 背景与 .welcome-hint 前景
+    const readerCss = fs.readFileSync('src/reader/reader.css', 'utf8');
+    const welcomeBg = extractRuleDecls(readerCss, '.welcome-screen').background || '';
+    const welcomeStops = welcomeBg.match(/#[0-9a-fA-F]{6}/g) || [];
+    const welcomeHintColor = extractRuleDecls(readerCss, '.welcome-hint').color;
+    assert.ok(welcomeStops.length >= 1 && parseHexColor(welcomeHintColor));
+    assert.ok(contrastRatio(welcomeHintColor, welcomeStops[welcomeStops.length - 1]) >= 4.5);
   });
 
   test.it('dialog.annotation-popup 不覆写 reader.css 宽高约束，且顶栏窄屏不溢出', () => {

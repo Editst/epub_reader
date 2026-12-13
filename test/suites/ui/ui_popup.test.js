@@ -1,36 +1,334 @@
 /**
  * test/suites/ui/ui_popup.test.js
- * 
- * 包含 扩展弹出页 (popup.js/html) 的结构、特殊约束 (BUG-B) 与 CSP 检查
+ * 扩展弹出页（src/popup/popup.html & popup.js）安全契约与真实交互行为测试。
  */
-
 'use strict';
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const vm = require('node:vm');
+const { createMockDocument, flushAsync } = require('../../helpers/browser_env');
+const { extractHtmlIds } = require('../../helpers/reader_mocks');
 
-test.describe('Popup 弹出页安全与瞬态交互契约', () => {
+function loadPopupInSandbox({
+  mockStorage = {},
+  mockChrome = {},
+  confirmImpl = () => true,
+  mockUrl = null
+} = {}) {
+  const elementIds = ['open-btn', 'home-btn', 'recent-list', 'empty-state'];
+  const { document, elements } = createMockDocument(elementIds);
 
-  test.it('P-1: popup.html 使用内联 <style>，不依赖外部 CSS 文件 (防加载时序与CSP冲突)', () => {
+  const openBtn = elements.get('open-btn');
+  const homeBtn = elements.get('home-btn');
+  const recentList = elements.get('recent-list');
+  const emptyState = elements.get('empty-state');
+
+  const createdTabs = [];
+  let windowClosed = false;
+  const chrome = {
+    runtime: {
+      getURL: (p) => `chrome-extension://mock-id/${p}`,
+      ...mockChrome.runtime
+    },
+    tabs: {
+      create: (opts) => {
+        createdTabs.push(opts);
+        return Promise.resolve({ id: 1, ...opts });
+      },
+      ...mockChrome.tabs
+    }
+  };
+
+  const defaultStorage = {
+    async getRecentBooks() { return []; },
+    async getBookMetaBatch() { return {}; },
+    async getCover() { return null; },
+    async removeBook() {},
+    ...mockStorage
+  };
+  if (typeof defaultStorage.getShelfSnapshot !== 'function') {
+    defaultStorage.getShelfSnapshot = async () => {
+      const books = await defaultStorage.getRecentBooks();
+      const metaMap = books.length > 0 && typeof defaultStorage.getBookMetaBatch === 'function'
+        ? await defaultStorage.getBookMetaBatch(books.map((b) => b.id)).catch(() => ({}))
+        : {};
+      return books.map((b) => ({ ...b, ...(metaMap[b.id] || {}) }));
+    };
+  }
+
+  const createdUrls = [];
+  const revokedUrls = [];
+  const alerts = [];
+  let urlSeq = 0;
+  const winListeners = new Map();
+
+  const windowMock = {
+    document,
+    chrome,
+    EpubStorage: defaultStorage,
+    URL: mockUrl || {
+      createObjectURL() {
+        const u = `blob:popup-cover-${++urlSeq}`;
+        createdUrls.push(u);
+        return u;
+      },
+      revokeObjectURL(u) {
+        revokedUrls.push(u);
+      }
+    },
+    confirm: confirmImpl,
+    alert: (m) => alerts.push(String(m)),
+    close: () => { windowClosed = true; },
+    addEventListener(type, handler) {
+      const list = winListeners.get(type) || [];
+      list.push(handler);
+      winListeners.set(type, list);
+    },
+    dispatchWindowEvent(type, evt = {}) {
+      for (const fn of [...(winListeners.get(type) || [])]) fn(evt);
+    }
+  };
+
+  const utilsCode = fs.readFileSync('src/utils/utils.js', 'utf8');
+  const popupCode = fs.readFileSync('src/popup/popup.js', 'utf8');
+  const context = vm.createContext({
+    ...windowMock,
+    window: windowMock,
+    global: windowMock,
+    console
+  });
+  vm.runInContext(utilsCode, context, { filename: 'src/utils/utils.js' });
+  windowMock.Utils = context.Utils || windowMock.Utils;
+  context.Utils = windowMock.Utils;
+  vm.runInContext(popupCode, context, { filename: 'src/popup/popup.js' });
+
+  return {
+    document,
+    elements,
+    openBtn,
+    homeBtn,
+    recentList,
+    emptyState,
+    createdTabs,
+    createdUrls,
+    revokedUrls,
+    alerts,
+    windowMock,
+    getWindowClosed: () => windowClosed,
+    dispatchReady: async () => {
+      document.dispatchEvent('DOMContentLoaded');
+      await flushAsync();
+    }
+  };
+}
+
+test.describe('Popup 弹出页安全契约与交互行为', () => {
+  test.it('P-1/P-3 与 DOM ID 契约：内联 <style>、无外部预连接且关键 ID 齐全', () => {
     const html = fs.readFileSync('src/popup/popup.html', 'utf8');
     assert.ok(html.includes('<style>'), 'popup.html 应包含内联 <style> 标签');
-    assert.ok(!html.includes('<link rel="stylesheet" href="popup.css">'),
-      'popup.html 不应引用外部 popup.css（会引入加载时序与CSP问题）');
-  });
-
-  test.it('P-3: popup.html 无外部 preconnect/prefetch 标签 (防网络泄露)', () => {
-    const html = fs.readFileSync('src/popup/popup.html', 'utf8');
+    assert.ok(!html.includes('<link rel="stylesheet" href="popup.css">'), 'popup.html 不应引用外部 popup.css');
     assert.ok(!html.includes('rel="preconnect"'), 'popup.html 不应有 preconnect');
     assert.ok(!html.includes('rel="prefetch"'), 'popup.html 不应有 prefetch');
+
+    const ids = new Set(extractHtmlIds('src/popup/popup.html'));
+    for (const reqId of ['open-btn', 'home-btn', 'recent-list', 'empty-state']) {
+      assert.ok(ids.has(reqId), `popup.html 缺少 #${reqId}`);
+    }
   });
 
-  test.it('P-4: popup.js openBtn click handler 导航至 reader 页面（防系统文件对话框触发失焦销毁）', () => {
-    const js = fs.readFileSync('src/popup/popup.js', 'utf8');
-    const code = js.split('\n').filter(l => !l.trim().startsWith('*') && !l.trim().startsWith('//')).join('\n');
-    assert.ok(!code.includes('showOpenFilePicker'), 'popup.js 代码逻辑中不应调用 showOpenFilePicker（会丢失用户手势激活）');
-    assert.ok(!code.includes('fileInput.click()'), 'popup.js 不应在浮窗内直接触发 fileInput.click()（会导致失焦被 Chrome 销毁）');
-    assert.ok(code.includes('reader/reader.html'), 'openBtn 应打开 reader.html 页面处理阅读与文件选择');
+  test.it('点击 open-btn / home-btn 分别打开 reader/home 标签页并关闭弹窗', async () => {
+    const p1 = loadPopupInSandbox();
+    await p1.dispatchReady();
+    p1.openBtn.click();
+    assert.equal(p1.createdTabs.length, 1);
+    assert.ok(p1.createdTabs[0].url.includes('reader/reader.html'));
+    assert.equal(p1.getWindowClosed(), true);
+
+    const p2 = loadPopupInSandbox();
+    await p2.dispatchReady();
+    p2.homeBtn.click();
+    assert.equal(p2.createdTabs.length, 1);
+    assert.ok(p2.createdTabs[0].url.includes('home/home.html'));
+    assert.equal(p2.getWindowClosed(), true);
   });
 
+  test.it('空列表展示 empty-state；加载异常安全降级为空状态', async () => {
+    const emptyCtx = loadPopupInSandbox({
+      mockStorage: { async getShelfSnapshot() { return []; } }
+    });
+    await emptyCtx.dispatchReady();
+    assert.equal(emptyCtx.emptyState.classList.contains('is-hidden'), false);
+
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      const errCtx = loadPopupInSandbox({
+        mockStorage: {
+          async getShelfSnapshot() { throw new Error('idb down'); }
+        }
+      });
+      await errCtx.dispatchReady();
+      assert.equal(errCtx.emptyState.classList.contains('is-hidden'), false);
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  test.it('渲染最近书籍（最多 20 本）、前 6 张按需拉封面、点击跳转与淘汰标识', async () => {
+    const coverCalls = [];
+    const books = Array.from({ length: 25 }, (_, i) => ({
+      id: `book-${i}`,
+      title: `书名 ${i}`,
+      author: `作者 ${i}`,
+      lastOpened: 10000 - i,
+      hasFile: i !== 1,
+      pos: i === 0 ? { percentage: 42.5 } : null
+    }));
+
+    const { recentList, emptyState, createdTabs, createdUrls, revokedUrls, windowMock, dispatchReady } = loadPopupInSandbox({
+      mockStorage: {
+        async getShelfSnapshot() { return books; },
+        async getCover(id) {
+          coverCalls.push(id);
+          return new Blob(['c']);
+        }
+      }
+    });
+
+    await dispatchReady();
+    assert.equal(emptyState.classList.contains('is-hidden'), true);
+
+    const items = recentList.querySelectorAll('.recent-item');
+    assert.equal(items.length, 20, 'Popup 最多展示 20 本最近阅读');
+    assert.equal(coverCalls.length, 6, '仅按需拉取前 6 张可见封面');
+    assert.equal(createdUrls.length, 6);
+    assert.ok(items[0].textContent.includes('42.5%'));
+    assert.equal(items[1].classList.contains('is-evicted'), true);
+    assert.ok(items[1].textContent.includes('需重导'));
+
+    // 首张图片 load 立即释放，其余未 load 封面在 pagehide 时统一释放
+    items[0].querySelector('img.cover-img').dispatch('load');
+    assert.equal(revokedUrls.length, 1);
+    windowMock.dispatchWindowEvent('pagehide');
+    assert.equal(revokedUrls.length, 6);
+
+    // 重新渲染后点击卡片打开对应书籍（已释放后再点击）
+    const clickCtx = loadPopupInSandbox({
+      mockStorage: { async getShelfSnapshot() { return [books[0]]; } }
+    });
+    await clickCtx.dispatchReady();
+    clickCtx.recentList.querySelector('.recent-item').click();
+    assert.ok(clickCtx.createdTabs[0].url.includes('reader/reader.html?bookId=book-0'));
+    assert.equal(clickCtx.getWindowClosed(), true);
+  });
+
+  test.it('删除取消、防双击重入、删除异常提示与解锁、及过期 renderSeq 丢弃', async () => {
+    let confirmResult = false;
+    let removeMode = 'hold';
+    let removeCalls = 0;
+    let releaseRemove;
+    let resolveSlowSnapshot;
+    let snapshotCall = 0;
+    const coverCalls = [];
+
+    const mockStorage = {
+      async getShelfSnapshot() {
+        snapshotCall++;
+        if (snapshotCall === 1) {
+          return [{ id: 'b-1', title: 'Book 1', hasFile: true, lastOpened: 200 }];
+        }
+        return new Promise((r) => { resolveSlowSnapshot = r; });
+      },
+      async getCover(id) {
+        coverCalls.push(id);
+        return null;
+      },
+      async removeBook() {
+        removeCalls++;
+        if (removeMode === 'fail') throw new Error('del boom');
+        await new Promise((r) => { releaseRemove = r; });
+      }
+    };
+
+    const { recentList, alerts, createdTabs, dispatchReady } = loadPopupInSandbox({
+      mockStorage,
+      confirmImpl: () => confirmResult
+    });
+    await dispatchReady();
+
+    const removeBtn = recentList.querySelector('.recent-item-remove');
+
+    // 取消确认不删
+    removeBtn.click();
+    await flushAsync();
+    assert.equal(removeCalls, 0);
+
+    // 失败时弹窗提示并解锁按钮允许重试
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      confirmResult = true;
+      removeMode = 'fail';
+      removeBtn.click();
+      await flushAsync();
+      assert.equal(removeCalls, 1);
+      assert.ok(alerts.some((m) => m.includes('删除失败')));
+      assert.equal(removeBtn.disabled, false);
+
+      // 迟到快照被新 renderSeq 丢弃，同时验证防双击重入锁
+      if (resolveSlowSnapshot) {
+        resolveSlowSnapshot([{ id: 'stale-book', title: 'Stale', hasFile: true }]);
+        await flushAsync();
+      }
+
+      // 若仍在列表（被重新渲染过需重新取按钮）
+      removeMode = 'hold';
+      const curBtn = recentList.querySelector('.recent-item-remove');
+      assert.ok(curBtn);
+      curBtn.click();
+      curBtn.click();
+      await flushAsync();
+      assert.equal(removeCalls, 2, '并发双击删除应防重入只触发一次 removeBook');
+      assert.equal(createdTabs.length, 0, '删除点击不得冒泡触发打开阅读器');
+      releaseRemove();
+      await flushAsync();
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  test.it('单本封面损坏不影响其他书籍渲染', async () => {
+    let urlIdx = 0;
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      const { recentList, dispatchReady } = loadPopupInSandbox({
+        mockStorage: {
+          async getShelfSnapshot() {
+            return [
+              { id: 'bad', title: 'BadCover', hasFile: true, lastOpened: 200 },
+              { id: 'good', title: 'GoodCover', hasFile: true, lastOpened: 100 }
+            ];
+          },
+          async getCover(id) { return { isBad: id === 'bad' }; }
+        },
+        mockUrl: {
+          createObjectURL(blob) {
+            if (blob?.isBad) throw new TypeError('Invalid blob');
+            return `blob:good-${++urlIdx}`;
+          },
+          revokeObjectURL() {}
+        }
+      });
+      await dispatchReady();
+      const items = recentList.querySelectorAll('.recent-item');
+      assert.equal(items.length, 2);
+      assert.equal(items[0].querySelectorAll('img.cover-img').length, 0);
+      assert.ok(items[1].querySelector('img.cover-img'));
+    } finally {
+      console.warn = origWarn;
+    }
+  });
 });
