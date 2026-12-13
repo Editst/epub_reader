@@ -40,14 +40,14 @@ test.describe('Home 书架页面安全与防注入契约', () => {
     const exportStart = src.indexOf('btn-export-all');
     assert.ok(exportStart !== -1, 'export button handler must exist');
 
-    const exportBlock = src.slice(exportStart, exportStart + 2000);
+    const exportBlock = src.slice(Math.max(0, src.indexOf('function _triggerBlobDownload')), exportStart + 2000);
     const hasEscapeInMdOutput = /escapeHtml\(book\.(title|author|filename)\)/.test(exportBlock);
     assert.ok(
       !hasEscapeInMdOutput,
       'Markdown export must not use escapeHtml for title/author — HTML entities are meaningless in .md files'
     );
-    assert.match(exportBlock, /finally \{\s*a\.remove\(\);\s*URL\.revokeObjectURL\(url\);\s*\}/,
-      'Markdown download must revoke its Object URL even when click/append fails');
+    assert.match(exportBlock, /finally\s*\{[\s\S]*a\.remove\(\);[\s\S]*URL\.revokeObjectURL\(url\)/,
+      'Markdown download must schedule Object URL revocation in finally even when click/append fails');
   });
 
   test.it('home.html 与 home.js 支持拖放遮罩与 dragover/dragleave/drop 导入', () => {

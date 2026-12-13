@@ -487,4 +487,48 @@ test.describe('ReaderPersistence', () => {
     await timers[1].fn();
     assert.deepEqual(saved, ['p:0:2']);
   });
+
+  test.it('visibilitychange(hidden) 后紧邻 pagehide/beforeunload 触发时短窗去重仅刷盘一次', async () => {
+    const { document } = require('../../helpers/browser_env.js').createMockDocument([]);
+    const winListeners = new Map();
+    const mockWin = {
+      addEventListener(type, fn) {
+        if (!winListeners.has(type)) winListeners.set(type, []);
+        winListeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        if (!winListeners.has(type)) return;
+        winListeners.set(type, winListeners.get(type).filter((f) => f !== fn));
+      },
+      dispatchEvent(type) {
+        (winListeners.get(type) || []).forEach((fn) => fn());
+      }
+    };
+    const origDoc = global.document;
+    const origWin = global.window;
+    global.document = document;
+    global.window = mockWin;
+    try {
+      const { state, persistence } = createHarness();
+      state.currentStableAnchor = 'p:2:15';
+      state.lastPercent = 30;
+      state.pendingReadingSeconds = 12;
+      let bundleFlushes = 0;
+      EpubStorage.flushSessionBundle = async () => {
+        bundleFlushes++;
+        return { time: 12 };
+      };
+      persistence.mount();
+      document.hidden = true;
+      document.dispatchEvent('visibilitychange');
+      mockWin.dispatchEvent('pagehide');
+      mockWin.dispatchEvent('beforeunload');
+      await new Promise((r) => setImmediate(r));
+      assert.equal(bundleFlushes, 1, '隐藏与退页紧邻触发不应重复 flushSessionBundle');
+      persistence.unmount();
+    } finally {
+      global.document = origDoc;
+      global.window = origWin;
+    }
+  });
 });

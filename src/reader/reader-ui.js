@@ -949,18 +949,22 @@
         runtime.cancelPendingLoad();
       }
 
+      const isQuotaErr = (err) => Boolean(err && (err.name === 'QuotaExceededError' || /quota/i.test(String(err.message || ''))));
       try {
         showLoading(true);
         let firstResult = null;
+        let hasQuotaFailure = false;
         if (typeof EpubStorage.importEpubFiles === 'function') {
           const batch = await EpubStorage.importEpubFiles(fileList, { maxCachedFiles: 10, pinFirst: true });
           if (batch.imported && batch.imported.length > 0) {
             const first = batch.imported[0];
             firstResult = { res: first, file: first.fileData || fileList[0] };
           }
+          hasQuotaFailure = Array.isArray(batch.failed) && batch.failed.some((f) => isQuotaErr(f?.error));
           const failedCount = (batch.failed?.length || 0) + (batch.invalidCount || 0);
           if (firstResult && failedCount > 0 && typeof alert === 'function') {
-            alert(`已打开首本电子书，另有 ${failedCount} 个文件导入失败或格式无效。`);
+            const quotaHint = hasQuotaFailure ? '（存储空间不足）' : '';
+            alert(`已打开首本电子书，另有 ${failedCount} 个文件导入失败或格式无效${quotaHint}。`);
           }
         } else {
           for (const file of fileList) {
@@ -968,6 +972,7 @@
               const res = await EpubStorage.importBookFile(file, { skipLRU: true });
               if (!firstResult && res) firstResult = { res, file };
             } catch (itemErr) {
+              if (isQuotaErr(itemErr)) hasQuotaFailure = true;
               console.error('[ReaderUi] failed to import file:', file.name, itemErr);
             }
           }
@@ -988,12 +993,18 @@
           const readerUrl = chrome.runtime.getURL('reader/reader.html') +
             '?bookId=' + encodeURIComponent(bookId);
           window.history?.replaceState?.(null, '', readerUrl);
+        } else if (hasQuotaFailure) {
+          showLoadError('浏览器存储空间不足，请在书架清理部分书籍缓存或释放磁盘空间后重试');
         } else {
           showLoadError('无法加载所选 EPUB 文件');
         }
       } catch (err) {
         console.error('[ReaderUi] failed to open local files:', err);
-        showLoadError('无法加载此 EPUB 文件: ' + err.message);
+        if (isQuotaErr(err)) {
+          showLoadError('浏览器存储空间不足，请在书架清理部分书籍缓存或释放磁盘空间后重试');
+        } else {
+          showLoadError('无法加载此 EPUB 文件: ' + err.message);
+        }
       }
     }
 

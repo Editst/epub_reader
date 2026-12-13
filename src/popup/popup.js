@@ -10,6 +10,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const recentList = document.getElementById('recent-list');
   const emptyState = document.getElementById('empty-state');
   let recentBooksRenderSeq = 0;
+  const removingBookIds = new Set();
 
   // Chrome 扩展 popup 在系统文件选择框弹出时失焦被自动销毁（close-on-deactivate），
   // 故在独立标签页（reader 欢迎页）中由用户发起文件选择。
@@ -66,16 +67,20 @@ document.addEventListener('DOMContentLoaded', () => {
       const item = removeBtn.closest('.recent-item');
       const bookId = item?.dataset?.bookId;
       const bookTitle = item?.dataset?.bookTitle || '该书籍';
-      if (!bookId) return;
+      if (!bookId || removingBookIds.has(bookId) || removeBtn.disabled) return;
       if (typeof confirm === 'function' && !confirm(Utils.formatRemoveBookConfirm(bookTitle))) {
         return;
       }
+      removingBookIds.add(bookId);
+      removeBtn.disabled = true;
       Promise.resolve(EpubStorage.removeBook(bookId))
         .catch((err) => {
           console.warn('[Popup] remove recent book failed:', err);
           if (typeof alert === 'function') alert('删除失败，请重试');
         })
         .finally(() => {
+          removingBookIds.delete(bookId);
+          removeBtn.disabled = false;
           releaseCoverObjectUrl(item);
           loadRecentBooksSafely();
         });
@@ -184,16 +189,21 @@ document.addEventListener('DOMContentLoaded', () => {
     visibleSlice.forEach(({ item, iconEl }, idx) => {
       const coverBlob = covers[idx];
       if (!coverBlob) return;
-      const coverObjectUrl = URL.createObjectURL(coverBlob);
-      item.dataset.coverUrl = coverObjectUrl;
-      const img = document.createElement('img');
-      img.className = 'cover-img';
-      img.alt = 'Cover';
-      img.addEventListener('load', () => releaseCoverObjectUrl(item), { once: true });
-      img.addEventListener('error', () => releaseCoverObjectUrl(item), { once: true });
-      img.src = coverObjectUrl;
-      iconEl.textContent = '';
-      iconEl.appendChild(img);
+      try {
+        const coverObjectUrl = URL.createObjectURL(coverBlob);
+        item.dataset.coverUrl = coverObjectUrl;
+        const img = document.createElement('img');
+        img.className = 'cover-img';
+        img.alt = 'Cover';
+        img.addEventListener('load', () => releaseCoverObjectUrl(item), { once: true });
+        img.addEventListener('error', () => releaseCoverObjectUrl(item), { once: true });
+        img.src = coverObjectUrl;
+        iconEl.textContent = '';
+        iconEl.appendChild(img);
+      } catch (coverErr) {
+        releaseCoverObjectUrl(item);
+        console.warn('[Popup] render cover failed:', coverErr);
+      }
     });
   }
 

@@ -101,6 +101,7 @@
 
     function schedulePositionSave(bookId, anchor, percent, observedAt, expectedEpoch = state.bookEpoch || undefined) {
       clearTimeout(state.posTimer);
+      _lastHideFlushAt = 0;
       _pendingPositionSave = { bookId, anchor, percent, observedAt, expectedEpoch };
       state.posTimer = setTimeout(() => {
         state.posTimer = null;
@@ -451,12 +452,21 @@
 
     // ── Visibility ────────────────────────────────────────────────────────────
 
+    let _lastHideFlushAt = 0;
+
+    function _flushOnHideOrUnload() {
+      if (!state.currentBookId || !state.isBookLoaded) return;
+      const now = Date.now();
+      if (now - _lastHideFlushAt < 1000) return;
+      _lastHideFlushAt = now;
+      flushSessionBundle();
+    }
+
     function _onVisibilityChange() {
       if (document.hidden) {
-        if (state.currentBookId && state.isBookLoaded) {
-          flushSessionBundle();
-        }
+        _flushOnHideOrUnload();
       } else {
+        _lastHideFlushAt = 0;
         if (
           state.isBookLoaded &&
           Number.isFinite(state.lastProgress) &&
@@ -471,9 +481,7 @@
     // ── Lifecycle ─────────────────────────────────────────────────────────────
 
     function _onBeforeUnload() {
-      if (state.currentBookId && state.isBookLoaded) {
-        flushSessionBundle();
-      }
+      _flushOnHideOrUnload();
     }
 
     function mount() {

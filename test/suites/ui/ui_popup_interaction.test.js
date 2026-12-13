@@ -12,7 +12,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const { createMockDocument } = require('../../helpers/browser_env.js');
 
-function loadPopupInSandbox({ mockStorage = {}, mockChrome = {}, initialConfirm = true } = {}) {
+function loadPopupInSandbox({ mockStorage = {}, mockChrome = {}, initialConfirm = true, mockUrl = null } = {}) {
   const elementIds = [
     'open-btn', 'home-btn', 'file-input', 'recent-list', 'empty-state'
   ];
@@ -68,7 +68,7 @@ function loadPopupInSandbox({ mockStorage = {}, mockChrome = {}, initialConfirm 
       formatDate: (ts) => (ts ? '刚刚' : ''),
       normalizePercent: (p) => (Number.isFinite(p) ? p : 0)
     },
-    URL: {
+    URL: mockUrl || {
       createObjectURL: () => 'blob:mock-cover',
       revokeObjectURL: () => {}
     },
@@ -224,6 +224,53 @@ test.describe('Popup 弹出页 UI 交互行为测试', () => {
     assert.equal(item.classList.contains('is-evicted'), true);
     assert.equal(item.dataset.evicted, 'true');
     assert.ok(item.textContent.includes('需重导'));
+  });
+
+  test.it('单本封面损坏隔离与删除按钮防双击重入锁', async () => {
+    let confirmCalls = 0;
+    let removeCalls = 0;
+    let releaseRemove;
+    const mockStorage = {
+      async getShelfSnapshot() {
+        return [
+          { id: 'b-bad-cover', title: 'BadCover', hasFile: true, lastOpened: 200 },
+          { id: 'b-good-cover', title: 'GoodCover', hasFile: true, lastOpened: 100 }
+        ];
+      },
+      async getCover(id) {
+        return id === 'b-bad-cover' ? { invalid: true } : { valid: true };
+      },
+      async removeBook() {
+        removeCalls++;
+        await new Promise((r) => { releaseRemove = r; });
+      }
+    };
+    const { recentList, dispatchReady } = loadPopupInSandbox({
+      mockStorage,
+      initialConfirm: true,
+      mockUrl: {
+        createObjectURL(blob) {
+          if (blob?.invalid) throw new TypeError('Invalid blob');
+          confirmCalls;
+          return 'blob:good-cover';
+        },
+        revokeObjectURL() {}
+      }
+    });
+    await dispatchReady();
+
+    const items = recentList.querySelectorAll('.recent-item');
+    assert.equal(items.length, 2);
+    assert.ok(items[1].querySelector('img.cover-img'), '第一本封面异常不得影响第二本正常渲染');
+
+    // 双击快速删除同一个按钮：未完成前第二次点击应被去重拦截
+    const removeBtn = items[0].querySelector('.recent-item-remove');
+    removeBtn.click();
+    removeBtn.click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(removeCalls, 1, '并发双击删除应防重入只发起一次 removeBook');
+    releaseRemove();
+    await new Promise((r) => setTimeout(r, 15));
   });
 
 });

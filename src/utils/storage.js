@@ -205,11 +205,29 @@
       return this._kvGet(db, key);
     },
 
-    async setKv(key, value) {
+    async _runReadWriteTx(storeNames, label, fn) {
       const db = await this.connect();
-      const tx = db.transaction(STORES.kv, 'readwrite');
-      tx.objectStore(STORES.kv).put({ key, value });
-      await _txDone(tx, `setKv:${key}`);
+      const tx = db.transaction(storeNames, 'readwrite');
+      const done = _txDone(tx, label);
+      done.catch(() => {});
+      try {
+        const result = await fn(tx);
+        await done;
+        return result;
+      } catch (err) {
+        try {
+          if (typeof tx.abort === 'function') tx.abort();
+        } catch (abortErr) {
+          console.warn('[Storage] tx.abort failed:', label, abortErr);
+        }
+        throw err;
+      }
+    },
+
+    async setKv(key, value) {
+      await this._runReadWriteTx(STORES.kv, `setKv:${key}`, (tx) => {
+        tx.objectStore(STORES.kv).put({ key, value });
+      });
     },
 
     // ── BroadcastChannel Sync & Theme Mirror ─────────────────────────────────
@@ -239,11 +257,25 @@
     },
 
     _broadcast(message) {
-      const ch = this._ensureSyncChannel();
+      let ch = this._ensureSyncChannel();
       if (!ch) return;
+      const payload = { ...message, ts: Date.now() };
       try {
-        ch.postMessage({ ...message, ts: Date.now() });
+        ch.postMessage(payload);
       } catch (err) {
+        if (err && (err.name === 'InvalidStateError' || /closed/i.test(String(err.message || '')))) {
+          this._syncChannel = null;
+          ch = this._ensureSyncChannel();
+          if (ch) {
+            try {
+              ch.postMessage(payload);
+              return;
+            } catch (retryErr) {
+              console.warn('[Storage] BroadcastChannel retry failed:', retryErr);
+              return;
+            }
+          }
+        }
         console.warn('[Storage] BroadcastChannel postMessage failed:', err);
       }
     },
@@ -273,15 +305,14 @@
 
     async savePreferences(prefs) {
       if (!this._isRecord(prefs)) return;
-      const db = await this.connect();
-      const tx = db.transaction(STORES.kv, 'readwrite');
-      const done = _txDone(tx, 'savePreferences');
-      const store = tx.objectStore(STORES.kv);
-      const existing = await _reqToPromise(store.get('preferences'));
-      const current = this._isRecord(existing?.value) ? existing.value : {};
-      const updated = { ...current, ...prefs };
-      store.put({ key: 'preferences', value: updated });
-      await done;
+      const updated = await this._runReadWriteTx(STORES.kv, 'savePreferences', async (tx) => {
+        const store = tx.objectStore(STORES.kv);
+        const existing = await _reqToPromise(store.get('preferences'));
+        const current = this._isRecord(existing?.value) ? existing.value : {};
+        const nextPrefs = { ...current, ...prefs };
+        store.put({ key: 'preferences', value: nextPrefs });
+        return nextPrefs;
+      });
       this._broadcast({ type: 'prefs', prefs: updated });
       return updated;
     },
@@ -300,35 +331,34 @@
     async addRecentBook(book) {
       if (!this._isRecord(book) || typeof book.id !== 'string' || !book.id.trim()) return;
       const bookId = book.id.trim();
-      const db = await this.connect();
-      const tx = db.transaction(STORES.books, 'readwrite');
-      const done = _txDone(tx, `addRecentBook:${bookId}`);
-      const store = tx.objectStore(STORES.books);
-      const existing = await _reqToPromise(store.get(bookId));
-      const base = this._normalizeBookRecord(existing, bookId) || this._createDefaultBookRecord(bookId);
+      const updated = await this._runReadWriteTx(STORES.books, `addRecentBook:${bookId}`, async (tx) => {
+        const store = tx.objectStore(STORES.books);
+        const existing = await _reqToPromise(store.get(bookId));
+        const base = this._normalizeBookRecord(existing, bookId) || this._createDefaultBookRecord(bookId);
 
-      const defaultTitle = book.filename ? book.filename.replace(/\.epub$/i, '') : '';
-      let nextTitle = book.title || base.title || '未知书名';
-      if (existing?.title && existing.title !== '未知书名' && defaultTitle && book.title === defaultTitle && existing.title !== book.title) {
-        nextTitle = existing.title;
-      }
+        const defaultTitle = book.filename ? book.filename.replace(/\.epub$/i, '') : '';
+        let nextTitle = book.title || base.title || '未知书名';
+        if (existing?.title && existing.title !== '未知书名' && defaultTitle && book.title === defaultTitle && existing.title !== book.title) {
+          nextTitle = existing.title;
+        }
 
-      const nextAuthor = (book.author !== undefined && book.author !== '') ? book.author : (base.author || '');
-      const updated = {
-        ...base,
-        ...book,
-        id: bookId,
-        title: nextTitle,
-        author: nextAuthor,
-        filename: book.filename || base.filename || '',
-        lastOpened: Date.now(),
-        hasFile: book.hasFile !== undefined ? Boolean(book.hasFile) : base.hasFile,
-        fileTs: Number.isFinite(book.fileTs) ? book.fileTs : base.fileTs,
-        epoch: existing?.epoch || book.epoch || base.epoch
-      };
+        const nextAuthor = (book.author !== undefined && book.author !== '') ? book.author : (base.author || '');
+        const nextRec = {
+          ...base,
+          ...book,
+          id: bookId,
+          title: nextTitle,
+          author: nextAuthor,
+          filename: book.filename || base.filename || '',
+          lastOpened: Date.now(),
+          hasFile: book.hasFile !== undefined ? Boolean(book.hasFile) : base.hasFile,
+          fileTs: Number.isFinite(book.fileTs) ? book.fileTs : base.fileTs,
+          epoch: existing?.epoch || book.epoch || base.epoch
+        };
 
-      store.put(updated);
-      await done;
+        store.put(nextRec);
+        return nextRec;
+      });
       this._broadcast({ type: 'shelf', bookId });
       return updated;
     },
@@ -601,18 +631,15 @@
       if (!bookId || !blob) return;
       const db = await this.connect();
       const stores = expectedEpoch !== undefined ? [STORES.books, STORES.covers] : [STORES.covers];
-      const tx = db.transaction(stores, 'readwrite');
-      const done = _txDone(tx, `saveCover:${bookId}`);
-      if (expectedEpoch !== undefined) {
-        const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
-        if (!book || book.epoch !== expectedEpoch) {
-          await done;
-          return;
+      const saved = await this._runReadWriteTx(stores, `saveCover:${bookId}`, async (tx) => {
+        if (expectedEpoch !== undefined) {
+          const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
+          if (!book || book.epoch !== expectedEpoch) return false;
         }
-      }
-      tx.objectStore(STORES.covers).put({ bookId, blob });
-      await done;
-      this._broadcast({ type: 'cover', bookId });
+        tx.objectStore(STORES.covers).put({ bookId, blob });
+        return true;
+      });
+      if (saved) this._broadcast({ type: 'cover', bookId });
     },
 
     async getCover(bookId) {
@@ -624,6 +651,24 @@
     },
 
     // ── Files & Import & LRU ─────────────────────────────────────────────────
+
+    async _readRangeBytes(data, start, end) {
+      if (!data || start < 0 || end <= start) return null;
+      if (typeof data.slice === 'function') {
+        const sliced = data.slice(start, end);
+        if (typeof sliced.arrayBuffer === 'function') return new Uint8Array(await sliced.arrayBuffer());
+        if (sliced instanceof ArrayBuffer) return new Uint8Array(sliced);
+        if (ArrayBuffer.isView(sliced)) return new Uint8Array(sliced.buffer, sliced.byteOffset, sliced.byteLength);
+      }
+      if (typeof data.arrayBuffer === 'function') {
+        return new Uint8Array((await data.arrayBuffer()).slice(start, end));
+      }
+      if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(start, end));
+      if (ArrayBuffer.isView(data)) {
+        return new Uint8Array(data.buffer, data.byteOffset + start, Math.min(data.byteLength - start, end - start));
+      }
+      return null;
+    },
 
     async _readPrefixBytes(data, maxBytes) {
       if (!data) return null;
@@ -639,6 +684,57 @@
       return null;
     },
 
+    async _hasContainerXmlInZip(file) {
+      const size = Number(file?.size);
+      if (!Number.isFinite(size) || size < 22) return false;
+      const tailLen = Math.min(size, 65557);
+      const tailStart = size - tailLen;
+      const tail = await this._readRangeBytes(file, tailStart, size);
+      if (!tail || tail.byteLength < 22) return false;
+
+      const tailView = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+      let eocdOffset = -1;
+      for (let i = tail.byteLength - 22; i >= 0; i--) {
+        if (tailView.getUint32(i, true) === 0x06054b50) {
+          const commentLen = tailView.getUint16(i + 20, true);
+          if (i + 22 + commentLen <= tail.byteLength) {
+            eocdOffset = i;
+            break;
+          }
+        }
+      }
+      if (eocdOffset < 0) return false;
+
+      const cdSize = tailView.getUint32(eocdOffset + 12, true);
+      const cdOffset = tailView.getUint32(eocdOffset + 16, true);
+      if (cdSize === 0xffffffff || cdOffset === 0xffffffff || cdOffset + cdSize > size || cdSize === 0) {
+        return false;
+      }
+
+      const cdBytes = await this._readRangeBytes(file, cdOffset, cdOffset + cdSize);
+      if (!cdBytes || cdBytes.byteLength < 46) return false;
+
+      const cdView = new DataView(cdBytes.buffer, cdBytes.byteOffset, cdBytes.byteLength);
+      const dec = new TextDecoder('utf-8');
+      let pos = 0;
+      while (pos + 46 <= cdBytes.byteLength) {
+        if (cdView.getUint32(pos, true) !== 0x02014b50) return false;
+        const flags = cdView.getUint16(pos + 8, true);
+        const nameLen = cdView.getUint16(pos + 28, true);
+        const extraLen = cdView.getUint16(pos + 30, true);
+        const commentLen = cdView.getUint16(pos + 32, true);
+        if (pos + 46 + nameLen > cdBytes.byteLength) return false;
+        const nameSlice = cdBytes.subarray(pos + 46, pos + 46 + nameLen);
+        const entryName = dec.decode(nameSlice).replace(/^\/+/, '').toLowerCase();
+        if (entryName === 'meta-inf/container.xml') {
+          if (flags & 0x01) return false;
+          return true;
+        }
+        pos += 46 + nameLen + extraLen + commentLen;
+      }
+      return false;
+    },
+
     async importBookFile(file, options = {}) {
       if (!file) throw new Error('No file provided');
       if (file.size === 0) throw new Error('Invalid EPUB archive');
@@ -650,37 +746,39 @@
         throw new Error('Invalid EPUB archive');
       }
 
+      const hasContainer = await this._hasContainerXmlInZip(file);
+      if (!hasContainer) {
+        throw new Error('Invalid EPUB archive: missing META-INF/container.xml');
+      }
+
       const bookId = await this.generateBookId(file.name, file);
       const filename = file.name || '';
       const now = Date.now();
 
-      const db = await this.connect();
-      const tx = db.transaction([STORES.files, STORES.books], 'readwrite');
-      const done = _txDone(tx, `importBookFile:${bookId}`);
-      const filesStore = tx.objectStore(STORES.files);
-      const booksStore = tx.objectStore(STORES.books);
+      await this._runReadWriteTx([STORES.files, STORES.books], `importBookFile:${bookId}`, async (tx) => {
+        const filesStore = tx.objectStore(STORES.files);
+        const booksStore = tx.objectStore(STORES.books);
 
-      filesStore.put({ bookId, filename, blob: file, timestamp: now });
+        filesStore.put({ bookId, filename, blob: file, timestamp: now });
 
-      const existing = await _reqToPromise(booksStore.get(bookId));
-      const base = this._normalizeBookRecord(existing, bookId) || this._createDefaultBookRecord(bookId);
-      const defaultTitle = filename.replace(/\.epub$/i, '') || '未知书名';
-      const title = (existing?.title && existing.title !== '未知书名') ? existing.title : defaultTitle;
+        const existing = await _reqToPromise(booksStore.get(bookId));
+        const base = this._normalizeBookRecord(existing, bookId) || this._createDefaultBookRecord(bookId);
+        const defaultTitle = filename.replace(/\.epub$/i, '') || '未知书名';
+        const title = (existing?.title && existing.title !== '未知书名') ? existing.title : defaultTitle;
 
-      booksStore.put({
-        ...base,
-        id: bookId,
-        title,
-        author: base.author || '',
-        filename,
-        lastOpened: now,
-        hasFile: true,
-        fileTs: now,
-        // LRU 淘汰后重导保留旧 epoch；全新或删除后重导生成新 epoch
-        epoch: existing?.epoch || _newEpoch()
+        booksStore.put({
+          ...base,
+          id: bookId,
+          title,
+          author: base.author || '',
+          filename,
+          lastOpened: now,
+          hasFile: true,
+          fileTs: now,
+          // LRU 淘汰后重导保留旧 epoch；全新或删除后重导生成新 epoch
+          epoch: existing?.epoch || _newEpoch()
+        });
       });
-
-      await done;
 
       if (!options?.skipLRU) {
         await this.enforceFileLRU(10);
@@ -768,42 +866,40 @@
      * 驱逐时仅删除 files 记录并置 books.hasFile = false，保留进度/标注/书签/封面。
      */
     async enforceFileLRU(maxCount = 10, protectedBookIds = null) {
-      const db = await this.connect();
-      const tx = db.transaction([STORES.books, STORES.files], 'readwrite');
-      const done = _txDone(tx, 'enforceFileLRU');
-      const booksStore = tx.objectStore(STORES.books);
-      const filesStore = tx.objectStore(STORES.files);
-      const allBooks = await _reqToPromise(booksStore.getAll());
-      const cached = (Array.isArray(allBooks) ? allBooks : [])
-        .filter((b) => b && b.id && b.hasFile === true);
+      const evictedIds = await this._runReadWriteTx([STORES.books, STORES.files], 'enforceFileLRU', async (tx) => {
+        const booksStore = tx.objectStore(STORES.books);
+        const filesStore = tx.objectStore(STORES.files);
+        const allBooks = await _reqToPromise(booksStore.getAll());
+        const cached = (Array.isArray(allBooks) ? allBooks : [])
+          .filter((b) => b && b.id && b.hasFile === true);
 
-      if (cached.length <= maxCount) {
-        await done;
-        return;
-      }
+        if (cached.length <= maxCount) return [];
 
-      const protectedSet = protectedBookIds
-        ? new Set(Array.isArray(protectedBookIds) || protectedBookIds instanceof Set ? protectedBookIds : [protectedBookIds])
-        : null;
-      const pinned = protectedSet ? cached.filter((b) => protectedSet.has(b.id)) : [];
-      const unpinned = protectedSet ? cached.filter((b) => !protectedSet.has(b.id)) : cached;
+        const protectedSet = protectedBookIds
+          ? new Set(Array.isArray(protectedBookIds) || protectedBookIds instanceof Set ? protectedBookIds : [protectedBookIds])
+          : null;
+        const pinned = protectedSet ? cached.filter((b) => protectedSet.has(b.id)) : [];
+        const unpinned = protectedSet ? cached.filter((b) => !protectedSet.has(b.id)) : cached;
 
-      unpinned.sort((a, b) => {
-        const aTs = Math.max(Number(a.fileTs) || 0, Number(a.lastOpened) || 0);
-        const bTs = Math.max(Number(b.fileTs) || 0, Number(b.lastOpened) || 0);
-        return bTs - aTs;
+        unpinned.sort((a, b) => {
+          const aTs = Math.max(Number(a.fileTs) || 0, Number(a.lastOpened) || 0);
+          const bTs = Math.max(Number(b.fileTs) || 0, Number(b.lastOpened) || 0);
+          return bTs - aTs;
+        });
+
+        const keepUnpinned = Math.max(0, maxCount - pinned.length);
+        const toEvict = unpinned.slice(keepUnpinned);
+        for (const item of toEvict) {
+          filesStore.delete(item.id);
+          item.hasFile = false;
+          booksStore.put(item);
+        }
+        return toEvict.map((item) => item.id);
       });
 
-      const keepUnpinned = Math.max(0, maxCount - pinned.length);
-      const toEvict = unpinned.slice(keepUnpinned);
-      for (const item of toEvict) {
-        filesStore.delete(item.id);
-        item.hasFile = false;
-        booksStore.put(item);
+      if (evictedIds.length > 0) {
+        this._broadcast({ type: 'shelf', evicted: evictedIds });
       }
-
-      await done;
-      this._broadcast({ type: 'shelf', evicted: toEvict.map((item) => item.id) });
     },
 
     // ── Atomic Delete & Backup ───────────────────────────────────────────────
@@ -814,16 +910,15 @@
       const stores = [STORES.books, STORES.highlights, STORES.bookmarks, STORES.covers, STORES.files];
       if (db.objectStoreNames.contains(STORES.locations)) stores.push(STORES.locations);
 
-      const tx = db.transaction(stores, 'readwrite');
-      const done = _txDone(tx, `removeBook:${bookId}`);
-      tx.objectStore(STORES.books).delete(bookId);
-      tx.objectStore(STORES.covers).delete(bookId);
-      tx.objectStore(STORES.files).delete(bookId);
-      if (stores.includes(STORES.locations)) tx.objectStore(STORES.locations).delete(bookId);
+      await this._runReadWriteTx(stores, `removeBook:${bookId}`, async (tx) => {
+        tx.objectStore(STORES.books).delete(bookId);
+        tx.objectStore(STORES.covers).delete(bookId);
+        tx.objectStore(STORES.files).delete(bookId);
+        if (stores.includes(STORES.locations)) tx.objectStore(STORES.locations).delete(bookId);
 
-      await this._deleteByBookIdIndex(tx.objectStore(STORES.highlights), bookId);
-      await this._deleteByBookIdIndex(tx.objectStore(STORES.bookmarks), bookId);
-      await done;
+        await this._deleteByBookIdIndex(tx.objectStore(STORES.highlights), bookId);
+        await this._deleteByBookIdIndex(tx.objectStore(STORES.bookmarks), bookId);
+      });
 
       this._broadcast({ type: 'book-deleted', bookId });
       this._broadcast({ type: 'shelf', bookId });
@@ -834,12 +929,11 @@
       const stores = [STORES.books, STORES.highlights, STORES.bookmarks, STORES.covers, STORES.files];
       if (db.objectStoreNames.contains(STORES.locations)) stores.push(STORES.locations);
 
-      const tx = db.transaction(stores, 'readwrite');
-      const done = _txDone(tx, 'removeAllBooks');
-      for (const s of stores) {
-        tx.objectStore(s).clear();
-      }
-      await done;
+      await this._runReadWriteTx(stores, 'removeAllBooks', (tx) => {
+        for (const s of stores) {
+          tx.objectStore(s).clear();
+        }
+      });
       this._broadcast({ type: 'book-deleted', bookId: '*', cleared: true });
       this._broadcast({ type: 'shelf', cleared: true });
     },
@@ -864,6 +958,89 @@
       return JSON.stringify(payload, null, 2);
     },
 
+    async importBackupJson(rawBackup) {
+      let data = null;
+      if (typeof rawBackup === 'string') {
+        try {
+          data = JSON.parse(rawBackup);
+        } catch (_parseErr) {
+          throw new Error('Invalid backup JSON');
+        }
+      } else {
+        data = rawBackup;
+      }
+      if (
+        !this._isRecord(data) ||
+        data.schema !== 'epub-reader-backup-v5' ||
+        !Array.isArray(data.books)
+      ) {
+        throw new Error('Invalid backup schema');
+      }
+
+      const rawHighlights = Array.isArray(data.highlights) ? data.highlights : [];
+      const rawBookmarks = Array.isArray(data.bookmarks) ? data.bookmarks : [];
+      let nextPrefs = null;
+      const summary = await this._runReadWriteTx(
+        [STORES.kv, STORES.books, STORES.highlights, STORES.bookmarks, STORES.files],
+        'importBackupJson',
+        async (tx) => {
+          const kvStore = tx.objectStore(STORES.kv);
+          const booksStore = tx.objectStore(STORES.books);
+          const hlStore = tx.objectStore(STORES.highlights);
+          const bmStore = tx.objectStore(STORES.bookmarks);
+          const filesStore = tx.objectStore(STORES.files);
+
+          if (this._isRecord(data.preferences)) {
+            const existingPrefRec = await _reqToPromise(kvStore.get('preferences'));
+            const currentPrefs = this._isRecord(existingPrefRec?.value) ? existingPrefRec.value : DEFAULT_PREFERENCES;
+            nextPrefs = { ...DEFAULT_PREFERENCES, ...currentPrefs, ...data.preferences };
+            kvStore.put({ key: 'preferences', value: nextPrefs });
+          }
+
+          let booksRestored = 0;
+          booksStore.clear();
+          for (const rawBook of data.books) {
+            if (!this._isRecord(rawBook) || typeof rawBook.id !== 'string' || !rawBook.id.trim()) continue;
+            const bookId = rawBook.id.trim();
+            const fileCount = await _reqToPromise(filesStore.count(bookId));
+            const normBook = this._normalizeBookRecord(rawBook, bookId);
+            normBook.hasFile = fileCount > 0;
+            booksStore.put(normBook);
+            booksRestored++;
+          }
+
+          let highlightsRestored = 0;
+          hlStore.clear();
+          for (const rawHl of rawHighlights) {
+            if (!this._isRecord(rawHl) || typeof rawHl.bookId !== 'string' || !rawHl.bookId) continue;
+            const normHl = this._normalizeRecordWithKey(rawHl, rawHl.bookId);
+            if (normHl) {
+              hlStore.put(normHl);
+              highlightsRestored++;
+            }
+          }
+
+          let bookmarksRestored = 0;
+          bmStore.clear();
+          for (const rawBm of rawBookmarks) {
+            if (!this._isRecord(rawBm) || typeof rawBm.bookId !== 'string' || !rawBm.bookId) continue;
+            const normBm = this._normalizeRecordWithKey(rawBm, rawBm.bookId);
+            if (normBm) {
+              bmStore.put(normBm);
+              bookmarksRestored++;
+            }
+          }
+
+          return { booksRestored, highlightsRestored, bookmarksRestored };
+        }
+      );
+
+      this._broadcast({ type: 'shelf' });
+      this._broadcast({ type: 'highlights', bookId: '*' });
+      if (nextPrefs) this._broadcast({ type: 'prefs', prefs: nextPrefs });
+      return summary;
+    },
+
     async generateBookId(filename, data) {
       if (!data) throw new Error('No data provided for bookId generation');
       const chunkBytes = await this._readPrefixBytes(data, 65536);
@@ -885,34 +1062,28 @@
     // ── Internal Transaction & Normalization Helpers ─────────────────────────
 
     async _mutateBookRecord(bookId, expectedEpoch, mutator, createIfMissing = true) {
-      const db = await this.connect();
-      const tx = db.transaction(STORES.books, 'readwrite');
-      const done = _txDone(tx, `mutateBook:${bookId}`);
-      const store = tx.objectStore(STORES.books);
-      const raw = await _reqToPromise(store.get(bookId));
-      const existing = this._normalizeBookRecord(raw, bookId);
+      return this._runReadWriteTx(STORES.books, `mutateBook:${bookId}`, async (tx) => {
+        const store = tx.objectStore(STORES.books);
+        const raw = await _reqToPromise(store.get(bookId));
+        const existing = this._normalizeBookRecord(raw, bookId);
 
-      if (expectedEpoch !== undefined) {
-        if (!existing || existing.epoch !== expectedEpoch) {
-          await done;
-          return undefined;
+        if (expectedEpoch !== undefined) {
+          if (!existing || existing.epoch !== expectedEpoch) return undefined;
         }
-      }
-      if (!existing && !createIfMissing) {
-        await done;
-        return undefined;
-      }
+        if (!existing && !createIfMissing) return undefined;
 
-      const current = existing || this._createDefaultBookRecord(bookId);
-      const mutated = mutator(current);
-      if (mutated === false) {
-        await done;
-        return existing || current;
-      }
-      const updated = mutated || current;
-      store.put(updated);
-      await done;
-      return updated;
+        const current = existing || this._createDefaultBookRecord(bookId);
+        try {
+          const mutated = mutator(current);
+          if (mutated === false) return existing || current;
+          const updated = mutated || current;
+          store.put(updated);
+          return updated;
+        } catch (err) {
+          if (typeof tx.abort === 'function') tx.abort();
+          throw err;
+        }
+      });
     },
 
     _enqueueChildWrite(storeName, bookId, taskFn) {
@@ -945,95 +1116,108 @@
     },
 
     async _replaceBookChildRecordsTx(storeName, bookId, records, expectedEpoch, eventType) {
-      const db = await this.connect();
       const stores = expectedEpoch !== undefined ? [STORES.books, storeName] : [storeName];
-      const tx = db.transaction(stores, 'readwrite');
-      const done = _txDone(tx, `replaceChild:${storeName}:${bookId}`);
-      if (expectedEpoch !== undefined) {
-        const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
-        if (!book || book.epoch !== expectedEpoch) {
-          await done;
-          return undefined;
+      const normalized = await this._runReadWriteTx(stores, `replaceChild:${storeName}:${bookId}`, async (tx) => {
+        if (expectedEpoch !== undefined) {
+          const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
+          if (!book || book.epoch !== expectedEpoch) return undefined;
         }
-      }
-      const store = tx.objectStore(storeName);
-      await this._deleteByBookIdIndex(store, bookId);
-      const normalized = [];
-      for (const r of records) {
-        const norm = this._normalizeRecordWithKey(r, bookId);
-        if (norm) {
-          store.put(norm);
-          normalized.push(norm);
-        }
-      }
-      await done;
-      this._broadcast({ type: eventType, bookId });
+        const store = tx.objectStore(storeName);
+        return await this._deleteByBookIdIndex(store, bookId, () => {
+          try {
+            const out = [];
+            for (const r of records) {
+              const norm = this._normalizeRecordWithKey(r, bookId);
+              if (norm) {
+                store.put(norm);
+                out.push(norm);
+              }
+            }
+            return out;
+          } catch (err) {
+            if (typeof tx.abort === 'function') tx.abort();
+            throw err;
+          }
+        });
+      });
+      if (normalized !== undefined) this._broadcast({ type: eventType, bookId });
       return normalized;
     },
 
     _updateBookChildRecords(storeName, bookId, mutator, expectedEpoch, eventType) {
       if (!bookId || typeof mutator !== 'function') return Promise.resolve(undefined);
       return this._enqueueChildWrite(storeName, bookId, async () => {
-        const db = await this.connect();
         const stores = expectedEpoch !== undefined ? [STORES.books, storeName] : [storeName];
-        const tx = db.transaction(stores, 'readwrite');
-        const done = _txDone(tx, `updateChild:${storeName}:${bookId}`);
-
-        if (expectedEpoch !== undefined) {
-          const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
-          if (!book || book.epoch !== expectedEpoch) {
-            await done;
-            return undefined;
+        const txRes = await this._runReadWriteTx(stores, `updateChild:${storeName}:${bookId}`, async (tx) => {
+          if (expectedEpoch !== undefined) {
+            const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
+            if (!book || book.epoch !== expectedEpoch) return { skipped: true };
           }
-        }
 
-        const store = tx.objectStore(storeName);
-        const existingRaw = await _reqToPromise(store.index('by_bookId').getAll(bookId));
-        const existing = (Array.isArray(existingRaw) ? existingRaw : [])
-          .map((r) => this._normalizeRecordWithKey(r, bookId))
-          .filter(Boolean);
+          const store = tx.objectStore(storeName);
+          const existingRaw = await _reqToPromise(store.index('by_bookId').getAll(bookId));
+          const existing = (Array.isArray(existingRaw) ? existingRaw : [])
+            .map((r) => this._normalizeRecordWithKey(r, bookId))
+            .filter(Boolean);
 
-        const mutable = existing.slice();
-        const mutated = mutator(mutable);
+          const mutable = existing.slice();
+          const mutated = mutator(mutable);
 
-        // 异步 mutator：在原只读阶段完成后 await 并开启新事务写入（同步 mutator 全程单事务 ACID）
-        if (mutated && typeof mutated.then === 'function') {
-          await done;
-          const resolved = await mutated;
-          if (resolved === false) return existing;
-          const targetList = Array.isArray(resolved) ? resolved : mutable;
+          // 异步 mutator：先释放当前只读快照，等待 async 结果后再用新事务原子替换
+          if (mutated && typeof mutated.then === 'function') {
+            return { asyncMutated: mutated, existing, mutable };
+          }
+
+          if (mutated === false) {
+            return { cancelled: true, existing };
+          }
+
+          const targetList = Array.isArray(mutated) ? mutated : mutable;
+          const out = await this._deleteByBookIdIndex(store, bookId, () => {
+            try {
+              const nextOut = [];
+              for (const r of targetList) {
+                const norm = this._normalizeRecordWithKey(r, bookId);
+                if (norm) {
+                  store.put(norm);
+                  nextOut.push(norm);
+                }
+              }
+              return nextOut;
+            } catch (err) {
+              if (typeof tx.abort === 'function') tx.abort();
+              throw err;
+            }
+          });
+          return { normalized: out };
+        });
+
+        if (txRes.skipped) return undefined;
+        if (txRes.cancelled) return txRes.existing;
+        if (txRes.asyncMutated) {
+          const resolved = await txRes.asyncMutated;
+          if (resolved === false) return txRes.existing;
+          const targetList = Array.isArray(resolved) ? resolved : txRes.mutable;
           return this._replaceBookChildRecordsTx(storeName, bookId, targetList, expectedEpoch, eventType);
         }
-
-        if (mutated === false) {
-          await done;
-          return existing;
-        }
-
-        const targetList = Array.isArray(mutated) ? mutated : mutable;
-        await this._deleteByBookIdIndex(store, bookId);
-        const normalized = [];
-        for (const r of targetList) {
-          const norm = this._normalizeRecordWithKey(r, bookId);
-          if (norm) {
-            store.put(norm);
-            normalized.push(norm);
-          }
-        }
-        await done;
         this._broadcast({ type: eventType, bookId });
-        return normalized;
+        return txRes.normalized;
       });
     },
 
-    _deleteByBookIdIndex(store, bookId) {
+    _deleteByBookIdIndex(store, bookId, onDone = null) {
       return new Promise((resolve, reject) => {
         const idx = store.index('by_bookId');
         const req = idx.openCursor(bookId);
         req.onsuccess = (e) => {
           const cursor = e.target.result;
           if (!cursor) {
-            resolve();
+            try {
+              const res = typeof onDone === 'function' ? onDone() : undefined;
+              resolve(res);
+            } catch (err) {
+              reject(err);
+            }
             return;
           }
           cursor.delete();

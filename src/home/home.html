@@ -37,6 +37,8 @@
           <h2 class="section-title">我的书架 <span id="book-count">(0)</span></h2>
           <div class="shelf-actions">
             <button class="text-btn" id="btn-export-backup" title="导出全量 JSON 备份">备份数据</button>
+            <button class="text-btn" id="btn-import-backup" title="从 JSON 备份恢复书架与标注">恢复备份</button>
+            <input type="file" id="backup-file-input" accept=".json,application/json" style="position:absolute;width:0;height:0;opacity:0;pointer-events:none;">
             <button class="text-btn danger is-hidden" id="btn-clear-all">清空书架</button>
           </div>
         </div>

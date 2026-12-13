@@ -15,6 +15,7 @@ const { createMockDocument, createMockElement } = require('../../helpers/browser
 function loadHomeInSandbox({ mockStorage = {}, mockPrefs = {} } = {}) {
   const elementIds = [
     'btn-theme', 'btn-view', 'btn-upload', 'file-input', 'btn-clear-all',
+    'btn-export-all', 'btn-export-backup', 'btn-import-backup', 'backup-file-input',
     'books-container', 'shelf-empty', 'book-count',
     'annotations-container', 'annotations-empty', 'drag-overlay', 'btn-sort-time'
   ];
@@ -172,6 +173,8 @@ function loadHomeInSandbox({ mockStorage = {}, mockPrefs = {} } = {}) {
     window: windowMock,
     global: windowMock,
     console,
+    Blob: global.Blob,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
     setTimeout,
     clearTimeout
   });
@@ -599,6 +602,166 @@ test.describe('Home 书架页 UI 交互行为测试', () => {
     assert.ok(item);
     assert.ok(item.innerHTML.includes('annotation-evicted-badge'));
     assert.ok(item.innerHTML.includes('badge-green'));
+  });
+
+  test.it('书架页期间同步/删书重置 _annotationsLoaded；删标注保持分页与字符串时间戳；淘汰书标注点击不跳转', async () => {
+    let highlightFetchCount = 0;
+    const hls = Array.from({ length: 60 }, (_, idx) => ({
+      id: `r:0:${idx}:${idx + 5}`,
+      cfi: `r:0:${idx}:${idx + 5}`,
+      text: `Quote ${idx}`,
+      color: '#ffeb3b',
+      timestamp: 1700000000000 + idx
+    }));
+    const updatedMutations = [];
+    const mockStorage = {
+      async getShelfSnapshot() {
+        return [{ id: 'ev-book', title: '淘汰之书', filename: 'ev.epub', hasFile: false }];
+      },
+      async getAllHighlights() {
+        highlightFetchCount++;
+        return { 'ev-book': hls };
+      },
+      async updateHighlights(bookId, mutator) {
+        const next = mutator(hls.slice());
+        updatedMutations.push({ bookId, len: next.length });
+        hls.splice(0, hls.length, ...next);
+        return next;
+      }
+    };
+    const { document, windowMock, triggerStorageChanged, dispatchReady } = loadHomeInSandbox({ mockStorage });
+    await dispatchReady();
+
+    // 切去标注页加载首 50 条，再加载第 2 页到 60 条
+    const tabAnnotations = document.querySelector('.nav-btn[data-tab="annotations"]');
+    const tabShelf = document.querySelector('.nav-btn[data-tab="shelf"]');
+    tabAnnotations.click();
+    await new Promise((r) => setTimeout(r, 30));
+    const loadMoreBtn = document.getElementById('annotations-container').querySelector('#btn-load-more-annotations');
+    assert.ok(loadMoreBtn);
+    loadMoreBtn.click();
+    assert.equal(document.getElementById('annotations-container').querySelectorAll('.annotation-item').length, 60);
+
+    // 删除 1 条标注（dataset.timestamp 为字符串）后仍保持 >= 59 条已展开分页，不坍缩回 50
+    const firstDelBtn = document.getElementById('annotations-container').querySelector('.annotation-delete-btn');
+    firstDelBtn.click();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(updatedMutations[0].len, 59);
+    assert.equal(document.getElementById('annotations-container').querySelectorAll('.annotation-item').length, 59);
+
+    // 点击已淘汰书籍的标注标题 -> 提示需重导且不跳转 reader.html
+    const bookLink = document.getElementById('annotations-container').querySelector('.annotation-book');
+    bookLink.click();
+    assert.equal(windowMock.location.href, '', '已淘汰书籍标注不得跳转坏链');
+    assert.ok((document.getElementById('toast-container')?.textContent || '').includes('重新导入'));
+
+    // 切回书架后触发同步事件，再切回标注页必须重新拉取
+    tabShelf.click();
+    const beforeSyncFetch = highlightFetchCount;
+    triggerStorageChanged({ type: 'highlights', bookId: 'ev-book' });
+    await new Promise((r) => setTimeout(r, 140));
+    tabAnnotations.click();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(highlightFetchCount > beforeSyncFetch, '跨页同步后切回标注页应强制刷新');
+  });
+
+  test.it('导出 Markdown/备份延迟 revokeObjectURL，规范换行/空笔记/本地日期并拦截 QuotaExceededError', async () => {
+    const revokedUrls = [];
+    const downloaded = [];
+    let quotaErrMode = false;
+    const mockStorage = {
+      async getShelfSnapshot() {
+        return [{ id: 'b-md', title: '测试书', author: '作者', filename: 'md.epub', hasFile: true }];
+      },
+      async getAllHighlights() {
+        return {
+          'b-md': [{
+            id: 'r:0:1:8',
+            text: 'Line1\r\nLine2',
+            note: '   ',
+            color: '#ffeb3b',
+            timestamp: 100
+          }]
+        };
+      },
+      async exportBackupJson() {
+        return '{"schema":"epub-reader-backup-v5","books":[],"highlights":[],"bookmarks":[]}';
+      },
+      async importBackupJson(raw) {
+        return { booksRestored: JSON.parse(raw).books.length };
+      },
+      async importEpubFiles() {
+        if (quotaErrMode) {
+          const e = new Error('Storage full');
+          e.name = 'QuotaExceededError';
+          throw e;
+        }
+        return { imported: [], failed: [], invalidCount: 0 };
+      }
+    };
+    const { document, elements, windowMock, dispatchReady } = loadHomeInSandbox({ mockStorage });
+    windowMock.URL.createObjectURL = (blob) => {
+      downloaded.push(blob);
+      return `blob:dl-${downloaded.length}`;
+    };
+    windowMock.URL.revokeObjectURL = (u) => revokedUrls.push(u);
+
+    const origCreateEl = document.createElement.bind(document);
+    let lastAnchorDownload = '';
+    document.createElement = (tag) => {
+      const el = origCreateEl(tag);
+      if (String(tag).toLowerCase() === 'a') {
+        el.click = () => { lastAnchorDownload = el.download; };
+      }
+      return el;
+    };
+
+    const alerts = [];
+    windowMock._alertHandler = (m) => alerts.push(m);
+
+    await dispatchReady();
+
+    // 1. 导出 Markdown：不立即同步 revokeObjectURL
+    elements.get('btn-export-all').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(revokedUrls.length, 0, '下载刚触发时不得同步立即 revokeObjectURL');
+    const mdText = await downloaded[0].text();
+    assert.ok(mdText.includes('> Line1\n> Line2'), 'CRLF 换行应归一化为 Markdown 引用块');
+    assert.equal(mdText.includes('**✏️ 笔记**'), false, '纯空白笔记不应写入 Markdown');
+    const now = new Date();
+    const expectedDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    assert.ok(lastAnchorDownload.includes(expectedDate), '文件名应使用本地日期而非 UTC 日期');
+
+    // 2. 导出备份同样延迟 revoke
+    elements.get('btn-export-backup').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(revokedUrls.length, 0);
+
+    // 3. 恢复备份
+    const backupInput = elements.get('backup-file-input');
+    backupInput.dispatch('change', {
+      target: {
+        files: [{ text: async () => '{"schema":"epub-reader-backup-v5","books":[{"id":"b1"}]}' }],
+        value: 'bak.json'
+      }
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok((document.getElementById('toast-container')?.textContent || '').includes('备份恢复'));
+
+    // 4. QuotaExceededError 友好提示
+    quotaErrMode = true;
+    const fileInput = elements.get('file-input');
+    fileInput.dispatch('change', {
+      target: {
+        files: [{ name: 'huge.epub', size: 999 }],
+        value: 'huge.epub'
+      }
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(alerts.some((m) => m.includes('存储空间不足')));
+
+    await new Promise((r) => setTimeout(r, 1100));
+    assert.equal(revokedUrls.length, 2, '延迟后应自动释放全部导出的 ObjectURL');
   });
 
 });

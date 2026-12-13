@@ -360,6 +360,12 @@ function matchesSelector(el, selector) {
   if (selector.startsWith('#')) {
     return el.id === selector.slice(1);
   }
+  if (selector.includes('.')) {
+    const [tagPart, ...clsParts] = selector.split('.');
+    if (tagPart && (!el.tagName || el.tagName.toLowerCase() !== tagPart.toLowerCase())) return false;
+    return clsParts.filter(Boolean).every((cls) => (el.classList && el.classList.contains(cls)) ||
+      String(el.className || '').split(/\s+/).includes(cls));
+  }
   return el.tagName && el.tagName.toLowerCase() === selector.toLowerCase();
 }
 
@@ -379,6 +385,7 @@ function createMockDocument(elementIds = [], options = {}) {
 
   const document = {
     hidden: false,
+    visibilityState: 'visible',
     title: '',
     activeElement: null,
     documentElement: {

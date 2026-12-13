@@ -11,8 +11,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   const btnView        = document.getElementById('btn-view');
   const btnUpload      = document.getElementById('btn-upload');
   const fileInput      = document.getElementById('file-input');
-  const btnClearAll    = document.getElementById('btn-clear-all');
+  const btnClearAll     = document.getElementById('btn-clear-all');
   const btnExportBackup = document.getElementById('btn-export-backup');
+  const btnImportBackup = document.getElementById('btn-import-backup');
+  const backupFileInput = document.getElementById('backup-file-input');
 
   const booksContainer       = document.getElementById('books-container');
   const shelfEmpty           = document.getElementById('shelf-empty');
@@ -182,6 +184,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (document.getElementById('pane-annotations')?.classList.contains('active')) {
           const activeFilter = document.querySelector('.filter-btn.active');
           await loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
+        } else {
+          _annotationsLoaded = false;
         }
       }
       return;
@@ -215,18 +219,20 @@ document.addEventListener('DOMContentLoaded', async () => {
       const item = deleteBtn.closest('.annotation-item');
       const bookId = item?.dataset?.bookId;
       const hlKey = item?.dataset?.hlId || item?.dataset?.cfi;
-      const timestamp = Number(item?.dataset?.timestamp) || 0;
+      const rawTs = item?.dataset?.timestamp || '';
       if (!bookId || !hlKey) return;
       if (typeof confirm === 'function' && !confirm('确定要删除这条标注吗？')) return;
+      const prevRenderedCount = Math.max(_renderedAnnotationCount - 1, 0);
       try {
         await EpubStorage.updateHighlights(bookId, (highlights) =>
           (highlights || []).filter((h) => {
             const k = h.id || h.cfi;
-            return !(k === hlKey && (timestamp ? h.timestamp === timestamp : true));
+            return !(k === hlKey && (rawTs ? String(h.timestamp ?? '') === String(rawTs) : true));
           })
         );
+        _cachedRawHighlights = null;
         const activeFilter = document.querySelector('.filter-btn.active');
-        loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
+        loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true, prevRenderedCount);
       } catch (err) {
         console.warn('[Home] remove annotation failed:', err);
         showToast('删除标注失败，请重试');
@@ -239,6 +245,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       const item = bookLink.closest('.annotation-item');
       const bookId = item?.dataset?.bookId;
       const target = item?.dataset?.hlId || item?.dataset?.cfi || '';
+      if (item?.dataset?.evicted === 'true') {
+        showToast('文件缓存已清理，请先在书架重新导入原 EPUB 再定位标注');
+        return;
+      }
       if (bookId) {
         window.location.href = chrome.runtime.getURL('reader/reader.html') +
           '?bookId=' + encodeURIComponent(bookId) +
@@ -271,27 +281,39 @@ document.addEventListener('DOMContentLoaded', async () => {
     btnUpload.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> 导入中...';
     btnUpload.classList.add('is-importing');
 
+    const isQuotaError = (err) => Boolean(err && (err.name === 'QuotaExceededError' || /quota/i.test(String(err.message || ''))));
     try {
       const { imported, failed } = await EpubStorage.importEpubFiles(epubFiles, { maxCachedFiles: 10 });
       const successCount = imported.length;
       const failCount = failed.length;
+      const hasQuotaFailure = failed.some((f) => isQuotaError(f?.error));
       const skippedHint = skippedCount > 0 ? `（已跳过 ${skippedCount} 个非 EPUB 文件）` : '';
       if (successCount > 0) {
         _cachedShelfBooks = null;
         _cachedRawHighlights = null;
+        if (!document.getElementById('pane-annotations')?.classList.contains('active')) {
+          _annotationsLoaded = false;
+        }
         const lastBookLabel = (imported[imported.length - 1].filename || '').replace(/\.epub$/i, '');
         await loadBookshelfSafely();
         if (failCount > 0) {
-          showToast(`成功导入 ${successCount} 本，${failCount} 本失败${skippedHint}`);
+          const quotaHint = hasQuotaFailure ? '（存储空间不足）' : '';
+          showToast(`成功导入 ${successCount} 本，${failCount} 本失败${quotaHint}${skippedHint}`);
         } else {
           showToast((successCount === 1 ? `已成功导入《${lastBookLabel}》` : `已成功导入 ${successCount} 本书籍`) + skippedHint);
         }
+      } else if (hasQuotaFailure) {
+        alert('浏览器存储空间不足，请清理部分书籍缓存或释放磁盘空间后重试。');
       } else {
         alert('无法导入所选文件，请检查文件是否损坏或符合 EPUB 规范。');
       }
     } catch (err) {
       console.error(`[Home] Failed to import files from ${sourceLabel}:`, err);
-      alert('无法导入文件: ' + (err.message || '未知错误'));
+      if (isQuotaError(err)) {
+        alert('浏览器存储空间不足，请清理部分书籍缓存或释放磁盘空间后重试。');
+      } else {
+        alert('无法导入文件: ' + (err.message || '未知错误'));
+      }
     } finally {
       _isImporting = false;
       btnUpload.innerHTML = originalBtnText;
@@ -499,9 +521,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // ── Annotations Management (Lazy + Paginated) ───────────────────────────
 
-  async function loadAnnotationsSafely(filterType = 'all', forceReload = false) {
+  async function loadAnnotationsSafely(filterType = 'all', forceReload = false, minRenderCount = 0) {
     try {
-      await loadAnnotations(filterType, forceReload);
+      await loadAnnotations(filterType, forceReload, minRenderCount);
     } catch (err) {
       console.warn('[Home] load annotations failed:', err);
     }
@@ -544,6 +566,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     item.dataset.hlId = hl.id || hl.cfi || '';
     item.dataset.cfi = hl.cfi || hl.id || '';
     item.dataset.timestamp = String(hl.timestamp || '');
+    if (isEvictedBook) item.dataset.evicted = 'true';
     item.innerHTML = `
       <div class="annotation-content">
         <div class="annotation-header">
@@ -569,9 +592,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     return item;
   }
 
-  function renderNextAnnotationsPage() {
+  function renderNextAnnotationsPage(minRenderCount = 0) {
     annotationsContainer.querySelector('#btn-load-more-annotations')?.remove();
-    const end = Math.min(_flatAnnotations.length, _renderedAnnotationCount + ANNOTATIONS_PAGE_SIZE);
+    const targetEnd = Math.max(_renderedAnnotationCount + ANNOTATIONS_PAGE_SIZE, minRenderCount);
+    const end = Math.min(_flatAnnotations.length, targetEnd);
     const frag = typeof document.createDocumentFragment === 'function'
       ? document.createDocumentFragment()
       : null;
@@ -592,7 +616,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (frag) annotationsContainer.appendChild(frag);
   }
 
-  async function loadAnnotations(filterType = 'all', forceReload = false) {
+  async function loadAnnotations(filterType = 'all', forceReload = false, minRenderCount = 0) {
     const renderSeq = ++annotationsRenderSeq;
     _annotationsLoaded = true;
     if (forceReload || !_cachedRawHighlights || !_cachedShelfBooks) {
@@ -632,10 +656,32 @@ document.addEventListener('DOMContentLoaded', async () => {
     _renderedAnnotationCount = 0;
     annotationsContainer.innerHTML = '';
     annotationsEmpty.classList.toggle('show', flatAnnotations.length === 0);
-    if (flatAnnotations.length > 0) renderNextAnnotationsPage();
+    if (flatAnnotations.length > 0) renderNextAnnotationsPage(minRenderCount);
   }
 
   // ── Export Annotations & Backup JSON ─────────────────────────────────────
+
+  function _formatLocalDateYmd() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  function _triggerBlobDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    try {
+      document.body.appendChild(a);
+      a.click();
+    } finally {
+      a.remove();
+      const safeSetTimeout = typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+        ? window.setTimeout
+        : (typeof setTimeout === 'function' ? setTimeout : (fn) => fn());
+      safeSetTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  }
 
   const btnExportAll = document.getElementById('btn-export-all');
   if (btnExportAll) {
@@ -657,9 +703,10 @@ document.addEventListener('DOMContentLoaded', async () => {
             md += `## 《${bookContext.title || bookContext.filename || '未知书籍'}》\n\n`;
             md += `*作者：${bookContext.author || '未知'}*\n\n`;
             hls.slice().sort((a, b) => (Number(a.timestamp) || 0) - (Number(b.timestamp) || 0)).forEach((hl) => {
-              const quote = String(hl.text || '').trim().replace(/\n/g, '\n> ');
+              const quote = String(hl.text || '').trim().replace(/\r\n?/g, '\n').replace(/\n/g, '\n> ');
               md += `> ${quote}\n\n`;
-              if (hl.note) md += `**✏️ 笔记**：${String(hl.note).trim()}\n\n`;
+              const trimmedNote = hl.note ? String(hl.note).trim() : '';
+              if (trimmedNote) md += `**✏️ 笔记**：${trimmedNote}\n\n`;
               md += '---\n\n';
             });
             md += '\n\n';
@@ -667,19 +714,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         if (!hasData) { alert('此时还没有可以导出的笔记！'); return; }
         const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `epub_notes_${new Date().toISOString().slice(0, 10)}.md`;
-        try {
-          document.body.appendChild(a);
-          a.click();
-        } finally {
-          a.remove();
-          URL.revokeObjectURL(url);
-        }
+        _triggerBlobDownload(blob, `epub_notes_${_formatLocalDateYmd()}.md`);
       } catch (err) {
         console.warn('[Home] export annotations failed:', err);
+        showToast('导出笔记失败，请重试');
       }
     });
   }
@@ -689,20 +727,48 @@ document.addEventListener('DOMContentLoaded', async () => {
       try {
         const json = await EpubStorage.exportBackupJson();
         const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `epub_reader_backup_${new Date().toISOString().slice(0, 10)}.json`;
-        try {
-          document.body.appendChild(a);
-          a.click();
-        } finally {
-          a.remove();
-          URL.revokeObjectURL(url);
-        }
+        _triggerBlobDownload(blob, `epub_reader_backup_${_formatLocalDateYmd()}.json`);
       } catch (err) {
         console.warn('[Home] export backup failed:', err);
         showToast('备份导出失败');
+      }
+    });
+  }
+
+  if (btnImportBackup && backupFileInput) {
+    btnImportBackup.addEventListener('click', () => backupFileInput.click());
+    backupFileInput.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+      try {
+        const rawText = typeof file.text === 'function'
+          ? await file.text()
+          : new TextDecoder().decode(await file.arrayBuffer());
+        const summary = await EpubStorage.importBackupJson(rawText);
+        _cachedRawHighlights = null;
+        _cachedShelfBooks = null;
+        _annotationsLoaded = false;
+        try {
+          const nextPrefs = await EpubStorage.getPreferences();
+          if (nextPrefs) {
+            currentTheme = nextPrefs.homeTheme || (nextPrefs.theme === 'dark' ? 'dark' : 'light');
+            currentView = nextPrefs.homeView === 'list' ? 'list' : 'grid';
+            setTheme(currentTheme);
+            setView(currentView);
+          }
+        } catch (prefErr) {
+          console.warn('[Home] reload prefs after backup restore failed:', prefErr);
+        }
+        await loadBookshelfSafely();
+        if (document.getElementById('pane-annotations')?.classList.contains('active')) {
+          const activeFilter = document.querySelector('.filter-btn.active');
+          await loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
+        }
+        showToast(`备份恢复成功（${summary?.booksRestored ?? 0} 本书记录）`);
+      } catch (err) {
+        console.warn('[Home] import backup failed:', err);
+        showToast('备份恢复失败：' + (err?.message || '文件格式无效'));
       }
     });
   }
@@ -727,9 +793,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       _syncRefreshTimer = null;
       _needsRefresh = false;
       loadBookshelfSafely();
-      if (document.getElementById('pane-annotations')?.classList.contains('active') || _annotationsLoaded) {
+      if (document.getElementById('pane-annotations')?.classList.contains('active')) {
         const activeFilter = document.querySelector('.filter-btn.active');
         loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
+      } else {
+        _annotationsLoaded = false;
       }
     }, 100);
   }
@@ -765,9 +833,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       _cachedRawHighlights = null;
       _cachedShelfBooks = null;
       loadBookshelfSafely();
-      if (document.getElementById('pane-annotations')?.classList.contains('active') || _annotationsLoaded) {
+      if (document.getElementById('pane-annotations')?.classList.contains('active')) {
         const activeFilter = document.querySelector('.filter-btn.active');
         loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
+      } else {
+        _annotationsLoaded = false;
       }
     }
   });

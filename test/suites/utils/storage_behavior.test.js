@@ -4,6 +4,73 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 
+function buildStoredZip(entries) {
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const dataBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data || '');
+    const lfh = Buffer.alloc(30 + nameBuf.length);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0x0800, 6);
+    lfh.writeUInt16LE(0, 8);
+    lfh.writeUInt32LE(dataBuf.length, 18);
+    lfh.writeUInt32LE(dataBuf.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(lfh, 30);
+    localParts.push(lfh, dataBuf);
+
+    const cd = Buffer.alloc(46 + nameBuf.length);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0x0800, 8);
+    cd.writeUInt16LE(0, 10);
+    cd.writeUInt32LE(dataBuf.length, 20);
+    cd.writeUInt32LE(dataBuf.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    nameBuf.copy(cd, 46);
+    cdParts.push(cd);
+
+    offset += lfh.length + dataBuf.length;
+  }
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+function makeMinimalEpubZip(seed = 1, fileName = 'test.epub') {
+  const entries = [
+    { name: 'META-INF/container.xml', data: Buffer.from('<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>') },
+    { name: 'OEBPS/seed.bin', data: Buffer.from([seed & 0xff, (seed >> 8) & 0xff, 0x45, 0x50]) }
+  ];
+  const fileBuf = buildStoredZip(entries);
+  return {
+    name: fileName,
+    size: fileBuf.byteLength,
+    slice(start = 0, end = fileBuf.byteLength) {
+      const sub = fileBuf.subarray(start, end);
+      return {
+        size: sub.byteLength,
+        async arrayBuffer() {
+          return sub.buffer.slice(sub.byteOffset, sub.byteOffset + sub.byteLength);
+        }
+      };
+    },
+    async arrayBuffer() {
+      return fileBuf.buffer.slice(fileBuf.byteOffset, fileBuf.byteOffset + fileBuf.byteLength);
+    }
+  };
+}
+
 test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
   test.beforeEach(() => {
     if (global.resetAll) global.resetAll();
@@ -294,11 +361,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
   });
 
   test.it('epoch 隔离：删除重导后旧标签页迟到写入被静默阻断', async () => {
-    const fakeFile = {
-      name: 'epoch.epub',
-      size: 6,
-      async arrayBuffer() { return new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 2]).buffer; }
-    };
+    const fakeFile = makeMinimalEpubZip(1, 'epoch.epub');
     const { bookId } = await EpubStorage.importBookFile(fakeFile);
     const oldBook = await EpubStorage.getBookMeta(bookId);
     const oldEpoch = oldBook.epoch;
@@ -323,11 +386,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
   });
 
   test.it('removeBook 单事务原子清空全部 6 表记录', async () => {
-    const fakeFile = {
-      name: 'atomic-del.epub',
-      size: 6,
-      async arrayBuffer() { return new Uint8Array([0x50, 0x4b, 0x03, 0x04, 3, 4]).buffer; }
-    };
+    const fakeFile = makeMinimalEpubZip(3, 'atomic-del.epub');
     const { bookId } = await EpubStorage.importBookFile(fakeFile);
     await EpubStorage.saveCover(bookId, { type: 'cover' });
     await EpubStorage.saveHighlights(bookId, [{ cfi: 'c1', text: 'hi', color: '#ff0', timestamp: 1 }]);
@@ -378,11 +437,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
   });
 
   test.it('getFile 为纯读取操作，不触发 files 写入（零写放大）', async () => {
-    const fakeFile = {
-      name: 'pure.epub',
-      size: 5,
-      async arrayBuffer() { return new Uint8Array([0x50, 0x4b, 0x03, 0x04, 9]).buffer; }
-    };
+    const fakeFile = makeMinimalEpubZip(9, 'pure.epub');
     const { bookId } = await EpubStorage.importBookFile(fakeFile);
     const before = await EpubStorage.getBookMeta(bookId);
     const f = await EpubStorage.getFile(bookId);
@@ -403,19 +458,13 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
   });
 
   test.it('importBookFile 重复导入保留 reader 已更新的真实书名与作者及 epoch', async () => {
-    const fakeFile = {
-      name: 'book.epub', size: 7,
-      async arrayBuffer() { return new Uint8Array([0x50, 0x4b, 0x03, 0x04, 7, 8, 9]).buffer; }
-    };
+    const fakeFile = makeMinimalEpubZip(7, 'book.epub');
     const { bookId } = await EpubStorage.importBookFile(fakeFile);
     await EpubStorage.addRecentBook({ id: bookId, title: '百年孤独', author: '马尔克斯', filename: 'book.epub' });
     const before = await EpubStorage.getBookMeta(bookId);
 
     // 模拟 LRU 淘汰后重导
-    const filler = {
-      name: 'filler.epub', size: 7,
-      async arrayBuffer() { return new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 2, 3]).buffer; }
-    };
+    const filler = makeMinimalEpubZip(11, 'filler.epub');
     await EpubStorage.importBookFile(filler, { skipLRU: true });
     // 确保目标书时间戳更旧再触发 LRU 淘汰
     const db = await EpubStorage.connect();
@@ -443,8 +492,8 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
     try {
       const files = [
         { name: 'note.txt', size: 10 },
-        { name: 'a.epub', size: 6, async arrayBuffer() { return new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 1]).buffer; } },
-        { name: 'b.epub', size: 6, async arrayBuffer() { return new Uint8Array([0x50, 0x4b, 0x03, 0x04, 2, 2]).buffer; } },
+        makeMinimalEpubZip(101, 'a.epub'),
+        makeMinimalEpubZip(102, 'b.epub'),
         { name: 'corrupt.epub', size: 5, async arrayBuffer() { return new Uint8Array([0, 0, 0, 0, 0]).buffer; } }
       ];
       const res = await EpubStorage.importEpubFiles(files);
@@ -633,11 +682,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
   test.it('enforceFileLRU 广播淘汰书籍通知且 getBookMetaBatch 精准批查', async () => {
     const ids = [];
     for (let i = 0; i < 4; i++) {
-      const f = {
-        name: `lru_b_${i}.epub`,
-        size: 6,
-        async arrayBuffer() { return new Uint8Array([0x50, 0x4b, 0x03, 0x04, i, i]).buffer; }
-      };
+      const f = makeMinimalEpubZip(200 + i, `lru_b_${i}.epub`);
       const imported = await EpubStorage.importBookFile(f, { skipLRU: true });
       ids.push(imported.bookId);
       const db = await EpubStorage.connect();
@@ -746,11 +791,135 @@ test.describe('EpubStorage 行为覆盖 (IDB v5)', () => {
   });
 
   test.it('importBookFile 接受有效 Blob 且写入 books 元数据与 files 二进制表', async () => {
-    const fileObj = new File([new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 2, 3, 4])], 'valid_header.epub', { type: 'application/epub+zip' });
+    const fileObj = makeMinimalEpubZip(42, 'valid_header.epub');
     const { bookId } = await EpubStorage.importBookFile(fileObj, { skipLRU: true });
     const meta = await EpubStorage.getBookMeta(bookId);
     const fileRec = await EpubStorage.getFile(bookId);
     assert.equal(meta.hasFile, true);
     assert.ok(fileRec && fileRec.blob);
+  });
+
+  test.it('写事务中途抛错（如 DataCloneError）会显式 abort 事务，旧记录零丢失', async () => {
+    const bookId = 'book_tx_abort';
+    await EpubStorage.saveHighlights(bookId, [{ id: 'h-orig', text: 'Original Safe', color: '#ffeb3b', timestamp: 100 }]);
+    await assert.rejects(
+      () => EpubStorage.updateHighlights(bookId, () => [
+        { id: 'h-bad', text: 'Bad', badFn: () => {} }
+      ]),
+      (err) => err?.name === 'DataCloneError'
+    );
+    const after = await EpubStorage.getHighlights(bookId);
+    assert.equal(after.length, 1);
+    assert.equal(after[0].id, 'h-orig');
+    assert.equal(after[0].text, 'Original Safe');
+  });
+
+  test.it('importBookFile 在磁盘配额满时保留 QuotaExceededError 不吞异常、不漏 unhandledRejection', async () => {
+    const origConnect = EpubStorage.connect;
+    let unhandled = 0;
+    const onUnhandled = () => { unhandled++; };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const realDb = await origConnect.call(EpubStorage);
+      EpubStorage.connect = async () => ({
+        objectStoreNames: realDb.objectStoreNames,
+        transaction(names, mode) {
+          const realTx = realDb.transaction(names, mode);
+          return {
+            objectStore(name) {
+              const os = realTx.objectStore(name);
+              if (name === 'files') {
+                return {
+                  put() {
+                    const err = new Error('Quota exceeded');
+                    err.name = 'QuotaExceededError';
+                    throw err;
+                  }
+                };
+              }
+              return os;
+            },
+            abort() { realTx.abort?.(); },
+            set oncomplete(fn) { realTx.oncomplete = fn; },
+            set onerror(fn) { realTx.onerror = fn; },
+            set onabort(fn) { realTx.onabort = fn; },
+            get error() { return realTx.error; }
+          };
+        }
+      });
+      await assert.rejects(
+        () => EpubStorage.importBookFile(makeMinimalEpubZip(77, 'quota.epub')),
+        (err) => err?.name === 'QuotaExceededError'
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(unhandled, 0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      EpubStorage.connect = origConnect;
+    }
+  });
+
+  test.it('importBookFile 拒绝截断 ZIP 及缺少 META-INF/container.xml 的伪装压缩包', async () => {
+    const truncated = {
+      name: 'truncated.epub',
+      size: 6,
+      async arrayBuffer() { return new Uint8Array([0x50, 0x4b, 0x03, 0x04, 1, 2]).buffer; }
+    };
+    await assert.rejects(() => EpubStorage.importBookFile(truncated), /Invalid EPUB archive/);
+
+    const docxBuf = buildStoredZip([{ name: 'word/document.xml', data: '<w:document/>' }]);
+    const fakeDocx = {
+      name: 'fake.docx.epub',
+      size: docxBuf.byteLength,
+      slice(s = 0, e = docxBuf.byteLength) {
+        const sub = docxBuf.subarray(s, e);
+        return { size: sub.byteLength, async arrayBuffer() { return sub.buffer.slice(sub.byteOffset, sub.byteOffset + sub.byteLength); } };
+      },
+      async arrayBuffer() { return docxBuf.buffer.slice(docxBuf.byteOffset, docxBuf.byteOffset + docxBuf.byteLength); }
+    };
+    await assert.rejects(() => EpubStorage.importBookFile(fakeDocx), /container\.xml|Invalid EPUB archive/i);
+  });
+
+  test.it('importBackupJson 支持全量备份往返恢复并保留本地已缓存文件/封面且校格式', async () => {
+    const f = makeMinimalEpubZip(88, 'cached.epub');
+    const { bookId: cachedId } = await EpubStorage.importBookFile(f, { skipLRU: true });
+    await EpubStorage.saveCover(cachedId, { type: 'cover-blob' });
+    await EpubStorage.addRecentBook({ id: cachedId, title: '本地已存书', author: '作者A', filename: 'cached.epub' });
+    await EpubStorage.addRecentBook({ id: 'remote-only-book', title: '仅记录书', author: '作者B', filename: 'r.epub', hasFile: false });
+    await EpubStorage.saveHighlights(cachedId, [{ id: 'hl-bak', text: 'Backup HL', color: '#a5d6a7', timestamp: 500 }]);
+    await EpubStorage.saveBookmarks('remote-only-book', [{ id: 'p:2:1', cfi: 'p:2:1', chapter: '第二章', progress: 22.5, timestamp: 600 }]);
+    await EpubStorage.savePreferences({ theme: 'sepia', fontSize: 22 });
+
+    const rawBackup = await EpubStorage.exportBackupJson();
+    await EpubStorage.savePreferences({ theme: 'light', fontSize: 16 });
+    await EpubStorage.saveHighlights(cachedId, []);
+    await EpubStorage.removeBook('remote-only-book');
+
+    const summary = await EpubStorage.importBackupJson(rawBackup);
+    assert.ok(summary && summary.booksRestored >= 2);
+    assert.equal((await EpubStorage.getPreferences()).theme, 'sepia');
+    assert.equal((await EpubStorage.getBookMeta(cachedId)).hasFile, true, '本地已有 EPUB 缓存不应被备份丢失');
+    assert.ok(await EpubStorage.getCover(cachedId), '本地封面不应被抹除');
+    assert.equal((await EpubStorage.getBookMeta('remote-only-book')).hasFile, false, '无本地文件记录保持 hasFile=false');
+    assert.equal((await EpubStorage.getHighlights(cachedId))[0].id, 'hl-bak');
+    assert.equal((await EpubStorage.getBookmarks('remote-only-book'))[0].id, 'p:2:1');
+
+    await assert.rejects(() => EpubStorage.importBackupJson('not json'), /JSON|backup/i);
+    await assert.rejects(() => EpubStorage.importBackupJson('{"schema":"other"}'), /backup|schema|books/i);
+  });
+
+  test.it('BroadcastChannel 关闭抛 InvalidStateError 时 _broadcast 自动重建通道并重试', async () => {
+    const ch = EpubStorage._ensureSyncChannel();
+    const received = [];
+    const peer = new BroadcastChannel('epub-reader-sync');
+    peer.onmessage = (ev) => received.push(ev.data);
+    try {
+      ch.close();
+      EpubStorage._broadcast({ type: 'shelf', bookId: 'self-heal' });
+      await new Promise((r) => setImmediate(r));
+      assert.ok(received.some((m) => m && m.bookId === 'self-heal'));
+    } finally {
+      peer.close();
+    }
   });
 });
