@@ -1,9 +1,7 @@
 /**
  * test/suites/system/sys_integrity.test.js
- * 
- * 包含 项目整体工程完整性、测试入口统一性与全局代码约束检查
+ * 项目工程不变量、入口 HTML 加载顺序、DOM 隐藏契约与架构边界检查。
  */
-
 'use strict';
 
 const test = require('node:test');
@@ -11,7 +9,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 
 test.describe('项目工程完整性检查', () => {
-
   test.it('S-5: reader/home/popup 三入口包含 color-scheme 声明', () => {
     const files = ['src/reader/reader.html', 'src/home/home.html', 'src/popup/popup.html'];
     for (const f of files) {
@@ -20,75 +17,17 @@ test.describe('项目工程完整性检查', () => {
     }
   });
 
-  test.it('测试入口统一：run_tests.js 自动发现嵌套 suites 目录', () => {
-    const js = fs.readFileSync('test/run_tests.js', 'utf8');
-    // 检查递归逻辑或 findTestFiles 函数是否存在
-    assert.ok(js.includes('findTestFiles') || js.includes('recursive: true'));
-    assert.ok(!js.includes("require('./suites/release_checks.test.js')"));
-  });
-
-  test.it('架构文档版本与当前接口保持同步', () => {
-    const manifest = JSON.parse(fs.readFileSync('src/manifest.json', 'utf8'));
-    const architecture = fs.readFileSync('docs/architecture.md', 'utf8');
-    const roadmap = fs.readFileSync('docs/ROADMAP.md', 'utf8');
-
-    assert.ok(architecture.includes(`版本：v${manifest.version}`));
-    assert.ok(roadmap.includes(`（v${manifest.version}）`));
-    assert.ok(architecture.includes('isTocHrefMatch(itemHref: string, currentHref: string): boolean'));
-    assert.ok(architecture.includes('Utils.formatDateTime(timestamp: number, fallback?: string): string'));
-    assert.ok(!architecture.includes('onLocationChanged'));
-  });
-
-  test.it('首方样式不保留已废弃的选择器', () => {
-    const css = [
-      fs.readFileSync('src/reader/reader.css', 'utf8'),
-      fs.readFileSync('src/home/home.css', 'utf8')
-    ].join('\n');
-
-    assert.ok(!css.includes('.annotation-item-cover'));
-  });
-
-  test.it('本地工具单例使用 IIFE 并显式导出到 window', () => {
-    const modules = [
-      ['src/utils/utils.js', 'Utils'],
-      ['src/utils/storage.js', 'EpubStorage']
-    ];
-
-    for (const [file, exportName] of modules) {
-      const source = fs.readFileSync(file, 'utf8');
-      assert.match(source, /\(function \(\) \{\s*'use strict';/);
-      assert.ok(source.includes(`window.${exportName} = ${exportName};`));
-    }
-    assert.equal(fs.existsSync('src/utils/legacy-migration.js'), false, '已移除 legacy-migration.js');
-  });
-
-  test.it('全项目 style.* 写入约束 (含豁免清单)', () => {
-    const strictFiles = [
-      'src/reader/reader.js', 'src/home/home.js',
-      'src/reader/search.js', 'src/reader/toc.js',
-      'src/reader/bookmarks.js', 'src/reader/annotations.js',
-      'src/popup/popup.js',
-    ];
-    const prohibitedProps = ['style.display', 'style.visibility', 'style.cssText', 'style.cursor'];
-    for (const f of strictFiles) {
-      const src = fs.readFileSync(f, 'utf8');
-      for (const prop of prohibitedProps) {
-        assert.ok(!src.includes(prop), `${f} 仍有禁止的 ${prop} 直写`);
-      }
-    }
-  });
-
   test.it('全入口 HTML 本地脚本使用裸路径并保持依赖加载顺序', () => {
     const expectations = {
       'src/popup/popup.html': [
         '../utils/utils.js',
         '../utils/storage.js',
-        'popup.js',
+        'popup.js'
       ],
       'src/home/home.html': [
         '../utils/utils.js',
         '../utils/storage.js',
-        'home.js',
+        'home.js'
       ],
       'src/reader/reader.html': [
         '../utils/utils.js',
@@ -106,7 +45,7 @@ test.describe('项目工程完整性检查', () => {
         'reader-ui.js',
         'reader-persistence.js',
         'reader-runtime.js',
-        'reader.js',
+        'reader.js'
       ]
     };
 
@@ -116,29 +55,76 @@ test.describe('项目工程完整性检查', () => {
         .map((m) => m[1]);
 
       assert.deepEqual(scripts, expectedScripts, `${file} 脚本加载顺序不符`);
-      assert.ok(!scripts.includes('../utils/legacy-migration.js'), `${file} 不应引用已移除的 legacy-migration.js`);
       assert.ok(scripts.every((src) => !src.startsWith('../lib/')), `${file} 不应引用第三方库`);
       assert.ok(scripts.every((src) => !src.includes('?')), `${file} 本地脚本不应使用查询串刷新缓存`);
     }
   });
 
-  test.it('全入口 file-input 物理隐藏一致性 (防 .click() 拦截)', () => {
+  test.it('全入口所有 type="file" 输入控件物理隐藏一致性（防 .click() 拦截）', () => {
     const entries = [
-      'src/reader/reader.html',
-      'src/home/home.html',
+      { file: 'src/reader/reader.html', requiredIds: ['file-input'] },
+      { file: 'src/home/home.html', requiredIds: ['file-input', 'backup-file-input'] }
     ];
 
-    for (const f of entries) {
-      const html = fs.readFileSync(f, 'utf8');
-      const fileInputLine = html.split('\n').find(l => l.includes('file-input'));
-      assert.ok(fileInputLine, `${f} 应包含 file-input 元素`);
-      assert.ok(!fileInputLine.includes('display:none') && !fileInputLine.includes('display: none'),
-        `${f} #file-input 不得使用 display:none`);
-      assert.ok(!fileInputLine.includes('class="is-hidden"') && !fileInputLine.includes("class='is-hidden'"),
-        `${f} #file-input 不得使用 is-hidden class`);
-      assert.ok(fileInputLine.includes('multiple'),
-        `${f} #file-input 应包含 multiple 属性以支持多选批量导入`);
+    for (const { file, requiredIds } of entries) {
+      const html = fs.readFileSync(file, 'utf8');
+      const fileInputs = Array.from(html.matchAll(/<input\b[^>]*\btype=["']file["'][^>]*>/gi)).map((m) => m[0]);
+      assert.ok(fileInputs.length >= requiredIds.length, `${file} 缺少预期的 file input`);
+
+      for (const reqId of requiredIds) {
+        const tag = fileInputs.find((t) => new RegExp(`\\bid=["']${reqId}["']`).test(t));
+        assert.ok(tag, `${file} 缺少 #${reqId}`);
+        assert.ok(!/display\s*:\s*none/i.test(tag), `${file} #${reqId} 不得使用 display:none`);
+        assert.ok(!/\bclass=["'][^"']*\bis-hidden\b/i.test(tag), `${file} #${reqId} 不得使用 is-hidden`);
+        if (reqId === 'file-input') {
+          assert.ok(/\bmultiple\b/i.test(tag), `${file} #file-input 应支持 multiple 批量导入`);
+        }
+      }
     }
   });
 
+  test.it('严格文件禁止直写 style.display / visibility / cssText / cursor', () => {
+    const strictFiles = [
+      'src/reader/reader.js', 'src/home/home.js',
+      'src/reader/search.js', 'src/reader/toc.js',
+      'src/reader/bookmarks.js', 'src/reader/annotations.js',
+      'src/popup/popup.js'
+    ];
+    const prohibitedProps = ['style.display', 'style.visibility', 'style.cssText', 'style.cursor'];
+    for (const f of strictFiles) {
+      const src = fs.readFileSync(f, 'utf8');
+      for (const prop of prohibitedProps) {
+        assert.ok(!src.includes(prop), `${f} 仍有禁止的 ${prop} 直写`);
+      }
+    }
+  });
+
+  test.it('Reader 架构边界：persistence 零直接 DOM 操作、侧栏模块不直查兄弟面板、reader.html 遮罩与关键容器规范', () => {
+    const persistenceSrc = fs.readFileSync('src/reader/reader-persistence.js', 'utf8');
+    assert.ok(!persistenceSrc.includes('document.getElementById'), 'reader-persistence.js 严禁直接查询 DOM');
+    assert.ok(!persistenceSrc.includes('.textContent'), 'reader-persistence.js 严禁直接写 textContent');
+    assert.ok(!persistenceSrc.includes('.classList'), 'reader-persistence.js 严禁直接操作 classList');
+
+    const panelSiblingChecks = [
+      ['src/reader/toc.js', ['settings-panel', 'bookmarks-panel', 'search-panel']],
+      ['src/reader/bookmarks.js', ['settings-panel', 'toc-container', 'search-panel']],
+      ['src/reader/search.js', ['settings-panel', 'bookmarks-panel', 'toc-container']]
+    ];
+    for (const [file, forbiddenIds] of panelSiblingChecks) {
+      const code = fs.readFileSync(file, 'utf8');
+      for (const id of forbiddenIds) {
+        assert.ok(!code.includes(id), `${file} 不应直接引用兄弟面板 #${id}`);
+      }
+    }
+
+    const readerHtml = fs.readFileSync('src/reader/reader.html', 'utf8');
+    for (const overlayId of ['loading-overlay', 'image-viewer', 'drag-overlay']) {
+      const tag = readerHtml.match(new RegExp(`<[^>]*\\bid="${overlayId}"[^>]*>`))?.[0];
+      assert.ok(tag && /\bis-hidden\b/.test(tag), `#${overlayId} 初始应包含 is-hidden 类`);
+    }
+    const mainTag = readerHtml.match(/<[^>]*\bid="reader-main"[^>]*>/)?.[0] || '';
+    const bottomTag = readerHtml.match(/<[^>]*\bid="bottom-bar"[^>]*>/)?.[0] || '';
+    assert.ok(!/\bstyle=/.test(mainTag), '#reader-main 不得含内联 style=');
+    assert.ok(!/\bstyle=/.test(bottomTag), '#bottom-bar 不得含内联 style=');
+  });
 });

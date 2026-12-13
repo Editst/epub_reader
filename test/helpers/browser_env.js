@@ -636,12 +636,24 @@ function withPatchedGlobals(patches, fn) {
     originals.set(key, global[key]);
     global[key] = patches[key];
   });
-  try {
-    return fn();
-  } finally {
+  let restored = false;
+  const restore = () => {
+    if (restored) return;
+    restored = true;
     Object.keys(patches).forEach((key) => {
       global[key] = originals.get(key);
     });
+  };
+  try {
+    const res = fn();
+    if (res && typeof res.then === 'function') {
+      return Promise.resolve(res).finally(restore);
+    }
+    restore();
+    return res;
+  } catch (err) {
+    restore();
+    throw err;
   }
 }
 
