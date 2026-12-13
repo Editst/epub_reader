@@ -7,6 +7,8 @@
   const Bookmarks = {
     bookId: '',
     bookEpoch: '',
+    _getBookEpoch: null,
+    book: null,
     renderer: null,
     navigate: null,
     panelController: null,
@@ -38,7 +40,7 @@
           const bms = await EpubStorage.updateBookmarks(
             bookId,
             (current) => (bookId === this.bookId ? current.filter((b) => (b.id || b.cfi) !== id) : false),
-            this.bookEpoch || undefined
+            this.bookEpoch || this._getBookEpoch?.() || undefined
           );
           if (bookId !== this.bookId || !Array.isArray(bms)) return;
           this._cachedBookId = bookId;
@@ -47,7 +49,7 @@
           const loc = this.renderer?.getCurrentLocation?.();
           if (loc && this.panelController?.updateBookmarkButtonState) {
             const tocItem = typeof ReaderRuntime !== 'undefined' && ReaderRuntime.findTocItem
-              ? ReaderRuntime.findTocItem(this.book?.toc || [], loc.href || '')
+              ? ReaderRuntime.findTocItem(this.book?.toc || this.renderer?.book?.toc || [], loc.href || '')
               : null;
             const chapterName = tocItem && ReaderRuntime.getTocItemLabel
               ? ReaderRuntime.getTocItemLabel(tocItem)
@@ -71,12 +73,20 @@
       });
     },
 
+    setBookEpoch(bookEpoch = '', bookId = '') {
+      if (!bookId || bookId === this.bookId) {
+        this.bookEpoch = bookEpoch || '';
+      }
+    },
+
     mount(context) {
       this.init();
       if (!context) return;
+      this.book = context.book || null;
       this.navigate = typeof context.navigate === 'function' ? context.navigate : null;
       this.panelController = context.panelController || null;
-      this.bookEpoch = context.bookEpoch || '';
+      this._getBookEpoch = typeof context.getBookEpoch === 'function' ? context.getBookEpoch : null;
+      this.bookEpoch = context.bookEpoch || this._getBookEpoch?.() || '';
       this.setBook(context.bookId, context.renderer);
       if (this._syncUnsub) {
         this._syncUnsub();
@@ -101,7 +111,9 @@
       const loc = this.renderer?.getCurrentLocation?.();
       if (loc && loc.anchor && this.panelController?.updateBookmarkButtonState) {
         const progress = Number.isFinite(loc.percentage) ? Math.min(1, Math.max(0, loc.percentage / 100)) : null;
-        const tocItem = typeof ReaderRuntime !== 'undefined' ? ReaderRuntime.findTocItem(this.renderer?.book?.toc || [], loc.href || '') : null;
+        const tocItem = typeof ReaderRuntime !== 'undefined'
+          ? ReaderRuntime.findTocItem(this.book?.toc || this.renderer?.book?.toc || [], loc.href || '')
+          : null;
         const chapterName = typeof ReaderRuntime !== 'undefined' ? ReaderRuntime.getTocItemLabel(tocItem) : '';
         const active = await this.isBookmarked(loc.anchor, chapterName, progress);
         if (bookId === this.bookId) {
@@ -162,7 +174,7 @@
             current.sort((a, b) => a.progress - b.progress);
           }
           return current;
-        }, this.bookEpoch || undefined);
+        }, this.bookEpoch || this._getBookEpoch?.() || undefined);
         if (bookId !== this.bookId || !Array.isArray(bookmarks)) return;
         this._cachedBookId = bookId;
         this._cachedBookmarks = bookmarks.slice();
@@ -277,6 +289,8 @@
       this._cachedBookmarks = null;
       this.bookId = '';
       this.bookEpoch = '';
+      this._getBookEpoch = null;
+      this.book = null;
       this.renderer = null;
       this.navigate = null;
       if (this.listEl) this.listEl.innerHTML = '';

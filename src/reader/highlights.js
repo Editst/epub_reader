@@ -12,6 +12,7 @@
   let _renderer = null;
   let _bookId = '';
   let _bookEpoch = '';
+  let _getBookEpoch = null;
   let _currentSelection = null;
   let _activeHighlightId = null;
   let _pendingSelection = null;
@@ -47,7 +48,7 @@
 
   async function syncHighlightSafely(bookId, hlId) {
     const contextSeq = _contextSeq;
-    const epoch = _bookEpoch || undefined;
+    const epoch = _bookEpoch || (_getBookEpoch && bookId === _bookId ? _getBookEpoch() : '') || undefined;
     const desiredRecord = highlights.find((h) => (h.id || h.cfi) === hlId);
     const desired = desiredRecord ? { ...desiredRecord } : null;
     const updated = await Utils.safeWrite(
@@ -170,6 +171,7 @@
 
   function handleSelection(sel) {
     if (!sel || !sel.anchor || !sel.rect) return;
+    closeNotePopup();
     _currentSelection = sel;
     _pendingSelection = sel;
     _activeHighlightId = null;
@@ -420,8 +422,20 @@
         }),
         renderer.on('blank-click', () => {
           if (isCurrentContext(contextSeq, bookId, renderer)) closePanels();
+        }),
+        renderer.on('relocated', () => {
+          if (isCurrentContext(contextSeq, bookId, renderer)) closePanels();
+        }),
+        renderer.on('scroll-activity', () => {
+          if (isCurrentContext(contextSeq, bookId, renderer)) closePanels();
         })
       );
+    }
+  }
+
+  function setBookEpoch(bookEpoch = '', bookId = '') {
+    if (!bookId || bookId === _bookId) {
+      _bookEpoch = bookEpoch || '';
     }
   }
 
@@ -432,7 +446,9 @@
       _syncUnsub = null;
     }
     if (!context) return;
-    setBookDetails(context.bookId, context.renderer, context.bookEpoch || '');
+    _getBookEpoch = typeof context.getBookEpoch === 'function' ? context.getBookEpoch : null;
+    const initialEpoch = context.bookEpoch || (_getBookEpoch ? _getBookEpoch() : '') || '';
+    setBookDetails(context.bookId, context.renderer, initialEpoch);
     if (typeof EpubStorage !== 'undefined' && typeof EpubStorage.subscribeSync === 'function') {
       _syncUnsub = EpubStorage.subscribeSync((msg) => {
         if (msg && msg.type === 'highlights' && msg.bookId && msg.bookId === _bookId) {
@@ -467,6 +483,7 @@
     _clearRendererSubscriptions();
     _bookId = '';
     _bookEpoch = '';
+    _getBookEpoch = null;
     _renderer = null;
     highlights = [];
     closePanels();
@@ -481,6 +498,7 @@
     mount,
     unmount,
     setBookDetails,
+    setBookEpoch,
     closePanels,
     getHighlights: () => highlights.slice()
   };

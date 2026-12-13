@@ -878,4 +878,35 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
 
     renderer.destroy();
   });
+
+  test.it('运行态: mount() 未完成时调用 destroy() 立即 settle 不死锁，且 display 无效目标返回 false', async () => {
+    const sb = createDomSandbox({ width: 800, height: 600 });
+    global.document = sb.hostDoc;
+    global.DOMParser = sb.MockDOMParser;
+    const renderer = EpubRenderer.create(sb.container);
+
+    // 阻止 onload 立即触发，模拟挂载未就绪时即被销毁
+    Object.defineProperty(sb.iframe, 'srcdoc', {
+      configurable: true,
+      get() { return ''; },
+      set() {}
+    });
+    const mountPromise = renderer.mount();
+    renderer.destroy();
+
+    const outcome = await Promise.race([
+      mountPromise.then(() => 'resolved', (err) => `rejected:${err.name}`),
+      new Promise((r) => setTimeout(() => r('hung'), 80))
+    ]);
+    assert.notEqual(outcome, 'hung', 'mount() 在 destroy() 后绝不得永久挂起');
+
+    // 正常实例 display 无效目标应显式返回 false 而非静默 undefined
+    const sb2 = createDomSandbox({ width: 800, height: 600 });
+    global.document = sb2.hostDoc;
+    const r2 = EpubRenderer.create(sb2.container);
+    await r2.loadBook(createFakeBook([{ href: 'ch0.xhtml', html: '<body><p>hi</p></body>' }]));
+    assert.equal(await r2.display('missing.xhtml'), false);
+    assert.equal(await r2.display(0), true);
+    r2.destroy();
+  });
 });

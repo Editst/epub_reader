@@ -651,4 +651,131 @@ test.describe('ReaderRuntime', () => {
     assert.equal(s.isLayoutStable, false);
     assert.equal(s.isResizing, false);
   });
+
+  test.it('去重后缀 #2 的 target 可正常解析且 display 返回 false 时自动回退首章避免白屏；首开消费 target 后剥离 URL', async () => {
+    assert.equal(ReaderRuntime.resolveTargetToNative({ spine: [{}, {}, {}, {}, {}] }, 'r:4:10:25#2'), 'r:4:10:25');
+
+    const renderer = createFakeRenderer({
+      onDisplay(t) {
+        // 模拟无效 target 返回 false
+        if (t === 'broken-target') return false;
+        return true;
+      }
+    });
+    // 覆盖 createFakeRenderer 默认 return target 为支持 false 返回值
+    renderer.display = async (target) => {
+      renderer.displays.push(target);
+      return target !== 'broken-target';
+    };
+
+    let bookADestroyed = false;
+    const bookA = {
+      metadata: { title: 'BookA' },
+      spine: [{ index: 0, zipPath: 'a0.xhtml' }],
+      async getCoverBlob() { return null; },
+      destroy() { bookADestroyed = true; }
+    };
+
+    let openCall = 0;
+    global.EpubBook = {
+      async open() {
+        openCall++;
+        if (openCall === 2) throw new Error('corrupt book B');
+        return bookA;
+      }
+    };
+    global.EpubRenderer = { create() { return renderer; } };
+    EpubStorage.touchBookOpened = async () => {};
+
+    const origReplaceState = global.window?.history?.replaceState;
+    const origSearch = global.window?.location?.search;
+    const replacedUrls = [];
+    if (!global.window.history) global.window.history = {};
+    global.window.history.replaceState = (_s, _t, u) => replacedUrls.push(u);
+    if (!global.window.location) global.window.location = {};
+    global.window.location.search = '?bookId=book-a&target=r%3A0%3A1%3A2%232';
+
+    try {
+      const { state, runtime } = createHarness();
+      EpubStorage.getFile = async () => ({ data: new Uint8Array([1]), filename: 'a.epub' });
+      await runtime.loadFileByBookId('book-a', { targetCfi: 'broken-target' });
+      assert.equal(renderer.displays.includes(null), true, 'display(target) 返回 false 时应自动回退 display(null) 防白屏');
+      assert.ok(replacedUrls.some((u) => u.includes('bookId=book-a') && !u.includes('target=')), '首开定位后应清除 URL 中的 &target=');
+
+      // 读 A 书期间打开损坏 B 书：B 书预检失败不应销毁 A 书
+      await assert.rejects(() => runtime.openBook(new Uint8Array([2]), 'book-b', 'bad.epub'), /corrupt book B/);
+      assert.equal(bookADestroyed, false, '打开坏书 B 失败时不应提前销毁已打开的 A 书');
+      assert.equal(state.book, bookA);
+    } finally {
+      if (origReplaceState) global.window.history.replaceState = origReplaceState;
+      if (origSearch !== undefined) global.window.location.search = origSearch;
+    }
+  });
+
+  test.it('openBook 中途取消会销毁孤儿 nativeBook；external-link-click 仅安全打开外链；prev() 仅跨章回退变暗', async () => {
+    let orphanDestroyed = false;
+    let resolveOpenBook;
+    const bookOpenPromise = new Promise((res) => { resolveOpenBook = res; });
+    const renderer = createFakeRenderer();
+    global.EpubBook = {
+      open() { return bookOpenPromise; }
+    };
+    global.EpubRenderer = { create() { return renderer; } };
+    EpubStorage.touchBookOpened = async () => {};
+
+    const origWindowOpen = global.window.open;
+    const openedLinks = [];
+    global.window.open = (...args) => openedLinks.push(args);
+
+    try {
+      const { ui, runtime, state } = createHarness();
+      let dimCalls = [];
+      ui.setReaderDimmed = (v) => dimCalls.push(v);
+
+      const p = runtime.openBook(new Uint8Array([1]), 'b-orphan', 'orphan.epub');
+      await new Promise((r) => setTimeout(r, 15));
+      runtime.cancelPendingLoad();
+      resolveOpenBook({
+        metadata: { title: 'Orphan' },
+        spine: [{ index: 0, zipPath: 'c0.xhtml' }],
+        destroy() { orphanDestroyed = true; }
+      });
+      await assert.rejects(() => p, (err) => err?.name === 'AbortError');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(orphanDestroyed, true, '提前取消 openBook 时已异步解析的 nativeBook 应被 destroy() 释放');
+
+      // 测 external-link-click 与 prev() dimmed
+      const r2 = createFakeRenderer();
+      global.EpubBook = {
+        async open() {
+          return {
+            metadata: { title: 'Live' },
+            spine: [{ index: 0, zipPath: 'c0.xhtml' }, { index: 1, zipPath: 'c1.xhtml' }],
+            async getCoverBlob() { return null; },
+            destroy() {}
+          };
+        }
+      };
+      global.EpubRenderer = { create() { return r2; } };
+      await runtime.openBook(new Uint8Array([2]), 'b-live', 'live.epub');
+      r2.emit('external-link-click', { href: 'https://example.com/ref' });
+      r2.emit('external-link-click', { href: 'javascript:alert(1)' });
+      assert.deepEqual(openedLinks, [['https://example.com/ref', '_blank', 'noopener,noreferrer']]);
+
+      // 第 0 章第 1 页 prev() 不应变暗；第 1 章第 1 页跨章 prev() 才应先变暗防闪烁
+      dimCalls = [];
+      r2.setCurrentLocation({ anchor: 'p:0:0', spineIndex: 0, page: 1, total: 2 });
+      await runtime.prev();
+      assert.equal(dimCalls.includes(true), false, '第 0 章第 1 页不应误闪暗屏');
+
+      await new Promise((r) => setTimeout(r, 170)); // wait nav debounce
+      dimCalls = [];
+      r2.setCurrentLocation({ anchor: 'p:1:0', spineIndex: 1, page: 1, total: 2 });
+      await runtime.prev();
+      assert.equal(dimCalls[0], true, '跨章回退上一章末页应先变暗防闪现首页');
+      assert.equal(state.navLock === true || state.navLock === false, true);
+    } finally {
+      global.window.open = origWindowOpen;
+    }
+  });
 });

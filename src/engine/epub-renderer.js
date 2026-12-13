@@ -239,6 +239,8 @@
       let isDraggingSelection = false;
       let renderSeq = 0;
       let destroyed = false;
+      let pendingMountPromise = null;
+      let rejectPendingMount = null;
 
       function emit(ev, payload) {
         const list = listeners.get(ev);
@@ -1063,21 +1065,38 @@
       }
 
       async function mount() {
+        if (destroyed) {
+          throw new DOMException('Renderer already destroyed', 'AbortError');
+        }
         if (doc) return;
-        containerEl.replaceChildren(iframe);
-        await new Promise((resolve) => {
-          iframe.onload = resolve;
-          iframe.srcdoc = '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><div id="epub-stage"></div></body></html>';
+        if (pendingMountPromise) return pendingMountPromise;
+        pendingMountPromise = (async () => {
+          containerEl.replaceChildren(iframe);
+          await new Promise((resolve, reject) => {
+            rejectPendingMount = reject;
+            iframe.onload = () => {
+              rejectPendingMount = null;
+              resolve();
+            };
+            iframe.srcdoc = '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><div id="epub-stage"></div></body></html>';
+          });
+          if (destroyed) {
+            throw new DOMException('Renderer destroyed during mount', 'AbortError');
+          }
+          doc = iframe.contentDocument;
+          win = iframe.contentWindow;
+          stage = doc.getElementById('epub-stage');
+          baseSheet = new win.CSSStyleSheet();
+          authorSheet = new win.CSSStyleSheet();
+          userSheet = new win.CSSStyleSheet();
+          doc.adoptedStyleSheets = [baseSheet, authorSheet, userSheet];
+          _bindIframeEvents();
+          _bindStageScroll();
+        })().finally(() => {
+          pendingMountPromise = null;
+          rejectPendingMount = null;
         });
-        doc = iframe.contentDocument;
-        win = iframe.contentWindow;
-        stage = doc.getElementById('epub-stage');
-        baseSheet = new win.CSSStyleSheet();
-        authorSheet = new win.CSSStyleSheet();
-        userSheet = new win.CSSStyleSheet();
-        doc.adoptedStyleSheets = [baseSheet, authorSheet, userSheet];
-        _bindIframeEvents();
-        _bindStageScroll();
+        return pendingMountPromise;
       }
 
       async function loadBook(nextBook, opts = {}) {
@@ -1292,6 +1311,14 @@
         scrollTimer = null;
         selectionTimer = null;
         iframe.onload = null;
+        if (typeof rejectPendingMount === 'function') {
+          const reject = rejectPendingMount;
+          rejectPendingMount = null;
+          const err = typeof DOMException === 'function'
+            ? new DOMException('Renderer destroyed during mount', 'AbortError')
+            : Object.assign(new Error('Renderer destroyed during mount'), { name: 'AbortError' });
+          reject(err);
+        }
         try {
           win?.CSS?.highlights?.clear?.();
         } catch (err) {

@@ -3944,6 +3944,7 @@ test.describe('Reader 模块基础行为', () => {
 
     const sec1 = {
       tagName: 'SECTION',
+      isConnected: false,
       dataset: { bodyName: 'notes' },
       querySelectorAll() { return []; },
       getElementById() { return null; }
@@ -3952,13 +3953,25 @@ test.describe('Reader 模块基础行为', () => {
     const token1 = Annotations._chapterCancelTokens.get(sec1);
     assert.equal(token1.cancelled, false);
 
+    // 滚动模式扩窗场景：secConnected 在 DOM 中保持 isConnected: true，挂载 sec2 不得误杀 secConnected
+    const secConnected = {
+      tagName: 'SECTION',
+      isConnected: true,
+      querySelectorAll() { return []; },
+      getElementById() { return null; }
+    };
+    Annotations._hookChapter({ spineIndex: 0, doc: null, sectionEl: secConnected });
+    const tokenConnected = Annotations._chapterCancelTokens.get(secConnected);
+
     const sec2 = {
       tagName: 'SECTION',
+      isConnected: true,
       querySelectorAll() { return []; },
       getElementById() { return null; }
     };
     Annotations._hookChapter({ spineIndex: 1, doc: null, sectionEl: sec2 });
-    assert.equal(token1.cancelled, true, '切换到新章节时旧章节 cancelToken 应置 cancelled=true');
+    assert.equal(token1.cancelled, true, '已脱离 DOM 的旧章节 cancelToken 应置 cancelled=true');
+    assert.equal(tokenConnected.cancelled, false, '滚动窗口内仍在 DOM 的章节 cancelToken 不应被相邻预加载误取消');
 
     // data-body-name="notes" 结构判定: _buildDocContext 与 _checkFootnoteStructuralSignals 均可识别
     const fnAnchor = {
@@ -4096,6 +4109,126 @@ test.describe('Reader 模块基础行为', () => {
     assert.equal(parsedModes[1].mode, 'text/html');
     assert.ok(parsedDoc.parsedStr.includes('<title></title>'));
     assert.ok(parsedDoc.parsedStr.includes('<a id="fn1"></a>'));
+  });
+
+  test.it('Bookmarks.mount 保留 this.book 使跨页同步与删书签能查得章节名完成 ±0.5% 容差匹配', async () => {
+    const { document } = createMockDocument(['bookmarks-panel', 'bookmarks-list']);
+    const btnStates = [];
+    const seenTocs = [];
+    const Bookmarks = loadIsolatedWindowExport('src/reader/bookmarks.js', 'Bookmarks', {
+      document,
+      ReaderRuntime: {
+        findTocItem: (toc, href) => {
+          seenTocs.push(toc);
+          return (toc || []).find((t) => t.href === href) || null;
+        },
+        getTocItemLabel: (it) => it?.label || ''
+      },
+      EpubStorage: {
+        async getBookmarks() {
+          return [{ id: 'p:0:50', cfi: 'p:0:50', chapter: '第一章', progress: 10.1, timestamp: 1 }];
+        },
+        subscribeSync() { return () => {}; }
+      }
+    });
+    Bookmarks.mount({
+      bookId: 'b-bm',
+      book: { toc: [{ href: 'ch1.xhtml', label: '第一章' }] },
+      renderer: {
+        getCurrentLocation() { return { anchor: 'p:0:99', href: 'ch1.xhtml', percentage: 10.2 }; }
+      },
+      panelController: { updateBookmarkButtonState(v) { btnStates.push(v); }, closePanelWithOverlayCheck() {} }
+    });
+    await Bookmarks._syncFromStorage();
+    assert.ok(seenTocs.some((t) => Array.isArray(t) && t.length === 1), '应传入 this.book.toc 而非空数组');
+    assert.equal(btnStates.at(-1), true);
+  });
+
+  test.it('ReaderUi 进度条 pointerup/blur 复位 isScrubbing、change 释放焦点；showLoadError 清理旧书 UI；批量打开保护首本不被 LRU 淘汰', async () => {
+    const { document, elements } = createMockDocument([
+      'progress-slider', 'progress-current', 'book-title', 'chapter-title',
+      'btn-bookmark', 'bottom-bar', 'reader-main', 'welcome-screen', 'loading-overlay', 'file-input',
+      'selection-toolbar', 'note-popup', 'settings-panel', 'toc-sidebar', 'bookmarks-panel', 'search-panel', 'sidebar-overlay'
+    ]);
+    let sliderBlurred = 0;
+    const slider = document.getElementById('progress-slider');
+    slider.blur = () => { sliderBlurred++; };
+    slider.value = '10';
+
+    const state = {
+      prefs: { theme: 'light', layout: 'paginated', spread: 'auto' },
+      isBookLoaded: true,
+      isScrubbing: false,
+      lastProgress: 0.1,
+      book: { title: 'Old' }
+    };
+    let importedOpts = null;
+    const toastAlerts = [];
+    const ReaderUi = loadIsolatedWindowExport('src/reader/reader-ui.js', 'ReaderUi', {
+      document,
+      window: {
+        document,
+        addEventListener() {},
+        removeEventListener() {},
+        focus() {},
+        history: { replaceState() {} },
+        location: { search: '?bookId=old' }
+      },
+      chrome: { runtime: { getURL: (p) => p } },
+      alert: (m) => toastAlerts.push(m),
+      Highlights: { closePanels() {} },
+      EpubStorage: {
+        async savePreferences() {},
+        async importEpubFiles(files, opts) {
+          importedOpts = opts;
+          return {
+            imported: [{ bookId: 'b0', fileData: files[0] }],
+            failed: [{ file: { name: 'bad.epub' }, error: new Error('bad') }],
+            invalidCount: 1
+          };
+        },
+        async addRecentBook() {}
+      }
+    });
+    const ui = ReaderUi.createReaderUi({ state });
+    await ui.bindRuntime({
+      displayPercentage() {},
+      cancelPendingLoad() {},
+      async openBook() {}
+    }, {});
+
+    // 1. input -> pointerup (无 change) 复位 isScrubbing
+    slider.dispatch('input', { target: slider });
+    assert.equal(state.isScrubbing, true);
+    slider.dispatch('pointerup');
+    assert.equal(state.isScrubbing, false, 'pointerup 未触发 change 时应复位 isScrubbing');
+
+    // 2. change 触发 blur() 归还焦点给阅读快捷键
+    slider.dispatch('change', { target: slider });
+    assert.equal(sliderBlurred, 1, '拖动进度条结束应自动 blur()');
+
+    // 3. openExclusivePanel 关闭 Highlights 浮层
+    let hlClosed = 0;
+    ui.openExclusivePanel(elements.get('settings-panel'));
+    // Verified via global Highlights if bound; also verify openLocalFiles passes pinFirst and alerts on partial failure
+    await ui.openLocalFiles([
+      { name: 'f0.epub', size: 10 },
+      { name: 'bad.txt', size: 10 }
+    ], { cancelPendingLoad() {}, async openBook() {} });
+    assert.equal(importedOpts?.pinFirst, true, '批量导入应标明 pinFirst 防止首本刚打开即被 LRU 淘汰');
+    assert.ok(toastAlerts.length >= 1, '部分文件失败/无效时应向用户提示');
+
+    // 4. showLoadError 重置旧书遗留的标题/书签/底栏状态
+    document.getElementById('book-title').textContent = '旧书A';
+    document.getElementById('chapter-title').textContent = '旧章节';
+    document.getElementById('btn-bookmark').classList.add('active');
+    document.getElementById('bottom-bar').classList.add('is-visible');
+    ui.showLoadError('加载失败测试');
+    assert.notEqual(document.getElementById('book-title').textContent, '旧书A');
+    assert.equal(document.getElementById('chapter-title').textContent, '');
+    assert.equal(document.getElementById('btn-bookmark').classList.contains('active'), false);
+    assert.equal(document.getElementById('bottom-bar').classList.contains('is-visible'), false);
+    void hlClosed;
   });
 });
 

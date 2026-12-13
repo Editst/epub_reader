@@ -711,8 +711,17 @@
       }
 
       if (imported.length > 0 && !options.skipLRU) {
+        const protectedIds = [];
+        if (options.pinFirst && imported[0]?.bookId) {
+          protectedIds.push(imported[0].bookId);
+        }
+        if (Array.isArray(options.pinBookIds)) {
+          for (const id of options.pinBookIds) {
+            if (id) protectedIds.push(id);
+          }
+        }
         try {
-          await this.enforceFileLRU(options.maxCachedFiles || 10);
+          await this.enforceFileLRU(options.maxCachedFiles || 10, protectedIds.length > 0 ? protectedIds : null);
         } catch (err) {
           console.warn('[Storage] enforceFileLRU after batch import failed:', err);
         }
@@ -758,7 +767,7 @@
      * LRU 只扫描 books 表（绝不触碰 files 大表二进制 Blob），
      * 驱逐时仅删除 files 记录并置 books.hasFile = false，保留进度/标注/书签/封面。
      */
-    async enforceFileLRU(maxCount = 10) {
+    async enforceFileLRU(maxCount = 10, protectedBookIds = null) {
       const db = await this.connect();
       const tx = db.transaction([STORES.books, STORES.files], 'readwrite');
       const done = _txDone(tx, 'enforceFileLRU');
@@ -773,13 +782,20 @@
         return;
       }
 
-      cached.sort((a, b) => {
+      const protectedSet = protectedBookIds
+        ? new Set(Array.isArray(protectedBookIds) || protectedBookIds instanceof Set ? protectedBookIds : [protectedBookIds])
+        : null;
+      const pinned = protectedSet ? cached.filter((b) => protectedSet.has(b.id)) : [];
+      const unpinned = protectedSet ? cached.filter((b) => !protectedSet.has(b.id)) : cached;
+
+      unpinned.sort((a, b) => {
         const aTs = Math.max(Number(a.fileTs) || 0, Number(a.lastOpened) || 0);
         const bTs = Math.max(Number(b.fileTs) || 0, Number(b.lastOpened) || 0);
         return bTs - aTs;
       });
 
-      const toEvict = cached.slice(maxCount);
+      const keepUnpinned = Math.max(0, maxCount - pinned.length);
+      const toEvict = unpinned.slice(keepUnpinned);
       for (const item of toEvict) {
         filesStore.delete(item.id);
         item.hasFile = false;

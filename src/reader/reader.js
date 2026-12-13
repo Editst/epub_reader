@@ -81,16 +81,25 @@
     persistence.mount();
     await runtime.mount();
 
-    const unsubscribeDeletion = EpubStorage.subscribeBookDeletion((deletedBookId) => {
-      if (!runtime.discardDeletedBook(deletedBookId)) return;
-      ui.showLoadError('这本书已从书架删除。若要继续阅读，请重新导入 EPUB 文件。');
-    });
+    let unsubscribeDeletion = null;
+    const attachDeletionSub = () => {
+      if (unsubscribeDeletion) return;
+      unsubscribeDeletion = EpubStorage.subscribeBookDeletion((deletedBookId) => {
+        if (!runtime.discardDeletedBook(deletedBookId)) return;
+        ui.showLoadError('这本书已从书架删除。若要继续阅读，请重新导入 EPUB 文件。');
+      });
+    };
+    attachDeletionSub();
 
     window.addEventListener('pagehide', () => {
       if (typeof unsubscribeDeletion === 'function') {
         unsubscribeDeletion();
+        unsubscribeDeletion = null;
       }
-    }, { once: true });
+    });
+    window.addEventListener('pageshow', (e) => {
+      if (e?.persisted) attachDeletionSub();
+    });
 
     // ── URL 参数启动：bookId → 直接从缓存打开 ────────────────────────────────
     const params      = new URLSearchParams(window.location.search);

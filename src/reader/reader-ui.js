@@ -244,6 +244,11 @@
       showLoading(false);
       setReaderDimmed(false);
       if (dom.welcomeScreen) dom.welcomeScreen.classList.add('is-hidden');
+      if (dom.bookTitleEl) dom.bookTitleEl.textContent = 'EPUB Reader';
+      document.title = 'EPUB Reader';
+      if (dom.chapterTitleEl) dom.chapterTitleEl.textContent = '';
+      updateBookmarkButtonState(false);
+      if (dom.bottomBar) dom.bottomBar.classList.remove('is-visible');
       const rm = dom.readerMain;
       if (!rm) return;
 
@@ -536,6 +541,9 @@
 
     function openExclusivePanel(panelElement) {
       if (!panelElement) return;
+      if (typeof Highlights !== 'undefined' && Highlights.closePanels) {
+        Highlights.closePanels();
+      }
       _sharedSidebarPanels().forEach((panel) => {
         if (panel !== panelElement && panel.classList.contains('open')) {
           panel.classList.remove('open');
@@ -679,12 +687,18 @@
 
     function bindProgress() {
       if (!dom.progressSlider) return;
+      const clearScrubbing = () => {
+        state.isScrubbing = false;
+      };
       dom.progressSlider.addEventListener('input', (e) => {
         state.isScrubbing = true;
         if (dom.progressCurrent) {
           dom.progressCurrent.textContent = parseFloat(e.target.value).toFixed(1) + '%';
         }
       });
+      dom.progressSlider.addEventListener('pointerup', clearScrubbing);
+      dom.progressSlider.addEventListener('keyup', clearScrubbing);
+      dom.progressSlider.addEventListener('blur', clearScrubbing);
       dom.progressSlider.addEventListener('change', (e) => {
         state.isScrubbing = false;
         if (!state.book) {
@@ -693,9 +707,11 @@
           if (dom.progressCurrent) {
             dom.progressCurrent.textContent = resetPercent + '%';
           }
+          dom.progressSlider.blur?.();
           return;
         }
         if (_runtime) _runtime.displayPercentage(parseFloat(e.target.value));
+        dom.progressSlider.blur?.();
       });
       dom.progressSlider.addEventListener('keydown', (e) => {
         if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
@@ -937,10 +953,14 @@
         showLoading(true);
         let firstResult = null;
         if (typeof EpubStorage.importEpubFiles === 'function') {
-          const batch = await EpubStorage.importEpubFiles(fileList, { maxCachedFiles: 10 });
+          const batch = await EpubStorage.importEpubFiles(fileList, { maxCachedFiles: 10, pinFirst: true });
           if (batch.imported && batch.imported.length > 0) {
             const first = batch.imported[0];
             firstResult = { res: first, file: first.fileData || fileList[0] };
+          }
+          const failedCount = (batch.failed?.length || 0) + (batch.invalidCount || 0);
+          if (firstResult && failedCount > 0 && typeof alert === 'function') {
+            alert(`已打开首本电子书，另有 ${failedCount} 个文件导入失败或格式无效。`);
           }
         } else {
           for (const file of fileList) {
@@ -1072,6 +1092,7 @@
       unmount,
       cancelReflow,
       bindRuntime,
+      openLocalFiles,
       setReaderVisible,
       clearReaderError,
       setBookTitle,

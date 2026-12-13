@@ -496,4 +496,49 @@ test.describe('Highlights 核心行为', () => {
     assert.equal(toolbar.classList.contains('flip'), true);
     assert.equal(parseFloat(toolbar.style.top), 286);
   });
+
+  test.it('翻页 relocated / scroll-activity 自动关闭浮层；选中新文本时先关闭已打开的笔记弹窗', async () => {
+    const { Highlights, elements, renderer } = loadHighlights([]);
+    await Highlights.setBookDetails('book-1', renderer);
+    const toolbar = elements.get('selection-toolbar');
+    const notePopup = elements.get('note-popup');
+
+    renderer.emit('selected', {
+      anchor: 'r:0:1:4',
+      s: 0,
+      o: 1,
+      e: 4,
+      text: 'abc',
+      rect: { top: 200, bottom: 220, left: 100, width: 30 }
+    });
+    assert.equal(toolbar.classList.contains('show'), true);
+
+    renderer.emit('scroll-activity', {});
+    assert.equal(toolbar.classList.contains('show'), false, '滚动后工具栏应自动关闭');
+
+    renderer.emit('selected', {
+      anchor: 'r:0:5:9',
+      s: 0,
+      o: 5,
+      e: 9,
+      text: 'def',
+      rect: { top: 200, bottom: 220, left: 100, width: 30 }
+    });
+    await elements.get('btn-add-note').dispatch('click');
+    assert.equal(notePopup.classList.contains('show'), true);
+
+    renderer.emit('selected', {
+      anchor: 'r:0:10:15',
+      s: 0,
+      o: 10,
+      e: 15,
+      text: 'new',
+      rect: { top: 240, bottom: 260, left: 100, width: 30 }
+    });
+    assert.equal(notePopup.classList.contains('show'), false, '划选新文本时应关闭已打开的笔记弹窗');
+    assert.equal(toolbar.classList.contains('show'), true);
+
+    renderer.emit('relocated', { spineIndex: 1, offset: 0 });
+    assert.equal(toolbar.classList.contains('show'), false, '翻页/跳转后工具栏应自动关闭');
+  });
 });

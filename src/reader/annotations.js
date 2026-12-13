@@ -88,6 +88,14 @@ const _EMPTY_ANCHOR_BOUNDARY_TAGS = new Set(['hr', 'h1', 'h2', 'h3', 'h4', 'h5',
 const _FOOTNOTE_SECTION_CACHE_LIMIT = 5;
 const _DOCUMENT_POSITION_DISCONNECTED = 1;
 const _DOCUMENT_POSITION_PRECEDING = 2;
+const _MEDIA_PLACEHOLDERS = Object.freeze({
+  img: '[插图]',
+  picture: '[插图]',
+  svg: '[插图]',
+  math: '[公式]',
+  video: '[媒体]',
+  audio: '[媒体]'
+});
 const _POPUP_BLOCKED_TAGS = new Set([
   'script', 'style', 'template', 'iframe', 'frame', 'frameset', 'object', 'embed',
   'applet', 'link', 'meta', 'base', 'form', 'input', 'button', 'textarea',
@@ -424,10 +432,28 @@ function _sanitizePopupHtml(html) {
 
   template.innerHTML = stripped;
   const root = template.content;
+  const removedBlocked = new Set();
   root.querySelectorAll('*').forEach((el) => {
+    let anc = el.parentNode;
+    while (anc && anc !== root) {
+      if (removedBlocked.has(anc)) return;
+      anc = anc.parentNode;
+    }
     const tagName = String(el.tagName || '').toLowerCase();
     if (_POPUP_BLOCKED_TAGS.has(tagName)) {
-      el.remove();
+      removedBlocked.add(el);
+      const placeholder = _MEDIA_PLACEHOLDERS[tagName];
+      const ownerDoc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+      const textNode = placeholder && ownerDoc && typeof ownerDoc.createTextNode === 'function'
+        ? ownerDoc.createTextNode(placeholder)
+        : null;
+      if (textNode && typeof el.replaceWith === 'function') {
+        el.replaceWith(textNode);
+      } else if (textNode && el.parentNode && typeof el.parentNode.replaceChild === 'function') {
+        el.parentNode.replaceChild(textNode, el);
+      } else {
+        el.remove();
+      }
       return;
     }
     Array.from(el.attributes || []).forEach((attr) => {
@@ -503,7 +529,7 @@ const Annotations = {
   _targetIdIndex: new Map(),
   _rendererOffs: [],
   _chapterCancelTokens: new WeakMap(),
-  _activeCancelToken: null,
+  _activeSectionTokens: new Map(),
 
   // ── Initialisation ──────────────────────────────────────────────────────────
 
@@ -557,7 +583,7 @@ const Annotations = {
           const doc = element.ownerDocument;
           const sectionKey = chapterEl || doc;
           const cancelToken = (sectionKey && this._chapterCancelTokens.get(sectionKey)) || { cancelled: false };
-          this.showFootnote(
+          Promise.resolve(this.showFootnote(
             fnHref,
             {
               doc,
@@ -568,7 +594,26 @@ const Annotations = {
             },
             cancelToken,
             mountCtx
-          );
+          )).then((shown) => {
+            if (shown || cancelToken?.cancelled || !this._isCurrentContext(mountCtx)) return;
+            const nav = this.navigate || ((t) => mountCtx.renderer?.display?.(t));
+            if (typeof nav !== 'function') return;
+            const parsed = _parseHref(fnHref);
+            let fallbackTarget = fnHref;
+            if (!parsed.sectionHref && parsed.fragmentId && spineIndex >= 0) {
+              fallbackTarget = { spineIndex, fragment: parsed.fragmentId };
+            } else if (spineItem?.zipPath && typeof this.book?.resolveHref === 'function') {
+              const resolved = this.book.resolveHref(spineItem.zipPath, fnHref);
+              if (resolved && resolved.spineIndex >= 0) {
+                fallbackTarget = { spineIndex: resolved.spineIndex, fragment: resolved.fragment || '' };
+              }
+            }
+            Promise.resolve(nav(fallbackTarget)).catch((err) => {
+              console.warn('[Annotations] footnote fallback navigation failed:', fnHref, err);
+            });
+          }).catch((err) => {
+            console.warn('[Annotations] showFootnote click failed:', fnHref, err);
+          });
         })
       );
     }
@@ -576,10 +621,7 @@ const Annotations = {
 
   unmount() {
     this._contextSeq++;
-    if (this._activeCancelToken) {
-      this._activeCancelToken.cancelled = true;
-      this._activeCancelToken = null;
-    }
+    this._cancelAllSectionTokens();
     this._clearRendererListeners();
     this.book = null;
     this.renderer = null;
@@ -607,11 +649,19 @@ const Annotations = {
   setBook(book) {
     if (this.book !== book) {
       this._contextSeq++;
+      this._cancelAllSectionTokens();
       this.close();
       this._clearSectionCache();
       this._targetIdIndex.clear();
     }
     this.book = book;
+  },
+
+  _cancelAllSectionTokens() {
+    for (const token of this._activeSectionTokens.values()) {
+      token.cancelled = true;
+    }
+    this._activeSectionTokens.clear();
   },
 
   _currentContext() {
@@ -1298,12 +1348,20 @@ const Annotations = {
       link.classList.add(_FN_CSS_CLASS);
     }
 
-    if (this._activeCancelToken) {
-      this._activeCancelToken.cancelled = true;
+    const sectionKey = sectionEl || doc;
+    for (const [trackedKey, trackedToken] of this._activeSectionTokens.entries()) {
+      if (trackedKey !== sectionKey && (trackedKey?.isConnected === false || trackedKey?.defaultView === null)) {
+        trackedToken.cancelled = true;
+        this._activeSectionTokens.delete(trackedKey);
+      }
     }
     const token = { cancelled: false };
-    this._activeCancelToken = token;
-    this._chapterCancelTokens.set(sectionEl || doc, token);
+    if (sectionKey) {
+      const prevToken = this._activeSectionTokens.get(sectionKey);
+      if (prevToken) prevToken.cancelled = true;
+      this._chapterCancelTokens.set(sectionKey, token);
+      this._activeSectionTokens.set(sectionKey, token);
+    }
   },
   };
 
