@@ -16,6 +16,9 @@
   const DB_NAME = 'EpubReaderDB';
   const DB_VERSION = 7;
   const SYNC_CHANNEL_NAME = 'epub-reader-sync';
+  const DEFAULT_FILE_LRU_MAX_BYTES = 512 * 1024 * 1024;
+  const DEFAULT_FILE_LRU_MIN_COUNT = 10;
+  const DEFAULT_FILE_LRU_MAX_COUNT = 200;
   const LEGACY_KV_KEYS = Object.freeze([
     'migrated_v5',
     'migrated_anchor_v1',
@@ -798,13 +801,14 @@
       const matchedBook = contentHash ? await this.findBookByContentHash(contentHash) : null;
       const bookId = matchedBook?.id || await this.generateBookId(file.name, file);
       const filename = file.name || '';
+      const fileSize = Number.isFinite(file.size) && file.size >= 0 ? Math.floor(file.size) : 0;
       const now = Date.now();
 
       await this._runReadWriteTx([STORES.files, STORES.books], `importBookFile:${bookId}`, async (tx) => {
         const filesStore = tx.objectStore(STORES.files);
         const booksStore = tx.objectStore(STORES.books);
 
-        filesStore.put({ bookId, filename, blob: file, timestamp: now });
+        filesStore.put({ bookId, filename, blob: file, size: fileSize, timestamp: now });
 
         const existing = await _reqToPromise(booksStore.get(bookId));
         const base = this._normalizeBookRecord(existing, bookId) || this._createDefaultBookRecord(bookId);
@@ -817,6 +821,7 @@
           title,
           author: base.author || '',
           filename,
+          fileSize,
           ...(contentHash ? { contentHash } : {}),
           lastOpened: now,
           hasFile: true,
@@ -827,7 +832,7 @@
       });
 
       if (!options?.skipLRU) {
-        await this.enforceFileLRU(10);
+        await this.enforceFileLRU(options?.lruOptions ?? null);
       }
       this._broadcast({ type: 'shelf', bookId });
       return { bookId, filename, fileData: file };
@@ -865,7 +870,8 @@
           }
         }
         try {
-          await this.enforceFileLRU(options.maxCachedFiles || 10, protectedIds.length > 0 ? protectedIds : null);
+          const lruArg = Number.isFinite(options.maxCachedFiles) ? options.maxCachedFiles : (options.lruOptions ?? null);
+          await this.enforceFileLRU(lruArg, protectedIds.length > 0 ? protectedIds : null);
         } catch (err) {
           console.warn('[Storage] enforceFileLRU after batch import failed:', err);
         }
@@ -911,7 +917,20 @@
      * LRU 只扫描 books 表（绝不触碰 files 大表二进制 Blob），
      * 驱逐时仅删除 files 记录并置 books.hasFile = false，保留进度/标注/书签/封面。
      */
-    async enforceFileLRU(maxCount = 10, protectedBookIds = null) {
+    async enforceFileLRU(limitOrOptions = null, protectedBookIds = null) {
+      const isCountOnly = typeof limitOrOptions === 'number' && Number.isFinite(limitOrOptions);
+      const opts = (!isCountOnly && this._isRecord(limitOrOptions)) ? limitOrOptions : {};
+      const maxCount = isCountOnly
+        ? Math.max(0, Math.floor(limitOrOptions))
+        : (Number.isFinite(opts.maxCount) ? Math.max(0, Math.floor(opts.maxCount)) : DEFAULT_FILE_LRU_MAX_COUNT);
+      const minCount = isCountOnly
+        ? maxCount
+        : (Number.isFinite(opts.minCount) ? Math.max(0, Math.floor(opts.minCount)) : DEFAULT_FILE_LRU_MIN_COUNT);
+      const maxBytes = isCountOnly
+        ? Infinity
+        : (Number.isFinite(opts.maxBytes) ? Math.max(0, opts.maxBytes) : DEFAULT_FILE_LRU_MAX_BYTES);
+      const effectiveProtected = protectedBookIds ?? opts.protectedBookIds ?? null;
+
       const evictedIds = await this._runReadWriteTx([STORES.books, STORES.files], 'enforceFileLRU', async (tx) => {
         const booksStore = tx.objectStore(STORES.books);
         const filesStore = tx.objectStore(STORES.files);
@@ -919,10 +938,14 @@
         const cached = (Array.isArray(allBooks) ? allBooks : [])
           .filter((b) => b && b.id && b.hasFile === true);
 
-        if (cached.length <= maxCount) return [];
+        if (cached.length <= minCount && cached.length <= maxCount) {
+          if (isCountOnly) return [];
+          const totalBytes = cached.reduce((sum, b) => sum + (Number.isFinite(b.fileSize) && b.fileSize > 0 ? b.fileSize : 0), 0);
+          if (totalBytes <= maxBytes || cached.length <= minCount) return [];
+        }
 
-        const protectedSet = protectedBookIds
-          ? new Set(Array.isArray(protectedBookIds) || protectedBookIds instanceof Set ? protectedBookIds : [protectedBookIds])
+        const protectedSet = effectiveProtected
+          ? new Set(Array.isArray(effectiveProtected) || effectiveProtected instanceof Set ? effectiveProtected : [effectiveProtected])
           : null;
         const pinned = protectedSet ? cached.filter((b) => protectedSet.has(b.id)) : [];
         const unpinned = protectedSet ? cached.filter((b) => !protectedSet.has(b.id)) : cached;
@@ -933,8 +956,27 @@
           return bTs - aTs;
         });
 
-        const keepUnpinned = Math.max(0, maxCount - pinned.length);
-        const toEvict = unpinned.slice(keepUnpinned);
+        let toEvict = [];
+        if (isCountOnly) {
+          const keepUnpinned = Math.max(0, maxCount - pinned.length);
+          toEvict = unpinned.slice(keepUnpinned);
+        } else {
+          let keptCount = pinned.length;
+          let keptBytes = pinned.reduce((sum, b) => sum + (Number.isFinite(b.fileSize) && b.fileSize > 0 ? b.fileSize : 0), 0);
+          for (const item of unpinned) {
+            const itemSize = Number.isFinite(item.fileSize) && item.fileSize > 0 ? item.fileSize : 0;
+            const withinCountCap = keptCount < maxCount;
+            const belowMinFloor = keptCount < minCount;
+            const withinByteBudget = keptBytes + itemSize <= maxBytes;
+            if (withinCountCap && (belowMinFloor || withinByteBudget)) {
+              keptCount++;
+              keptBytes += itemSize;
+            } else {
+              toEvict.push(item);
+            }
+          }
+        }
+
         for (const item of toEvict) {
           filesStore.delete(item.id);
           item.hasFile = false;
@@ -946,6 +988,7 @@
       if (evictedIds.length > 0) {
         this._broadcast({ type: 'shelf', evicted: evictedIds });
       }
+      return evictedIds;
     },
 
     // ── Atomic Delete & Backup ───────────────────────────────────────────────

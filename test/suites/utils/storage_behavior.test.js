@@ -559,6 +559,27 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     }
   });
 
+  test.it('enforceFileLRU 字节预算模式记录 fileSize，按 maxBytes/minCount/maxCount 淘汰超额旧书', async () => {
+    const f1 = makeMinimalEpubZip(101, 'b1.epub');
+    const f2 = makeMinimalEpubZip(102, 'b2.epub');
+    const f3 = makeMinimalEpubZip(103, 'b3.epub');
+    const r1 = await EpubStorage.importBookFile(f1, { skipLRU: true });
+    await new Promise((r) => setTimeout(r, 2));
+    const r2 = await EpubStorage.importBookFile(f2, { skipLRU: true });
+    await new Promise((r) => setTimeout(r, 2));
+    const r3 = await EpubStorage.importBookFile(f3, { skipLRU: true });
+
+    const m1 = await EpubStorage.getBookMeta(r1.bookId);
+    assert.equal(m1.fileSize, f1.size);
+
+    // 预算刚好容纳最新两本 (f3 + f2)，minCount=1、maxCount=10：淘汰最旧的 b1
+    const evicted = await EpubStorage.enforceFileLRU({ maxBytes: f2.size + f3.size, minCount: 1, maxCount: 10 });
+    assert.deepEqual(evicted, [r1.bookId]);
+    assert.equal(await EpubStorage.hasFile(r1.bookId), false);
+    assert.equal(await EpubStorage.hasFile(r2.bookId), true);
+    assert.equal(await EpubStorage.hasFile(r3.bookId), true);
+  });
+
   test.it('enforceFileLRU 零扫描 files 大表、支持 protectedBookIds/pinFirst、按 max(fileTs, lastOpened) 淘汰并广播', async () => {
     const ids = [];
     for (let i = 0; i < 4; i++) {

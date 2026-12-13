@@ -953,7 +953,7 @@
             }
           }
           if (firstResult && typeof EpubStorage.enforceFileLRU === 'function') {
-            await EpubStorage.enforceFileLRU(10);
+            await EpubStorage.enforceFileLRU();
           }
         }
         if (firstResult) {
