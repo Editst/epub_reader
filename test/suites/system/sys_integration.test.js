@@ -19,7 +19,7 @@ test.describe('系统集成：完整阅读会话', () => {
     const id = 'book_integration_test';
     await EpubStorage.addRecentBook({id, title:'集成测试', filename:'test.epub'});
     await EpubStorage.savePosition(id, 'epubcfi(/6/2)', 10.5);
-    await EpubStorage.saveReadingTime(id, 300);
+    await EpubStorage.addReadingTime(id, 300);
     
     const m = await EpubStorage.getBookMeta(id);
     assert.equal(m.pos.cfi, 'epubcfi(/6/2)');
@@ -31,15 +31,15 @@ test.describe('系统集成：完整阅读会话', () => {
     await EpubStorage.addRecentBook({id, title:'T', filename:'f.epub'});
     await EpubStorage.savePosition(id, 'cfi', 50);
     await EpubStorage.removeBook(id);
-    assert.equal((await EpubStorage.getRecentBooks()).length, 0);
+    assert.equal((await EpubStorage.getShelfSnapshot()).length, 0);
     assert.equal(await EpubStorage.getBookMeta(id), null);
   });
 
   test.it('bookMeta 数据持久化与生命周期端到端', async () => {
     const id = 'meta_test';
-    await EpubStorage.saveBookMeta(id, {
-      pos: { cfi: 'epubcfi(/6/10)', percentage: 10, timestamp: 123 },
-      time: 999
+    await EpubStorage.flushSessionBundle(id, {
+      pos: { cfi: 'epubcfi(/6/10)', percentage: 10, observedAt: 123 },
+      readingSeconds: 999
     });
 
     // 触发读取并验证结构完整性

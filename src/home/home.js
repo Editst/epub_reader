@@ -438,9 +438,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   async function loadBookshelf() {
     const renderSeq = ++bookshelfRenderSeq;
-    const books = typeof EpubStorage.getShelfSnapshot === 'function'
-      ? await EpubStorage.getShelfSnapshot()
-      : await EpubStorage.getRecentBooks();
+    const books = await EpubStorage.getShelfSnapshot();
     if (renderSeq !== bookshelfRenderSeq) return;
 
     bookCount.textContent = `(${books.length})`;
@@ -600,9 +598,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (forceReload || !_cachedRawHighlights || !_cachedShelfBooks) {
       const [allHighlights, shelfBooks] = await Promise.all([
         EpubStorage.getAllHighlights() || {},
-        typeof EpubStorage.getShelfSnapshot === 'function'
-          ? EpubStorage.getShelfSnapshot()
-          : EpubStorage.getRecentBooks()
+        EpubStorage.getShelfSnapshot()
       ]);
       if (renderSeq !== annotationsRenderSeq) return;
       _cachedRawHighlights = allHighlights;
@@ -646,9 +642,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     btnExportAll.addEventListener('click', async () => {
       try {
         const allHighlights = await EpubStorage.getAllHighlights() || {};
-        const shelfBooks = typeof EpubStorage.getShelfSnapshot === 'function'
-          ? await EpubStorage.getShelfSnapshot()
-          : await EpubStorage.getRecentBooks();
+        const shelfBooks = await EpubStorage.getShelfSnapshot();
         const bookMetaMap = {};
         for (const b of shelfBooks) bookMetaMap[b.id] = b;
         await enrichBookMetaMap(bookMetaMap, Object.keys(allHighlights));

@@ -123,8 +123,11 @@ test.describe('LegacyMigration v4 → v5 迁移器', () => {
     const now = Date.now();
     await EpubStorage.connect();
     const epubBytes = new Uint8Array(buildEdgeCasesEpub());
-    await EpubStorage.storeFile('mig.epub', epubBytes, 'book-mig');
-    await EpubStorage.saveBookIdentity('book-mig', { title: '测试书', author: '作者' });
+    const db = await EpubStorage.connect();
+    const tx = db.transaction(['files', 'books'], 'readwrite');
+    tx.objectStore('files').put({ bookId: 'book-mig', filename: 'mig.epub', blob: epubBytes, timestamp: now });
+    tx.objectStore('books').put({ id: 'book-mig', title: '测试书', author: '作者', filename: 'mig.epub', hasFile: true, fileTs: now, epoch: 'ep-mig', pos: null, time: 0, speed: { sampledSeconds: 0, sampledProgress: 0, contentUnitCount: null, contentUnitVersion: 0 } });
+    await new Promise((res) => { tx.oncomplete = res; });
     await EpubStorage.saveBookIdentity('book-evicted', { title: '已淘汰书', author: '作者' });
 
     await EpubStorage.saveHighlights('book-mig', [

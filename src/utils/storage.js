@@ -4,7 +4,7 @@
  *
  * IndexedDB Schema (EpubReaderDB, version = 5):
  *   - kv         (keyPath: 'key')                 preferences / migrated_v5 / migrated_anchor_v1 / backups
- *   - books      (keyPath: 'id', idx: by_lastOpened) { id, title, author, filename, lastOpened, hasFile, fileTs, epoch, pos, time, speed }
+ *   - books      (keyPath: 'id')                  { id, title, author, filename, lastOpened, hasFile, fileTs, epoch, pos, time, speed }
  *   - highlights (keyPath: ['bookId', 'id'], idx: by_bookId, by_timestamp)
  *   - bookmarks  (keyPath: ['bookId', 'id'], idx: by_bookId)
  *   - covers     (keyPath: 'bookId')              { bookId, blob }
@@ -17,7 +17,6 @@
   const DB_NAME = 'EpubReaderDB';
   const DB_VERSION = 5;
   const SYNC_CHANNEL_NAME = 'epub-reader-sync';
-  const THEME_MIRROR_KEY = 'epub_reader_theme_mirror';
   const DEFAULT_PREFERENCES = Object.freeze({
     theme:           'light',
     homeTheme:       null,
@@ -124,8 +123,7 @@
             db.createObjectStore(STORES.kv, { keyPath: 'key' });
           }
           if (!db.objectStoreNames.contains(STORES.books)) {
-            const booksStore = db.createObjectStore(STORES.books, { keyPath: 'id' });
-            booksStore.createIndex('by_lastOpened', 'lastOpened', { unique: false });
+            db.createObjectStore(STORES.books, { keyPath: 'id' });
           }
           if (!db.objectStoreNames.contains(STORES.highlights)) {
             const hlStore = db.createObjectStore(STORES.highlights, { keyPath: ['bookId', 'id'] });
@@ -140,8 +138,7 @@
             db.createObjectStore(STORES.covers, { keyPath: 'bookId' });
           }
           if (!db.objectStoreNames.contains(STORES.files)) {
-            const filesStore = db.createObjectStore(STORES.files, { keyPath: 'bookId' });
-            filesStore.createIndex('by_filename', 'filename', { unique: false });
+            db.createObjectStore(STORES.files, { keyPath: 'bookId' });
           }
         };
 
@@ -272,35 +269,6 @@
       });
     },
 
-    _writeThemeMirror(prefs) {
-      if (!this._isRecord(prefs) || typeof localStorage === 'undefined') return;
-      try {
-        const current = this._readThemeMirror();
-        const next = {
-          theme: prefs.theme || current.theme || 'light',
-          homeTheme: prefs.homeTheme !== undefined ? prefs.homeTheme : (current.homeTheme ?? null),
-          customBg: prefs.customBg || current.customBg || '#ffffff',
-          customText: prefs.customText || current.customText || '#333333'
-        };
-        localStorage.setItem(THEME_MIRROR_KEY, JSON.stringify(next));
-      } catch (err) {
-        console.warn('[Storage] write theme mirror failed:', err);
-      }
-    },
-
-    _readThemeMirror() {
-      if (typeof localStorage === 'undefined') return {};
-      try {
-        const raw = localStorage.getItem(THEME_MIRROR_KEY);
-        if (!raw) return {};
-        const parsed = JSON.parse(raw);
-        return this._isRecord(parsed) ? parsed : {};
-      } catch (err) {
-        console.warn('[Storage] read theme mirror failed:', err);
-        return {};
-      }
-    },
-
     // ── Preferences ──────────────────────────────────────────────────────────
 
     async savePreferences(prefs) {
@@ -314,7 +282,6 @@
       const updated = { ...current, ...prefs };
       store.put({ key: 'preferences', value: updated });
       await done;
-      this._writeThemeMirror(updated);
       this._broadcast({ type: 'prefs', prefs: updated });
       return updated;
     },
@@ -383,16 +350,6 @@
       return books.slice(0, 20);
     },
 
-    async removeRecentBook(bookId) {
-      if (!bookId) return;
-      const db = await this.connect();
-      const tx = db.transaction(STORES.books, 'readwrite');
-      const done = _txDone(tx, `removeRecentBook:${bookId}`);
-      tx.objectStore(STORES.books).delete(bookId);
-      await done;
-      this._broadcast({ type: 'shelf', bookId });
-    },
-
     // ── Book Meta (pos, time, speed, epoch) ──────────────────────────────────
 
     async getBookMeta(bookId) {
@@ -419,14 +376,6 @@
         map[id] = this._normalizeBookRecord(recs[i], id);
       });
       return map;
-    },
-
-    async saveBookMeta(bookId, meta, expectedEpoch = undefined) {
-      if (!bookId || !this._isRecord(meta)) return undefined;
-      return this._mutateBookRecord(bookId, expectedEpoch, (current) => {
-        const normalized = this._normalizeBookRecord({ ...current, ...meta, id: bookId }, bookId);
-        return normalized;
-      });
     },
 
     async touchBookOpened(bookId, expectedEpoch = undefined) {
@@ -471,33 +420,7 @@
       });
     },
 
-    async getPosition(bookId) {
-      const meta = await this.getBookMeta(bookId);
-      return meta ? (meta.pos || null) : null;
-    },
-
-    async removePosition(bookId, expectedEpoch = undefined) {
-      if (!bookId) return;
-      await this._mutateBookRecord(bookId, expectedEpoch, (current) => {
-        current.pos = null;
-        return current;
-      }, false);
-    },
-
     // ── Reading Time & Speed ─────────────────────────────────────────────────
-
-    async getReadingTime(bookId) {
-      const meta = await this.getBookMeta(bookId);
-      return meta ? (meta.time || 0) : 0;
-    },
-
-    async saveReadingTime(bookId, seconds, expectedEpoch = undefined) {
-      if (!bookId) return;
-      await this._mutateBookRecord(bookId, expectedEpoch, (current) => {
-        current.time = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
-        return current;
-      });
-    },
 
     async addReadingTime(bookId, seconds, expectedEpoch = undefined) {
       if (!bookId || !Number.isFinite(seconds) || seconds <= 0) return undefined;
@@ -508,14 +431,6 @@
         return current;
       });
       return updated ? updated.time : undefined;
-    },
-
-    async removeReadingTime(bookId, expectedEpoch = undefined) {
-      if (!bookId) return;
-      await this._mutateBookRecord(bookId, expectedEpoch, (current) => {
-        current.time = 0;
-        return current;
-      }, false);
     },
 
     async saveReadingSpeed(bookId, speedPatch, expectedEpoch = undefined) {
@@ -548,12 +463,6 @@
         return current;
       });
       return updated ? updated.speed : undefined;
-    },
-
-    async getReadingSpeed(bookId) {
-      const meta = await this.getBookMeta(bookId);
-      if (!meta || !meta.speed) return this._createDefaultSpeed();
-      return { ...meta.speed };
     },
 
     async flushSessionBundle(bookId, bundle = {}, expectedEpoch = undefined) {
@@ -610,10 +519,6 @@
       return updated;
     },
 
-    async removeBookMeta(bookId) {
-      return this.removeRecentBook(bookId);
-    },
-
     // ── Highlights ───────────────────────────────────────────────────────────
 
     _normalizeRecordWithKey(item, bookId) {
@@ -651,41 +556,10 @@
       return this._updateBookChildRecords(STORES.highlights, bookId, mutator, expectedEpoch, 'highlights');
     },
 
-    async removeHighlights(bookId) {
-      if (!bookId) return;
-      await this._replaceBookChildRecords(STORES.highlights, bookId, [], undefined, 'highlights');
-    },
-
-    async getAllHighlights(options = {}) {
+    async getAllHighlights() {
       const db = await this.connect();
       const tx = db.transaction(STORES.highlights, 'readonly');
-      const store = tx.objectStore(STORES.highlights);
-      let rows;
-      if (Number.isFinite(options.limit) || Number.isFinite(options.offset)) {
-        const offset = Math.max(0, options.offset || 0);
-        const limit = Number.isFinite(options.limit) && options.limit > 0 ? options.limit : Infinity;
-        const idx = store.index('by_timestamp');
-        rows = await new Promise((resolve, reject) => {
-          const out = [];
-          let skipped = 0;
-          const req = idx.openCursor(null, options.order === 'asc' ? 'next' : 'prev');
-          req.onsuccess = (e) => {
-            const cursor = e.target.result;
-            if (!cursor) return resolve(out);
-            if (skipped < offset) {
-              skipped++;
-              cursor.continue();
-              return;
-            }
-            out.push(cursor.value);
-            if (out.length >= limit) return resolve(out);
-            cursor.continue();
-          };
-          req.onerror = () => reject(req.error);
-        });
-      } else {
-        rows = await _reqToPromise(store.getAll());
-      }
+      const rows = await _reqToPromise(tx.objectStore(STORES.highlights).getAll());
 
       const result = {};
       for (const raw of (Array.isArray(rows) ? rows : [])) {
@@ -721,11 +595,6 @@
       return this._updateBookChildRecords(STORES.bookmarks, bookId, mutator, expectedEpoch, 'bookmarks');
     },
 
-    async removeBookmarks(bookId) {
-      if (!bookId) return;
-      await this._replaceBookChildRecords(STORES.bookmarks, bookId, [], undefined, 'bookmarks');
-    },
-
     // ── Covers ───────────────────────────────────────────────────────────────
 
     async saveCover(bookId, blob, expectedEpoch = undefined) {
@@ -754,27 +623,19 @@
       return rec ? rec.blob : null;
     },
 
-    async removeCover(bookId) {
-      if (!bookId) return;
-      const db = await this.connect();
-      const tx = db.transaction(STORES.covers, 'readwrite');
-      const done = _txDone(tx, `removeCover:${bookId}`);
-      tx.objectStore(STORES.covers).delete(bookId);
-      await done;
-    },
-
     // ── Files & Import & LRU ─────────────────────────────────────────────────
 
-    async _readHeaderBytes(file) {
-      if (typeof file.slice === 'function') {
-        const slice = file.slice(0, 4);
-        if (typeof slice.arrayBuffer === 'function') return new Uint8Array(await slice.arrayBuffer());
-        if (slice instanceof ArrayBuffer) return new Uint8Array(slice);
-        if (ArrayBuffer.isView(slice)) return new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength);
+    async _readPrefixBytes(data, maxBytes) {
+      if (!data) return null;
+      if (typeof data.slice === 'function') {
+        const sliced = data.slice(0, maxBytes);
+        if (typeof sliced.arrayBuffer === 'function') return new Uint8Array(await sliced.arrayBuffer());
+        if (sliced instanceof ArrayBuffer) return new Uint8Array(sliced);
+        if (ArrayBuffer.isView(sliced)) return new Uint8Array(sliced.buffer, sliced.byteOffset, sliced.byteLength);
       }
-      if (typeof file.arrayBuffer === 'function') return new Uint8Array((await file.arrayBuffer()).slice(0, 4));
-      if (file instanceof ArrayBuffer) return new Uint8Array(file.slice(0, 4));
-      if (ArrayBuffer.isView(file)) return new Uint8Array(file.buffer, file.byteOffset, Math.min(file.byteLength, 4));
+      if (typeof data.arrayBuffer === 'function') return new Uint8Array((await data.arrayBuffer()).slice(0, maxBytes));
+      if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(0, maxBytes));
+      if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, Math.min(data.byteLength, maxBytes));
       return null;
     },
 
@@ -782,7 +643,7 @@
       if (!file) throw new Error('No file provided');
       if (file.size === 0) throw new Error('Invalid EPUB archive');
 
-      const headerBytes = await this._readHeaderBytes(file);
+      const headerBytes = await this._readPrefixBytes(file, 4);
       if (!headerBytes || headerBytes.length < 4 ||
           headerBytes[0] !== 0x50 || headerBytes[1] !== 0x4b ||
           headerBytes[2] !== 0x03 || headerBytes[3] !== 0x04) {
@@ -860,32 +721,6 @@
       return { imported, failed, invalidCount };
     },
 
-    async storeFile(filename, data, bookId, options = {}) {
-      if (!filename || !data || !bookId) return;
-      const now = Date.now();
-      const db = await this.connect();
-      const tx = db.transaction([STORES.files, STORES.books], 'readwrite');
-      const done = _txDone(tx, `storeFile:${bookId}`);
-      tx.objectStore(STORES.files).put({ bookId, filename, blob: data, timestamp: now });
-      const booksStore = tx.objectStore(STORES.books);
-      const existing = await _reqToPromise(booksStore.get(bookId));
-      const base = this._normalizeBookRecord(existing, bookId) || this._createDefaultBookRecord(bookId);
-      booksStore.put({
-        ...base,
-        id: bookId,
-        filename: filename || base.filename,
-        hasFile: true,
-        fileTs: now,
-        epoch: existing?.epoch || _newEpoch()
-      });
-      await done;
-
-      if (!options?.skipLRU) {
-        await this.enforceFileLRU(10);
-      }
-      this._broadcast({ type: 'shelf', bookId });
-    },
-
     async getFile(bookId) {
       if (!bookId) return null;
       const db = await this.connect();
@@ -917,21 +752,6 @@
         console.warn('[Storage] hasFile error:', bookId, e);
         return false;
       }
-    },
-
-    async removeFile(bookId) {
-      if (!bookId) return;
-      const db = await this.connect();
-      const tx = db.transaction([STORES.files, STORES.books], 'readwrite');
-      const done = _txDone(tx, `removeFile:${bookId}`);
-      tx.objectStore(STORES.files).delete(bookId);
-      const booksStore = tx.objectStore(STORES.books);
-      const book = await _reqToPromise(booksStore.get(bookId));
-      if (book) {
-        book.hasFile = false;
-        booksStore.put(book);
-      }
-      await done;
     },
 
     /**
@@ -1030,29 +850,14 @@
 
     async generateBookId(filename, data) {
       if (!data) throw new Error('No data provided for bookId generation');
-      let chunk;
-      if (typeof data.slice === 'function') {
-        const sliced = data.slice(0, 65536);
-        if (typeof sliced.arrayBuffer === 'function') chunk = await sliced.arrayBuffer();
-        else if (sliced instanceof ArrayBuffer) chunk = sliced;
-        else if (ArrayBuffer.isView(sliced)) {
-          chunk = sliced.buffer.slice(sliced.byteOffset, sliced.byteOffset + sliced.byteLength);
-        }
-      }
-      if (!chunk && typeof data.arrayBuffer === 'function') {
-        chunk = (await data.arrayBuffer()).slice(0, 65536);
-      } else if (!chunk && data instanceof ArrayBuffer) {
-        chunk = data.slice(0, 65536);
-      } else if (!chunk && ArrayBuffer.isView(data)) {
-        chunk = data.buffer.slice(data.byteOffset, data.byteOffset + Math.min(data.byteLength, 65536));
-      }
-      if (!chunk) throw new Error('Unsupported data format for generateBookId');
+      const chunkBytes = await this._readPrefixBytes(data, 65536);
+      if (!chunkBytes) throw new Error('Unsupported data format for generateBookId');
 
       const enc = new TextEncoder();
       const nameBytes = enc.encode(filename || '');
-      const combined = new Uint8Array(nameBytes.length + chunk.byteLength);
+      const combined = new Uint8Array(nameBytes.length + chunkBytes.byteLength);
       combined.set(nameBytes, 0);
-      combined.set(new Uint8Array(chunk), nameBytes.length);
+      combined.set(chunkBytes, nameBytes.length);
       const hashBuffer = await crypto.subtle.digest('SHA-256', combined);
       const hex = Array.from(new Uint8Array(hashBuffer))
         .slice(0, 16)

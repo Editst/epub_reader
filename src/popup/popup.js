@@ -93,17 +93,9 @@ document.addEventListener('DOMContentLoaded', () => {
   recentList.addEventListener('click', onRecentListClick);
 
   async function loadRecentBooks(renderSeq) {
-    let books = [];
-    let metaMap = {};
-    if (typeof EpubStorage.getShelfSnapshot === 'function') {
-      books = (await EpubStorage.getShelfSnapshot()).slice(0, 20);
-      for (const b of books) metaMap[b.id] = b;
-    } else {
-      books = await EpubStorage.getRecentBooks();
-      if (books.length > 0 && typeof EpubStorage.getBookMetaBatch === 'function') {
-        metaMap = await EpubStorage.getBookMetaBatch(books.map((b) => b.id)).catch(() => ({}));
-      }
-    }
+    const books = (await EpubStorage.getShelfSnapshot()).slice(0, 20);
+    const metaMap = {};
+    for (const b of books) metaMap[b.id] = b;
     if (renderSeq !== recentBooksRenderSeq) return;
     if (books.length === 0) {
       showEmptyState();

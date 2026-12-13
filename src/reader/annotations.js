@@ -157,24 +157,18 @@ function _sectionFilename(href) {
 }
 
 function _resolveRelativeSectionHref(baseHref, href) {
-  const rawTarget = _parseHref(href).sectionHref.replace(/\\/g, '/');
-  if (!rawTarget) return '';
-  if (/^[a-z][a-z0-9+.-]*:/i.test(rawTarget)) return _normalizeSectionHref(rawTarget);
-  if (rawTarget.startsWith('/')) return _normalizeSectionHref(rawTarget);
-
+  const raw = _parseHref(href).sectionHref.replace(/\\/g, '/');
+  if (!raw) return '';
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw) || raw.startsWith('/')) return _normalizeSectionHref(raw);
   const base = _normalizeSectionHref(baseHref);
-  if (!base) return _normalizeSectionHref(rawTarget);
-
+  if (!base) return _normalizeSectionHref(raw);
   const parts = base.split('/');
   parts.pop();
-  rawTarget.split('/').forEach((part) => {
-    if (!part || part === '.') return;
-    if (part === '..') {
-      parts.pop();
-      return;
-    }
-    parts.push(part);
-  });
+  for (const part of raw.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') parts.pop();
+    else parts.push(part);
+  }
   return parts.join('/');
 }
 
@@ -189,8 +183,7 @@ function _lookupSpineIndex(ctx, sectionHref) {
   index = _asSpineIndex(ctx.spineIndexesByHref?.get(relativeHref));
   if (index >= 0) return index;
 
-  const filename = _sectionFilename(sectionHref);
-  return _asSpineIndex(ctx.spineIndexesByFilename?.get(filename));
+  return _asSpineIndex(ctx.spineIndexesByFilename?.get(_sectionFilename(sectionHref)));
 }
 
 function _isCrossDocumentTargetBeforeSource(ctx, sectionHref) {
@@ -200,31 +193,11 @@ function _isCrossDocumentTargetBeforeSource(ctx, sectionHref) {
   return targetIndex >= 0 && targetIndex < currentIndex;
 }
 
-function _readContentsSectionIndex(contents) {
-  return _asSpineIndex(
-    contents?.spineIndex ??
-    contents?.sectionIndex ??
-    contents?.section?.index ??
-    contents?.index
-  );
-}
-
-function _readContentsSectionHref(contents) {
-  return _normalizeSectionHref(
-    contents?.zipPath ??
-    contents?.section?.zipPath ??
-    contents?.section?.href ??
-    contents?.href ??
-    contents?.location?.href ??
-    ''
-  );
-}
-
 const _bookSpineCache = new WeakMap();
 
 function _indexSpineContext(ctx, book, contents) {
-  ctx.currentSpineIndex = _readContentsSectionIndex(contents);
-  ctx.currentSpineHref = _readContentsSectionHref(contents);
+  ctx.currentSpineIndex = _asSpineIndex(contents?.spineIndex ?? contents?.sectionIndex);
+  ctx.currentSpineHref = _normalizeSectionHref(contents?.zipPath ?? contents?.href ?? '');
 
   if (!book) return;
   let cached = _bookSpineCache.get(book);
@@ -243,17 +216,12 @@ function _indexSpineContext(ctx, book, contents) {
         const index = _asSpineIndex(section?.index);
         const sectionIndex = index >= 0 ? index : i;
         byHref.set(href, sectionIndex);
-        if (!hrefByIndex.has(sectionIndex)) {
-          hrefByIndex.set(sectionIndex, href);
-        }
+        if (!hrefByIndex.has(sectionIndex)) hrefByIndex.set(sectionIndex, href);
 
         const filename = _sectionFilename(href);
         if (filename) {
           const previous = byFilename.get(filename);
-          byFilename.set(
-            filename,
-            previous === undefined || previous === sectionIndex ? sectionIndex : -1
-          );
+          byFilename.set(filename, previous === undefined || previous === sectionIndex ? sectionIndex : -1);
         }
       }
     }
@@ -912,7 +880,7 @@ const Annotations = {
       let sectionHref = '';
       let displayHref = href;
       const parsedHref = _parseHref(href);
-      const curZip = _readContentsSectionHref(contents) ||
+      const curZip = _normalizeSectionHref(contents?.zipPath ?? contents?.href ?? '') ||
         _normalizeSectionHref(context.renderer?.getCurrentLocation?.()?.href || '');
 
       if (!parsedHref.sectionHref && parsedHref.fragmentId) {
@@ -1065,15 +1033,32 @@ const Annotations = {
    * @param  {object} cancelToken
    * @returns {Promise<{html:string, href:string}|null>}
    */
+  async _extractFromMatch(activeBook, match, targetId, cancelToken, context) {
+    if (!match?.item) return null;
+    const item = { ...match.item, index: match.index };
+    const cacheKey = item.zipPath || item.href || '';
+    const loaded = await this._loadSectionDocument(activeBook, item, cacheKey, cancelToken, context);
+    if (!loaded) return null;
+    if (targetId) {
+      const el = this._findTarget(loaded, targetId);
+      if (!el) return null;
+      this._targetIdIndex.set(targetId, cacheKey);
+      return { html: this._extractContent(el), href: item.zipPath || item.href || cacheKey };
+    }
+    const bodyEl = loaded.querySelector?.('body');
+    const html = bodyEl
+      ? _limitFootnoteHtml(bodyEl.innerHTML || new XMLSerializer().serializeToString(bodyEl), bodyEl.textContent)
+      : '';
+    return html ? { html, href: item.zipPath || item.href || cacheKey } : null;
+  },
+
   async _loadFromBook(sectionHref, targetId, cancelToken, context = this._currentContext(), curZipPath = '') {
     if (!this._isCurrentContext(context) || !context.book) return null;
     const activeBook = context.book;
     const baseZip = curZipPath || _normalizeSectionHref(context.renderer?.getCurrentLocation?.()?.href || '');
     try {
       let match = null;
-
       if (sectionHref) {
-        // Method 1: resolveHref against active chapter or direct path lookup
         if (baseZip && typeof activeBook.resolveHref === 'function') {
           try {
             const resolved = activeBook.resolveHref(baseZip, sectionHref);
@@ -1082,23 +1067,15 @@ const Annotations = {
             console.warn('[Annotations] book.resolveHref failed:', err);
           }
         }
-        if (!match) {
-          match = _findSpineItemByPath(activeBook, sectionHref);
-        }
-
-        // Method 2: relative path fallback
-        if (!match && baseZip) {
-          match = _findSpineItemByPath(activeBook, _resolveRelativeSectionHref(baseZip, sectionHref));
-        }
-
-        // Method 3: filename match (handles OPF path-prefix differences)
+        match = match ||
+          _findSpineItemByPath(activeBook, sectionHref) ||
+          (baseZip ? _findSpineItemByPath(activeBook, _resolveRelativeSectionHref(baseZip, sectionHref)) : null);
         if (!match) {
           const filename = _sectionFilename(sectionHref);
           const count = _getSpineItemCount(activeBook);
           for (let i = 0; i < count; i++) {
             const item = _getSpineItemAt(activeBook, i);
-            const itemName = _sectionFilename(item?.zipPath || item?.href);
-            if (filename && itemName === filename) {
+            if (filename && _sectionFilename(item?.zipPath || item?.href) === filename) {
               match = { item, index: _asSpineIndex(item?.index) >= 0 ? item.index : i };
               break;
             }
@@ -1107,46 +1084,17 @@ const Annotations = {
       }
 
       if (match?.item) {
-        const item = { ...match.item, index: match.index };
-        const cacheKey = item.zipPath || item.href || sectionHref;
-        const loaded = await this._loadSectionDocument(activeBook, item, cacheKey, cancelToken, context);
-        if (!loaded) return null;
-        if (targetId) {
-          const el = this._findTarget(loaded, targetId);
-          if (el) {
-            this._targetIdIndex.set(targetId, cacheKey);
-            return { html: this._extractContent(el), href: item.zipPath || item.href || cacheKey };
-          }
-        } else {
-          const bodyEl = loaded.querySelector?.('body');
-          const html = bodyEl
-            ? _limitFootnoteHtml(
-                bodyEl.innerHTML || new XMLSerializer().serializeToString(bodyEl),
-                bodyEl.textContent
-              )
-            : '';
-          if (html) return { html, href: item.zipPath || item.href || cacheKey };
-        }
+        const direct = await this._extractFromMatch(activeBook, match, targetId, cancelToken, context);
+        if (direct) return direct;
       }
 
-      // Method 3.5: targetId index lookup
       if (targetId && this._targetIdIndex.has(targetId)) {
-        const indexedHref = this._targetIdIndex.get(targetId);
-        const indexedMatch = _findSpineItemByPath(activeBook, indexedHref);
+        const indexedMatch = _findSpineItemByPath(activeBook, this._targetIdIndex.get(targetId));
         if (indexedMatch?.item) {
-          const item = { ...indexedMatch.item, index: indexedMatch.index };
-          const cacheKey = item.zipPath || item.href || indexedHref;
-          const loaded = await this._loadSectionDocument(activeBook, item, cacheKey, cancelToken, context);
-          if (loaded) {
-            const el = this._findTarget(loaded, targetId);
-            if (el) {
-              return { html: this._extractContent(el), href: item.zipPath || item.href || indexedHref };
-            }
-            this._targetIdIndex.delete(targetId);
-          }
-        } else {
-          this._targetIdIndex.delete(targetId);
+          const indexedRes = await this._extractFromMatch(activeBook, indexedMatch, targetId, cancelToken, context);
+          if (indexedRes) return indexedRes;
         }
+        this._targetIdIndex.delete(targetId);
       }
 
       // Method 4: brute-force scan with raw HTML string pre-filter before DOMParser

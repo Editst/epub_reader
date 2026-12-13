@@ -22,7 +22,6 @@
   const DEFAULT_CUSTOM_TEXT = '#333333';
   const DEFAULT_FONT_SIZE = 18;
   const DEFAULT_LINE_HEIGHT = 1.8;
-  const DEFAULT_FONT_STACK = "'Noto Serif SC', 'Source Han Serif CN', 'SimSun', 'STSong', serif";
   const VALID_THEMES = new Set(['light', 'dark', 'sepia', 'green', 'custom']);
   const VALID_LAYOUTS = new Set(['paginated', 'scrolled']);
   const VALID_SPREADS = new Set(['auto', 'none']);
@@ -89,27 +88,29 @@
     let _runtime = null;
     let _isRuntimeBound = false;
     let _openLocalFileQueue = Promise.resolve();
-    let _resizeHandler = null;
     let _resizeTimer = null;
-    let _resizePersistence = null;
+    let _persistence = null;
     let _typographyDebounceTimer = null;
     let _typographyToken = null;
     let _reflowSeq = 0;
     let _reflowOwner = null;
-    let _navKeyDownHandler = null;
-    let _documentClickHandler = null;
-    let _dragOverHandler = null;
-    let _dragLeaveHandler = null;
-    let _dropHandler = null;
     let _syncUnsubscribe = null;
-    let _visibilityHandler = null;
     let _eventAbortController = null;
+    const _cleanups = [];
 
     function _getSignal() {
       if (!_eventAbortController && typeof AbortController === 'function') {
         _eventAbortController = new AbortController();
       }
       return _eventAbortController ? _eventAbortController.signal : undefined;
+    }
+
+    function _listen(target, type, handler, extraOpts) {
+      if (!target || typeof target.addEventListener !== 'function') return;
+      const signal = _getSignal();
+      const opts = signal ? { ...(extraOpts || {}), signal } : extraOpts;
+      target.addEventListener(type, handler, opts);
+      _cleanups.push(() => target.removeEventListener?.(type, handler));
     }
 
     // ── DOM Cache ─────────────────────────────────────────────────────────────
@@ -330,9 +331,11 @@
       }
     }
 
+    let _visibilityBound = false;
     function _bindVisibilitySync() {
-      if (_visibilityHandler) return;
-      _visibilityHandler = async () => {
+      if (_visibilityBound) return;
+      _visibilityBound = true;
+      _listen(document, 'visibilitychange', async () => {
         if (document.visibilityState !== 'visible') return;
         try {
           const [freshPrefs, freshBook] = await Promise.all([
@@ -355,9 +358,7 @@
         } catch (err) {
           console.warn('[ReaderUi] visibility recheck failed:', err);
         }
-      };
-      const signal = _getSignal();
-      document.addEventListener('visibilitychange', _visibilityHandler, signal ? { signal } : undefined);
+      });
     }
 
     function normalizePreferences(prefs) {
@@ -485,8 +486,8 @@
       if (typeof loc.percentage === 'number' && Number.isFinite(loc.percentage) && !state.isScrubbing) {
         updateProgress(loc.percentage);
       }
-      if (_resizePersistence && typeof _resizePersistence.onRelocated === 'function') {
-        _resizePersistence.onRelocated(loc);
+      if (_persistence && typeof _persistence.onRelocated === 'function') {
+        _persistence.onRelocated(loc);
       }
     }
 
@@ -673,8 +674,7 @@
 
       dom.readerMain?.addEventListener('click', () => ensureFocus());
 
-      _navKeyDownHandler = (e) => _handleKeyNav(e, _runtime);
-      document.addEventListener('keydown', _navKeyDownHandler);
+      _listen(document, 'keydown', (e) => _handleKeyNav(e, _runtime));
     }
 
     function bindProgress() {
@@ -722,26 +722,24 @@
       });
     }
 
+    function _bindCustomColor(inputEl, prefKey, fallbackHex) {
+      if (!inputEl) return;
+      inputEl.addEventListener('input', (e) => {
+        state.prefs[prefKey] = normalizeHexColor(e.target.value) || fallbackHex;
+        if (state.prefs.theme === 'custom') applyThemeToRenderer('custom');
+      });
+      inputEl.addEventListener('change', (e) => {
+        _savePreferencesSafely({ [prefKey]: normalizeHexColor(e.target.value) || fallbackHex });
+      });
+    }
+
     function bindTheme() {
       document.querySelectorAll('.theme-btn').forEach((btn) => {
         btn.addEventListener('click', () => applyTheme(btn.dataset.theme));
       });
-
       if (dom.customBgColor && dom.customTextColor) {
-        dom.customBgColor.addEventListener('input', (e) => {
-          state.prefs.customBg = normalizeHexColor(e.target.value) || DEFAULT_CUSTOM_BG;
-          if (state.prefs.theme === 'custom') applyThemeToRenderer('custom');
-        });
-        dom.customBgColor.addEventListener('change', (e) => {
-          _savePreferencesSafely({ customBg: normalizeHexColor(e.target.value) || DEFAULT_CUSTOM_BG });
-        });
-        dom.customTextColor.addEventListener('input', (e) => {
-          state.prefs.customText = normalizeHexColor(e.target.value) || DEFAULT_CUSTOM_TEXT;
-          if (state.prefs.theme === 'custom') applyThemeToRenderer('custom');
-        });
-        dom.customTextColor.addEventListener('change', (e) => {
-          _savePreferencesSafely({ customText: normalizeHexColor(e.target.value) || DEFAULT_CUSTOM_TEXT });
-        });
+        _bindCustomColor(dom.customBgColor, 'customBg', DEFAULT_CUSTOM_BG);
+        _bindCustomColor(dom.customTextColor, 'customText', DEFAULT_CUSTOM_TEXT);
       }
     }
 
@@ -778,11 +776,28 @@
       }
     }
 
+    function _applyImmediateTypography(owner, key, val) {
+      state.prefs[key] = val;
+      if (_typographyDebounceTimer !== null) {
+        _safeClearTimeout(_typographyDebounceTimer);
+        _typographyDebounceTimer = null;
+      }
+      _typographyToken = null;
+      const token = _beginReflow(owner);
+      try {
+        _applyTypographyToRenderer();
+      } finally {
+        _releaseReflow(token);
+      }
+      _syncPostReflowLocation();
+      _savePreferencesSafely({ [key]: val });
+    }
+
     function bindTypography() {
       if (!dom.fontSizeSlider) return;
 
       dom.fontSizeSlider.addEventListener('input', (e) => {
-        const size = normalizeNumber(Number(e.target.value), DEFAULT_FONT_SIZE, 12, 32);
+        const size = PREF_SCHEMA.fontSize.sanitize(Number(e.target.value));
         e.target.value = size;
         if (dom.fontSizeValue) dom.fontSizeValue.textContent = size + 'px';
         state.prefs.fontSize = size;
@@ -791,13 +806,11 @@
       });
       dom.fontSizeSlider.addEventListener('change', (e) => {
         _flushTypographyReflow();
-        _savePreferencesSafely({
-          fontSize: normalizeNumber(Number(e.target.value), DEFAULT_FONT_SIZE, 12, 32)
-        });
+        _savePreferencesSafely({ fontSize: PREF_SCHEMA.fontSize.sanitize(Number(e.target.value)) });
       });
 
       dom.lineHeightSlider?.addEventListener('input', (e) => {
-        const val = normalizeNumber(Number(e.target.value) / 10, DEFAULT_LINE_HEIGHT, 1.2, 3);
+        const val = PREF_SCHEMA.lineHeight.sanitize(Number(e.target.value) / 10);
         e.target.value = Math.round(val * 10);
         if (dom.lineHeightValue) dom.lineHeightValue.textContent = val.toFixed(1);
         state.prefs.lineHeight = val;
@@ -806,50 +819,21 @@
       });
       dom.lineHeightSlider?.addEventListener('change', (e) => {
         _flushTypographyReflow();
-        _savePreferencesSafely({
-          lineHeight: normalizeNumber(Number(e.target.value) / 10, DEFAULT_LINE_HEIGHT, 1.2, 3)
-        });
+        _savePreferencesSafely({ lineHeight: PREF_SCHEMA.lineHeight.sanitize(Number(e.target.value) / 10) });
       });
 
       dom.fontFamilySelect?.addEventListener('change', (e) => {
-        const fontFamily = VALID_FONT_FAMILIES.has(e.target.value) ? e.target.value : '';
-        state.prefs.fontFamily = fontFamily;
+        const fontFamily = PREF_SCHEMA.fontFamily.sanitize(e.target.value);
         e.target.value = fontFamily;
-        if (_typographyDebounceTimer !== null) {
-          _safeClearTimeout(_typographyDebounceTimer);
-          _typographyDebounceTimer = null;
-        }
-        _typographyToken = null;
-        const token = _beginReflow('fontFamily');
-        try {
-          _applyTypographyToRenderer();
-        } finally {
-          _releaseReflow(token);
-        }
-        _syncPostReflowLocation();
-        _savePreferencesSafely({ fontFamily });
+        _applyImmediateTypography('fontFamily', 'fontFamily', fontFamily);
       });
 
       dom.paragraphIndentCheckbox?.addEventListener('change', (e) => {
-        const isChecked = e.target.checked;
-        state.prefs.paragraphIndent = isChecked;
-        if (_typographyDebounceTimer !== null) {
-          _safeClearTimeout(_typographyDebounceTimer);
-          _typographyDebounceTimer = null;
-        }
-        _typographyToken = null;
-        const token = _beginReflow('paragraphIndent');
-        try {
-          _applyTypographyToRenderer();
-        } finally {
-          _releaseReflow(token);
-        }
-        _syncPostReflowLocation();
-        _savePreferencesSafely({ paragraphIndent: isChecked });
+        _applyImmediateTypography('paragraphIndent', 'paragraphIndent', Boolean(e.target.checked));
       });
 
       dom.spreadSelect?.addEventListener('change', (e) => {
-        const spread = VALID_SPREADS.has(e.target.value) ? e.target.value : 'auto';
+        const spread = PREF_SCHEMA.spread.sanitize(e.target.value);
         state.prefs.spread = spread;
         e.target.value = spread;
         _savePreferencesSafely({ spread });
@@ -872,7 +856,7 @@
       document.getElementById('btn-settings-close')?.addEventListener('click', () => closeSettings());
       document.getElementById('btn-bookmark')?.addEventListener('click', () => _toggleBookmarkAtCurrent());
 
-      _documentClickHandler = (e) => {
+      _listen(document, 'click', (e) => {
         const isInsidePanel = e.target.closest('#settings-panel') ||
           e.target.closest('#bookmarks-panel') ||
           e.target.closest('#sidebar') ||
@@ -882,40 +866,35 @@
           e.target.closest('#note-popup') ||
           e.target.closest('#selection-toolbar');
         if (!isInsidePanel) closeAllPanels();
-      };
-      document.addEventListener('click', _documentClickHandler);
+      });
     }
 
     function bindDragAndDrop() {
-      _dragOverHandler = (e) => {
+      _listen(document, 'dragover', (e) => {
         e.preventDefault();
         e.stopPropagation();
         dom.dragOverlay?.classList.remove('is-hidden');
-      };
-      document.addEventListener('dragover', _dragOverHandler);
-
-      _dragLeaveHandler = (e) => {
+      });
+      _listen(document, 'dragleave', (e) => {
         if (e.relatedTarget === null || e.relatedTarget === document.documentElement) {
           dom.dragOverlay?.classList.add('is-hidden');
         }
-      };
-      document.addEventListener('dragleave', _dragLeaveHandler);
-
-      _dropHandler = async (e) => {
+      });
+      _listen(document, 'drop', async (e) => {
         e.preventDefault();
         e.stopPropagation();
         dom.dragOverlay?.classList.add('is-hidden');
         const files = e.dataTransfer?.files;
         if (!files || files.length === 0) return;
         if (_runtime) await openLocalFiles(files, _runtime);
-      };
-      document.addEventListener('drop', _dropHandler);
+      });
     }
 
+    let _resizeBound = false;
     function bindResize() {
-      if (_resizeHandler) return;
-
-      _resizeHandler = () => {
+      if (_resizeBound) return;
+      _resizeBound = true;
+      _listen(window, 'resize', () => {
         if (!state.renderer || !state.isBookLoaded) return;
         const token = _beginReflow('resize');
         if (_resizeTimer !== null) _safeClearTimeout(_resizeTimer);
@@ -933,8 +912,7 @@
           _syncPostReflowLocation();
         }, RESIZE_DEBOUNCE_MS);
         _resizeTimer = resizeTimer;
-      };
-      window.addEventListener('resize', _resizeHandler);
+      });
     }
 
     async function _openLocalFiles(files, runtime) {
@@ -1012,7 +990,7 @@
      */
     function bindRuntime(runtime, persistence) {
       _runtime = runtime;
-      _resizePersistence = persistence;
+      _persistence = persistence;
       if (_isRuntimeBound) return;
       _isRuntimeBound = true;
 
@@ -1056,14 +1034,10 @@
 
     function mount() {
       syncPrefsToControls();
-      if (_resizePersistence) bindResize(_resizePersistence);
+      if (_isRuntimeBound) bindResize();
     }
 
     function unmount() {
-      if (_resizeHandler && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('resize', _resizeHandler);
-        _resizeHandler = null;
-      }
       if (_resizeTimer !== null) {
         _safeClearTimeout(_resizeTimer);
         _resizeTimer = null;
@@ -1072,26 +1046,12 @@
         _safeClearTimeout(_typographyDebounceTimer);
         _typographyDebounceTimer = null;
       }
-      if (_navKeyDownHandler) {
-        document.removeEventListener('keydown', _navKeyDownHandler);
-        _navKeyDownHandler = null;
+      while (_cleanups.length > 0) {
+        const off = _cleanups.pop();
+        off();
       }
-      if (_documentClickHandler) {
-        document.removeEventListener('click', _documentClickHandler);
-        _documentClickHandler = null;
-      }
-      if (_dragOverHandler) {
-        document.removeEventListener('dragover', _dragOverHandler);
-        _dragOverHandler = null;
-      }
-      if (_dragLeaveHandler) {
-        document.removeEventListener('dragleave', _dragLeaveHandler);
-        _dragLeaveHandler = null;
-      }
-      if (_dropHandler) {
-        document.removeEventListener('drop', _dropHandler);
-        _dropHandler = null;
-      }
+      _resizeBound = false;
+      _visibilityBound = false;
       if (_eventAbortController) {
         _eventAbortController.abort();
         _eventAbortController = null;
@@ -1100,7 +1060,6 @@
         _syncUnsubscribe();
         _syncUnsubscribe = null;
       }
-      _visibilityHandler = null;
       _reflowSeq += 1;
       _reflowOwner = null;
       _typographyToken = null;

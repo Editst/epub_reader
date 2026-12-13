@@ -49,6 +49,15 @@ function loadPopupInSandbox({ mockStorage = {}, mockChrome = {}, initialConfirm 
     async removeBook() {},
     ...mockStorage
   };
+  if (typeof defaultStorage.getShelfSnapshot !== 'function') {
+    defaultStorage.getShelfSnapshot = async () => {
+      const books = await defaultStorage.getRecentBooks();
+      const metaMap = books.length > 0 && typeof defaultStorage.getBookMetaBatch === 'function'
+        ? await defaultStorage.getBookMetaBatch(books.map((b) => b.id)).catch(() => ({}))
+        : {};
+      return books.map((b) => ({ ...b, ...(metaMap[b.id] || {}) }));
+    };
+  }
 
   const windowMock = {
     document,
