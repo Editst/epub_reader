@@ -408,11 +408,15 @@ function _sanitizePopupHtml(html) {
     return p;
   }
 
+  if (typeof Utils === 'undefined' || typeof Utils.sanitizeSubtree !== 'function') {
+    const p = document.createElement('p');
+    p.textContent = _stripHtmlToText(stripped);
+    return p;
+  }
+
   template.innerHTML = stripped;
   const root = template.content;
-  if (typeof Utils !== 'undefined' && typeof Utils.sanitizeSubtree === 'function') {
-    Utils.sanitizeSubtree(root, 'footnote');
-  }
+  Utils.sanitizeSubtree(root, 'footnote');
   return root.nodeType === 11 ? root : template.innerHTML;
 }
 

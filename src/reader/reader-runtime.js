@@ -14,7 +14,7 @@
   const CONTENT_UNIT_VERSION        = 1;
   const POST_OPEN_FOCUS_DELAY_MS    = 300;
   const NAV_DEBOUNCE_MS             = 150;
-  const FILE_LOAD_RETRY_ATTEMPTS    = 5;
+  const FILE_LOAD_RETRY_ATTEMPTS    = 3;
   const FILE_LOAD_RETRY_INTERVAL_MS = 200;
 
   function _delay(ms) {

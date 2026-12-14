@@ -69,7 +69,6 @@ flowchart TB
     RUNTIME --> EPUB_ZIP
     RUNTIME --> EPUB_ANCHOR
     RUNTIME --> EPUB_REND
-    EPUB_ZIP --> EPUB_ANCHOR
 
     FEATURES <-->|renderer 事件 / 选区与高亮| EPUB_REND
     FEATURES -->|数据读写| STORAGE
@@ -208,12 +207,31 @@ interface BookmarkItem {
   cfi: string;               // 与 id 一致的兼容别名字段
 }
 
-/** IndexedDB 中的 EPUB 原始文件记录 */
+/** IndexedDB 中的 EPUB 原始文件记录（入库统一归一化为 Blob 以保住 Blob.slice 流式读盘） */
 interface FileRecord {
   bookId: string;            // 主键
   filename: string;          // 原始文件名
-  data: Uint8Array | ArrayBuffer | Blob; // 二进制文件数据
+  blob: Blob;                // 二进制文件 Blob (application/epub+zip)
+  size: number;              // 文件字节数
   timestamp: number;         // 导入时间戳 (Unix ms)
+}
+
+/** kv 表中的书籍结构快照（键名: `struct:${bookId}`，随删书/清库同步清理） */
+interface BookStructureSnapshot {
+  schemaVersion: number;     // 当前版本为 1
+  contentHash: string;       // 用于与 books.contentHash 校验一致性
+  opfPath: string;           // OPF 清单路径
+  title: string;
+  author: string;
+  language: string;
+  identifier: string;
+  layoutMode: string;        // reflowable | pre-paginated
+  spreadMode: string;
+  pageProgression: string;   // ltr | rtl | default
+  writingMode: string;       // horizontal-tb | vertical-rl
+  manifest: Array<{ id: string; href: string; zipPath: string; mediaType: string; properties: string }>;
+  spine: Array<{ idref: string; href: string; zipPath: string; linear: boolean; properties: string }>;
+  toc: Array<{ label: string; href: string; subitems?: any[] }>;
 }
 ```
 
@@ -476,9 +494,9 @@ interface LifecycleContext {
   renderer: any;             // EpubRenderer 实例
   bookId?: string;           // 当前书籍标识
   bookEpoch?: string;        // 当前书籍隔离代数
-  getBookEpoch?: () => string;
+  getBookEpoch?: () => string;         // 读取实时 bookEpoch（含后台 identity 回填后的代数）
   initialHighlights?: HighlightItem[]; // 开书聚合事务预读取的高亮（跳过重复 IDB 读）
-  initialBookmarks?: BookmarkItem[];   // 开书聚合事务预读取的书签（跳过重复 IDB 读） // 读取实时 bookEpoch（含后台 identity 回填后的代数）
+  initialBookmarks?: BookmarkItem[];   // 开书聚合事务预读取的书签（跳过重复 IDB 读）
   navigate?: (target: string) => Promise<boolean>; // 统一安全导航函数
   panelController?: {        // 统一面板互斥控制器
     openExclusivePanel: (panelElement: HTMLElement) => void;
@@ -495,7 +513,7 @@ interface LifecycleContext {
 | **Highlights** (`highlights.js`) | `init(): void`<br/>`setBookDetails(bookId, renderer, bookEpoch, initialHighlights?): Promise<void>`<br/>`setBookEpoch(bookEpoch, bookId?): void`<br/>`closePanels(): void`<br/>`mount(context): Promise<void>`<br/>`unmount(): void` | • 对接 `CSS.highlights` 六桶渲染（1,000 条 < 10 ms）<br/>• 仅 `color === 'transparent'` 为纯笔记<br/>• 监听 `relocated`/`scroll-activity` 收起浮动栏；基于 `"r:s:o:e"` + W3C 引用文本自愈定位 |
 | **Bookmarks** (`bookmarks.js`) | `init(): void`<br/>`setBook(bookId, renderer, initialBookmarks?): void`<br/>`setBookEpoch(bookEpoch, bookId?): void`<br/>`toggle(anchor, chapter, progress, spineIndex, offset): Promise<void>`<br/>`isBookmarked(anchor, chapter, progress, spineIndex, offset): Promise<boolean>`<br/>`loadBookmarks(): Promise<void>`<br/>`renderList(bookmarks): void`<br/>`togglePanel(): void`<br/>`closePanel(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • UI 状态委托 `panelController` 更新；`mount` 保存 `this.book` 支持跨页同步目录匹配<br/>• 读改写采用 Copy-on-Write 机制<br/>• 基于 `"p:s:o"` 精确锚点或章节 + ±0.5% 进度匹配<br/>• 用户点击跳转直调注入的 `navigate(target)` |
 | **TOC** (`toc.js`) | `init(): void`<br/>`build(tocItems, book): void`<br/>`setActive(href): void`<br/>`open(): void`<br/>`close(): void`<br/>`toggle(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • 递归构建原生 `book.toc`，支持 3 级嵌套<br/>• 目录路径匹配使用 `isTocHrefMatch` 校验边界<br/>• 侧边栏互斥委托 `panelController`<br/>• 目录点击跳转直调注入的 `navigate(target)` |
-| **Search** (`search.js`) | `init(): void`<br/>`setBook(book, renderer): void`<br/>`doSearch(query): Promise<void>`<br/>`togglePanel(): void`<br/>`closePanel(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • `_SEARCH_MAX_RESULTS = 1000` 结果上限<br/>• `_SEARCH_TIME_BUDGET_MS = 16ms` 连续帧预算让步<br/>• 走 `EpubBook` 纯文本快路径与章内第 `n` 次出现高亮<br/>• 搜索结果跳转直调注入的 `navigate(target)` |
+| **Search** (`search.js`) | `init(): void`<br/>`setBook(book, renderer): void`<br/>`doSearch(query): Promise<void>`<br/>`togglePanel(): void`<br/>`closePanel(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • `_SEARCH_MAX_RESULTS = 1000` 结果上限<br/>• `_SEARCH_TIME_BUDGET_MS = 5ms` 连续帧预算让步（优先 `scheduler.yield()`，回退 `setTimeout(0)`）<br/>• 走 `EpubBook` 纯文本快路径与章内第 `n` 次出现高亮<br/>• 搜索结果跳转直调注入的 `navigate(target)` |
 | **ImageViewer** (`image-viewer.js`) | `init(): void`<br/>`open(src): void`<br/>`close(): void`<br/>`zoom(delta): void`<br/>`resetTransform(): void`<br/>`applyTransform(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • 基于原生 `<dialog>` 展示，CSS 显式覆写 UA 尺寸为 `100vw × 100vh`（透明 `::backdrop`）保证全屏居中<br/>• 缩放范围 `0.2x` ~ `8.0x`，滚轮 `0.15` / 按钮 `0.3`<br/>• 拖拽平移时临时禁用 CSS transition |
 | **Annotations** (`annotations.js`) | `init(): void`<br/>`setBook(book): void`<br/>`tryHandleLinkClick(payload): Promise<boolean> | boolean`<br/>`showFootnote(href, sourceSectionIndex, cancelToken, context): Promise<boolean>`<br/>`isBackLink(link, ctx): boolean`<br/>`isFootnoteLink(link, ctx): boolean`<br/>`close(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • `_FOOTNOTE_SECTION_CACHE_LIMIT = 5` LRU 缓存<br/>• 完整保留 24 条脚注判定启发式<br/>• Method 4 先对 raw HTML 字符串预筛唯一章节再解析<br/>• 弹窗正文经 `<template>` 逐属性严格清洗后落入 `<dialog>` |
 

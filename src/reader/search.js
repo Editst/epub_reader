@@ -6,7 +6,17 @@
 
   const _SEARCH_MAX_RESULTS = 1000;
   const _SEARCH_FOCUS_DELAY_MS = 100;
-  const _SEARCH_TIME_BUDGET_MS = 16;
+  const _SEARCH_TIME_BUDGET_MS = 5;
+
+  function _yieldToMain() {
+    const sched = (typeof scheduler !== 'undefined' && scheduler)
+      || (typeof window !== 'undefined' && window.scheduler)
+      || (typeof globalThis !== 'undefined' && globalThis.scheduler);
+    if (sched && typeof sched.yield === 'function') {
+      return sched.yield();
+    }
+    return new Promise((r) => setTimeout(r, 0));
+  }
 
   let book = null;
   let renderer = null;
@@ -194,7 +204,7 @@
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
         if (now - lastYield >= _SEARCH_TIME_BUDGET_MS) {
           if (statusEl) statusEl.textContent = `搜索中... (章节 ${c + 1}/${corpus.length})`;
-          await new Promise((r) => setTimeout(r, 0));
+          await _yieldToMain();
           lastYield = typeof performance !== 'undefined' ? performance.now() : Date.now();
           if (searchId !== currentSearchId || !isSearching) break;
         }

@@ -1174,4 +1174,54 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       global.localStorage = origLS;
     }
   });
+  test.it('importBookFile 将 Uint8Array/ArrayBuffer 归一化为 Blob 入库并正确记录 fileSize', async () => {
+    const zipBytes = buildZip([
+      { name: 'mimetype', data: 'application/epub+zip' },
+      { name: 'META-INF/container.xml', data: '<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>' }
+    ]);
+    const rawU8 = new Uint8Array(zipBytes);
+    const res = await EpubStorage.importBookFile(rawU8, { skipLRU: true });
+    assert.ok(res.fileData instanceof Blob, 'fileData 应被归一化为 Blob');
+    assert.equal(res.fileData.type, 'application/epub+zip');
+    assert.equal(res.fileData.size, rawU8.byteLength);
+
+    const fileRec = await EpubStorage.getFile(res.bookId);
+    assert.ok(fileRec && fileRec.data instanceof Blob, 'files 表中存储的数据必须为 Blob');
+    assert.equal(fileRec.data.size, rawU8.byteLength);
+    const meta = await EpubStorage.getBookMeta(res.bookId);
+    assert.equal(meta.fileSize, rawU8.byteLength);
+  });
+
+  test.it('getShelfSnapshot 与 getBookOpenBundle 自动门控回放 pending flush 且不与 connect 死锁', async () => {
+    const store = new Map();
+    const origLS = global.localStorage;
+    global.localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); },
+      removeItem: (k) => { store.delete(k); }
+    };
+    try {
+      const bookId = 'book_gate_replay';
+      await EpubStorage.addRecentBook(bookId, 'gate.epub');
+      EpubStorage.savePendingFlushSync(bookId, {
+        pos: { cfi: 'p:2:42', progress: 0.42 },
+        readingSeconds: 18
+      });
+
+      // 未显式调用 replayPendingFlushes，直接并发调用 getShelfSnapshot 与 getBookOpenBundle
+      const [snap, bundle] = await Promise.all([
+        EpubStorage.getShelfSnapshot(),
+        EpubStorage.getBookOpenBundle(bookId)
+      ]);
+      const item = snap.find((b) => b.id === bookId);
+      assert.equal(item.time, 18);
+      assert.equal(item.pos.cfi, 'p:2:42');
+      assert.equal(bundle.meta.time, 18);
+      assert.equal(bundle.meta.pos.cfi, 'p:2:42');
+      assert.equal(store.size, 0, '回放完成后应清理 pending flush');
+    } finally {
+      global.localStorage = origLS;
+    }
+  });
+
 });

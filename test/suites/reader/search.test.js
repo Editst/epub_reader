@@ -285,4 +285,42 @@ test.describe('Search 全文搜索模块', () => {
     document.dispatchEvent('keydown', { key: 'f', target: document.body });
     assert.equal(document.getElementById('search-panel').classList.contains('open'), true);
   });
+  test.it('帧预算让步在 5ms 阈值触发且优先调用 scheduler.yield()', async () => {
+    let yieldCalls = 0;
+    let fakeNow = 0;
+    const origPerf = global.performance;
+    global.performance = { now: () => { fakeNow += 6; return fakeNow; } };
+    const { Search, window: win } = createSearchHarness({
+      clock: {
+        setTimeout: global.setTimeout,
+        clearTimeout: global.clearTimeout,
+        DateNow: () => { fakeNow += 6; return fakeNow; }
+      }
+    });
+    win.scheduler = {
+      yield: () => {
+        yieldCalls++;
+        return Promise.resolve();
+      }
+    };
+    try {
+      Search.init();
+      const book = {
+        spine: [{ href: 'c1.xhtml' }, { href: 'c2.xhtml' }],
+        toc: [],
+        ensureMetricsAndCorpus: async () => ({
+          corpus: [
+            { spineIndex: 0, href: 'c1.xhtml', text: 'alpha beta', lower: 'alpha beta' },
+            { spineIndex: 1, href: 'c2.xhtml', text: 'alpha gamma', lower: 'alpha gamma' }
+          ]
+        })
+      };
+      Search.mount({ book, renderer: createMockRenderer() });
+      await Search.doSearch('alpha');
+      assert.ok(yieldCalls >= 1, '存在 scheduler.yield 时应在超过 5ms 帧预算后优先调用');
+    } finally {
+      global.performance = origPerf;
+    }
+  });
+
 });

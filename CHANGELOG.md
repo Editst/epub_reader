@@ -4,6 +4,16 @@
 
 ---
 
+## [3.4.4] - 2026-12-14
+
+### 优化与安全加固 (Lightweight Hardening)
+- **搜索主线程响应优化 (`src/reader/search.js`)**：将连续帧预算 `_SEARCH_TIME_BUDGET_MS` 从 `16ms` 压低至 `5ms`，让步点优先调用原生 `scheduler.yield()`（不支持时回退 `setTimeout(0)`），降低长书检索对搜索框键入的阻塞。
+- **Blob 存储红线保护 (`src/utils/storage.js`)**：`importBookFile` 在写入 `files` 表前统一将 `ArrayBuffer` / `Uint8Array` 等视图归一化为 `new Blob([data], { type: 'application/epub+zip' })` 并准确记录 `fileSize`，确保 `Blob.slice` 流式读盘前提不被破坏。
+- **关页补写读取门控 (`src/utils/storage.js`)**：新增无死锁的 `_ensurePendingFlushesReplayed()` 并发合流门控（避免在 `connect()` 内自锁），在 `getShelfSnapshot()`、`getBookOpenBundle()`、`getBookMeta()` 读取前自动完成 pending flush 回放（无挂起记录时零开销快路径）。
+- **脚注弹窗与正文清洗纵深防御 (`src/reader/annotations.js`, `src/utils/utils.js`)**：`_sanitizePopupHtml` 在 `Utils.sanitizeSubtree` 不可用时改为 fail-closed 纯文本降级，杜绝放行未清洗 DOM；`Utils.sanitizeSubtree('chapter')` 追加剥离 `formaction` 与 `srcdoc` 属性。
+- **缓存读取重试收敛 (`src/reader/reader-runtime.js`)**：确认导入链路已严格等待 IDB 事务 `oncomplete`，将 `FILE_LOAD_RETRY_ATTEMPTS` 从 `5` 收敛至 `3`。
+- **架构文档同步 (`docs/architecture.md`)**：移除 Mermaid 图中 `EPUB_ZIP --> EPUB_ANCHOR` 误连线，补齐 `kv` 表 `struct:<bookId>` 结构快照与 `FileRecord` 定义，修正 `LifecycleContext.getBookEpoch` 注释错位，并同步 `Search` 帧预算说明。
+
 ## [3.4.3] - 2026-12-13
 
 ### Fixed & Improved

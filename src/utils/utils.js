@@ -773,7 +773,7 @@ const Utils = {
         if (typeof el.hasAttribute === 'function' && el.hasAttribute('target')) el.removeAttribute('target');
         for (const attr of Array.from(el.attributes || [])) {
           const name = String(attr.name || '').toLowerCase();
-          if (name.startsWith('on') || name === 'ping') {
+          if (name.startsWith('on') || name === 'ping' || name === 'formaction' || name === 'srcdoc') {
             el.removeAttribute(attr.name);
           } else if (
             (name === 'href' || name === 'src' || name === 'xlink:href' || name === 'poster') &&

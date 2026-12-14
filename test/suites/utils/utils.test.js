@@ -503,4 +503,44 @@ test.describe('安全与注入防护 (Utils)', () => {
     assert.ok(cleaned.includes('background: none'));
     assert.ok(cleaned.includes('blob:mock/ok.png'));
   });
+  test.it('sanitizeSubtree: chapter 模式剥离 formaction/srcdoc，footnote 模式封禁 svg/math 与全部属性', () => {
+    const makeEl = (tag, attrs = {}) => {
+      const attrMap = new Map(Object.entries(attrs));
+      return {
+        tagName: tag.toUpperCase(),
+        parentNode: null,
+        removed: false,
+        replacedWith: null,
+        get attributes() {
+          return Array.from(attrMap.entries()).map(([name, value]) => ({ name, value }));
+        },
+        hasAttribute: (n) => attrMap.has(n),
+        removeAttribute: (n) => { attrMap.delete(n); },
+        remove() { this.removed = true; },
+        replaceWith(node) { this.replacedWith = node; this.removed = true; }
+      };
+    };
+
+    const formBtn = makeEl('button', { formaction: 'javascript:alert(1)', onclick: 'x()', class: 'ok' });
+    const chapterRoot = { querySelectorAll: (sel) => (sel === '*' ? [formBtn] : []) };
+    Utils.sanitizeSubtree(chapterRoot, 'chapter');
+    assert.equal(formBtn.hasAttribute('formaction'), false);
+    assert.equal(formBtn.hasAttribute('onclick'), false);
+    assert.equal(formBtn.hasAttribute('class'), true);
+
+    const svgEl = makeEl('svg', { onload: 'alert(1)' });
+    const mathEl = makeEl('math', {});
+    const pEl = makeEl('p', { style: 'background:url(javascript:alert(1))', formaction: 'https://evil.test' });
+    const footnoteRoot = {
+      ownerDocument: { createTextNode: (t) => ({ nodeType: 3, textContent: t }) },
+      querySelectorAll: () => [svgEl, mathEl, pEl]
+    };
+    Utils.sanitizeSubtree(footnoteRoot, 'footnote');
+    assert.equal(svgEl.removed, true);
+    assert.equal(svgEl.replacedWith?.textContent, '[插图]');
+    assert.equal(mathEl.removed, true);
+    assert.equal(mathEl.replacedWith?.textContent, '[公式]');
+    assert.equal(pEl.attributes.length, 0);
+  });
+
 });

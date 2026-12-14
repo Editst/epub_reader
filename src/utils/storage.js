@@ -377,6 +377,7 @@
     },
 
     async getShelfSnapshot() {
+      await this._ensurePendingFlushesReplayed();
       const db = await this.connect();
       const tx = db.transaction(STORES.books, 'readonly');
       const store = tx.objectStore(STORES.books);
@@ -392,6 +393,7 @@
 
     async getBookMeta(bookId) {
       if (!bookId) return null;
+      await this._ensurePendingFlushesReplayed();
       const db = await this.connect();
       const tx = db.transaction(STORES.books, 'readonly');
       const raw = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
@@ -426,6 +428,7 @@
 
     async getBookOpenBundle(bookId) {
       if (!bookId) return { meta: null, prefs: {}, highlights: [], bookmarks: [] };
+      await this._ensurePendingFlushesReplayed();
       const db = await this.connect();
       const tx = db.transaction([STORES.books, STORES.kv, STORES.highlights, STORES.bookmarks], 'readonly');
       const kvStore = tx.objectStore(STORES.kv);
@@ -624,6 +627,28 @@
     },
 
     _pendingFlushSeq: 0,
+    _pendingReplayPromise: null,
+
+    async _ensurePendingFlushesReplayed() {
+      if (typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function') return;
+      let hasPending = false;
+      try {
+        hasPending = Boolean(localStorage.getItem(PENDING_FLUSH_KEY));
+      } catch (_err) {
+        return;
+      }
+      if (!hasPending) return;
+      if (!this._pendingReplayPromise) {
+        this._pendingReplayPromise = this.replayPendingFlushes()
+          .catch((err) => {
+            console.warn('[Storage] auto replayPendingFlushes failed:', err);
+          })
+          .finally(() => {
+            this._pendingReplayPromise = null;
+          });
+      }
+      await this._pendingReplayPromise;
+    },
 
     savePendingFlushSync(bookId, bundle = {}, expectedEpoch = undefined) {
       if (!bookId || !this._isRecord(bundle)) return null;
@@ -892,27 +917,44 @@
       return false;
     },
 
+    _normalizeFileToBlob(file) {
+      if (typeof Blob !== 'undefined' && file instanceof Blob) {
+        return file;
+      }
+      if ((file instanceof ArrayBuffer || ArrayBuffer.isView(file)) && typeof Blob !== 'undefined') {
+        return new Blob([file], { type: 'application/epub+zip' });
+      }
+      return file;
+    },
+
     async importBookFile(file, options = {}) {
       if (!file) throw new Error('No file provided');
-      if (file.size === 0) throw new Error('Invalid EPUB archive');
+      const rawSize = Number.isFinite(file.size)
+        ? file.size
+        : (Number.isFinite(file.byteLength) ? file.byteLength : 0);
+      if (rawSize === 0) throw new Error('Invalid EPUB archive');
 
-      const headerBytes = await this._readPrefixBytes(file, 4);
+      const storedBlob = this._normalizeFileToBlob(file);
+
+      const headerBytes = await this._readPrefixBytes(storedBlob, 4);
       if (!headerBytes || headerBytes.length < 4 ||
           headerBytes[0] !== 0x50 || headerBytes[1] !== 0x4b ||
           headerBytes[2] !== 0x03 || headerBytes[3] !== 0x04) {
         throw new Error('Invalid EPUB archive');
       }
 
-      const hasContainer = await this._hasContainerXmlInZip(file);
+      const hasContainer = await this._hasContainerXmlInZip(storedBlob);
       if (!hasContainer) {
         throw new Error('Invalid EPUB archive: missing META-INF/container.xml');
       }
 
-      const contentHash = await this.computeContentHash(file);
+      const contentHash = await this.computeContentHash(storedBlob);
       const matchedBook = contentHash ? await this.findBookByContentHash(contentHash) : null;
-      const bookId = matchedBook?.id || await this.generateBookId(file.name, file);
+      const bookId = matchedBook?.id || await this.generateBookId(file.name || '', storedBlob);
       const filename = file.name || '';
-      const fileSize = Number.isFinite(file.size) && file.size >= 0 ? Math.floor(file.size) : 0;
+      const fileSize = Number.isFinite(storedBlob?.size) && storedBlob.size >= 0
+        ? Math.floor(storedBlob.size)
+        : Math.max(0, Math.floor(rawSize));
       const now = Date.now();
 
       let restoredEvicted = false;
@@ -920,7 +962,7 @@
         const filesStore = tx.objectStore(STORES.files);
         const booksStore = tx.objectStore(STORES.books);
 
-        filesStore.put({ bookId, filename, blob: file, size: fileSize, timestamp: now });
+        filesStore.put({ bookId, filename, blob: storedBlob, size: fileSize, timestamp: now });
 
         const existing = await _reqToPromise(booksStore.get(bookId));
         if (existing && existing.hasFile === false) {
@@ -950,7 +992,7 @@
         await this.enforceFileLRU(options?.lruOptions ?? null);
       }
       this._broadcast({ type: 'shelf', bookId });
-      return { bookId, filename, fileData: file, restoredEvicted };
+      return { bookId, filename, fileData: storedBlob, restoredEvicted };
     },
 
     async importEpubFiles(rawFiles, options = {}) {
