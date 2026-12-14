@@ -1,6 +1,6 @@
 # EPUB Reader — 模块与架构参考
 
-版本：v3.4.3
+版本：v3.4.4
 
 更新：2026-12-13
 
@@ -259,7 +259,7 @@ interface IEpubStorage {
   getShelfSnapshot(): Promise<RecentBook[]>;
 
   // ── 书籍元数据与开书聚合事务 (BookMeta, IDB books store) ──
-  getBookOpenBundle(bookId: string): Promise<{ book: RecentBook | null; highlights: HighlightItem[]; bookmarks: BookmarkItem[]; preferences: Preferences }>;
+  getBookOpenBundle(bookId: string): Promise<{ meta: BookMeta | null; prefs: Preferences; highlights: HighlightItem[]; bookmarks: BookmarkItem[]; structureSnapshot: BookStructureSnapshot | null }>;
   recordBookOpened(bookId: string, identity?: { title?: string; author?: string }, expectedEpoch?: string): Promise<BookMeta | null>;
   getBookMeta(bookId: string): Promise<BookMeta | null>;
   getBookMetaBatch(bookIds: string[]): Promise<Record<string, BookMeta | null>>;
@@ -288,7 +288,7 @@ interface IEpubStorage {
   // ── 封面与文件管理 (IndexedDB) ──
   saveCover(bookId: string, blob: Blob, expectedEpoch?: string): Promise<void>;
   getCover(bookId: string): Promise<Blob | null>;
-  importBookFile(file: File, options?: object): Promise<{ bookId: string; filename: string; fileData: File | ArrayBuffer; skipped?: boolean; epoch?: string }>;
+  importBookFile(file: File | Blob | ArrayBuffer | ArrayBufferView, options?: object): Promise<{ bookId: string; filename: string; fileData: Blob; restoredEvicted: boolean }>;
   importEpubFiles(files: File[] | FileList, options?: object): Promise<object>;
   getFile(bookId: string): Promise<FileRecord | null>;
   isBookDeleted(bookId: string): Promise<boolean>;
@@ -300,7 +300,7 @@ interface IEpubStorage {
   // ── 关页同步兜底、级联清理与备份 ──
   savePendingFlushSync(bookId: string, bundle: SessionBundle, expectedEpoch?: string): string | null;
   clearPendingFlushSync(bookId: string, token?: string): void;
-  replayPendingFlushes(): Promise<number>;
+  replayPendingFlushes(): Promise<{ replayed: number; failed: number }>; // getShelfSnapshot / getBookOpenBundle / getBookMeta 亦内置无死锁自动门控回放
   removeBook(bookId: string): Promise<void>;
   removeAllBooks(): Promise<void>;
   exportBackupJson(): Promise<string>;
@@ -400,7 +400,7 @@ interface IReaderRuntime {
 | 常量名 | 默认值 | 作用与调度策略 |
 |---|---|---|
 | `POST_OPEN_FOCUS_DELAY_MS` | `300ms` | 书籍打开完成后延迟聚焦时间 |
-| `FILE_LOAD_RETRY_ATTEMPTS` | `5` | 刚导入书籍打开时 IDB 写入未落盘的短暂重试次数 |
+| `FILE_LOAD_RETRY_ATTEMPTS` | `3` | 刚导入书籍打开时极端 IO 延迟的防御性重试次数 |
 | `CONTENT_UNIT_VERSION` | `1` | 正文统计口径版本号 |
 
 ### 4.2 ReaderPersistence (`src/reader/reader-persistence.js`)

@@ -35,8 +35,9 @@ node --test-name-pattern="ReaderPersistence" test/run_tests.js  # 按名称过�
 - **分区（`EpubReaderDB`, v7）**：
   - `kv`（key 主键）：`preferences` 与书籍结构/ZIP 目录快照 `struct:<bookId>`（`schemaVersion: 1` + `contentHash` 校验，备份导出不泄漏，删书同步清理；v7 `onupgradeneeded` 补齐 `books.by_contentHash`、移除冗余 `highlights.by_timestamp` 并自动清理历史 `locations` 表与旧版迁移/备份键）。
   - `books`（id 主键）：元数据、`hasFile`、`fileTs`、`epoch`、`pos`（`anchor` / `cfi` / `percentage` / `observedAt`）、`time`、`speed`。
-  - `highlights`（`[bookId, id]`）、`bookmarks`（`[bookId, id]`）、`covers`（`bookId`）、`files`（`bookId`，仅存 EPUB Blob，书架与 LRU 严禁扫描此表）。
+  - `highlights`（`[bookId, id]`）、`bookmarks`（`[bookId, id]`）、`covers`（`bookId`）、`files`（`bookId`，入库前由 `importBookFile` 统一归一化为 `Blob`，书架与 LRU 严禁扫描此表）。
 - **并发与不变量**：
+  - `getShelfSnapshot` / `getBookOpenBundle` / `getBookMeta` 读前自动经 `_ensurePendingFlushesReplayed()` 合流回放关页挂起数据（不在 `connect()` 内等待，防止与 `flushSessionBundle` 循环死锁）。
   - 存储层依靠 IDB 多表 `readwrite` 事务天然串行，不用常驻 Web Locks 或 `deletedBook_` 墓碑（仅 `ReaderPersistence` 计时器使用 `navigator.locks` 单 Leader 锁）；跨页经 `BroadcastChannel('epub-reader-sync')` 同步，`visibilitychange` 切回可见时直查 IDB 校对偏好与当前书。
   - Book ID 为 `SHA-256(filename + 首 64KB)`，并辅以 `contentHash`（`fileSize + 首尾 64KB` SHA-256）实现重命名重导跨文件名去重，全程经 `Blob.slice()` 避免整文件读入内存。
   - `epoch` 隔离删后重导并发写（LRU 淘汰重导保留旧 `epoch`）；位置写入优先比较 `pos.observedAt`（缺省回退 `timestamp`）；`saveBookIdentity` 仅补 `title` / `author`。
@@ -51,8 +52,8 @@ node --test-name-pattern="ReaderPersistence" test/run_tests.js  # 按名称过�
 
 ## 5. 功能模块防回归约束
 
-- **`annotations.js`**：跨章 DOM LRU 上限 5（`_FOOTNOTE_SECTION_CACHE_LIMIT`）；`_targetIdIndex` 缓存映射；完整保留 24 条脚注启发式（含 `body[name="notes"/"comments"]`、`<dd>`/`<dt>`/`<figure>`/`<figcaption>`）；点击态经 `tryHandleLinkClick` 实时判定（移除渲染期全量 `a[href]` 扫描）；Method 4 在 `book.getSectionRawHtml` 预筛唯一章节后再单章 `DOMParser`；弹窗与章节正文统一经 `Utils.sanitizeSubtree(root, profile)`（`'chapter'` / `'footnote'` 双档位单一安全边界）清洗入沙箱与原生 `<dialog>`。
-- **`search.js`**：`_SEARCH_MAX_RESULTS = 1000`（每章按余量裁剪）、`_SEARCH_TIME_BUDGET_MS = 16` 帧让步；复用 `book.ensureMetricsAndCorpus()` 与 `EpubAnchor.findNthOccurrence`。
+- **`annotations.js`**：跨章 DOM LRU 上限 5（`_FOOTNOTE_SECTION_CACHE_LIMIT`）；`_targetIdIndex` 缓存映射；完整保留 24 条脚注启发式（含 `body[name="notes"/"comments"]`、`<dd>`/`<dt>`/`<figure>`/`<figcaption>`）；点击态经 `tryHandleLinkClick` 实时判定（移除渲染期全量 `a[href]` 扫描）；Method 4 在 `book.getSectionRawHtml` 预筛唯一章节后再单章 `DOMParser`；弹窗与章节正文统一经 `Utils.sanitizeSubtree(root, profile)`（`'chapter'` / `'footnote'` 双档位单一安全边界，`chapter` 剥离 `on*`/`ping`/`formaction`/`srcdoc`/`javascript:`，`footnote` 封禁媒体与脚本标签并剥离全部属性，清洗器缺失时 fail-closed 降级纯文本）清洗入沙箱与原生 `<dialog>`。
+- **`search.js`**：`_SEARCH_MAX_RESULTS = 1000`（每章按余量裁剪）、`_SEARCH_TIME_BUDGET_MS = 5` 帧让步（优先 `scheduler.yield()`，回退 `setTimeout(0)`）；复用 `book.ensureMetricsAndCorpus()` 与 `EpubAnchor.findNthOccurrence`。
 - **`highlights.js`**：6 桶 `CSS.highlights`；仅显式 `color === 'transparent'` 视为纯笔记，非法或缺失颜色回退默认可见色；支持 `initialHighlights` 零 IDB 读水合及 O(1) `putHighlight` / `deleteHighlight` / `replaceHighlightId` 写入。
 - **`bookmarks.js` / `toc.js`**：UI 更新委托 `panelController`；书签精确 `anchor` 优先（支持 `initialBookmarks` 零 IDB 读水合与 O(1) `putBookmark` / `deleteBookmark`），同章 + 进度 ±0.5% 兜底；跳转统一走注入的 `navigate` / `Utils.safeNavigate`（禁止反向引用 `ReaderRuntime`）。
 - **`image-viewer.js`**：平移时临时关 CSS transition；缩放范围 `0.2`~`8`；SVG `<image>` 相对 href 按文档 `baseURI` 归一化。

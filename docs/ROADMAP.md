@@ -1,6 +1,6 @@
 # EPUB Reader — Roadmap
 
-> 更新：2026-12-13（v3.4.3）
+> 更新：2026-12-14（v3.4.4）
 
 本文件只记录未来方向和仍需评估的工作。已完成版本、修复细节与历史演进统一归档到 `CHANGELOG.md`；架构约束与设计决策统一维护在 `docs/architecture.md`。
 
@@ -30,7 +30,7 @@
 
 ## 活跃技术债与审计待办
 
-当前无未决 P0/P1 技术债；以下为 `v3.4.3` 全生命周期与双视角审计沉淀的 P2 优化项：
+当前无未决 P0/P1 技术债（`v3.4.4` 已完成搜索 5ms 让步、Blob 存储红线、关页补写读取门控、弹窗清洗 fail-closed 及文档同步加固）；以下为持续跟踪的 P2 优化项：
 
 - [ ] **P2 — DOM 模板安全收敛**：逐步将 `src/home/home.js`、`src/popup/popup.js` 中的热点 `.innerHTML` 模板拼接收敛为 DOM 节点构造（或受控安全模板辅助），并在 `test/suites/system/sys_integrity.test.js` 中增加 `.innerHTML` 白名单守卫。
 - [ ] **P2 — 超大单文件职责拆分评估**：在保持零构建与对外契约不变的前提下，评估拆出 `src/utils/storage.js`（备份导入/导出）、`src/reader/annotations.js`（脚注启发式识别）或 `src/engine/epub-renderer.js`（布局/事件子职责）的纯逻辑模块，降低单文件认知负担。
