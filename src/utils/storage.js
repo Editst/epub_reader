@@ -110,6 +110,7 @@
 
       const connectionPromise = new Promise((resolve, reject) => {
         let blockedTimer = null;
+        let timedOut = false;
         const clearBlockedTimer = () => {
           if (blockedTimer !== null) {
             clearTimeout(blockedTimer);
@@ -168,6 +169,10 @@
         request.onsuccess = (e) => {
           clearBlockedTimer();
           const db = e.target.result;
+          if (timedOut) {
+            try { db.close(); } catch (_closeErr) { /* ignore late close error */ }
+            return;
+          }
           const invalidateConnection = () => {
             if (this._dbPromise === connectionPromise) this._dbPromise = null;
           };
@@ -189,6 +194,7 @@
           if (blockedTimer === null) {
             blockedTimer = setTimeout(() => {
               blockedTimer = null;
+              timedOut = true;
               if (this._dbPromise === connectionPromise) this._dbPromise = null;
               this._recordConnectionFailure();
               reject(new Error('[Storage] IDB open blocked timeout'));
@@ -456,7 +462,16 @@
 
     async recordBookOpened(bookId, identityPatch = null, expectedEpoch = undefined) {
       if (!bookId) return null;
-      const updated = await this._mutateBookRecord(bookId, expectedEpoch, (current) => {
+      const hasSnapshot = this._isRecord(identityPatch) && this._isRecord(identityPatch.structureSnapshot);
+      const stores = hasSnapshot ? [STORES.books, STORES.kv] : [STORES.books];
+      const updated = await this._runReadWriteTx(stores, `recordBookOpened:${bookId}`, async (tx) => {
+        const booksStore = tx.objectStore(STORES.books);
+        const raw = await _reqToPromise(booksStore.get(bookId));
+        const existing = this._normalizeBookRecord(raw, bookId);
+        if (expectedEpoch !== undefined) {
+          if (!existing || existing.epoch !== expectedEpoch) return undefined;
+        }
+        const current = existing || this._createDefaultBookRecord(bookId);
         current.lastOpened = Date.now();
         if (this._isRecord(identityPatch)) {
           if (typeof identityPatch.title === 'string' && identityPatch.title.trim()) {
@@ -472,17 +487,12 @@
             current.writingMode = identityPatch.writingMode;
           }
         }
+        booksStore.put(current);
+        if (hasSnapshot) {
+          tx.objectStore(STORES.kv).put({ key: `struct:${bookId}`, value: identityPatch.structureSnapshot });
+        }
         return current;
       });
-      if (updated && this._isRecord(identityPatch) && this._isRecord(identityPatch.structureSnapshot)) {
-        try {
-          await this._runReadWriteTx([STORES.kv], `saveBookStructure:${bookId}`, (tx) => {
-            tx.objectStore(STORES.kv).put({ key: `struct:${bookId}`, value: identityPatch.structureSnapshot });
-          });
-        } catch (err) {
-          console.warn('[Storage] save structure snapshot failed:', err);
-        }
-      }
       if (updated) this._broadcast({ type: 'shelf', bookId });
       return updated;
     },
@@ -571,56 +581,101 @@
 
     async flushSessionBundle(bookId, bundle = {}, expectedEpoch = undefined) {
       if (!bookId || !this._isRecord(bundle)) return undefined;
-      const { pos, readingSeconds, speedSample, speedPatch } = bundle;
+      const items = Array.isArray(bundle.items) && bundle.items.length > 0
+        ? bundle.items
+        : [{
+          token: typeof bundle.flushToken === 'string' ? bundle.flushToken : null,
+          pos: bundle.pos,
+          readingSeconds: bundle.readingSeconds,
+          speedSample: bundle.speedSample,
+          speedPatch: bundle.speedPatch
+        }];
+      const createIfMissing = !bundle._noCreateIfMissing;
+      let didMutate = false;
       const updated = await this._mutateBookRecord(bookId, expectedEpoch, (current) => {
-        const anchor = pos && (pos.anchor || pos.cfi);
-        if (pos && typeof anchor === 'string' && anchor && !this._isStalePositionWrite(current, pos.observedAt)) {
-          current.pos = {
-            cfi: anchor,
-            anchor,
-            percentage: Number.isFinite(pos.percentage) ? Math.min(100, Math.max(0, pos.percentage)) : null,
-            timestamp: Date.now()
-          };
-          if (Number.isFinite(pos.observedAt)) current.pos.observedAt = pos.observedAt;
+        const appliedTokens = Array.isArray(current._appliedFlushTokens)
+          ? current._appliedFlushTokens.slice(-16)
+          : [];
+        const appliedSet = new Set(appliedTokens);
+
+        for (const item of items) {
+          if (!this._isRecord(item)) continue;
+          const token = typeof item.token === 'string' && item.token ? item.token : null;
+          const alreadyApplied = Boolean(token && appliedSet.has(token));
+
+          const { pos, readingSeconds, speedSample, speedPatch } = item;
+          const anchor = pos && (pos.anchor || pos.cfi);
+          let itemAppliedPos = false;
+          if (pos && typeof anchor === 'string' && anchor && !this._isStalePositionWrite(current, pos.observedAt)) {
+            current.pos = {
+              cfi: anchor,
+              anchor,
+              percentage: Number.isFinite(pos.percentage) ? Math.min(100, Math.max(0, pos.percentage)) : null,
+              timestamp: Date.now()
+            };
+            if (Number.isFinite(pos.observedAt)) current.pos.observedAt = pos.observedAt;
+            itemAppliedPos = true;
+            didMutate = true;
+          }
+
+          let itemAppliedDelta = false;
+          if (!alreadyApplied) {
+            if (Number.isFinite(readingSeconds) && readingSeconds > 0) {
+              const delta = Math.floor(readingSeconds);
+              if (delta > 0) {
+                current.time = (Number.isFinite(current.time) ? current.time : 0) + delta;
+                itemAppliedDelta = true;
+                didMutate = true;
+              }
+            }
+
+            const currentSpeed = current.speed || this._createDefaultSpeed();
+            if (
+              speedSample &&
+              Number.isFinite(speedSample.sampledSeconds) && speedSample.sampledSeconds > 0 &&
+              Number.isFinite(speedSample.sampledProgress) && speedSample.sampledProgress > 0
+            ) {
+              current.speed = {
+                ...currentSpeed,
+                sampledSeconds: currentSpeed.sampledSeconds + speedSample.sampledSeconds,
+                sampledProgress: currentSpeed.sampledProgress + speedSample.sampledProgress
+              };
+              itemAppliedDelta = true;
+              didMutate = true;
+            }
+            if (speedPatch && this._isRecord(speedPatch)) {
+              const baseSpeed = current.speed || currentSpeed;
+              const nextUnits = Array.isArray(speedPatch.chapterUnits)
+                ? speedPatch.chapterUnits
+                : (Array.isArray(baseSpeed.chapterUnits) ? baseSpeed.chapterUnits : undefined);
+              current.speed = {
+                sampledSeconds:     speedPatch.sampledSeconds     ?? baseSpeed.sampledSeconds,
+                sampledProgress:    speedPatch.sampledProgress    ?? baseSpeed.sampledProgress,
+                contentUnitCount:   speedPatch.contentUnitCount   ?? baseSpeed.contentUnitCount,
+                contentUnitVersion: speedPatch.contentUnitVersion ?? baseSpeed.contentUnitVersion,
+                ...(nextUnits ? { chapterUnits: nextUnits } : {})
+              };
+              itemAppliedDelta = true;
+              didMutate = true;
+            }
+
+            if (token && (itemAppliedDelta || itemAppliedPos)) {
+              appliedSet.add(token);
+              appliedTokens.push(token);
+            }
+          }
+
+          if (itemAppliedPos || itemAppliedDelta) {
+            current.lastOpened = Date.now();
+          }
         }
 
-        if (Number.isFinite(readingSeconds) && readingSeconds > 0) {
-          const delta = Math.floor(readingSeconds);
-          if (delta > 0) current.time = (Number.isFinite(current.time) ? current.time : 0) + delta;
+        if (appliedTokens.length > 0) {
+          current._appliedFlushTokens = appliedTokens.slice(-16);
         }
-
-        if (pos || (Number.isFinite(readingSeconds) && readingSeconds > 0) || speedSample || speedPatch) {
-          current.lastOpened = Date.now();
-        }
-
-        const currentSpeed = current.speed || this._createDefaultSpeed();
-        if (
-          speedSample &&
-          Number.isFinite(speedSample.sampledSeconds) && speedSample.sampledSeconds > 0 &&
-          Number.isFinite(speedSample.sampledProgress) && speedSample.sampledProgress > 0
-        ) {
-          current.speed = {
-            ...currentSpeed,
-            sampledSeconds: currentSpeed.sampledSeconds + speedSample.sampledSeconds,
-            sampledProgress: currentSpeed.sampledProgress + speedSample.sampledProgress
-          };
-        }
-        if (speedPatch && this._isRecord(speedPatch)) {
-          const baseSpeed = current.speed || currentSpeed;
-          const nextUnits = Array.isArray(speedPatch.chapterUnits)
-            ? speedPatch.chapterUnits
-            : (Array.isArray(baseSpeed.chapterUnits) ? baseSpeed.chapterUnits : undefined);
-          current.speed = {
-            sampledSeconds:     speedPatch.sampledSeconds     ?? baseSpeed.sampledSeconds,
-            sampledProgress:    speedPatch.sampledProgress    ?? baseSpeed.sampledProgress,
-            contentUnitCount:   speedPatch.contentUnitCount   ?? baseSpeed.contentUnitCount,
-            contentUnitVersion: speedPatch.contentUnitVersion ?? baseSpeed.contentUnitVersion,
-            ...(nextUnits ? { chapterUnits: nextUnits } : {})
-          };
-        }
-        return current;
-      });
-      if (updated) {
+        return didMutate ? current : false;
+      }, createIfMissing);
+      if (updated && didMutate) {
         this._broadcast({ type: 'shelf', bookId });
       }
       return updated;
@@ -629,15 +684,17 @@
     _pendingFlushSeq: 0,
     _pendingReplayPromise: null,
 
-    async _ensurePendingFlushesReplayed() {
-      if (typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function') return;
-      let hasPending = false;
+    hasPendingFlushes() {
+      if (typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function') return false;
       try {
-        hasPending = Boolean(localStorage.getItem(PENDING_FLUSH_KEY));
+        return Boolean(localStorage.getItem(PENDING_FLUSH_KEY));
       } catch (_err) {
-        return;
+        return false;
       }
-      if (!hasPending) return;
+    },
+
+    async _ensurePendingFlushesReplayed() {
+      if (!this.hasPendingFlushes()) return;
       if (!this._pendingReplayPromise) {
         this._pendingReplayPromise = this.replayPendingFlushes()
           .catch((err) => {
@@ -648,6 +705,15 @@
           });
       }
       await this._pendingReplayPromise;
+    },
+
+    _pickNewerPos(prevPos, nextPos) {
+      if (!nextPos) return prevPos || null;
+      if (!prevPos) return nextPos;
+      const prevTs = Number(prevPos.observedAt ?? prevPos.timestamp ?? 0);
+      const nextTs = Number(nextPos.observedAt ?? nextPos.timestamp ?? 0);
+      if (prevTs > 0 && nextTs > 0 && nextTs < prevTs) return prevPos;
+      return nextPos;
     },
 
     savePendingFlushSync(bookId, bundle = {}, expectedEpoch = undefined) {
@@ -661,7 +727,20 @@
           if (this._isRecord(parsed)) map = parsed;
         }
         const prev = this._isRecord(map[bookId]) ? map[bookId] : null;
-        const prevBundle = prev && this._isRecord(prev.bundle) ? prev.bundle : {};
+        const sameEpoch = Boolean(prev && prev.expectedEpoch === expectedEpoch);
+        const prevBundle = sameEpoch && this._isRecord(prev.bundle) ? prev.bundle : {};
+        const prevItems = sameEpoch && Array.isArray(prev.items)
+          ? prev.items.slice(-31)
+          : (sameEpoch && this._isRecord(prev.bundle)
+            ? [{
+              token: prev.token || null,
+              pos: prev.bundle.pos || null,
+              readingSeconds: Number.isFinite(prev.bundle.readingSeconds) ? prev.bundle.readingSeconds : 0,
+              speedSample: this._isRecord(prev.bundle.speedSample) ? prev.bundle.speedSample : null,
+              speedPatch: this._isRecord(prev.bundle.speedPatch) ? prev.bundle.speedPatch : null
+            }]
+            : []);
+
         const prevSec = Number.isFinite(prevBundle.readingSeconds) ? prevBundle.readingSeconds : 0;
         const nextSec = Number.isFinite(bundle.readingSeconds) ? bundle.readingSeconds : 0;
         const prevSp = this._isRecord(prevBundle.speedSample) ? prevBundle.speedSample : null;
@@ -672,16 +751,28 @@
             sampledProgress: (Number(prevSp.sampledProgress) || 0) + (Number(nextSp.sampledProgress) || 0)
           }
           : (nextSp || prevSp || null);
-        const token = `${Date.now()}_${++this._pendingFlushSeq}`;
+        const token = `${Date.now()}_${++this._pendingFlushSeq}_${Math.random().toString(36).slice(2, 6)}`;
+        const nextItem = {
+          token,
+          pos: bundle.pos || null,
+          readingSeconds: nextSec,
+          speedSample: nextSp,
+          speedPatch: this._isRecord(bundle.speedPatch) ? bundle.speedPatch : null
+        };
+        prevItems.push(nextItem);
         map[bookId] = {
           bookId,
           expectedEpoch,
           token,
           savedAt: Date.now(),
+          items: prevItems,
           bundle: {
-            pos: bundle.pos || prevBundle.pos || null,
+            pos: this._pickNewerPos(prevBundle.pos, bundle.pos),
             readingSeconds: prevSec + nextSec,
-            speedSample: mergedSpeedSample
+            speedSample: mergedSpeedSample,
+            ...(nextItem.speedPatch || prevBundle.speedPatch
+              ? { speedPatch: nextItem.speedPatch || prevBundle.speedPatch }
+              : {})
           }
         };
         localStorage.setItem(PENDING_FLUSH_KEY, JSON.stringify(map));
@@ -713,6 +804,13 @@
       }
     },
 
+    _clearAllPendingFlushesSync() {
+      if (typeof localStorage === 'undefined' || typeof localStorage.removeItem !== 'function') return;
+      try {
+        localStorage.removeItem(PENDING_FLUSH_KEY);
+      } catch (_err) { /* ignore storage cleanup error */ }
+    },
+
     async replayPendingFlushes() {
       if (typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function') {
         return { replayed: 0, failed: 0 };
@@ -733,12 +831,17 @@
         let replayed = 0;
         let failed = 0;
         for (const [bookId, entry] of Object.entries(map)) {
-          if (!this._isRecord(entry) || !this._isRecord(entry.bundle)) {
+          const hasItems = this._isRecord(entry) && Array.isArray(entry.items) && entry.items.length > 0;
+          const hasBundle = this._isRecord(entry) && this._isRecord(entry.bundle);
+          if (!hasItems && !hasBundle) {
             this.clearPendingFlushSync(bookId);
             continue;
           }
           try {
-            await this.flushSessionBundle(bookId, entry.bundle, entry.expectedEpoch);
+            const payload = hasItems
+              ? { items: entry.items, _noCreateIfMissing: true }
+              : { ...entry.bundle, flushToken: entry.token || null, _noCreateIfMissing: true };
+            await this.flushSessionBundle(bookId, payload, entry.expectedEpoch);
             this.clearPendingFlushSync(bookId, entry.token ?? null);
             replayed++;
           } catch (err) {
@@ -1096,9 +1199,7 @@
           .filter((b) => b && b.id && b.hasFile === true);
 
         if (cached.length <= minCount && cached.length <= maxCount) {
-          if (isCountOnly) return [];
-          const totalBytes = cached.reduce((sum, b) => sum + (Number.isFinite(b.fileSize) && b.fileSize > 0 ? b.fileSize : 0), 0);
-          if (totalBytes <= maxBytes || cached.length <= minCount) return [];
+          return [];
         }
 
         const protectedSet = effectiveProtected
@@ -1120,15 +1221,17 @@
         } else {
           let keptCount = pinned.length;
           let keptBytes = pinned.reduce((sum, b) => sum + (Number.isFinite(b.fileSize) && b.fileSize > 0 ? b.fileSize : 0), 0);
+          let budgetExceeded = false;
           for (const item of unpinned) {
             const itemSize = Number.isFinite(item.fileSize) && item.fileSize > 0 ? item.fileSize : 0;
             const withinCountCap = keptCount < maxCount;
             const belowMinFloor = keptCount < minCount;
             const withinByteBudget = keptBytes + itemSize <= maxBytes;
-            if (withinCountCap && (belowMinFloor || withinByteBudget)) {
+            if (!budgetExceeded && withinCountCap && (belowMinFloor || withinByteBudget)) {
               keptCount++;
               keptBytes += itemSize;
             } else {
+              budgetExceeded = true;
               toEvict.push(item);
             }
           }
@@ -1152,6 +1255,7 @@
 
     async removeBook(bookId) {
       if (!bookId) return;
+      this.clearPendingFlushSync(bookId, null);
       const stores = [STORES.books, STORES.highlights, STORES.bookmarks, STORES.covers, STORES.files, STORES.kv];
 
       await this._runReadWriteTx(stores, `removeBook:${bookId}`, async (tx) => {
@@ -1169,6 +1273,7 @@
     },
 
     async removeAllBooks() {
+      this._clearAllPendingFlushesSync();
       const stores = [STORES.books, STORES.highlights, STORES.bookmarks, STORES.covers, STORES.files];
 
       await this._runReadWriteTx([...stores, STORES.kv], 'removeAllBooks', async (tx) => {
@@ -1190,6 +1295,7 @@
     },
 
     async exportBackupJson() {
+      await this._ensurePendingFlushesReplayed();
       const db = await this.connect();
       const tx = db.transaction([STORES.kv, STORES.books, STORES.highlights, STORES.bookmarks], 'readonly');
       const [prefsRec, books, highlights, bookmarks] = await Promise.all([
@@ -1198,11 +1304,17 @@
         _reqToPromise(tx.objectStore(STORES.highlights).getAll()),
         _reqToPromise(tx.objectStore(STORES.bookmarks).getAll())
       ]);
+      const cleanBooks = (Array.isArray(books) ? books : []).map((b) => {
+        if (!this._isRecord(b) || !Object.prototype.hasOwnProperty.call(b, '_appliedFlushTokens')) return b;
+        const copy = { ...b };
+        delete copy._appliedFlushTokens;
+        return copy;
+      });
       const payload = {
         schema: 'epub-reader-backup-v5',
         exportedAt: new Date().toISOString(),
         preferences: prefsRec?.value || DEFAULT_PREFERENCES,
-        books: Array.isArray(books) ? books : [],
+        books: cleanBooks,
         highlights: Array.isArray(highlights) ? highlights : [],
         bookmarks: Array.isArray(bookmarks) ? bookmarks : []
       };
@@ -1273,6 +1385,11 @@
                 normBook.pos = existingTs > incomingTs ? existing.pos : (normBook.pos || existing.pos);
                 normBook.time = Math.max(existing.time || 0, normBook.time || 0);
                 normBook.lastOpened = Math.max(existing.lastOpened || 0, normBook.lastOpened || 0);
+                if (existing.title && existing.title !== '未知书名' && (!normBook.title || normBook.title === '未知书名')) {
+                  normBook.title = existing.title;
+                }
+                if (existing.author && !normBook.author) normBook.author = existing.author;
+                if (existing.writingMode && !normBook.writingMode) normBook.writingMode = existing.writingMode;
                 if (existing.epoch) normBook.epoch = existing.epoch;
                 if (existing.contentHash && !normBook.contentHash) normBook.contentHash = existing.contentHash;
                 if (Number.isFinite(existing.fileSize) && !Number.isFinite(normBook.fileSize)) {
@@ -1283,13 +1400,19 @@
                   const exSp = existing.speed;
                   const inSp = normBook.speed || this._createDefaultSpeed();
                   const keepExSamples = (exSp.sampledSeconds || 0) > (inSp.sampledSeconds || 0);
+                  const exVer = Number(exSp.contentUnitVersion) || 0;
+                  const inVer = Number(inSp.contentUnitVersion) || 0;
+                  const exCount = Number.isFinite(exSp.contentUnitCount) ? exSp.contentUnitCount : null;
+                  const inCount = Number.isFinite(inSp.contentUnitCount) ? inSp.contentUnitCount : null;
+                  const useExUnits = exVer > inVer || (exVer === inVer && (exCount > 0) && !(inCount > 0));
+                  const chosenUnits = useExUnits ? exSp : inSp;
                   normBook.speed = {
                     sampledSeconds: keepExSamples ? exSp.sampledSeconds : inSp.sampledSeconds,
                     sampledProgress: keepExSamples ? exSp.sampledProgress : inSp.sampledProgress,
-                    contentUnitCount: inSp.contentUnitCount ?? exSp.contentUnitCount ?? null,
-                    contentUnitVersion: Math.max(exSp.contentUnitVersion || 0, inSp.contentUnitVersion || 0),
-                    ...(Array.isArray(inSp.chapterUnits)
-                      ? { chapterUnits: inSp.chapterUnits }
+                    contentUnitCount: chosenUnits.contentUnitCount ?? (useExUnits ? inCount : exCount) ?? null,
+                    contentUnitVersion: useExUnits ? exVer : inVer,
+                    ...(Array.isArray(chosenUnits.chapterUnits)
+                      ? { chapterUnits: chosenUnits.chapterUnits }
                       : (Array.isArray(exSp.chapterUnits) ? { chapterUnits: exSp.chapterUnits } : {}))
                   };
                 }
@@ -1300,7 +1423,15 @@
             booksRestored++;
           }
 
-          // replace 模式清理不在恢复书架中的孤儿 files 与 covers Blob（零 Blob 读取，且不引入嵌套 async 微任务）
+          const validBookIds = new Set(restoredBookIds);
+          if (mode === 'merge' && typeof booksStore.getAllKeys === 'function') {
+            const existingKeys = await _reqToPromise(booksStore.getAllKeys());
+            for (const k of (Array.isArray(existingKeys) ? existingKeys : [])) {
+              if (typeof k === 'string' && k) validBookIds.add(k);
+            }
+          }
+
+          // replace 模式清理不在恢复书架中的孤儿 files、covers 与 struct:* 快照
           if (mode === 'replace') {
             if (typeof filesStore.getAllKeys === 'function') {
               const fileKeys = await _reqToPromise(filesStore.getAllKeys());
@@ -1314,6 +1445,14 @@
                 if (!restoredBookIds.has(key)) coversStore.delete(key);
               }
             }
+            if (typeof kvStore.getAllKeys === 'function') {
+              const kvKeys = await _reqToPromise(kvStore.getAllKeys());
+              for (const key of (Array.isArray(kvKeys) ? kvKeys : [])) {
+                if (typeof key === 'string' && key.startsWith('struct:') && !restoredBookIds.has(key.slice(7))) {
+                  kvStore.delete(key);
+                }
+              }
+            }
           }
 
           let highlightsRestored = 0;
@@ -1322,6 +1461,7 @@
           }
           for (const rawHl of rawHighlights) {
             if (!this._isRecord(rawHl) || typeof rawHl.bookId !== 'string' || !rawHl.bookId) continue;
+            if (!validBookIds.has(rawHl.bookId)) continue;
             const normHl = this._normalizeRecordWithKey(rawHl, rawHl.bookId);
             if (normHl) {
               normHl.color = typeof Utils !== 'undefined' && typeof Utils.sanitizeColor === 'function'
@@ -1329,8 +1469,12 @@
                 : normHl.color;
               if (mode === 'merge') {
                 const existingHl = await _reqToPromise(hlStore.get([normHl.bookId, normHl.id]));
-                if (existingHl && Number(existingHl.timestamp || 0) > Number(normHl.timestamp || 0)) {
-                  continue;
+                if (existingHl) {
+                  const exEditTs = Number(existingHl.updatedAt || existingHl.timestamp || 0);
+                  const inEditTs = Number(normHl.updatedAt || normHl.timestamp || 0);
+                  if (exEditTs > inEditTs || (exEditTs === inEditTs && Boolean(existingHl.note) && !normHl.note)) {
+                    continue;
+                  }
                 }
               }
               hlStore.put(normHl);
@@ -1344,11 +1488,12 @@
           }
           for (const rawBm of rawBookmarks) {
             if (!this._isRecord(rawBm) || typeof rawBm.bookId !== 'string' || !rawBm.bookId) continue;
+            if (!validBookIds.has(rawBm.bookId)) continue;
             const normBm = this._normalizeRecordWithKey(rawBm, rawBm.bookId);
             if (normBm) {
               if (mode === 'merge') {
                 const existingBm = await _reqToPromise(bmStore.get([normBm.bookId, normBm.id]));
-                if (existingBm && Number(existingBm.timestamp || 0) > Number(normBm.timestamp || 0)) {
+                if (existingBm && Number(existingBm.timestamp || 0) >= Number(normBm.timestamp || 0)) {
                   continue;
                 }
               }
@@ -1361,6 +1506,10 @@
         }
       );
 
+      if (mode === 'replace') {
+        this._clearAllPendingFlushesSync();
+        this._broadcast({ type: 'book-deleted', bookId: '*', replaced: true });
+      }
       this._broadcast({ type: 'shelf' });
       this._broadcast({ type: 'highlights', bookId: '*' });
       this._broadcast({ type: 'bookmarks', bookId: '*' });

@@ -1044,7 +1044,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
   test.it('importBackupJson 将恶意偏好与高亮颜色收敛到白名单默认值', async () => {
     const summary = await EpubStorage.importBackupJson({
       schema: 'epub-reader-backup-v5',
-      books: [],
+      books: [{ id: 'evil-book', title: 'Evil Book', filename: 'evil.epub' }],
       bookmarks: [],
       highlights: [{
         bookId: 'evil-book',
@@ -1155,7 +1155,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     };
     try {
       const bookId = 'book_pending_merge';
-      await EpubStorage.addRecentBook(bookId, 'merge.epub');
+      await EpubStorage.addRecentBook({ id: bookId, title: 'Merge', filename: 'merge.epub' });
       EpubStorage.savePendingFlushSync(bookId, {
         readingSeconds: 20,
         speedSample: { sampledSeconds: 20, sampledProgress: 0.01 }
@@ -1202,7 +1202,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     };
     try {
       const bookId = 'book_gate_replay';
-      await EpubStorage.addRecentBook(bookId, 'gate.epub');
+      await EpubStorage.addRecentBook({ id: bookId, title: 'Gate', filename: 'gate.epub' });
       EpubStorage.savePendingFlushSync(bookId, {
         pos: { cfi: 'p:2:42', progress: 0.42 },
         readingSeconds: 18
@@ -1222,6 +1222,131 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     } finally {
       global.localStorage = origLS;
     }
+  });
+
+  test.it('P0-1/P0-2: flushToken 幂等防双倍累加、跨 epoch 隔离、删书清 pending 不复活且导出先回放', async () => {
+    const store = new Map();
+    await withPatchedGlobals({
+      localStorage: {
+        getItem: (k) => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => { store.set(k, String(v)); },
+        removeItem: (k) => { store.delete(k); }
+      }
+    }, async () => {
+      const bookId = 'book_idempotent_flush';
+      await EpubStorage.addRecentBook({ id: bookId, title: 'Idempotent', filename: 'idemp.epub', epoch: 'ep-A' });
+
+      // 模拟 visibilitychange(hidden) 同步写 pending 后，并发发起直写 tx #1 与跨页 replayPendingFlushes tx #2
+      const tok = EpubStorage.savePendingFlushSync(bookId, {
+        pos: { anchor: 'p:1:20', percentage: 25, observedAt: 5000 },
+        readingSeconds: 30,
+        speedSample: { sampledSeconds: 30, sampledProgress: 0.05 }
+      }, 'ep-A');
+      await Promise.all([
+        EpubStorage.flushSessionBundle(bookId, {
+          pos: { anchor: 'p:1:20', percentage: 25, observedAt: 5000 },
+          readingSeconds: 30,
+          speedSample: { sampledSeconds: 30, sampledProgress: 0.05 },
+          flushToken: tok
+        }, 'ep-A'),
+        EpubStorage.replayPendingFlushes()
+      ]);
+      const meta1 = await EpubStorage.getBookMeta(bookId);
+      assert.equal(meta1.time, 30, '并发直写与回放不得双倍累加阅读秒数');
+      assert.equal(meta1.speed.sampledSeconds, 30, '并发直写与回放不得双倍累加采样秒数');
+
+      // 较旧 observedAt 的 pending 位置不得覆盖较新位置；不同 epoch 不得串账累加
+      EpubStorage.savePendingFlushSync(bookId, {
+        pos: { anchor: 'p:2:50', percentage: 50, observedAt: 9000 },
+        readingSeconds: 10
+      }, 'ep-A');
+      EpubStorage.savePendingFlushSync(bookId, {
+        pos: { anchor: 'p:0:1', percentage: 1, observedAt: 3000 },
+        readingSeconds: 5
+      }, 'ep-A');
+      // exportBackupJson 应自动先回放挂起数据且剥离内部 _appliedFlushTokens
+      const exported = JSON.parse(await EpubStorage.exportBackupJson());
+      const exportedBook = exported.books.find((b) => b.id === bookId);
+      assert.equal(exportedBook.time, 45);
+      assert.equal(exportedBook.pos.anchor, 'p:2:50');
+      assert.equal(exportedBook._appliedFlushTokens, undefined);
+
+      // 删书必须清理 pending flush，后续 replayPendingFlushes 不得复活幽灵书
+      EpubStorage.savePendingFlushSync(bookId, { readingSeconds: 20 }, undefined);
+      await EpubStorage.removeBook(bookId);
+      assert.equal(store.size, 0, 'removeBook 应清理 pending flush');
+      // 即使外部残留了无 epoch pending 条目，replay 也不得复活已删书
+      EpubStorage.savePendingFlushSync('deleted_ghost_book', { readingSeconds: 12 }, undefined);
+      await EpubStorage.replayPendingFlushes();
+      assert.equal(await EpubStorage.getBookMeta('deleted_ghost_book'), null, 'replayPendingFlushes 不得复活已删书');
+    });
+  });
+
+  test.it('P1-1/P1-4: importBackupJson(merge) 保护编辑态笔记/元数据/字速且拦截孤儿标注；enforceFileLRU 严守单调性', async () => {
+    const id = 'book_merge_guard';
+    await EpubStorage.addRecentBook({
+      id,
+      title: '真实书名',
+      author: '真实作者',
+      filename: 'real.epub',
+      writingMode: 'vertical-rl'
+    });
+    await EpubStorage.saveReadingSpeed(id, {
+      sampledSeconds: 120,
+      sampledProgress: 0.2,
+      contentUnitCount: 50000,
+      contentUnitVersion: 1
+    });
+    await EpubStorage.putHighlight(id, {
+      id: 'r:0:1:5',
+      text: '句',
+      color: '#a5d6a7',
+      note: '本地刚写好的笔记',
+      timestamp: 1000,
+      updatedAt: 2000
+    });
+
+    // 导入包含旧元数据、0 字数、同 timestamp 空笔记和孤儿标注的备份
+    const res = await EpubStorage.importBackupJson({
+      schema: 'epub-reader-backup-v5',
+      books: [{
+        id,
+        title: '未知书名',
+        author: '',
+        filename: 'real.epub',
+        speed: { sampledSeconds: 10, sampledProgress: 0.01, contentUnitCount: 0, contentUnitVersion: 0 }
+      }],
+      highlights: [
+        { bookId: id, id: 'r:0:1:5', text: '句', color: '#ffeb3b', note: '', timestamp: 1000 },
+        { bookId: 'orphan_book_xyz', id: 'r:0:1:2', text: 'orphan', color: '#ffeb3b', timestamp: 1000 }
+      ],
+      bookmarks: [
+        { bookId: 'orphan_book_xyz', id: 'p:0:1', chapter: 'c', progress: 1, timestamp: 1000 }
+      ]
+    }, { mode: 'merge' });
+    assert.equal(res.highlightsRestored, 0, '旧笔记不得覆盖本地编辑，孤儿高亮应被拦截');
+    assert.equal(res.bookmarksRestored, 0, '孤儿书签应被拦截');
+
+    const meta = await EpubStorage.getBookMeta(id);
+    assert.equal(meta.title, '真实书名');
+    assert.equal(meta.author, '真实作者');
+    assert.equal(meta.writingMode, 'vertical-rl');
+    assert.equal(meta.speed.contentUnitCount, 50000);
+    assert.equal(meta.speed.contentUnitVersion, 1);
+    const hls = await EpubStorage.getHighlights(id);
+    assert.equal(hls[0].note, '本地刚写好的笔记');
+
+    // LRU 单调性：最新 10MB 书(t=300) + 次新 8MB 书(t=200) + 更老 1MB 书(t=100)，预算 12MB + minCount=1 -> 淘汰 t=200 与 t=100（不能留下更老的 t=100）
+    resetAll();
+    const db = await EpubStorage.connect();
+    const tx = db.transaction(['books', 'files'], 'readwrite');
+    for (const [bid, size, ts] of [['b_new', 10_000_000, 300], ['b_mid', 8_000_000, 200], ['b_old', 1_000_000, 100]]) {
+      tx.objectStore('books').put({ id: bid, title: bid, hasFile: true, fileSize: size, fileTs: ts, lastOpened: ts, epoch: 'e' });
+      tx.objectStore('files').put({ bookId: bid, data: new Blob(['x']), size });
+    }
+    await new Promise((r) => { tx.oncomplete = r; });
+    const evicted = await EpubStorage.enforceFileLRU({ maxBytes: 12_000_000, minCount: 1, maxCount: 10 });
+    assert.deepEqual(evicted.sort(), ['b_mid', 'b_old'], 'LRU 超预算后应单调淘汰所有更老书籍而非贪心保留小书');
   });
 
 });

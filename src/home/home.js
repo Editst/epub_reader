@@ -492,6 +492,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (document.getElementById('pane-annotations')?.classList.contains('active')) {
         const activeFilter = document.querySelector('.filter-btn.active');
         await loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
+      } else {
+        _annotationsLoaded = false;
       }
     }
   });
@@ -773,6 +775,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   let _needsRefresh = false;
   let _syncRefreshTimer = null;
+  let _unsubscribeSync = null;
 
   function _scheduleSyncRefresh() {
     _cachedRawHighlights = null;
@@ -793,8 +796,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     }, 100);
   }
 
-  if (typeof EpubStorage.subscribeSync === 'function') {
-    EpubStorage.subscribeSync((msg) => {
+  function _attachSyncSubscription() {
+    if (_unsubscribeSync || typeof EpubStorage.subscribeSync !== 'function') return;
+    _unsubscribeSync = EpubStorage.subscribeSync((msg) => {
       if (!msg) return;
       if (msg.type === 'prefs' && msg.prefs) {
         const nextTheme = msg.prefs.homeTheme || (msg.prefs.theme === 'dark' ? 'dark' : 'light');
@@ -817,9 +821,37 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     });
   }
+  _attachSyncSubscription();
+
+  window.addEventListener('pagehide', () => {
+    if (_syncRefreshTimer !== null) {
+      clearTimeout(_syncRefreshTimer);
+      _syncRefreshTimer = null;
+    }
+    if (typeof _unsubscribeSync === 'function') {
+      _unsubscribeSync();
+      _unsubscribeSync = null;
+    }
+  });
+
+  window.addEventListener('pageshow', (e) => {
+    if (e?.persisted) {
+      _attachSyncSubscription();
+      _cachedRawHighlights = null;
+      _cachedShelfBooks = null;
+      loadBookshelfSafely();
+      if (document.getElementById('pane-annotations')?.classList.contains('active')) {
+        const activeFilter = document.querySelector('.filter-btn.active');
+        loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
+      } else {
+        _annotationsLoaded = false;
+      }
+    }
+  });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && _needsRefresh) {
+    const hasPending = typeof EpubStorage.hasPendingFlushes === 'function' && EpubStorage.hasPendingFlushes();
+    if (document.visibilityState === 'visible' && (_needsRefresh || hasPending)) {
       _needsRefresh = false;
       _cachedRawHighlights = null;
       _cachedShelfBooks = null;

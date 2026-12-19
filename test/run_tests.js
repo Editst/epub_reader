@@ -162,11 +162,32 @@ function _cloneIdbValue(val) {
 }
 
 function _extractKey(keyPath, record) {
-  if (!record || typeof record !== 'object') return undefined;
-  if (Array.isArray(keyPath)) {
-    return JSON.stringify(keyPath.map((k) => record[k]));
+  if (!record || typeof record !== 'object') {
+    throw _makeDomException('Evaluating the object store key path did not yield a value.', 'DataError');
   }
-  return record[keyPath];
+  if (Array.isArray(keyPath)) {
+    const parts = keyPath.map((k) => record[k]);
+    if (parts.some((v) => v === undefined || v === null)) {
+      throw _makeDomException('Composite key path contains undefined/null segment.', 'DataError');
+    }
+    return JSON.stringify(parts);
+  }
+  const key = record[keyPath];
+  if (key === undefined || key === null) {
+    throw _makeDomException(`Missing required keyPath "${keyPath}"`, 'DataError');
+  }
+  return key;
+}
+
+function _decodeStoredKey(keyPath, storedKey) {
+  if (Array.isArray(keyPath) && typeof storedKey === 'string') {
+    try {
+      return JSON.parse(storedKey);
+    } catch (_) {
+      return storedKey;
+    }
+  }
+  return storedKey;
 }
 
 class MockObjectStore {
@@ -283,7 +304,7 @@ class MockObjectStore {
   }
 
   getAllKeys() {
-    return this._makeReq(() => Array.from(this.def.records.keys()));
+    return this._makeReq(() => Array.from(this.def.records.keys(), (k) => _decodeStoredKey(this.def.keyPath, k)));
   }
 
   count(key) {
@@ -364,7 +385,7 @@ class MockObjectStore {
                 } else {
                   const [pk, val] = entries[idx++];
                   req.result = {
-                    primaryKey: pk,
+                    primaryKey: _decodeStoredKey(self.def.keyPath, pk),
                     key: val[idxDef.keyPath],
                     value: _cloneIdbValue(val),
                     delete: () => {
@@ -502,7 +523,7 @@ function _createDbInstance(name) {
       const names = Array.isArray(storeNames) ? storeNames : [storeNames];
       let release = null;
       const isReadWrite = mode === 'readwrite';
-      const gate = isReadWrite ? state.rwTail : Promise.resolve();
+      const gate = state.rwTail;
       if (isReadWrite) {
         state.rwTail = new Promise((r) => { release = r; });
       }
@@ -637,32 +658,68 @@ global.indexedDB = {
       const oldVersion = db.state.version;
       req.result = db;
       if (version > oldVersion) {
+        const prevStores = new Map();
+        for (const [sName, sDef] of db.state.stores.entries()) {
+          prevStores.set(sName, {
+            name: sDef.name,
+            keyPath: sDef.keyPath,
+            records: new Map(sDef.records),
+            indexes: new Map(sDef.indexes)
+          });
+        }
         db.state.version = version;
         req.transaction = {
+          mode: 'versionchange',
           objectStore(storeName) {
             const def = db.state.stores.get(storeName);
             if (!def) throw new Error(`Store "${storeName}" not found`);
             return {
+              name: def.name,
+              keyPath: def.keyPath,
+              indexNames: {
+                contains: (indexName) => def.indexes.has(indexName)
+              },
+              createIndex(indexName, keyPath, opts = {}) {
+                def.indexes.set(indexName, { name: indexName, keyPath, opts });
+              },
+              deleteIndex(indexName) {
+                def.indexes.delete(indexName);
+              },
               delete(key) {
                 const k = Array.isArray(def.keyPath) ? JSON.stringify(key) : key;
                 def.records.delete(k);
-                return { onsuccess: null, onerror: null };
+                const r = { result: undefined, onsuccess: null, onerror: null };
+                queueMicrotask(() => { if (typeof r.onsuccess === 'function') r.onsuccess({ target: r }); });
+                return r;
               },
               get(key) {
                 const k = Array.isArray(def.keyPath) ? JSON.stringify(key) : key;
-                return { result: _cloneIdbValue(def.records.get(k)), onsuccess: null, onerror: null };
+                const r = { result: _cloneIdbValue(def.records.get(k)), onsuccess: null, onerror: null };
+                queueMicrotask(() => { if (typeof r.onsuccess === 'function') r.onsuccess({ target: r }); });
+                return r;
               },
               put(record) {
                 const cloned = _cloneIdbValue(record);
                 const k = _extractKey(def.keyPath, cloned);
                 def.records.set(k, cloned);
-                return { result: k, onsuccess: null, onerror: null };
+                const r = { result: _decodeStoredKey(def.keyPath, k), onsuccess: null, onerror: null };
+                queueMicrotask(() => { if (typeof r.onsuccess === 'function') r.onsuccess({ target: r }); });
+                return r;
               }
             };
           }
         };
-        if (typeof req.onupgradeneeded === 'function') {
-          req.onupgradeneeded({ target: req, oldVersion, newVersion: version });
+        try {
+          if (typeof req.onupgradeneeded === 'function') {
+            req.onupgradeneeded({ target: req, oldVersion, newVersion: version });
+          }
+        } catch (upgradeErr) {
+          db.state.version = oldVersion;
+          db.state.stores = prevStores;
+          req.transaction = null;
+          req.error = upgradeErr;
+          if (typeof req.onerror === 'function') req.onerror({ target: req });
+          return;
         }
         req.transaction = null;
       }
@@ -698,6 +755,8 @@ function resetAll() {
   EpubStorage._syncChannel = null;
   EpubStorage._syncListeners = new Set();
   EpubStorage._childWriteQueues = new Map();
+  EpubStorage._pendingReplayPromise = null;
+  EpubStorage._pendingFlushSeq = 0;
 }
 global.resetAll = resetAll;
 

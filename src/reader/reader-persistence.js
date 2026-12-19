@@ -25,6 +25,7 @@
   const READING_TIME_FLUSH_INTERVAL_S   = 30;
   const READING_STATS_FAST_UPDATE_INTERVAL_S = 10;
   const READING_STATS_UPDATE_INTERVAL_S = 60;
+  const USER_IDLE_PAUSE_MS              = 180000;
 
   function createReaderPersistence({ state, ui, featureHooks = {} }) {
     const _hooks = featureHooks || {};
@@ -208,8 +209,12 @@
         deltaSeconds >= SPEED_MIN_SESSION_SECONDS;
 
       // 定期刷盘时若当前会话尚未攒够有效采样阈值（如大书 30s 推进不足 0.1%），
-      // 保留原 sessionStart 继续累加，避免每 30s 清零导致永远无法产出速度样本。
+      // 保留原 sessionStart 继续累加，避免每 30s 清零导致永远无法产出速度样本；
+      // 但若处于回翻重读（deltaProgress < 0），重置起点为当前进度以防重读秒数污染后续正向速度样本。
       if (preserveUnqualified && !isQualifiedSample && deltaProgress < SPEED_MAX_PROGRESS_DELTA) {
+        if (deltaProgress < 0 && Number.isFinite(state.lastProgress)) {
+          state.sessionStart = { progress: state.lastProgress, timestamp: now, activeSeconds: 0 };
+        }
         return null;
       }
 
@@ -310,6 +315,7 @@
         state.lastProgress = progress;
       }
 
+      _lastActivityAt = Date.now();
       _ensureReadingTimer();
       updateReadingStats(location);
 
@@ -448,6 +454,11 @@
     let _timerSyncUnsub = null;
     let _blurCheckTimer = null;
     let _isMounted = false;
+    let _lastActivityAt = Date.now();
+
+    function _hasDocumentFocus() {
+      return typeof document === 'undefined' || typeof document.hasFocus !== 'function' || document.hasFocus();
+    }
 
     function _cancelBlurCheck() {
       if (_blurCheckTimer) {
@@ -485,8 +496,9 @@
     function _startTimerInterval() {
       if (state.readingTimer) clearInterval(state.readingTimer);
       state.readingTimer = setInterval(() => {
-        const hasFocus = typeof document.hasFocus !== 'function' || document.hasFocus();
-        if (!document.hidden && hasFocus && state.currentBookId && state.isBookLoaded) {
+        const hasFocus = _hasDocumentFocus();
+        const isIdle = (Date.now() - _lastActivityAt) >= USER_IDLE_PAUSE_MS;
+        if (!document.hidden && hasFocus && !isIdle && state.currentBookId && state.isBookLoaded) {
           state.activeReadingSeconds++;
           state.pendingReadingSeconds = _getPendingReadingSeconds() + 1;
           if (state.sessionStart) {
@@ -508,10 +520,11 @@
 
     function startReadingTimer() {
       _cancelBlurCheck();
-      if (document.hidden) {
+      if (document.hidden || !_hasDocumentFocus()) {
         _stopReadingTimer(false);
         return;
       }
+      _lastActivityAt = Date.now();
 
       const bookId = state.currentBookId;
       const hasLocksApi = Boolean(
@@ -591,8 +604,12 @@
         ? EpubStorage.savePendingFlushSync(bookId, { pos, readingSeconds, speedSample }, expectedEpoch)
         : null;
 
+      const bundlePayload = syncFlushToken
+        ? { pos, readingSeconds, speedSample, flushToken: syncFlushToken }
+        : { pos, readingSeconds, speedSample };
+
       const write = Promise.resolve()
-        .then(() => EpubStorage.flushSessionBundle(bookId, { pos, readingSeconds, speedSample }, expectedEpoch))
+        .then(() => EpubStorage.flushSessionBundle(bookId, bundlePayload, expectedEpoch))
         .then((meta) => {
           if (syncFlushToken && typeof EpubStorage.clearPendingFlushSync === 'function') {
             EpubStorage.clearPendingFlushSync(bookId, syncFlushToken);
@@ -686,10 +703,12 @@
 
     function _onWindowFocus() {
       _cancelBlurCheck();
+      _lastActivityAt = Date.now();
       _ensureReadingTimer();
     }
 
     function _onUserActivity() {
+      _lastActivityAt = Date.now();
       _ensureReadingTimer();
     }
 
@@ -718,7 +737,7 @@
         _timerSyncUnsub = EpubStorage.subscribeSync((msg) => {
           if (!msg || !msg.bookId || msg.bookId !== state.currentBookId) return;
           if (msg.type === 'timer-released') {
-            if (!document.hidden && !state.readingTimer && state.isBookLoaded) {
+            if (!document.hidden && _hasDocumentFocus() && !state.readingTimer && state.isBookLoaded) {
               startReadingTimer();
             }
           } else if (
@@ -789,6 +808,7 @@
       flushSessionBundle,
       updateReadingStats,
       startReadingTimer,
+      stopReadingTimer: _stopReadingTimer,
       ensureReadingTimer: _ensureReadingTimer,
       clearAnchorCache: _resetTocCache
     };

@@ -885,4 +885,64 @@ test.describe('ReaderPersistence', () => {
       EpubStorage.getBookMeta = origGetMeta;
     }
   });
+
+  test.it('P1-3: 空闲 3 分钟暂停累加、回翻重读重置会话起点、失焦可见窗不被 timer-released 唤醒', async () => {
+    const origNow = Date.now;
+    let fakeNow = 1_000_000;
+    Date.now = () => fakeNow;
+    const origDoc = global.document;
+    const origSub = EpubStorage.subscribeSync;
+    const origSetInterval = global.setInterval;
+    const origClearInterval = global.clearInterval;
+    let tickFn = null;
+    let syncCb = null;
+    const { document, state, persistence } = createHarness();
+    let focused = true;
+    document.hidden = false;
+    document.hasFocus = () => focused;
+    global.document = document;
+    global.setInterval = (fn) => { tickFn = fn; return 88; };
+    global.clearInterval = () => { tickFn = null; };
+    EpubStorage.subscribeSync = (cb) => { syncCb = cb; return () => { syncCb = null; }; };
+
+    try {
+      persistence.mount();
+      persistence.startReadingTimer();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(typeof tickFn, 'function');
+
+      tickFn();
+      assert.equal(state.activeReadingSeconds, 1);
+
+      fakeNow += 181_000;
+      tickFn();
+      tickFn();
+      assert.equal(state.activeReadingSeconds, 1, '空闲超过 3 分钟应暂停累加阅读时长');
+
+      state.sessionStart = { progress: 0.25, timestamp: fakeNow, activeSeconds: 29 };
+      state.lastProgress = 0.23;
+      state.pendingReadingSeconds = 29;
+      fakeNow += 1000;
+      persistence.onRelocated({ anchor: 'p:1:10', spineIndex: 1, offset: 10, href: 'ch1.xhtml', percentage: 23 });
+      EpubStorage.flushSessionBundle = async () => ({ time: state.activeReadingSeconds });
+      tickFn();
+      await new Promise((r) => setImmediate(r));
+      assert.ok(Math.abs(state.sessionStart.progress - 0.23) < 1e-6, '回翻重读定期刷盘应重置起点至当前进度');
+      assert.equal(state.sessionStart.activeSeconds, 0);
+
+      persistence.stopReadingTimer(false);
+      assert.equal(tickFn, null);
+      focused = false;
+      syncCb({ type: 'timer-released', bookId: 'book-1' });
+      await new Promise((r) => setImmediate(r));
+      assert.equal(tickFn, null, '失焦可见窗口不得被 timer-released 唤醒');
+    } finally {
+      persistence.unmount();
+      Date.now = origNow;
+      global.document = origDoc;
+      EpubStorage.subscribeSync = origSub;
+      global.setInterval = origSetInterval;
+      global.clearInterval = origClearInterval;
+    }
+  });
 });

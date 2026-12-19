@@ -323,6 +323,7 @@
           const idx = highlights.findIndex((h) => h.id === targetId);
           if (idx >= 0) {
             highlights[idx].color = color;
+            highlights[idx].updatedAt = Date.now();
             _repaintRenderer();
             await syncHighlightSafely(bookId, targetId, rollbackCtx);
           }
@@ -333,6 +334,7 @@
           const existingIdx = highlights.findIndex((h) => h.id === id);
           if (existingIdx >= 0) {
             highlights[existingIdx].color = color;
+            highlights[existingIdx].updatedAt = Date.now();
           } else {
             highlights.push({
               id,
@@ -425,6 +427,7 @@
         highlights = highlights.filter((h) => h.id !== targetId);
       } else {
         existing.note = noteText;
+        existing.updatedAt = Date.now();
       }
       _repaintRenderer();
       await syncHighlightSafely(bookId, targetId, rollbackCtx);
@@ -589,7 +592,7 @@
     setBookDetails(context.bookId, context.renderer, initialEpoch, context.initialHighlights, activeSignal);
     if (typeof EpubStorage !== 'undefined' && typeof EpubStorage.subscribeSync === 'function') {
       EpubStorage.subscribeSync((msg) => {
-        if (msg && msg.type === 'highlights' && msg.bookId && msg.bookId === _bookId) {
+        if (msg && msg.type === 'highlights' && (msg.bookId === '*' || (msg.bookId && msg.bookId === _bookId))) {
           _reloadHighlightsFromStorage().catch((err) => {
             console.warn('[Highlights] cross-tab sync failed:', err);
           });

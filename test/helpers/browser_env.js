@@ -202,7 +202,7 @@ function parseHtmlToMockNodes(html, root) {
         el.className = classMatch[1];
         classMatch[1].trim().split(/\s+/).forEach((c) => el.classList.add(c));
       }
-      const attrRe = /\b([a-zA-Z0-9_:-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+      const attrRe = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
       let am;
       while ((am = attrRe.exec(attrString)) !== null) {
         const aName = am[1];
@@ -247,14 +247,20 @@ function createMockElement(id = '', tagName = 'DIV') {
   let _innerHTML = '';
   let _src = '';
   let _hasSrc = false;
+  const _attrs = new Map();
+  if (id) _attrs.set('id', String(id));
   const el = {
     id,
     tagName: tagName.toUpperCase(),
     _directText: '',
+    get attributes() {
+      return Array.from(_attrs.entries(), ([name, value]) => ({ name, value }));
+    },
     get src() { return _src; },
     set src(val) {
       _src = String(val ?? '');
       _hasSrc = true;
+      _attrs.set('src', _src);
     },
     get textContent() {
       if (this.children && this.children.length > 0) {
@@ -342,6 +348,8 @@ function createMockElement(id = '', tagName = 'DIV') {
       }
     },
     setAttribute(name, value) {
+      const strVal = String(value ?? '');
+      _attrs.set(name, strVal);
       if (name === 'src') {
         this.src = value;
         return;
@@ -350,10 +358,11 @@ function createMockElement(id = '', tagName = 'DIV') {
       if (name === 'disabled') this.disabled = value !== 'false' && value !== false;
       if (name.startsWith('data-')) {
         const key = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-        this.dataset[key] = String(value);
+        this.dataset[key] = strVal;
       }
     },
     removeAttribute(name) {
+      _attrs.delete(name);
       if (name === 'src') {
         _src = '';
         _hasSrc = false;
@@ -410,24 +419,32 @@ function createMockElement(id = '', tagName = 'DIV') {
     },
     dispatch(type, event = {}) {
       let stopped = false;
+      let stoppedImmediate = false;
       const evt = {
         target: this,
         currentTarget: this,
-        preventDefault() {},
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
         stopPropagation() { stopped = true; },
-        stopImmediatePropagation() { stopped = true; },
+        stopImmediatePropagation() { stopped = true; stoppedImmediate = true; },
         ...event
       };
       let curr = this;
+      let ownerDoc = this.ownerDocument || null;
       while (curr && !stopped) {
+        if (!ownerDoc && curr.ownerDocument) ownerDoc = curr.ownerDocument;
         evt.currentTarget = curr;
         const handlers = [...(curr.listeners.get(type) || [])];
         for (const handler of handlers) {
           handler(evt);
-          if (stopped) break;
+          if (stoppedImmediate) break;
         }
         curr = curr.parentNode || null;
       }
+      if (!stopped && ownerDoc && typeof ownerDoc.dispatchEvent === 'function' && evt.bubbles !== false) {
+        ownerDoc.dispatchEvent(type, evt);
+      }
+      return evt;
     },
     closest(selector) {
       let curr = this;
@@ -483,14 +500,22 @@ function matchesSelector(el, selector) {
     const attrPart = selector.slice(bracketIdx);
     if (prefix && !matchesSelector(el, prefix)) return false;
     const inner = attrPart.slice(1, -1);
-    if (inner.includes('=')) {
-      const [rawAttr, rawVal] = inner.split('=');
-      const attr = rawAttr.trim();
-      const val = rawVal.trim().replace(/^['"]|['"]$/g, '');
+    const eqMatch = inner.match(/^([^=~|^$*]+)\s*(~=|=)\s*(?:"([^"]*)"|'([^']*)'|([^\s\]]+))(?:\s+(i|s))?\s*$/i);
+    if (eqMatch) {
+      const attr = eqMatch[1].trim().replace(/\\:/g, ':');
+      const op = eqMatch[2];
+      const rawVal = eqMatch[3] !== undefined ? eqMatch[3] : (eqMatch[4] !== undefined ? eqMatch[4] : (eqMatch[5] || ''));
+      const caseInsensitive = eqMatch[6] && eqMatch[6].toLowerCase() === 'i';
       const actualVal = el.getAttribute ? el.getAttribute(attr) : (el[attr] ?? el.dataset?.[attr.replace('data-', '')]);
-      return actualVal === val;
+      if (actualVal === null || actualVal === undefined) return false;
+      const actualStr = caseInsensitive ? String(actualVal).toLowerCase() : String(actualVal);
+      const targetStr = caseInsensitive ? rawVal.toLowerCase() : rawVal;
+      if (op === '~=') {
+        return actualStr.split(/\s+/).includes(targetStr);
+      }
+      return actualStr === targetStr;
     } else {
-      const attr = inner.trim();
+      const attr = inner.trim().replace(/\\:/g, ':');
       return el.hasAttribute ? el.hasAttribute(attr) : (attr in el || (el.dataset && attr.replace('data-', '') in el.dataset));
     }
   }
@@ -531,6 +556,9 @@ function createMockDocument(elementIds = [], options = {}) {
     visibilityState: 'visible',
     title: '',
     activeElement: null,
+    hasFocus() {
+      return true;
+    },
     documentElement: {
       attrs: {},
       style: _createStyleBag(),
@@ -616,16 +644,33 @@ function createMockDocument(elementIds = [], options = {}) {
     },
     dispatchEvent(type, event = {}) {
       const handlers = [...(listeners.get(type) || [])];
+      let stoppedImmediate = false;
       const evt = {
         target: this,
-        preventDefault() {},
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
         stopPropagation() {},
-        stopImmediatePropagation() {},
-        ...event
+        stopImmediatePropagation() { stoppedImmediate = true; },
+        ...(event || {})
       };
-      handlers.forEach((handler) => handler(evt));
+      const origPrevent = evt.preventDefault;
+      evt.preventDefault = () => {
+        evt.defaultPrevented = true;
+        if (typeof origPrevent === 'function' && origPrevent !== evt.preventDefault) origPrevent.call(evt);
+      };
+      const origStopImm = evt.stopImmediatePropagation;
+      evt.stopImmediatePropagation = () => {
+        stoppedImmediate = true;
+        if (typeof origStopImm === 'function' && origStopImm !== evt.stopImmediatePropagation) origStopImm.call(evt);
+      };
+      for (const handler of handlers) {
+        handler(evt);
+        if (stoppedImmediate) break;
+      }
+      return evt;
     }
   };
+  document.body.ownerDocument = document;
 
   return { document, elements, ensureElement };
 }

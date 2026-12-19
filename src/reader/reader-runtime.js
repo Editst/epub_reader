@@ -13,7 +13,6 @@
 
   const CONTENT_UNIT_VERSION        = 1;
   const POST_OPEN_FOCUS_DELAY_MS    = 300;
-  const NAV_DEBOUNCE_MS             = 150;
   const FILE_LOAD_RETRY_ATTEMPTS    = 3;
   const FILE_LOAD_RETRY_INTERVAL_MS = 200;
 
@@ -288,6 +287,9 @@
         }
       }
 
+      if (persistence && typeof persistence.stopReadingTimer === 'function') {
+        persistence.stopReadingTimer(true);
+      }
       if (persistence && typeof persistence.clearAnchorCache === 'function') {
         persistence.clearAnchorCache();
       }
@@ -453,7 +455,7 @@
             }
           }
           if (typeof ui.handleKeyNav === 'function') ui.handleKeyNav(e);
-        }),
+        }, bookSigOpt),
         renderer.on('wheel', ({ deltaX = 0, deltaY = 0 } = {}) => {
           persistence.ensureReadingTimer?.();
           if (state.prefs.layout === 'scrolled') return;
@@ -549,7 +551,7 @@
               ? Math.min(1, Math.max(0, settledLoc.percentage / 100))
               : 0;
             state.lastProgress = p;
-            state.lastPercent = Math.round(settledLoc.percentage * 10) / 10;
+            state.lastPercent = Math.round(p * 1000) / 10;
             state.sessionStart = { progress: p, timestamp: Date.now(), activeSeconds: 0 };
             // 在 isRestoringPosition = true 期间同步章节标题、TOC 高亮和书签按钮状态，避免多写一次 storage
             persistence.onRelocated(settledLoc);
@@ -666,10 +668,20 @@
       const normalizedData = normalizeBookData(fileData);
       const rawOpenPromise = openBundlePromise
         ? openBundlePromise.then((b) => {
-          const cachedMeta = b && b.structureSnapshot
-            ? { contentHash: b.meta?.contentHash || '', structureSnapshot: b.structureSnapshot }
-            : null;
-          return cachedMeta ? EpubBook.open(normalizedData, cachedMeta) : EpubBook.open(normalizedData);
+          const cachedMeta = {};
+          if (b && b.structureSnapshot) {
+            cachedMeta.contentHash = b.meta?.contentHash || '';
+            cachedMeta.structureSnapshot = b.structureSnapshot;
+          }
+          if (b?.meta?.writingMode) {
+            cachedMeta.writingMode = b.meta.writingMode;
+          }
+          if (Array.isArray(b?.meta?.speed?.chapterUnits) && b.meta.speed.chapterUnits.length > 0) {
+            cachedMeta.chapterUnits = b.meta.speed.chapterUnits;
+          }
+          return Object.keys(cachedMeta).length > 0
+            ? EpubBook.open(normalizedData, cachedMeta)
+            : EpubBook.open(normalizedData);
         })
         : EpubBook.open(normalizedData);
       const bookOpenPromise = Promise.resolve(rawOpenPromise).then((bk) => {
@@ -1001,6 +1013,9 @@
       _bumpLifecycle();
       layoutSeq++;
       navigationSeq++;
+      if (persistence && typeof persistence.stopReadingTimer === 'function') {
+        persistence.stopReadingTimer(true);
+      }
       if (persistence && typeof persistence.clearAnchorCache === 'function') {
         persistence.clearAnchorCache();
       }
@@ -1022,6 +1037,9 @@
       _bumpLifecycle();
       layoutSeq++;
       navigationSeq++;
+      if (persistence && typeof persistence.stopReadingTimer === 'function') {
+        persistence.stopReadingTimer(true);
+      }
       if (persistence && typeof persistence.clearAnchorCache === 'function') {
         persistence.clearAnchorCache();
       }

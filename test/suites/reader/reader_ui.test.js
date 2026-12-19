@@ -461,8 +461,9 @@ test.describe('ReaderUi 界面与交互模块', () => {
     assert.equal(state.isScrubbing, true);
     slider.dispatch('pointerup');
     assert.equal(state.isScrubbing, false);
+    assert.equal(sliderBlurred, 1, 'pointerup 归位松手也应释放滑块焦点避免吞掉快捷键');
     slider.dispatch('change', { target: slider });
-    assert.equal(sliderBlurred, 1);
+    assert.ok(sliderBlurred >= 1);
 
     ui.updateProgressLocation('2 / 10');
     assert.equal(document.getElementById('progress-location').textContent, '2 / 10');

@@ -276,6 +276,15 @@
       }
       if (changed.layout && _runtime && typeof _runtime.setLayout === 'function') {
         Promise.resolve(_runtime.setLayout(state.prefs.layout, { skipSave: true })).then(() => {
+          if (changed.spread) {
+            if (typeof _runtime.setSpread === 'function') {
+              return _runtime.setSpread(state.prefs.spread, { skipSave: true });
+            }
+            if (state.renderer && typeof state.renderer.setSpread === 'function') {
+              state.renderer.setSpread(state.prefs.spread);
+            }
+          }
+        }).then(() => {
           if (changed.theme) applyThemeToRenderer(state.prefs.theme);
           if (changed.typography) _applyTypographyToRenderer();
         }).catch((e) => {
@@ -672,7 +681,10 @@
           dom.progressCurrent.textContent = parseFloat(e.target.value).toFixed(1) + '%';
         }
       });
-      _listen(dom.progressSlider, 'pointerup', clearScrubbing);
+      _listen(dom.progressSlider, 'pointerup', () => {
+        clearScrubbing();
+        dom.progressSlider.blur?.();
+      });
       _listen(dom.progressSlider, 'keyup', clearScrubbing);
       _listen(dom.progressSlider, 'blur', clearScrubbing);
       _listen(dom.progressSlider, 'change', (e) => {
@@ -912,6 +924,7 @@
         ? files
         : (files && typeof files[Symbol.iterator] === 'function' ? Array.from(files) : [files]);
       const fileList = rawList.filter((f) => f && f.name && f.name.toLowerCase().endsWith('.epub'));
+      const skippedInvalidCount = Math.max(0, rawList.length - fileList.length);
       if (fileList.length === 0) {
         if (rawList.length > 0) {
           if (typeof Utils !== 'undefined' && typeof Utils.showToast === 'function') {
@@ -930,6 +943,18 @@
       }
 
       const isQuotaErr = (err) => Boolean(err && (err.name === 'QuotaExceededError' || /quota/i.test(String(err.message || ''))));
+      const reportImportFailure = (message) => {
+        showLoading(false);
+        if (state.isBookLoaded && state.renderer) {
+          if (typeof Utils !== 'undefined' && typeof Utils.showToast === 'function') {
+            Utils.showToast(message, 'error');
+          } else if (typeof alert === 'function') {
+            alert(message);
+          }
+          return;
+        }
+        showLoadError(message);
+      };
       try {
         showLoading(true);
         let firstResult = null;
@@ -941,7 +966,7 @@
             firstResult = { res: first, file: first.fileData || fileList[0] };
           }
           hasQuotaFailure = Array.isArray(batch.failed) && batch.failed.some((f) => isQuotaErr(f?.error));
-          const failedCount = (batch.failed?.length || 0) + (batch.invalidCount || 0);
+          const failedCount = (batch.failed?.length || 0) + (batch.invalidCount || 0) + skippedInvalidCount;
           if (firstResult && failedCount > 0) {
             const quotaHint = hasQuotaFailure ? '（存储空间不足）' : '';
             const msg = `已打开首本电子书，另有 ${failedCount} 个文件导入失败或格式无效${quotaHint}。`;
@@ -967,28 +992,29 @@
         }
         if (firstResult) {
           const { bookId, fileData } = firstResult.res;
+          const fileName = firstResult.res.filename || firstResult.file?.name || fileList[0]?.name || '';
           if (fileList.length > 1 && typeof EpubStorage.addRecentBook === 'function') {
             await EpubStorage.addRecentBook({
               id: bookId,
-              title: firstResult.file.name.replace(/\.epub$/i, ''),
-              filename: firstResult.file.name
+              title: fileName.replace(/\.epub$/i, ''),
+              filename: fileName
             });
           }
-          await runtime.openBook(fileData || firstResult.file, bookId, firstResult.file.name);
+          await runtime.openBook(fileData || firstResult.file, bookId, fileName);
           const readerUrl = chrome.runtime.getURL('reader/reader.html') +
             '?bookId=' + encodeURIComponent(bookId);
           window.history?.replaceState?.(null, '', readerUrl);
         } else if (hasQuotaFailure) {
-          showLoadError('浏览器存储空间不足，请在书架清理部分书籍缓存或释放磁盘空间后重试');
+          reportImportFailure('浏览器存储空间不足，请在书架清理部分书籍缓存或释放磁盘空间后重试');
         } else {
-          showLoadError('无法加载所选 EPUB 文件');
+          reportImportFailure('无法加载所选 EPUB 文件');
         }
       } catch (err) {
         console.error('[ReaderUi] failed to open local files:', err);
         if (isQuotaErr(err)) {
-          showLoadError('浏览器存储空间不足，请在书架清理部分书籍缓存或释放磁盘空间后重试');
+          reportImportFailure('浏览器存储空间不足，请在书架清理部分书籍缓存或释放磁盘空间后重试');
         } else {
-          showLoadError('无法加载此 EPUB 文件: ' + err.message);
+          reportImportFailure('无法加载此 EPUB 文件: ' + err.message);
         }
       }
     }
@@ -1111,7 +1137,8 @@
       registerPanel(panelEl, handlers) { if (panelEl) _registeredPanels.set(panelEl, handlers || {}); },
       openExclusivePanel,
       closePanelWithOverlayCheck,
-      syncPrefsToControls
+      syncPrefsToControls,
+      applyExternalPreferences: _applyExternalPreferences
     };
   }
 

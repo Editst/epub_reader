@@ -104,7 +104,7 @@
       }
       if (typeof EpubStorage !== 'undefined' && typeof EpubStorage.subscribeSync === 'function') {
         this._syncUnsub = EpubStorage.subscribeSync((msg) => {
-          if (msg && msg.type === 'bookmarks' && msg.bookId && msg.bookId === this.bookId) {
+          if (msg && msg.type === 'bookmarks' && (msg.bookId === '*' || (msg.bookId && msg.bookId === this.bookId))) {
             this._syncFromStorage().catch((err) => {
               console.warn('[Bookmarks] cross-tab sync failed:', err);
             });
