@@ -878,6 +878,8 @@
 
     function bindDragAndDrop() {
       _listen(document, 'dragover', (e) => {
+        const types = e.dataTransfer?.types;
+        if (types && types.length > 0 && !Array.from(types).includes('Files')) return;
         e.preventDefault();
         e.stopPropagation();
         dom.dragOverlay?.classList.remove('is-hidden');

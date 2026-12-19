@@ -190,7 +190,13 @@
     const targetId = _activeHighlightId || _pendingSelection?.anchor;
     if (!targetId) return;
     const rect = notePopup.getBoundingClientRect();
-    _activeHighlightId = targetId;
+    const hl = highlights.find((h) => h.id === targetId);
+    if (hl) {
+      _activeHighlightId = targetId;
+    } else if (_pendingSelection) {
+      _currentSelection = _pendingSelection;
+      _activeHighlightId = null;
+    }
     closeNotePopup();
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 900;
@@ -199,11 +205,13 @@
     toolbar?.classList.remove('flip');
     toolbar.style.top = `${top}px`;
     toolbar.style.left = `${left}px`;
-    const hl = highlights.find((h) => h.id === targetId);
     if (hl) {
       colorBtns.forEach((b) => b.classList.toggle('active', b.dataset.color === hl.color));
+      btnClearHl?.classList.remove('is-hidden');
+    } else {
+      colorBtns.forEach((b) => b.classList.remove('active'));
+      btnClearHl?.classList.add('is-hidden');
     }
-    btnClearHl?.classList.remove('is-hidden');
     toolbar?.classList.add('show');
   }
 
@@ -462,6 +470,9 @@
 
   function closeNotePopup() {
     notePopup?.classList.remove('show');
+    if (noteTextarea && typeof noteTextarea.blur === 'function') {
+      noteTextarea.blur();
+    }
   }
 
   function closePanels() {

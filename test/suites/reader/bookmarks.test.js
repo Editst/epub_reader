@@ -28,13 +28,15 @@ test.describe('Bookmarks 书签模块', () => {
   test.it('toggle 按进度排序并支持精确锚点与同章 ±0.5% 进度容差识别与移除', async () => {
     const { Bookmarks, EpubStorage } = createBookmarksHarness();
     EpubStorage._items = [
-      { id: 'p:1:10', cfi: 'p:1:10', chapter: '第二章', progress: 50, timestamp: 1 }
+      { id: 'p:1:10', s: 1, cfi: 'p:1:10', chapter: '第二章', progress: 50, timestamp: 1 }
     ];
     Bookmarks.init();
     Bookmarks.mount({ bookId: 'book-1', renderer: createMockRenderer(), navigate: () => {} });
     await flushAsync();
 
     assert.equal(await Bookmarks.isBookmarked('p:1:99', '第二章', 0.502), true, '锚点漂移时应命中同章 ±0.5% 书签');
+    assert.equal(await Bookmarks.isBookmarked('', '第二章', 0.502, 1), true, '同章 anchorDeferred 空锚点应命中书签');
+    assert.equal(await Bookmarks.isBookmarked('p:2:99', '第二章', 0.502, 2), false, '不同 spineIndex 不得被容差跨章误判');
     assert.equal(await Bookmarks.isBookmarked('p:1:99', '第一章', 0.502), false, '不同章节不得被容差误判');
 
     await Bookmarks.toggle('p:0:5', '第一章', 0.12);

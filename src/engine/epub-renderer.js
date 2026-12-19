@@ -810,7 +810,42 @@
         const chapterLen = entry ? entry.textIndex.totalLength : 0;
         const progress = book.progressFromAnchor(activeSpine, offset, chapterLen);
         const spineItem = book.spine[activeSpine];
-        const href = spineItem ? spineItem.zipPath : '';
+        let href = spineItem ? spineItem.zipPath : '';
+        if (href && entry && Array.isArray(book.toc) && book.toc.length > 0 && typeof doc?.createRange === 'function') {
+          const frags = [];
+          const collectFrags = (items) => {
+            for (const it of (items || [])) {
+              const rawH = String(it?.href || '');
+              const hashIdx = rawH.indexOf('#');
+              const zKey = it?.zipPath || (hashIdx >= 0 ? rawH.slice(0, hashIdx) : rawH);
+              if (hashIdx >= 0 && zKey === href) {
+                const f = rawH.slice(hashIdx + 1);
+                if (f) frags.push(f);
+              }
+              if (it?.subitems?.length) collectFrags(it.subitems);
+            }
+          };
+          collectFrags(book.toc);
+          if (frags.length > 1 && entry.sectionEl?.querySelector) {
+            let bestFrag = '';
+            let bestOff = -1;
+            for (const frag of frags) {
+              try {
+                const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(frag) : frag.replace(/["\\]/g, '\\$&');
+                const el = entry.sectionEl.querySelector(`[id="${esc}"], [name="${esc}"]`);
+                if (!el) continue;
+                const rg = doc.createRange();
+                rg.selectNodeContents(el);
+                const offRes = EpubAnchor.rangeToOffset(entry.textIndex, rg);
+                if (offRes && offRes.o <= offset && offRes.o >= bestOff) {
+                  bestOff = offRes.o;
+                  bestFrag = frag;
+                }
+              } catch (_fragErr) { /* ignore malformed selector */ }
+            }
+            if (bestFrag) href = `${href}#${bestFrag}`;
+          }
+        }
         return {
           anchor: EpubAnchor.encodePoint(activeSpine, offset),
           spineIndex: activeSpine,
@@ -1426,16 +1461,8 @@
           : [];
         if (rects.length === 0) return range.getBoundingClientRect();
         if (rects.length === 1) return rects[0];
-        let best = rects[0];
-        let bestArea = best.width * best.height;
-        for (let i = 1; i < rects.length; i++) {
-          const area = rects[i].width * rects[i].height;
-          if (area < bestArea) {
-            best = rects[i];
-            bestArea = area;
-          }
-        }
-        return best;
+        // 优先取首行有效非碎片矩形，避免选区含上标/单字时工具条锚到极小碎片遮挡正文
+        return rects.find((r) => r.width >= 4 && r.height >= 4) || rects[0];
       }
 
       function _bindIframeEvents() {
@@ -1471,7 +1498,7 @@
             e.preventDefault();
             e.stopPropagation();
             const src = imgEl.tagName.toLowerCase() === 'img'
-              ? imgEl.src
+              ? (imgEl.currentSrc || imgEl.src)
               : (imgEl.getAttribute('href') || imgEl.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || '');
             if (src) emit('image-click', { src, element: imgEl });
             return;
@@ -1557,11 +1584,17 @@
         };
 
         doc.addEventListener('mousedown', () => { isDraggingSelection = true; }, sigOpt);
-        doc.addEventListener('mouseup', () => {
+        const endDragSelection = () => {
+          if (!isDraggingSelection) return;
           isDraggingSelection = false;
           checkSelection();
-        }, sigOpt);
+        };
+        doc.addEventListener('mouseup', endDragSelection, sigOpt);
         doc.addEventListener('dragend', () => { isDraggingSelection = false; }, sigOpt);
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('mouseup', endDragSelection, sigOpt);
+          window.addEventListener('blur', () => { isDraggingSelection = false; }, sigOpt);
+        }
         doc.addEventListener('selectionchange', checkSelection, sigOpt);
         doc.addEventListener('wheel', (e) => {
           if (layout === 'scrolled') {

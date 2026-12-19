@@ -280,6 +280,16 @@ test.describe('Annotations 注释与脚注模块', () => {
       nextSibling: { nodeType: 3, nodeValue: '第一句', textContent: '第一句', nextSibling: { nodeType: 1, tagName: 'HR', outerHTML: '<hr>' } }
     };
     assert.equal(Annotations._extractContent(anchor), '第一句');
+    // <dl><dt>/<dd> 定义列表脚注提取相邻 <dd>
+    const ddEl = { tagName: 'DD', textContent: '定义列表注释正文', innerHTML: '<p>定义列表注释正文</p>', nextElementSibling: null };
+    const dtEl = { tagName: 'DT', textContent: '[1]', innerHTML: '<span>[1]</span>', nextElementSibling: ddEl };
+    assert.match(Annotations._extractContent(dtEl), /定义列表注释正文/);
+    // 百分比编码 CJK 锚点解码查找
+    const cjkDoc = {
+      getElementById: (id) => (id === '注1' ? { tagName: 'P', textContent: '中文注' } : null),
+      querySelector: () => null
+    };
+    assert.ok(Annotations._findTarget(cjkDoc, '%E6%B3%A81'), '百分比编码 CJK 锚点应解码命中 id="注1"');
     const longText = '注'.repeat(2050);
     assert.match(Annotations._extractContent({ nodeType: 1, tagName: 'DIV', textContent: longText, innerHTML: `<p>${longText}</p>` }), /内容过长，请点击原文/);
   });

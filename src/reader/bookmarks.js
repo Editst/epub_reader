@@ -155,15 +155,21 @@
       this._loadBookmarksSafely();
     },
 
-    _findBookmarkIndex(bookmarks, anchor, chapterName, percent) {
-      const exact = bookmarks.findIndex((b) => b.id === anchor);
-      if (exact >= 0) return exact;
+    _findBookmarkIndex(bookmarks, anchor, chapterName, percent, spineIndex = null) {
+      if (anchor) {
+        const exact = bookmarks.findIndex((b) => b.id === anchor);
+        if (exact >= 0) return exact;
+      }
       if (!Number.isFinite(percent)) return -1;
-      return bookmarks.findIndex((b) =>
-        b.chapter === chapterName &&
-        Number.isFinite(Number(b.progress)) &&
-        Math.abs(Number(b.progress) - percent) <= 0.5
-      );
+      const parsed = anchor && typeof EpubAnchor !== 'undefined' ? EpubAnchor.parse(anchor) : null;
+      const targetSpine = Number.isInteger(spineIndex) ? spineIndex : (parsed ? parsed.s : null);
+      return bookmarks.findIndex((b) => {
+        if (targetSpine !== null && Number.isInteger(b.s) && b.s !== targetSpine) return false;
+        if (!chapterName && targetSpine === null) return false;
+        return b.chapter === chapterName &&
+          Number.isFinite(Number(b.progress)) &&
+          Math.abs(Number(b.progress) - percent) <= 0.5;
+      });
     },
 
     async toggle(anchor, chapterName, progress) {
@@ -230,19 +236,19 @@
       }
     },
 
-    async isBookmarked(anchor, chapterName, progress) {
+    async isBookmarked(anchor, chapterName, progress, spineIndex = null) {
       const bookId = this.bookId;
-      if (!bookId || !anchor) return false;
+      if (!bookId || (!anchor && !Number.isFinite(progress))) return false;
       const progressPercent = Number.isFinite(progress) ? Math.round(progress * 1000) / 10 : null;
       try {
         if (this._cachedBookmarks !== null && this._cachedBookId === bookId) {
-          return this._findBookmarkIndex(this._cachedBookmarks, anchor, chapterName, progressPercent) >= 0;
+          return this._findBookmarkIndex(this._cachedBookmarks, anchor, chapterName, progressPercent, spineIndex) >= 0;
         }
         const bookmarks = await EpubStorage.getBookmarks(bookId);
         if (bookId !== this.bookId || !Array.isArray(bookmarks)) return false;
         this._cachedBookId = bookId;
         this._cachedBookmarks = bookmarks.slice();
-        return this._findBookmarkIndex(bookmarks, anchor, chapterName, progressPercent) >= 0;
+        return this._findBookmarkIndex(bookmarks, anchor, chapterName, progressPercent, spineIndex) >= 0;
       } catch (err) {
         console.warn('[Bookmarks] isBookmarked error:', bookId, anchor, err);
         return false;

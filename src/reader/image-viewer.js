@@ -20,7 +20,6 @@
     startX: 0,
     startY: 0,
     _boundDocument: null,
-    _rendererUnsub: null,
     _keydownHandler: null,
     _isKeyDownBound: false,
     _onMouseMove: null,
@@ -57,13 +56,23 @@
 
       let dragStartX = 0;
       let dragStartY = 0;
+      let pendingPointerId = null;
       let activePointerId = null;
 
       this._onMouseMove = (e) => {
         if (!this.isDragging) return;
-        if (Math.hypot((e.clientX || 0) - dragStartX, (e.clientY || 0) - dragStartY) > 4) {
+        const moved = Math.hypot((e.clientX || 0) - dragStartX, (e.clientY || 0) - dragStartY);
+        if (moved > 4) {
           this._suppressNextClick = true;
+          // 延迟到真实拖动发生后才捕获指针，避免单击图片时 target 被重定向到 container 触发误关窗和阻断 dblclick
+          if (activePointerId === null && pendingPointerId !== null && this.container?.setPointerCapture) {
+            activePointerId = pendingPointerId;
+            try { this.container.setPointerCapture(activePointerId); } catch (err) {
+              console.warn('[ImageViewer] setPointerCapture failed:', err);
+            }
+          }
         }
+        if (moved <= 4 && !this._suppressNextClick) return;
         this.translateX = e.clientX - this.startX;
         this.translateY = e.clientY - this.startY;
         this.applyTransform();
@@ -76,6 +85,7 @@
           }
         }
         activePointerId = null;
+        pendingPointerId = null;
         this._stopDragging();
       };
 
@@ -86,16 +96,11 @@
         this.isDragging = true;
         dragStartX = e.clientX || 0;
         dragStartY = e.clientY || 0;
+        pendingPointerId = (usePointer && e.pointerId !== undefined) ? e.pointerId : null;
         if (this.img) this.img.style.transition = 'none';
         this.startX = e.clientX - this.translateX;
         this.startY = e.clientY - this.translateY;
         e.preventDefault();
-        if (usePointer && e.pointerId !== undefined && this.container?.setPointerCapture) {
-          activePointerId = e.pointerId;
-          try { this.container.setPointerCapture(e.pointerId); } catch (err) {
-            console.warn('[ImageViewer] setPointerCapture failed:', err);
-          }
-        }
         if (usePointer) {
           document.addEventListener('pointermove', this._onMouseMove);
           document.addEventListener('pointerup', this._onMouseUp);
@@ -158,6 +163,20 @@
     open(src) {
       if (!this.img || !this.overlay || !src) return;
       this.resetTransform();
+      if (this.img.style) {
+        this.img.style.width = '';
+        this.img.style.height = '';
+      }
+      if (typeof this.img.addEventListener === 'function') {
+        const imgEl = this.img;
+        imgEl.addEventListener('load', () => {
+          const rect = typeof imgEl.getBoundingClientRect === 'function' ? imgEl.getBoundingClientRect() : null;
+          if ((imgEl.naturalWidth === 0 || (rect && rect.width === 0)) && imgEl.style) {
+            imgEl.style.width = 'min(80vw, 80vh)';
+            imgEl.style.height = 'auto';
+          }
+        }, { once: true });
+      }
       this.img.src = src;
       this.overlay.classList.remove('is-hidden');
       if (typeof this.overlay.showModal === 'function' && !this.overlay.open) {

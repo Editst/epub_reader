@@ -326,5 +326,20 @@ test.describe('EpubAnchor DOM 唯一坐标与 W3C 自愈契约', () => {
       const startOff = EpubAnchor.capturePageStart(d2, container, idx2, tc.mode, { isVertical: tc.isVertical });
       assert.equal(startOff, tc.expected, `${tc.mode} vertical=${tc.isVertical} 二分起点定位`);
     }
+
+    // parse 剥离去重后缀 #2；caretRangeFromPoint 命中异章节点时跳过不串读至章尾
+    assert.deepEqual(EpubAnchor.parse('r:4:10:25#2'), { type: 'range', s: 4, o: 10, e: 25 });
+    const foreignNode = { nodeType: 3, data: 'next chapter text', parentNode: null };
+    const { root: r3, doc: d3 } = makeTextTree(['hello'], {
+      caretRangeFromPoint: () => ({
+        startContainer: foreignNode,
+        startOffset: 0,
+        endContainer: foreignNode,
+        endOffset: 0,
+        getBoundingClientRect: () => ({ left: 50, top: 50, right: 60, bottom: 70 })
+      })
+    });
+    const idx3 = EpubAnchor.buildTextIndex(r3);
+    assert.equal(EpubAnchor.capturePageStart(d3, container, idx3, 'scrolled'), 0, '异章 caret 命中不得被当作本章末尾');
   });
 });

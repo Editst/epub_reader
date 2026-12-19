@@ -707,7 +707,7 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       sb.iframeDoc.dispatchEvent('mouseup');
       await clock.advance(35);
       assert.equal(selectedEvents.length, 1);
-      assert.equal(selectedEvents[0].rect.width, 50, '_pickSelectionRect 应选中面积最小的矩形');
+      assert.equal(selectedEvents[0].rect.width, 200, '_pickSelectionRect 应优先选中首行有效矩形而非最小碎片');
       assert.equal(selectedEvents[0].text, 'Highlight');
 
       // 空白选区忽略；clearNativeSelection 调用 removeAllRanges

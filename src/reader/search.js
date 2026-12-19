@@ -35,11 +35,17 @@
   let _keydownHandler = null;
   let _isKeyDownBound = false;
 
-  function _buildExcerpt(text, index, matchLen) {
-    if (text.length < 150) return text;
+  function _buildExcerptParts(text, index, matchLen) {
+    if (text.length < 150) {
+      return { leadingEllipsis: false, body: text, trailingEllipsis: false };
+    }
     const start = Math.max(0, index - 75);
     const end = Math.min(text.length, index + matchLen + 75);
-    return (start > 0 ? '...' : '') + text.slice(start, end) + (end < text.length ? '...' : '');
+    return {
+      leadingEllipsis: start > 0,
+      body: text.slice(start, end),
+      trailingEllipsis: end < text.length
+    };
   }
 
   function cancelPendingFocus() {
@@ -211,16 +217,19 @@
 
         const ch = corpus[c];
         const chLower = String(ch.lower || '').replace(/\u00a0/g, ' ');
-        const tocMap = activeBook?.tocByZipPath;
-        const tocItem = (tocMap && typeof tocMap.get === 'function' ? tocMap.get(ch.href || '') : null) ||
-          (typeof Utils !== 'undefined' && Utils.findTocItem ? Utils.findTocItem(activeBook?.toc || [], ch.href || '') : null);
-        const chapterLabel = tocItem && typeof Utils !== 'undefined' && Utils.getTocItemLabel ? Utils.getTocItemLabel(tocItem)
-          : '';
         const hits = [];
+        let chapterLabel = null;
         let pos = -1;
         let occ = 0;
         while ((pos = chLower.indexOf(lowerQuery, pos + 1)) !== -1) {
+          if (chapterLabel === null) {
+            const tocMap = activeBook?.tocByZipPath;
+            const tocItem = (tocMap && typeof tocMap.get === 'function' ? tocMap.get(ch.href || '') : null) ||
+              (typeof Utils !== 'undefined' && Utils.findTocItem ? Utils.findTocItem(activeBook?.toc || [], ch.href || '') : null);
+            chapterLabel = tocItem && typeof Utils !== 'undefined' && Utils.getTocItemLabel ? Utils.getTocItemLabel(tocItem) : '';
+          }
           const endPos = pos + normQuery.length;
+          const ex = _buildExcerptParts(ch.text, pos, normQuery.length);
           hits.push({
             spineIndex: ch.spineIndex,
             href: ch.href,
@@ -230,7 +239,9 @@
             text: ch.text.slice(pos, endPos),
             prefix: ch.text.slice(Math.max(0, pos - 32), pos),
             suffix: ch.text.slice(endPos, Math.min(ch.text.length, endPos + 32)),
-            excerpt: _buildExcerpt(ch.text, pos, normQuery.length)
+            excerpt: ex.body,
+            leadingEllipsis: ex.leadingEllipsis,
+            trailingEllipsis: ex.trailingEllipsis
           });
           if (results.length + hits.length >= _SEARCH_MAX_RESULTS) break;
         }
@@ -277,6 +288,8 @@
     for (const res of newResults) {
       const itemEl = document.createElement('div');
       itemEl.className = 'bookmark-item search-result-item';
+      itemEl.setAttribute('role', 'button');
+      itemEl.setAttribute('tabindex', '0');
 
       if (res.chapterLabel) {
         const chapterEl = document.createElement('div');
@@ -288,6 +301,9 @@
       const textEl = document.createElement('div');
       textEl.className = 'bookmark-title search-result-text';
 
+      if (res.leadingEllipsis) {
+        textEl.appendChild(document.createTextNode('...'));
+      }
       const parts = String(res.excerpt || '').replace(/^\s+|\s+$/g, '').split(splitRegex);
       for (const part of parts) {
         if (testRegex.test(part)) {
@@ -299,9 +315,12 @@
           textEl.appendChild(document.createTextNode(part));
         }
       }
+      if (res.trailingEllipsis) {
+        textEl.appendChild(document.createTextNode('...'));
+      }
       itemEl.appendChild(textEl);
 
-      itemEl.addEventListener('click', () => {
+      const activateResult = () => {
         if (searchId !== currentSearchId || activeBook !== book) return;
         resultsList.querySelector('.search-result-item.active')?.classList.remove('active');
         itemEl.classList.add('active');
@@ -313,6 +332,13 @@
           prefix: res.prefix,
           suffix: res.suffix
         });
+      };
+      itemEl.addEventListener('click', activateResult);
+      itemEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          activateResult();
+        }
       });
 
       (fragment || resultsList).appendChild(itemEl);

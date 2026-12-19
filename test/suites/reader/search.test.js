@@ -137,6 +137,18 @@ test.describe('Search 全文搜索模块', () => {
     const mark = document.getElementById('search-results-list').querySelector('mark.search-highlight');
     assert.ok(mark);
     assert.equal(mark.textContent, 'C++ [1] (foo)*?');
+
+    // 搜索 '.' 不得把摘要人工拼接的省略号 '...' 包进 <mark>
+    Search.setBook({
+      async ensureMetricsAndCorpus() {
+        return {
+          corpus: [{ spineIndex: 0, href: 'c0.xhtml', text: 'A'.repeat(120) + 'hello.world' + 'B'.repeat(120), lower: ('A'.repeat(120) + 'hello.world' + 'B'.repeat(120)).toLowerCase() }]
+        };
+      }
+    }, createMockRenderer());
+    await Search.doSearch('.');
+    const dotMarks = document.getElementById('search-results-list').querySelectorAll('mark.search-highlight');
+    assert.equal(dotMarks.length, 1, '省略号 ... 不得被误高亮为搜索命中');
   });
 
   test.it('超过 5ms 帧预算时让步并支持关闭面板立即中断搜索', async () => {

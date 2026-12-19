@@ -10,6 +10,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const recentList = document.getElementById('recent-list');
   const emptyState = document.getElementById('empty-state');
   let recentBooksRenderSeq = 0;
+  let _coverObserver = null;
   const removingBookIds = new Set();
 
   // Chrome 扩展 popup 在系统文件选择框弹出时失焦被自动销毁（close-on-deactivate），
@@ -29,6 +30,10 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function clearRenderedRecentItems() {
+    if (_coverObserver) {
+      _coverObserver.disconnect();
+      _coverObserver = null;
+    }
     recentList.querySelectorAll('[data-cover-url]').forEach((item) => {
       releaseCoverObjectUrl(item);
     });
@@ -118,8 +123,8 @@ document.addEventListener('DOMContentLoaded', () => {
       const item = document.createElement('div');
       const isEvicted = book.hasFile === false;
       item.className = isEvicted ? 'recent-item is-evicted' : 'recent-item';
-      item.classList?.add('recent-item');
-      if (isEvicted) item.classList?.add('is-evicted');
+      item.setAttribute('tabindex', '0');
+      item.setAttribute('role', 'button');
       item.dataset.bookId = book.id;
       if (isEvicted) item.dataset.evicted = 'true';
       const label = book.title || book.filename || '未知书名';
@@ -211,6 +216,7 @@ document.addEventListener('DOMContentLoaded', () => {
           if (meta) renderSingleCover(meta);
         }
       }, { root: recentList, rootMargin: '80px 0px' });
+      _coverObserver = observer;
       for (const entry of restSlice) {
         entryMap.set(entry.item, entry);
         observer.observe(entry.item);

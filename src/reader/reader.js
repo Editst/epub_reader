@@ -56,9 +56,9 @@
     // ── 单向 FeatureHooks 依赖注入（消除三层内核对业务模块的反向硬耦合） ─────
     const featureHooks = {
       onChapterChange: (href) => typeof TOC !== 'undefined' && TOC.setActive?.(href),
-      isBookmarked: (anchor, chapter, progress) =>
+      isBookmarked: (anchor, chapter, progress, spineIndex) =>
         typeof Bookmarks !== 'undefined' && Bookmarks.isBookmarked
-          ? Bookmarks.isBookmarked(anchor, chapter, progress)
+          ? Bookmarks.isBookmarked(anchor, chapter, progress, spineIndex)
           : false,
       toggleBookmark: (anchor, chapter, progress) =>
         typeof Bookmarks !== 'undefined' && Bookmarks.toggle

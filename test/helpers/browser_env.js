@@ -135,6 +135,7 @@ function _createStyleBag() {
 function createClassList(initial = []) {
   const set = new Set(initial);
   return {
+    _set: set,
     add(...names) {
       names.forEach((name) => set.add(name));
     },
@@ -288,6 +289,13 @@ function createMockElement(id = '', tagName = 'DIV') {
     style: _createStyleBag(),
     files: [],
     classList: createClassList(),
+    get className() {
+      return Array.from(this.classList._set).join(' ');
+    },
+    set className(val) {
+      this.classList._set.clear();
+      String(val || '').trim().split(/\s+/).filter(Boolean).forEach((c) => this.classList.add(c));
+    },
     children: [],
     listeners: new Map(),
     focus() {},

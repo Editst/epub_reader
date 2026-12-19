@@ -431,7 +431,7 @@ html, body {
   display: none;
   margin-top: 12px;
   padding: 12px;
-  background: var(--reader-bg);
+  background: var(--bg-secondary);
   border-radius: 8px;
   border: 1px solid var(--border-color);
 }
@@ -590,10 +590,14 @@ html, body {
   padding: 8px 12px;
   border: 1px solid var(--border-color);
   border-radius: 6px;
-  background: var(--reader-bg);
+  background: var(--bg-secondary);
   color: var(--text-primary);
   font-size: 14px;
   outline: none;
+}
+.search-input:focus-visible {
+  border-color: var(--text-accent);
+  outline: 2px solid color-mix(in srgb, var(--text-accent) 35%, transparent);
 }
 
 .search-submit-btn {
@@ -1193,8 +1197,9 @@ html, body {
   transform: translate(-50%, -100%);
   margin-top: -10px;
   opacity: 0;
+  visibility: hidden;
   color: var(--text-primary);
-  transition: opacity 0.15s ease, transform 0.15s ease, background 0.3s ease;
+  transition: opacity 0.15s ease, transform 0.15s ease, background 0.3s ease, visibility 0.15s ease;
   pointer-events: none;
 }
 
@@ -1204,6 +1209,7 @@ html, body {
 
 .selection-toolbar.show {
   opacity: 1;
+  visibility: visible;
   transform: translate(-50%, -100%) scale(1);
   pointer-events: auto;
 }
@@ -1283,8 +1289,9 @@ html, body {
   transform: translate(-50%, -100%);
   margin-top: -10px;
   opacity: 0;
+  visibility: hidden;
   color: var(--text-primary);
-  transition: opacity 0.15s ease, transform 0.15s ease, background 0.3s ease;
+  transition: opacity 0.15s ease, transform 0.15s ease, background 0.3s ease, visibility 0.15s ease;
   pointer-events: none;
 }
 
@@ -1294,6 +1301,7 @@ html, body {
 
 .note-popup.show {
   opacity: 1;
+  visibility: visible;
   transform: translate(-50%, -100%) scale(1);
   pointer-events: auto;
 }

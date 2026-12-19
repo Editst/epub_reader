@@ -117,7 +117,7 @@ test.describe('ImageViewer 图片预览模块', () => {
     }
   });
 
-  test.it('PointerEvent 环境下支持 setPointerCapture / releasePointerCapture 拖拽捕获', () => {
+  test.it('PointerEvent 环境下拖拽超过阈值才触发 setPointerCapture，单击图片不误关窗', () => {
     const { ImageViewer, document } = createImageViewerHarness({ PointerEvent: function () {} });
       const container = document.getElementById('image-viewer-container');
       const captured = [];
@@ -127,10 +127,12 @@ test.describe('ImageViewer 图片预览模块', () => {
 
       ImageViewer.init();
       ImageViewer.open('ptr.png');
+      // 仅按下未拖动时不捕获指针，避免单击重定向 target 触发误关窗
       container.dispatch('pointerdown', { button: 0, pointerId: 42, clientX: 10, clientY: 10 });
-      assert.deepEqual(captured, [42]);
+      assert.deepEqual(captured, []);
 
       document.dispatchEvent('pointermove', { clientX: 25, clientY: 15 });
+      assert.deepEqual(captured, [42]);
       assert.equal(ImageViewer.translateX, 15);
       document.dispatchEvent('pointerup', {});
       assert.deepEqual(released, [42]);

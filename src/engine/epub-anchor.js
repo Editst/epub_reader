@@ -160,7 +160,7 @@
 
   function parse(str) {
     if (typeof str !== 'string') return null;
-    const parts = str.trim().split(':');
+    const parts = str.trim().replace(/#\d+$/, '').split(':');
     if (parts[0] === 'p' && parts.length === 3) {
       const s = Number(parts[1]);
       const o = Number(parts[2]);
@@ -279,6 +279,15 @@
   function _firstVisibleOffsetInTextNode(doc, node, classifyRect) {
     const len = node.data ? node.data.length : 0;
     if (!len || typeof doc.createRange !== 'function') return 0;
+    const str = node.data;
+    const probeChar = (idx) => {
+      if (idx < 0 || idx >= len) return null;
+      range.setStart(node, idx);
+      range.setEnd(node, idx + 1);
+      const r = range.getBoundingClientRect();
+      if (!r || (r.width === 0 && r.height === 0)) return null;
+      return r;
+    };
     let lo = 0;
     let hi = len - 1;
     let ans = 0;
@@ -286,12 +295,28 @@
     const range = doc.createRange();
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
-      range.setStart(node, mid);
-      range.setEnd(node, Math.min(len, mid + 1));
-      const rect = range.getBoundingClientRect();
-      const pos = rect && rect.width >= 0 && rect.height >= 0 ? classifyRect(rect) : -1;
+      let rect = probeChar(mid);
+      let probedIdx = mid;
+      if (!rect) {
+        // 跳过折叠空白（换行/缩进空格的 0×0 盒），就近寻找同节点首个有盒字符避免误判视口前
+        for (let step = 1; step <= 8 && !rect; step++) {
+          if (mid + step <= hi && !/\s/.test(str[mid + step])) {
+            rect = probeChar(mid + step);
+            if (rect) probedIdx = mid + step;
+          }
+          if (!rect && mid - step >= lo && !/\s/.test(str[mid - step])) {
+            rect = probeChar(mid - step);
+            if (rect) probedIdx = mid - step;
+          }
+        }
+      }
+      if (!rect) {
+        lo = mid + 1;
+        continue;
+      }
+      const pos = rect.width >= 0 && rect.height >= 0 ? classifyRect(rect) : -1;
       if (pos === 0) {
-        ans = mid;
+        ans = probedIdx;
         foundVisible = true;
         hi = mid - 1;
       } else if (pos < 0) {
@@ -333,6 +358,10 @@
         try {
           const r = doc.caretRangeFromPoint(px, py);
           if (r && r.startContainer && r.startContainer.nodeType === 3) {
+            // 滚动多章模式下校验节点归属当前章，防止章末/大留白章首串读到下一章返回 100%
+            if (index.nodeToIdx && !index.nodeToIdx.has(r.startContainer)) {
+              continue;
+            }
             const cr = typeof r.getBoundingClientRect === 'function' ? r.getBoundingClientRect() : null;
             if (cr && (cr.right < baseLeft || cr.left > baseRight || cr.bottom < baseTop || cr.top > baseBottom)) {
               continue;

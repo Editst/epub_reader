@@ -393,7 +393,7 @@
       const chapterName = getLabelFn ? getLabelFn(tocItem) : '';
       const progress = _extractProgressFromLocation(loc);
       try {
-        const isBookmarked = await _hooks.isBookmarked?.(loc.anchor || '', chapterName, progress);
+        const isBookmarked = await _hooks.isBookmarked?.(loc.anchor || '', chapterName, progress, loc.spineIndex);
         if (bookmarkSeq !== _bookmarkStateSeq || bookId !== state.currentBookId || expectedEpoch !== (state.bookEpoch || undefined)) return;
         ui.updateBookmarkButtonState(isBookmarked);
       } catch (e) {

@@ -160,4 +160,12 @@ test.describe('项目工程完整性检查', () => {
       assert.ok(!/\bReaderRuntime\./.test(src), `${file} 不应反向引用 ReaderRuntime`);
     }
   });
+
+  test.it('Home 与 Popup 禁止在 .innerHTML 赋值中拼接动态模板变量（防 DOM XSS）', () => {
+    for (const file of ['src/home/home.js', 'src/popup/popup.js']) {
+      const src = fs.readFileSync(file, 'utf8');
+      const dynamicInnerHtml = src.match(/\.innerHTML\s*=\s*`[^`]*\$\{[^`]*`/g) || [];
+      assert.deepEqual(dynamicInnerHtml, [], `${file} 不得使用含动态插值的 .innerHTML 模板`);
+    }
+  });
 });

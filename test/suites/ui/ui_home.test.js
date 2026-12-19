@@ -400,7 +400,7 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
     let items = annotationsContainer.querySelectorAll('.annotation-item');
     assert.equal(items.length, 3);
     assert.equal(items[0].dataset.hlId, 'hl-late');
-    assert.ok(items[0].innerHTML.includes('批查补齐书名'));
+    assert.ok(items[0].textContent.includes('批查补齐书名'));
     assert.equal(items[1].dataset.hlId, 'note-mid');
     assert.equal(items[2].dataset.hlId, 'hl-early');
 

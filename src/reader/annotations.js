@@ -684,15 +684,24 @@ const Annotations = {
     // Only present in well-formed EPUB3 books; Calibre books won't populate this.
     // The structural heuristics in isBackLink/isFootnoteLink cover the Calibre case.
     try {
-      const fnSectionList = Array.from(queryRoot.querySelectorAll(
+      const fnSectionSel =
         '.footnotes, .endnotes, ' +
         'body[name="notes"], body[name="comments"], ' +
         'body[name="notes"] section, body[name="comments"] section, ' +
         '[data-body-name="notes"], [data-body-name="comments"], ' +
         '[data-body-name="notes"] section, [data-body-name="comments"] section, ' +
-        'section[data-body-name="notes"], section[data-body-name="comments"]'
-      ) || []);
+        'section[data-body-name="notes"], section[data-body-name="comments"]';
+      const fnSectionList = Array.from(queryRoot.querySelectorAll(fnSectionSel) || []);
       const nsTokenRe = /\b(?:footnotes|endnotes|footnote)\b/i;
+      // 兼顾 queryRoot 自身（EpubRenderer 会将 <body name="notes"/class="footnotes"/epub:type="endnotes"> 迁移到 sectionEl 自身）
+      if (
+        (typeof queryRoot.matches === 'function' && queryRoot.matches(fnSectionSel)) ||
+        _hasEpubTypeToken(queryRoot, nsTokenRe) ||
+        queryRoot.dataset?.bodyName === 'notes' ||
+        queryRoot.dataset?.bodyName === 'comments'
+      ) {
+        fnSectionList.push(queryRoot);
+      }
       const allEls = queryRoot.querySelectorAll('*') || [];
       for (let i = 0; i < allEls.length; i++) {
         const el = allEls[i];
@@ -922,7 +931,8 @@ const Annotations = {
       this._displayContent(
         '<p class="annotation-fallback-hint">点击下方链接查看注释内容</p>',
         resolvedHref,
-        context
+        context,
+        { isFallbackHint: true }
       );
       return true;
 
@@ -941,26 +951,35 @@ const Annotations = {
    */
   _findTarget(doc, targetId) {
     if (!doc || !targetId) return null;
-    const d = doc;
-    try {
-      if (typeof d.getElementById === 'function') {
-        const el = d.getElementById(targetId);
-        if (el) return el;
-      }
-    } catch (err) {
-      console.warn('[Annotations] _findTarget getElementById failed:', targetId, err);
+    const candidates = [targetId];
+    if (typeof targetId === 'string' && targetId.includes('%')) {
+      try {
+        const decoded = decodeURIComponent(targetId);
+        if (decoded && decoded !== targetId) candidates.push(decoded);
+      } catch (_decodeErr) { /* ignore malformed percent encoding */ }
     }
-    try {
-      const escapeFn = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
-        ? CSS.escape
-        : (s) => String(s).replace(/["\\]/g, '\\$&');
-      const escaped = escapeFn(targetId);
-      if (typeof d.querySelector === 'function') {
-        return d.querySelector(`[id="${escaped}"]`) ||
-               d.querySelector(`[name="${escaped}"]`);
+    const escapeFn = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+      ? CSS.escape
+      : (s) => String(s).replace(/["\\]/g, '\\$&');
+    for (const id of candidates) {
+      try {
+        if (typeof doc.getElementById === 'function') {
+          const el = doc.getElementById(id);
+          if (el) return el;
+        }
+      } catch (err) {
+        console.warn('[Annotations] _findTarget getElementById failed:', id, err);
       }
-    } catch (err) {
-      console.warn('[Annotations] _findTarget querySelector failed:', targetId, err);
+      try {
+        const escaped = escapeFn(id);
+        if (typeof doc.querySelector === 'function') {
+          const found = doc.querySelector(`[id="${escaped}"]`) ||
+            doc.querySelector(`[name="${escaped}"]`);
+          if (found) return found;
+        }
+      } catch (err) {
+        console.warn('[Annotations] _findTarget querySelector failed:', id, err);
+      }
     }
     return null;
   },
@@ -981,6 +1000,28 @@ const Annotations = {
     if (!el) return '';
     const tag = el.tagName?.toLowerCase();
 
+    const extractDtDefinitions = (dtEl) => {
+      const parts = [];
+      const textParts = [];
+      let sib = dtEl.nextElementSibling;
+      while (sib) {
+        const st = sib.tagName?.toLowerCase();
+        if (st === 'dt') break;
+        if (st === 'dd') {
+          const h = sib.innerHTML || (typeof XMLSerializer !== 'undefined' ? new XMLSerializer().serializeToString(sib) : (sib.textContent || ''));
+          if (h) parts.push(h);
+          if (sib.textContent) textParts.push(sib.textContent);
+        }
+        sib = sib.nextElementSibling;
+      }
+      return parts.length > 0 ? _limitFootnoteHtml(parts.join('\n'), textParts.join(' ')) : '';
+    };
+
+    if (tag === 'dt') {
+      const ddContent = extractDtDefinitions(el);
+      if (ddContent) return ddContent;
+    }
+
     if (tag === 'a') {
       const siblingContent = _collectAfterEmptyAnchor(el);
       if (siblingContent) return siblingContent;
@@ -999,6 +1040,10 @@ const Annotations = {
 
       if (p) {
         const t = p.tagName?.toLowerCase();
+        if (t === 'dt') {
+          const ddContent = extractDtDefinitions(p);
+          if (ddContent) return ddContent;
+        }
         if (t && _BLOCK_TAGS.has(t))
           return _limitFootnoteHtml(
             p.innerHTML || (typeof XMLSerializer !== 'undefined' ? new XMLSerializer().serializeToString(p) : (p.textContent || '')),
@@ -1094,8 +1139,17 @@ const Annotations = {
         this._targetIdIndex.delete(targetId);
       }
 
-      // Method 4: reverse-order scan (endnotes typically sit at back of book) via zip.readText to bypass sectionHtmlCache
-      if (targetId && sectionHref && (typeof activeBook.zip?.readText === 'function' || typeof activeBook.getSectionRawHtml === 'function')) {
+      // Method 4: reverse-order scan (endnotes typically sit at back of book) with attribute-level pre-filter
+      if (targetId && sectionHref && typeof activeBook.getSectionRawHtml === 'function') {
+        const idCandidates = [targetId];
+        if (typeof targetId === 'string' && targetId.includes('%')) {
+          try {
+            const dec = decodeURIComponent(targetId);
+            if (dec && dec !== targetId) idCandidates.push(dec);
+          } catch (_decErr) { /* ignore */ }
+        }
+        const escapedPattern = idCandidates.map((s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+        const attrPreFilterRe = new RegExp(`(?:id|name)\\s*=\\s*(?:"(?:${escapedPattern})"|'(?:${escapedPattern})')`);
         const count = _getSpineItemCount(activeBook);
         for (let i = count - 1; i >= 0; i--) {
           if (cancelToken?.cancelled || !this._isCurrentContext(context)) return null;
@@ -1103,11 +1157,9 @@ const Annotations = {
           if (!item) continue;
           const idx = _asSpineIndex(item.index) >= 0 ? item.index : i;
           try {
-            const rawHtml = (typeof activeBook.zip?.readText === 'function' && item.zipPath)
-              ? await activeBook.zip.readText(item.zipPath)
-              : await activeBook.getSectionRawHtml(idx);
+            const rawHtml = await activeBook.getSectionRawHtml(idx);
             if (cancelToken?.cancelled || !this._isCurrentContext(context)) return null;
-            if (!rawHtml || (typeof rawHtml === 'string' && !rawHtml.includes(targetId))) continue;
+            if (!rawHtml || (typeof rawHtml === 'string' && !attrPreFilterRe.test(rawHtml))) continue;
             const cacheKey = item.zipPath || item.href || String(idx);
             const loaded = _parseSectionHtml(rawHtml);
             if (!loaded) continue;
@@ -1136,8 +1188,8 @@ const Annotations = {
    * @param {string} html  -- footnote body HTML
    * @param {string} href  -- navigation target (anchor or path#fragment)
    */
-  _displayContent(html, href, context = this._currentContext()) {
-    if (!this._isCurrentContext(context)) return;
+  _displayContent(html, href, context = this._currentContext(), options = {}) {
+    if (!this._isCurrentContext(context) || !this.body || !this.titleEl || !this.popup) return;
     // EPUB 注释内容来自书籍包内，进入宿主扩展页前必须逐属性清洗，并直接挂载清洗后节点避免二次序列化。
     const sanitizedNode = _sanitizePopupHtml(html);
     if (sanitizedNode && typeof sanitizedNode === 'object') {
@@ -1149,6 +1201,10 @@ const Annotations = {
       }
     } else {
       this.body.innerHTML = String(sanitizedNode || '');
+    }
+    if (options?.isFallbackHint) {
+      const hintP = this.body.querySelector?.('p');
+      if (hintP && hintP.classList) hintP.classList.add('annotation-fallback-hint');
     }
 
     this.titleEl.textContent = '注释';

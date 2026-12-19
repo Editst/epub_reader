@@ -39,10 +39,21 @@
           this.close();
         }
       });
+      Utils.delegate(this.container, 'keydown', '.toc-item', (e, itemEl) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          const href = itemEl.dataset?.href;
+          if (href && (this.renderer || this.navigate)) {
+            this._navigateTo(href);
+            this.close();
+          }
+        }
+      });
 
       this._keydownHandler = (e) => {
         if (document.querySelector?.('dialog[open]')) return;
-        if (e.key && e.key.toLowerCase() === 't' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (!this.book) return;
+        if (e.key && e.key.toLowerCase() === 't' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
           if (!Utils.isEditableTarget(e.target)) {
             e.preventDefault();
             this.toggle();
@@ -97,6 +108,8 @@
         ({ item, level }) => {
           const el = document.createElement('div');
           el.className = `toc-item toc-item-level-${level}`;
+          el.setAttribute('role', 'button');
+          el.setAttribute('tabindex', '0');
           el.textContent = typeof Utils !== 'undefined' && Utils.getTocItemLabel ? Utils.getTocItemLabel(item)
             : (item?.label || '');
           const rawHref = item.href || '';
@@ -158,6 +171,7 @@
     },
 
     toggle() {
+      if (!this.book) return;
       if (this.sidebar?.classList.contains('open')) this.close();
       else this.open();
     },
@@ -192,6 +206,7 @@
     reset() {
       this.close();
       this._zipPathItemMap.clear();
+      this._activeEl = null;
       if (this.container) this.container.innerHTML = '';
       this.book = null;
       this.renderer = null;

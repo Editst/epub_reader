@@ -137,6 +137,10 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // ── Shelf Event Delegation ───────────────────────────────────────────────
 
+  const _removingBookIds = new Set();
+  const _removingAnnotationKeys = new Set();
+  let _isClearingShelf = false;
+
   async function onShelfClick(e) {
     const deleteBtn = e.target.closest('.book-delete');
     if (deleteBtn) {
@@ -144,10 +148,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       const card = deleteBtn.closest('.book-card');
       const bookId = card?.dataset?.bookId;
       const bookLabel = card?.dataset?.bookLabel || '该书籍';
-      if (!bookId) return;
+      if (!bookId || _removingBookIds.has(bookId)) return;
       if (typeof confirm === 'function' && !confirm(Utils.formatRemoveBookConfirm(bookLabel))) {
         return;
       }
+      _removingBookIds.add(bookId);
+      deleteBtn.disabled = true;
       releaseCoverObjectUrl(card);
       try {
         await EpubStorage.removeBook(bookId);
@@ -155,14 +161,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         console.warn('[Home] remove book failed:', err);
         showToast('删除失败，请重试');
       } finally {
+        _removingBookIds.delete(bookId);
+        deleteBtn.disabled = false;
         _cachedRawHighlights = null;
         _cachedShelfBooks = null;
-        if (typeof EpubStorage.replayPendingFlushes === 'function') {
-    await EpubStorage.replayPendingFlushes().catch((err) => {
-      console.warn('[Home] replayPendingFlushes failed:', err);
-    });
-  }
-  await loadBookshelfSafely();
+        await loadBookshelfSafely();
         if (document.getElementById('pane-annotations')?.classList.contains('active')) {
           const activeFilter = document.querySelector('.filter-btn.active');
           await loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
@@ -311,6 +314,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   document.addEventListener('dragover', (e) => {
+    const types = e.dataTransfer?.types;
+    if (types && types.length > 0 && !Array.from(types).includes('Files')) return;
     e.preventDefault();
     e.stopPropagation();
     dragOverlay?.classList.remove('is-hidden');
@@ -363,6 +368,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     const isFileCached = book.hasFile !== undefined ? Boolean(book.hasFile) : true;
     const card = document.createElement('div');
     card.className = 'book-card';
+    card.setAttribute('tabindex', '0');
+    card.setAttribute('role', 'button');
     if (!isFileCached) {
       card.classList.add('is-evicted');
       card.dataset.evicted = 'true';
@@ -372,62 +379,84 @@ document.addEventListener('DOMContentLoaded', async () => {
     const bookAuthor = book.author || '未知作者';
     const percent = Utils.normalizePercent(book.pos ? book.pos.percentage : 0);
     const percentText = percent.toFixed(1);
-    const timeHtml = Utils.formatDuration(book.time || 0);
+    const timeText = Utils.formatDuration(book.time || 0);
     const speedEstimate = Utils.estimateReadingSpeed(book.speed || null);
     const speedText = speedEstimate.unitsPerMinute !== null
       ? `${speedEstimate.unitsPerMinute} 字/分`
       : (speedEstimate.isEstimating ? '速度估算中' : '-- 字/分');
 
-    card.innerHTML = `
-      <div class="book-cover"><div class="placeholder">📖</div></div>
-      <div class="book-info">
-        <div class="book-title"></div>
-        <div class="book-author"></div>
-        <div class="book-meta">
-          <div class="book-time">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-            ${timeHtml}
-          </div>
-          <div class="book-speed">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19h16"/><path d="M6 16l4-5 3 3 5-7"/></svg>
-            <span class="book-speed-value"></span>
-          </div>
-          <div class="book-date">${Utils.formatDate(book.lastOpened)}</div>
-        </div>
-        <div class="progress-bar-container">
-          <div class="progress-header">
-            <span>阅读进度</span>
-            <span>${percentText}%</span>
-          </div>
-          <div class="progress-bar">
-            <div class="progress-fill" style="--progress-width: ${percent}%;"></div>
-          </div>
-        </div>
-      </div>
-      <button class="book-delete" title="删除书籍及记录">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:16px;height:16px;"><path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2M10 11v6M14 11v6"/></svg>
-      </button>
-    `;
-
+    const coverEl = document.createElement('div');
+    coverEl.className = 'book-cover';
+    const placeholderEl = document.createElement('div');
+    placeholderEl.className = 'placeholder';
+    placeholderEl.textContent = '📖';
+    coverEl.appendChild(placeholderEl);
     if (!isFileCached) {
-      const coverEl = card.querySelector('.book-cover');
-      if (coverEl) {
-        const badge = document.createElement('div');
-        badge.className = 'book-badge evicted-badge';
-        badge.textContent = '需重新导入';
-        coverEl.appendChild(badge);
-      }
+      const badge = document.createElement('div');
+      badge.className = 'book-badge evicted-badge';
+      badge.textContent = '需重新导入';
+      coverEl.appendChild(badge);
     }
 
-    const titleEl = card.querySelector('.book-title');
-    if (titleEl) {
-      titleEl.textContent = bookLabel;
-      titleEl.title = bookLabel;
-    }
-    const authorEl = card.querySelector('.book-author');
-    if (authorEl) authorEl.textContent = bookAuthor;
-    const speedEl = card.querySelector('.book-speed-value');
-    if (speedEl) speedEl.textContent = speedText;
+    const infoEl = document.createElement('div');
+    infoEl.className = 'book-info';
+
+    const titleEl = document.createElement('div');
+    titleEl.className = 'book-title';
+    const authorEl = document.createElement('div');
+    authorEl.className = 'book-author';
+
+    const metaEl = document.createElement('div');
+    metaEl.className = 'book-meta';
+    const timeEl = document.createElement('div');
+    timeEl.className = 'book-time';
+    timeEl.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>';
+    timeEl.appendChild(document.createTextNode(` ${timeText}`));
+
+    const speedEl = document.createElement('div');
+    speedEl.className = 'book-speed';
+    speedEl.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19h16"/><path d="M6 16l4-5 3 3 5-7"/></svg>';
+    const speedValEl = document.createElement('span');
+    speedValEl.className = 'book-speed-value';
+    speedEl.appendChild(speedValEl);
+
+    const dateEl = document.createElement('div');
+    dateEl.className = 'book-date';
+    dateEl.textContent = Utils.formatDate(book.lastOpened);
+    metaEl.append(timeEl, speedEl, dateEl);
+
+    const progWrap = document.createElement('div');
+    progWrap.className = 'progress-bar-container';
+    const progHeader = document.createElement('div');
+    progHeader.className = 'progress-header';
+    const progLabel = document.createElement('span');
+    progLabel.textContent = '阅读进度';
+    const progVal = document.createElement('span');
+    progVal.textContent = `${percentText}%`;
+    progHeader.append(progLabel, progVal);
+
+    const progBar = document.createElement('div');
+    progBar.className = 'progress-bar';
+    const progFill = document.createElement('div');
+    progFill.className = 'progress-fill';
+    progFill.style.setProperty('--progress-width', `${percent}%`);
+    progBar.appendChild(progFill);
+    progWrap.append(progHeader, progBar);
+
+    infoEl.append(titleEl, authorEl, metaEl, progWrap);
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'book-delete';
+    delBtn.title = '删除书籍及记录';
+    delBtn.setAttribute('aria-label', `删除 ${bookLabel}`);
+    delBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:16px;height:16px;"><path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2M10 11v6M14 11v6"/></svg>';
+
+    card.append(coverEl, infoEl, delBtn);
+
+    titleEl.textContent = bookLabel;
+    titleEl.title = bookLabel;
+    authorEl.textContent = bookAuthor;
+    speedValEl.textContent = speedText;
 
     card.dataset.bookId = book.id;
     card.dataset.bookLabel = bookLabel;
@@ -477,15 +506,20 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   btnClearAll.addEventListener('click', async () => {
+    if (_isClearingShelf) return;
     if (typeof confirm === 'function' && !confirm(Utils.formatClearShelfConfirm())) {
       return;
     }
+    _isClearingShelf = true;
+    btnClearAll.disabled = true;
     try {
       await EpubStorage.removeAllBooks();
     } catch (err) {
       console.warn('[Home] clear bookshelf failed:', err);
       showToast('部分书籍删除失败，请重试');
     } finally {
+      _isClearingShelf = false;
+      btnClearAll.disabled = false;
       _cachedRawHighlights = null;
       _cachedShelfBooks = null;
       await loadBookshelfSafely();
@@ -545,28 +579,58 @@ document.addEventListener('DOMContentLoaded', async () => {
     item.dataset.hlId = hl.id || '';
     item.dataset.timestamp = String(hl.timestamp || '');
     if (isEvictedBook) item.dataset.evicted = 'true';
-    item.innerHTML = `
-      <div class="annotation-content">
-        <div class="annotation-header">
-          <div class="annotation-book" title="在阅读器中定位">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px;"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-            ${Utils.escapeHtml(hl._bookContext.title || hl._bookContext.filename)}
-            ${isEvictedBook ? '<span class="annotation-evicted-badge">需重导</span>' : ''}
-          </div>
-          <div class="annotation-type-badge ${isNoteOnly ? 'type-note' : 'type-hl'} ${badgeClass}">
-            ${isNoteOnly ? '📝 笔记' : '🖍 标注'}
-          </div>
-        </div>
-        <div class="annotation-quote" style="border-left-color: ${annotationBorderColor}">${Utils.escapeHtml(hl.text)}</div>
-        ${hl.note ? `<div class="annotation-note">${Utils.escapeHtml(hl.note)}</div>` : ''}
-        <div class="annotation-footer">
-          <span class="annotation-meta">创建于 ${Utils.formatDate(hl.timestamp)}</span>
-          <button class="annotation-delete-btn" title="删除标注">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px;"><path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2M10 11v6M14 11v6"/></svg>
-          </button>
-        </div>
-      </div>
-    `;
+
+    const content = document.createElement('div');
+    content.className = 'annotation-content';
+
+    const header = document.createElement('div');
+    header.className = 'annotation-header';
+
+    const bookEl = document.createElement('div');
+    bookEl.className = 'annotation-book';
+    bookEl.title = '在阅读器中定位';
+    bookEl.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px;"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>';
+    bookEl.appendChild(document.createTextNode(` ${hl._bookContext.title || hl._bookContext.filename || '未知书籍'}`));
+    if (isEvictedBook) {
+      const evBadge = document.createElement('span');
+      evBadge.className = 'annotation-evicted-badge';
+      evBadge.textContent = '需重导';
+      bookEl.appendChild(evBadge);
+    }
+
+    const typeBadge = document.createElement('div');
+    typeBadge.className = `annotation-type-badge ${isNoteOnly ? 'type-note' : 'type-hl'} ${badgeClass}`;
+    typeBadge.textContent = isNoteOnly ? '📝 笔记' : '🖍 标注';
+    header.append(bookEl, typeBadge);
+
+    const quoteEl = document.createElement('div');
+    quoteEl.className = 'annotation-quote';
+    quoteEl.style.borderLeftColor = annotationBorderColor;
+    quoteEl.textContent = hl.text || '';
+
+    content.append(header, quoteEl);
+
+    if (hl.note) {
+      const noteEl = document.createElement('div');
+      noteEl.className = 'annotation-note';
+      noteEl.textContent = hl.note;
+      content.appendChild(noteEl);
+    }
+
+    const footer = document.createElement('div');
+    footer.className = 'annotation-footer';
+    const metaSpan = document.createElement('span');
+    metaSpan.className = 'annotation-meta';
+    metaSpan.textContent = `创建于 ${Utils.formatDate(hl.timestamp)}`;
+    const deleteBtn = document.createElement('button');
+    deleteBtn.className = 'annotation-delete-btn';
+    deleteBtn.title = '删除标注';
+    deleteBtn.setAttribute('aria-label', '删除标注');
+    deleteBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px;"><path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2M10 11v6M14 11v6"/></svg>';
+    footer.append(metaSpan, deleteBtn);
+
+    content.appendChild(footer);
+    item.appendChild(content);
     return item;
   }
 
@@ -620,8 +684,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       const bookContext = bookMetaMap[bookId] || { title: '未知书籍' };
       for (const hl of highlights) {
         const isNoteOnly = hl.color === 'transparent';
+        const hasNote = isNoteOnly || Boolean(hl.note && String(hl.note).trim());
         if (filterType === 'highlight' && isNoteOnly) continue;
-        if (filterType === 'note' && !isNoteOnly) continue;
+        if (filterType === 'note' && !hasNote) continue;
         flatAnnotations.push({ ...hl, _bookId: bookId, _bookContext: bookContext });
       }
     }
@@ -678,8 +743,10 @@ document.addEventListener('DOMContentLoaded', async () => {
           if (hls && hls.length > 0) {
             hasData = true;
             const bookContext = bookMetaMap[bookId] || { title: '未知书籍', author: '未知' };
-            md += `## 《${bookContext.title || bookContext.filename || '未知书籍'}》\n\n`;
-            md += `*作者：${bookContext.author || '未知'}*\n\n`;
+            const safeTitle = String(bookContext.title || bookContext.filename || '未知书籍').replace(/[\r\n]+/g, ' ').trim();
+            const safeAuthor = String(bookContext.author || '未知').replace(/[\r\n]+/g, ' ').trim();
+            md += `## 《${safeTitle || '未知书籍'}》\n\n`;
+            md += `*作者：${safeAuthor || '未知'}*\n\n`;
             hls.slice().sort((a, b) => (Number(a.timestamp) || 0) - (Number(b.timestamp) || 0)).forEach((hl) => {
               const quote = String(hl.text || '').trim().replace(/\r\n?/g, '\n').replace(/\n/g, '\n> ');
               md += `> ${quote}\n\n`;
@@ -754,6 +821,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   // ── Init & Cross-Tab Sync ────────────────────────────────────────────────
 
   // 交互监听已同步绑定；偏好异步载入仅影响初始主题/视图，不阻塞拖放与导入。
+  if (typeof EpubStorage.replayPendingFlushes === 'function') {
+    await EpubStorage.replayPendingFlushes().catch((err) => {
+      console.warn('[Home] replayPendingFlushes failed:', err);
+    });
+  }
   try {
     currentPrefs = await EpubStorage.getPreferences() || {};
   } catch (err) {
