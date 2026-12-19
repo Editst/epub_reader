@@ -491,6 +491,11 @@ function buildRegressionEpub() {
 }
 
 function buildVerticalEpub() {
+  const paras = Array.from({ length: 40 }, (_, i) => (
+    i % 2 === 0
+      ? `<p>第${i + 1}段：天地玄黄，宇宙洪荒。日月盈昃，辰宿列张。寒来暑往，秋收冬藏。闰余成岁，律吕调阳。</p>`
+      : `<p>第${i + 1}段：云腾致雨，露结为霜。金生丽水，玉出昆冈。剑号巨阙，珠称夜光。果珍李柰，菜重芥姜。</p>`
+  )).join('\n  ');
   return buildBasicEpub({
     id: 'fixture-vertical-01',
     title: '竖排古籍样本',
@@ -505,8 +510,7 @@ function buildVerticalEpub() {
 </head>
 <body>
   <h1>第一卷</h1>
-  <p>天地玄黄，宇宙洪荒。日月盈昃，辰宿列张。寒来暑往，秋收冬藏。闰余成岁，律吕调阳。</p>
-  <p>云腾致雨，露结为霜。金生丽水，玉出昆冈。剑号巨阙，珠称夜光。果珍李柰，菜重芥姜。</p>
+  ${paras}
 </body>
 </html>`
     }]

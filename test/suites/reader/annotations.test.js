@@ -262,10 +262,18 @@ test.describe('Annotations 注释与脚注模块', () => {
     assert.equal(fnLink.getAttribute('href'), '#note-1');
     assert.equal(fnLink.getAttribute('data-footnote-href'), null);
     assert.equal(normalLink.getAttribute('href'), 'https://example.com');
+    const shownCalls = [];
+    const origShowFootnote = Annotations.showFootnote;
+    Annotations.showFootnote = async (href, el, ev) => {
+      shownCalls.push({ href, el, ev });
+    };
     const handledFn = Annotations.tryHandleLinkClick({ href: '#note-1', element: fnLink, sourceSpineIndex: 0 });
     const handledNormal = Annotations.tryHandleLinkClick({ href: 'https://example.com', element: normalLink, sourceSpineIndex: 0 });
+    Annotations.showFootnote = origShowFootnote;
     assert.equal(handledFn, true, '点击态应识别脚注链接并接管');
     assert.equal(handledNormal, false, '普通外链不应被脚注模块拦截');
+    assert.equal(shownCalls.length, 1);
+    assert.equal(shownCalls[0].href, '#note-1');
 
     const anchor = {
       nodeType: 1, tagName: 'A', textContent: '', innerHTML: '',

@@ -589,7 +589,8 @@ test.describe('ReaderPersistence', () => {
 
     const flushedBundles = [];
     let shouldRejectNext = false;
-    const { state, persistence } = createHarness();
+    const { document, state, persistence } = createHarness();
+    global.document = document;
     state.lastProgress = 0.1;
     state.sessionStart = { progress: 0.1, timestamp: Date.now(), activeSeconds: 0 };
     EpubStorage.flushSessionBundle = async (bookId, bundle) => {
@@ -637,6 +638,7 @@ test.describe('ReaderPersistence', () => {
       assert.equal(state.sessionStart.progress, 0.102, '失败后应恢复原起点');
       assert.equal(state.sessionStart.activeSeconds, 31, '失败后应合并原 30s 与期间新增 1s');
     } finally {
+      persistence.unmount();
       global.setInterval = origSetInterval;
       global.clearInterval = origClearInterval;
     }
@@ -706,7 +708,7 @@ test.describe('ReaderPersistence', () => {
 
       // 2. 点击子 iframe 时父窗口触发 blur 但 document.hasFocus() 仍为 true -> 不得停表
       mockWin.dispatchEvent('blur');
-      await new Promise((r) => setTimeout(r, 15));
+      await new Promise((r) => setTimeout(r, 1));
       assert.ok(tickFn, '焦点切入子 iframe 时不得停止阅读计时');
 
       // 3. 真切出浏览器（document.hasFocus() === false）-> 立即暂停并释放锁；切回后恢复计时
@@ -770,8 +772,9 @@ test.describe('ReaderPersistence', () => {
     let tickFn = null;
     global.setInterval = (fn) => { tickFn = fn; return 77; };
     global.clearInterval = () => { tickFn = null; };
+    const { document, state, uiCalls, persistence } = createHarness();
+    global.document = document;
     try {
-      const { state, uiCalls, persistence } = createHarness();
       state.activeReadingSeconds = 0;
       state.lastProgress = 0.0;
       state.cachedSpeed = { sampledSeconds: 115, sampledProgress: 0.02, contentUnitCount: 6000, contentUnitVersion: 1 };
@@ -788,6 +791,8 @@ test.describe('ReaderPersistence', () => {
       });
 
       persistence.startReadingTimer();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(typeof tickFn, 'function', '计时器回调应已注册');
       for (let i = 0; i < 10; i++) tickFn();
       assert.ok(uiCalls.statsTexts.some((t) => /10秒/.test(t)), '前 60 秒应每 10 秒刷新一次时长展示');
 
@@ -810,6 +815,7 @@ test.describe('ReaderPersistence', () => {
       assert.ok(uiCalls.statsTexts.length > beforeCount, 'flushSpeedSession 完成后应刷新统计');
       assert.match(uiCalls.statsTexts.at(-1), /600字\/分钟/);
     } finally {
+      persistence.unmount();
       global.setInterval = origSetInterval;
       global.clearInterval = origClearInterval;
     }
@@ -826,14 +832,15 @@ test.describe('ReaderPersistence', () => {
     global.document = document;
     global.setInterval = () => ++intervalCount;
     global.clearInterval = () => {};
+    const { state, persistence } = createHarness();
     try {
-      const { state, persistence } = createHarness();
       persistence.mount();
       assert.equal(state.readingTimer, null);
       persistence.onRelocated({ anchor: 'p:0:10', spineIndex: 0, offset: 10, href: 'ch1.xhtml', percentage: 10 });
+      await new Promise((r) => setImmediate(r));
       assert.ok(state.readingTimer, 'onRelocated 应自动拉起已停止的计时器');
-      persistence.unmount();
     } finally {
+      persistence.unmount();
       global.document = origDoc;
       global.setInterval = origSetInterval;
       global.clearInterval = origClearInterval;

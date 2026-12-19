@@ -2,7 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { loadWindowScript } = require('../../helpers/browser_env');
+const { loadWindowScript, flushAsync } = require('../../helpers/browser_env');
+const { createMockRenderer } = require('../../helpers/reader_mocks');
 
 loadWindowScript('src/engine/epub-anchor.js');
 loadWindowScript('src/reader/reader-runtime.js');
@@ -64,44 +65,27 @@ function createHarness(overrides = {}) {
 }
 
 function createFakeRenderer(options = {}) {
-  const listeners = new Map();
-  const displays = [];
-  const layouts = [];
-  let destroyed = false;
-  let currentLoc = { anchor: 'p:0:0', spineIndex: 0, offset: 0, href: 'ch1.xhtml', percentage: 0, page: 1, total: 3 };
-
-  return {
-    displays,
-    layouts,
-    get destroyed() { return destroyed; },
-    setCurrentLocation(loc) { currentLoc = loc; },
-    on(ev, fn) {
-      if (!listeners.has(ev)) listeners.set(ev, new Set());
-      listeners.get(ev).add(fn);
-      return () => listeners.get(ev)?.delete(fn);
-    },
-    emit(ev, payload) {
-      for (const fn of [...(listeners.get(ev) || [])]) fn(payload);
-    },
-    async loadBook() {},
-    async display(target) {
-      displays.push(target);
-      if (options.onDisplay) await options.onDisplay(target);
-      return target;
-    },
-    async next() {
-      if (options.onNext) await options.onNext();
-    },
-    async prev() {
-      if (options.onPrev) await options.onPrev();
-    },
-    async setLayout(layout) {
-      layouts.push(layout);
-      if (options.onSetLayout) await options.onSetLayout(layout);
-    },
-    getCurrentLocation() { return currentLoc; },
-    destroy() { destroyed = true; }
+  const base = createMockRenderer({
+    currentLocation: { anchor: 'p:0:0', spineIndex: 0, offset: 0, href: 'ch1.xhtml', percentage: 0, page: 1, total: 3 }
+  });
+  base.layouts = [];
+  const origDisplay = base.display.bind(base);
+  base.display = async (target) => {
+    await origDisplay(target);
+    if (options.onDisplay) await options.onDisplay(target);
+    return target;
   };
+  base.next = async () => {
+    if (options.onNext) await options.onNext();
+  };
+  base.prev = async () => {
+    if (options.onPrev) await options.onPrev();
+  };
+  base.setLayout = async (layout) => {
+    base.layouts.push(layout);
+    if (options.onSetLayout) await options.onSetLayout(layout);
+  };
+  return base;
 }
 
 test.describe('ReaderRuntime', () => {
@@ -407,7 +391,7 @@ test.describe('ReaderRuntime', () => {
       const p2 = runtime.openBook(new Uint8Array([2]), 'good-book', 'good.epub');
       await assert.rejects(() => p1, /corrupt book 1/);
       await p2;
-      await new Promise((r) => setTimeout(r, 20));
+      await flushAsync();
       assert.equal(state.currentBookId, 'good-book');
       assert.equal(state.isBookLoaded, true);
       assert.ok(coverCalls.some((c) => c.bookId === 'good-book' && c.epoch === 'epoch-open-1'));
@@ -698,7 +682,7 @@ test.describe('ReaderRuntime', () => {
       ui.setReaderDimmed = (v) => dimCalls.push(v);
 
       const p = runtime.openBook(new Uint8Array([1]), 'b-orphan', 'orphan.epub');
-      await new Promise((r) => setTimeout(r, 15));
+      await flushAsync();
       runtime.cancelPendingLoad();
       resolveOpenBook({
         metadata: { title: 'Orphan' },
@@ -706,7 +690,7 @@ test.describe('ReaderRuntime', () => {
         destroy() { orphanDestroyed = true; }
       });
       await assert.rejects(() => p, (err) => err?.name === 'AbortError');
-      await new Promise((r) => setTimeout(r, 10));
+      await flushAsync();
       assert.equal(orphanDestroyed, true, '提前取消 openBook 时已异步解析的 nativeBook 应被 destroy() 释放');
 
       // 测 external-link-click 与 prev() dimmed
@@ -733,14 +717,14 @@ test.describe('ReaderRuntime', () => {
       await runtime.prev();
       assert.equal(dimCalls.includes(true), false, '第 0 章第 1 页不应误闪暗屏');
 
-      await new Promise((r) => setTimeout(r, 170)); // wait nav debounce
+      await new Promise((r) => setTimeout(r, 0)); // 等待 navLock 帧末释放
       dimCalls = [];
       r2.setCurrentLocation({ anchor: 'p:1:0', spineIndex: 1, page: 1, total: 2 });
       await runtime.prev();
       assert.equal(dimCalls[0], true, '跨章回退上一章末页应先变暗防闪现首页');
       assert.equal(dimCalls.at(-1), false, '跨章回退完成后应恢复显示');
-      await new Promise((r) => setTimeout(r, 170));
-      assert.equal(state.navLock, false, '防抖期结束后应释放 navLock');
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(state.navLock, false, '翻页帧末结束后应释放 navLock');
     } finally {
       global.window.open = origWindowOpen;
     }

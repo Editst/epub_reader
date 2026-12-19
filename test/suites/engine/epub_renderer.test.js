@@ -1183,6 +1183,7 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
 
   test.it('单槽空闲预取下一章 HTML/CSS 不预分配图片 Blob URL 且命中时零 DOMParser 解析', async () => {
     const sb = createDomSandbox({ width: 768, height: 600 });
+    const clock = createFakeClock();
     let parseCalls = 0;
     let blobCalls = 0;
     class CountingDOMParser extends sb.MockDOMParser {
@@ -1191,7 +1192,14 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
         return super.parseFromString(str, type);
       }
     }
-    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: CountingDOMParser }, async () => {
+    await withPatchedGlobals({
+      document: sb.hostDoc,
+      DOMParser: CountingDOMParser,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      requestIdleCallback: undefined,
+      cancelIdleCallback: undefined
+    }, async () => {
       const book = createFakeBook([
         { href: 'ch0.xhtml', html: '<body><p>Chapter 0</p></body>' },
         { href: 'ch1.xhtml', html: '<body><p>Chapter 1</p><img src="img/pic.png"/></body>' }
@@ -1207,8 +1215,9 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       assert.equal(parseCalls, 1);
       assert.equal(blobCalls, 0);
 
-      // 等待 150ms 空闲预取完成
-      await new Promise((r) => setTimeout(r, 220));
+      // 使用假时钟推进 150ms 空闲预取，零真实等待
+      await clock.advance(200);
+      await flushAsync();
       assert.equal(parseCalls, 2, '空闲预取应已解析第 1 章 HTML');
       assert.equal(blobCalls, 0, '空闲预取不得提前分配图片 Blob URL');
 

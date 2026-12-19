@@ -139,7 +139,7 @@ test.describe('Search 全文搜索模块', () => {
     assert.equal(mark.textContent, 'C++ [1] (foo)*?');
   });
 
-  test.it('超过 16ms 帧预算时让步并支持关闭面板立即中断搜索', async () => {
+  test.it('超过 5ms 帧预算时让步并支持关闭面板立即中断搜索', async () => {
     let nowMs = 0;
     const yields = [];
     const { Search, document } = createSearchHarness({
@@ -168,16 +168,16 @@ test.describe('Search 全文搜索模块', () => {
         }
       }, createMockRenderer());
 
-      // 在执行第 2 章前将帧耗时推进到 >16ms 触发帧让步
+      // 在执行第 2 章前将帧耗时推进到 >5ms 触发帧让步
       const origRender = document.getElementById('search-results-list').appendChild.bind(document.getElementById('search-results-list'));
       document.getElementById('search-results-list').appendChild = (node) => {
-        nowMs += 20;
+        nowMs += 6;
         return origRender(node);
       };
 
       const searchPromise = Search.doSearch('hit');
       await flushAsync();
-      assert.ok(yields.length >= 1, '超过 16ms 帧预算应调用 setTimeout(0) 让步');
+      assert.ok(yields.length >= 1, '超过 5ms 帧预算应调用 setTimeout(0) 让步');
       assert.match(document.getElementById('search-status').textContent, /搜索中\.\.\./);
 
       // 在让步期间关闭面板中断后续章节搜索

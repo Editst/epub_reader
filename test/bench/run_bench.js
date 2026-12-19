@@ -623,6 +623,10 @@ async function benchExtensionInChrome(book) {
       bookOpenMs: window.__E2E_BENCH__.bookOpenMs
     })`);
 
+    session.assertCleanRuntime(`Chrome Bench (${book.label})`, {
+      ignoreNetworkUrls: [/\/missing\.png$/]
+    });
+
     return {
       book: book.label,
       wallToFirstRenderMs: +(coldT1 - coldT0).toFixed(2),

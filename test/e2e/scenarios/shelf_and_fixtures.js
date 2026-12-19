@@ -1,0 +1,256 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { delay, waitUntil, waitReaderSettled } = require('../cdp_harness');
+
+/**
+ * 场景组 1：书架导入/备份、Home/Popup 状态、XSS 沙箱隔离、PDCA2 回归与多形态夹具首屏/竖排翻页
+ */
+async function runShelfAndFixturesScenario(ctx) {
+  const { session, pClient, urls, fixtures, fakeDocxB64 } = ctx;
+
+  // ── 1. Home: 伪造 ZIP 拦截、合规批量导入、备份导出/恢复往返与淘汰书状态 ───
+  await pClient.send('Page.navigate', { url: urls.home });
+  await waitUntil(() => pClient.eval(`typeof EpubStorage !== 'undefined' && !!document.getElementById('btn-import-backup')`), 10000, 40);
+
+  const importAndBackup = await pClient.eval(`(async () => {
+    await EpubStorage.removeAllBooks();
+    const toFile = (b64, name) => {
+      const raw = atob(b64);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      return new File([bytes], name, { type: 'application/epub+zip' });
+    };
+
+    let rejectedFakeZip = false;
+    try {
+      await EpubStorage.importBookFile(toFile(${JSON.stringify(fakeDocxB64)}, 'fake.docx.epub'));
+    } catch (e) {
+      rejectedFakeZip = /container\\.xml|Invalid EPUB archive/i.test(e.message || '');
+    }
+
+    const ids = {};
+    for (const s of ${JSON.stringify(fixtures)}) {
+      const res = await EpubStorage.importBookFile(toFile(s.base64, s.name), { skipLRU: true });
+      ids[s.key] = res.bookId;
+    }
+
+    // 测试备份导出与恢复往返（保持 hasFile=true 与高亮/偏好恢复）
+    await EpubStorage.savePreferences({ theme: 'sepia', fontSize: 20 });
+    await EpubStorage.saveHighlights(ids.pdca2, [{ id: 'r:0:1:6', cfi: 'r:0:1:6', text: '测试高亮', color: '#a5d6a7', timestamp: 12345 }]);
+    const rawBackup = await EpubStorage.exportBackupJson();
+    await EpubStorage.savePreferences({ theme: 'light', fontSize: 14 });
+    await EpubStorage.saveHighlights(ids.pdca2, []);
+    const restored = await EpubStorage.importBackupJson(rawBackup);
+    const prefsAfter = await EpubStorage.getPreferences();
+    const metaAfter = await EpubStorage.getBookMeta(ids.pdca2);
+    const hlAfter = await EpubStorage.getHighlights(ids.pdca2);
+    await EpubStorage.savePreferences({ theme: 'light', fontSize: 18 });
+
+    // 插入已淘汰示例记录验证 Home/Popup 状态徽章
+    await EpubStorage.saveBookIdentity('evicted-demo-id', {
+      title: 'LRU已淘汰示例书',
+      author: 'Test Author',
+      filename: 'evicted.epub'
+    });
+    const snap = await EpubStorage.getShelfSnapshot();
+    return {
+      rejectedFakeZip,
+      ids,
+      snapCount: snap.length,
+      booksRestored: restored.booksRestored,
+      themeRestored: prefsAfter.theme,
+      hasFileAfter: metaAfter.hasFile,
+      hlRestoredCount: hlAfter.length
+    };
+  })()`);
+
+  assert.equal(importAndBackup.rejectedFakeZip, true, '应拒绝缺少 container.xml 的伪装 ZIP');
+  assert.equal(importAndBackup.snapCount, fixtures.length + 1);
+  assert.equal(importAndBackup.themeRestored, 'sepia');
+  assert.equal(importAndBackup.hasFileAfter, true);
+  assert.equal(importAndBackup.hlRestoredCount, 1);
+
+  // ── 2. Home & Popup UI 校验 ────────────────────────────────────────────────
+  await pClient.send('Page.navigate', { url: urls.home });
+  await waitUntil(() => pClient.eval(`document.querySelectorAll('#books-container .book-card:not(.skeleton-card)').length >= ${fixtures.length + 1}`), 10000, 40);
+  const homeCheck = await pClient.eval(`(() => {
+    const evicted = document.querySelector('.book-card[data-book-id="evicted-demo-id"]');
+    return {
+      totalCards: document.querySelectorAll('#books-container .book-card:not(.skeleton-card)').length,
+      hasEvictedClass: !!evicted?.classList.contains('is-evicted')
+    };
+  })()`);
+  assert.equal(homeCheck.totalCards, fixtures.length + 1);
+  assert.equal(homeCheck.hasEvictedClass, true);
+
+  await pClient.send('Page.navigate', { url: urls.popup });
+  await waitUntil(() => pClient.eval(`document.querySelectorAll('#recent-list .recent-item').length >= ${fixtures.length + 1}`), 10000, 40);
+  const popupCheck = await pClient.eval(`(() => {
+    const ev = document.querySelector('#recent-list .recent-item[data-book-id="evicted-demo-id"]');
+    return {
+      count: document.querySelectorAll('#recent-list .recent-item').length,
+      hasEvictedClass: !!ev?.classList.contains('is-evicted'),
+      badgeText: ev?.querySelector('.recent-item-evicted')?.textContent || ''
+    };
+  })()`);
+  assert.equal(popupCheck.count, fixtures.length + 1);
+  assert.equal(popupCheck.hasEvictedClass, true);
+  assert.equal(popupCheck.badgeText, '需重导');
+
+  // 在加载 XSS 样本前先断言 Home/Popup 阶段零运行时/CSP 异常，避免 resetEvents 掩盖前置错误
+  session.assertCleanRuntime('E2E Shelf & Popup');
+
+  // ── 3. XSS 沙箱拦截 & 作者 !important 主题压制 ────────────────────────────
+  await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(importAndBackup.ids.xss)}` });
+  await waitReaderSettled(pClient);
+  const xssCheck = await pClient.eval(`(() => {
+    const iframe = document.querySelector('#epub-viewer iframe');
+    const win = iframe?.contentWindow;
+    const doc = iframe?.contentDocument;
+    return {
+      inlineXss: Boolean(win?.__INLINE_XSS || window.__INLINE_XSS),
+      imgXss: Boolean(win?.__IMG_XSS || window.__IMG_XSS),
+      svgXss: Boolean(win?.__SVG_XSS || window.__SVG_XSS),
+      jsLinkXss: Boolean(win?.__JS_LINK_XSS || window.__JS_LINK_XSS),
+      bodyBg: win?.getComputedStyle(doc.body)?.backgroundColor || '',
+      scriptCount: doc?.querySelectorAll('script').length || 0,
+      bodyText: doc?.body?.textContent?.trim() || ''
+    };
+  })()`);
+  assert.equal(xssCheck.inlineXss, false);
+  assert.equal(xssCheck.imgXss, false);
+  assert.equal(xssCheck.svgXss, false);
+  assert.equal(xssCheck.jsLinkXss, false);
+  assert.equal(xssCheck.scriptCount, 0);
+  assert.notEqual(xssCheck.bodyBg, 'rgb(255, 0, 0)');
+  assert.ok(xssCheck.bodyText.includes('安全正文内容'));
+  pClient.resetEvents(); // 清除恶意 XSS 夹具在 DOMParser 阶段触发的预期 CSP 拦截日志
+
+  // ── 4. PDCA2 回归：脚注弹窗、窄视口 420x800 约束 & NBSP 搜索 ────────────────
+  await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(importAndBackup.ids.pdca2)}` });
+  await waitReaderSettled(pClient);
+  await waitUntil(() => pClient.eval(`Boolean(document.querySelector('#epub-viewer iframe')?.contentDocument?.querySelector('a[href="ch2.xhtml#fn1"]'))`), 15000, 50);
+  const fnCheck = await pClient.eval(`(async () => {
+    const link = document.querySelector('#epub-viewer iframe').contentDocument.querySelector('a[href="ch2.xhtml#fn1"]');
+    link.click();
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (document.getElementById('annotation-popup')?.classList.contains('is-visible')) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    const popup = document.getElementById('annotation-popup');
+    return {
+      visible: popup.classList.contains('is-visible'),
+      open: popup.open,
+      bodyText: document.getElementById('annotation-body')?.textContent || ''
+    };
+  })()`);
+  assert.equal(fnCheck.visible, true);
+  assert.ok(fnCheck.bodyText.includes('[插图]'));
+  assert.ok(fnCheck.bodyText.includes('[公式]'));
+
+  await pClient.send('Emulation.setDeviceMetricsOverride', { width: 420, height: 800, deviceScaleFactor: 1, mobile: false });
+  await delay(400);
+  const narrowCheck = await pClient.eval(`(() => {
+    const popup = document.getElementById('annotation-popup');
+    const ps = getComputedStyle(popup);
+    const tbRight = document.querySelector('.toolbar-right')?.getBoundingClientRect();
+    return {
+      popupMaxWidth: ps.maxWidth,
+      popupMaxHeight: ps.maxHeight,
+      toolbarRightEdge: tbRight ? tbRight.right : -1
+    };
+  })()`);
+  assert.ok(parseFloat(narrowCheck.popupMaxWidth) <= 385, `420px 视口 popup maxWidth=${narrowCheck.popupMaxWidth}`);
+  assert.ok(parseFloat(narrowCheck.popupMaxHeight) <= 490, `800px 视口 popup maxHeight=${narrowCheck.popupMaxHeight}`);
+  assert.ok(narrowCheck.toolbarRightEdge <= 421, `窄屏顶栏右侧溢出 right=${narrowCheck.toolbarRightEdge}`);
+
+  await pClient.eval(`Annotations.close()`);
+  await pClient.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await delay(300);
+
+  const nbspSearch = await pClient.eval(`(async () => {
+    document.getElementById('search-input').value = 'hello world';
+    document.getElementById('btn-do-search').click();
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (document.querySelector('#search-results-list .search-result-item')) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    const item = document.querySelector('#search-results-list .search-result-item');
+    item.click();
+    const iframe = document.querySelector('#epub-viewer iframe');
+    const hlDeadline = Date.now() + 3000;
+    let hlBeforeClose = 0;
+    while (Date.now() < hlDeadline) {
+      hlBeforeClose = iframe.contentWindow.CSS.highlights.get('search-hit')?.size || 0;
+      if (hlBeforeClose > 0) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    Search.closePanel();
+    await new Promise((r) => setTimeout(r, 30));
+    const hlAfterClose = iframe.contentWindow.CSS.highlights.get('search-hit')?.size || 0;
+    return { chapterText: item.querySelector('.search-result-chapter')?.textContent || '', hlBeforeClose, hlAfterClose };
+  })()`);
+  assert.equal(nbspSearch.chapterText, '第一章 正文测试');
+  assert.ok(nbspSearch.hlBeforeClose >= 1);
+  assert.equal(nbspSearch.hlAfterClose, nbspSearch.hlBeforeClose);
+
+  // ── 5. 竖排、固定版式、MathML、边缘夹具首屏与真实竖排翻页 ─────────────────
+  let verticalCheck = null;
+  for (const key of ['vertical', 'pre', 'mathml', 'edge']) {
+    await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(importAndBackup.ids[key])}` });
+    await waitReaderSettled(pClient);
+    const fixRes = await pClient.eval(`(() => {
+      const doc = document.querySelector('#epub-viewer iframe')?.contentDocument;
+      const sec = doc?.querySelector('.epub-chapter');
+      const img = sec?.querySelector('img');
+      return {
+        textLen: sec?.textContent?.trim()?.length || 0,
+        imgCount: sec?.querySelectorAll('img, svg').length || 0,
+        imgSrc: img?.getAttribute('src') || '',
+        hasMath: doc?.querySelectorAll('math').length || 0,
+        vpScale: sec?.style?.transform || '',
+        pct: parseFloat(document.getElementById('progress-slider')?.value || '0')
+      };
+    })()`);
+    if (key === 'pre') {
+      assert.ok(fixRes.imgCount >= 1 && fixRes.imgSrc.startsWith('blob:'));
+      assert.ok(fixRes.vpScale.includes('scale('));
+    } else {
+      assert.ok(fixRes.textLen > 0, `${key} 夹具应正常渲染正文`);
+    }
+    if (key === 'vertical') {
+      assert.ok(fixRes.pct < 50, `竖排首屏进度异常: ${fixRes.pct}%`);
+      verticalCheck = await pClient.eval(`(async () => {
+        const stage = document.querySelector('#epub-viewer iframe')?.contentDocument?.getElementById('epub-stage');
+        const wm = stage ? getComputedStyle(stage).writingMode : '';
+        const beforeScroll = stage ? stage.scrollLeft : 0;
+        const beforePct = parseFloat(document.getElementById('progress-slider')?.value || '0');
+        document.getElementById('btn-next').click();
+        await new Promise((r) => setTimeout(r, 240));
+        const afterNextScroll = stage ? stage.scrollLeft : 0;
+        const afterNextPct = parseFloat(document.getElementById('progress-slider')?.value || '0');
+        document.getElementById('btn-prev').click();
+        await new Promise((r) => setTimeout(r, 240));
+        const afterPrevScroll = stage ? stage.scrollLeft : 0;
+        return { wm, beforeScroll, afterNextScroll, afterPrevScroll, beforePct, afterNextPct };
+      })()`);
+      assert.equal(verticalCheck.wm, 'vertical-rl', '竖排夹具 stage 应应用 vertical-rl');
+      assert.ok(
+        verticalCheck.afterNextScroll < verticalCheck.beforeScroll || verticalCheck.afterNextPct > verticalCheck.beforePct,
+        `竖排翻页应产生真实负向 scrollLeft 或进度前进: ${JSON.stringify(verticalCheck)}`
+      );
+      assert.ok(
+        Math.abs(verticalCheck.afterPrevScroll - verticalCheck.beforeScroll) <= 2,
+        `竖排回翻应恢复起始位置: ${JSON.stringify(verticalCheck)}`
+      );
+    }
+    if (key === 'mathml') assert.ok(fixRes.hasMath >= 1);
+  }
+
+  return { ids: importAndBackup.ids, homeCheck, popupCheck, verticalCheck };
+}
+
+module.exports = { runShelfAndFixturesScenario };
