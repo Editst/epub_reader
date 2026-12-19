@@ -76,6 +76,8 @@ async function run() {
       homeCards: shelfRes.homeCheck.totalCards,
       popupCount: shelfRes.popupCheck.count,
       verticalCheck: shelfRes.verticalCheck,
+      warmSnapCheck: layoutRes.warmSnapCheck,
+      imageViewerCheck: layoutRes.imageViewerCheck,
       spreadAndBackCheck: layoutRes.spreadAndBackCheck,
       hlFlow: layoutRes.hlFlow,
       scrolledCheck: layoutRes.scrolledCheck,

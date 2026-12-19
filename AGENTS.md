@@ -15,8 +15,8 @@ node --test-name-pattern="ReaderPersistence" test/run_tests.js  # 按名称过�
 
 ## 2. 架构分层与加载顺序（`reader.html`）
 
-1. **工具与存储**：`utils/utils.js` → `utils/storage.js`
-2. **原生引擎**：`engine/epub-zip.js` → `engine/epub-anchor.js` → `engine/epub-book.js` → `engine/epub-renderer.js`
+1. **工具与存储**：`utils/utils.js` → `engine/epub-zip.js` → `utils/storage.js`
+2. **原生引擎**：`engine/epub-anchor.js` → `engine/epub-book.js` → `engine/epub-renderer.js`
 3. **功能模块**（仅依赖 `EpubStorage` / `EpubAnchor`，互不依赖）：`image-viewer.js` → `annotations.js` → `toc.js` → `search.js` → `bookmarks.js` → `highlights.js`
 4. **Reader 三层**：`reader-ui.js` → `reader-persistence.js` → `reader-runtime.js`
 5. **入口编排**：`reader.js`（仅生命周期装配与 `FeatureHooks` 单向 DI，不含业务逻辑，< 160 行）

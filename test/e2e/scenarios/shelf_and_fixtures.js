@@ -84,6 +84,48 @@ async function runShelfAndFixturesScenario(ctx) {
   assert.equal(homeCheck.totalCards, fixtures.length + 1);
   assert.equal(homeCheck.hasEvictedClass, true);
 
+  // Home UI 备份恢复(merge)与 Markdown 导出按钮交互往返
+  const homeUiExportAndMerge = await pClient.eval(`(async () => {
+    const rawBackup = await EpubStorage.exportBackupJson();
+    const parsed = JSON.parse(rawBackup);
+    parsed.books.push({
+      id: 'ui-merge-book',
+      title: 'UI合并导入测试书',
+      author: 'Merge Author',
+      filename: 'ui-merge.epub',
+      lastOpened: Date.now()
+    });
+    const backupFile = new File([JSON.stringify(parsed)], 'backup.json', { type: 'application/json' });
+    const dt = new DataTransfer();
+    dt.items.add(backupFile);
+    const input = document.getElementById('backup-file-input');
+    input.files = dt.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    const deadline = Date.now() + 5000;
+    let mergedCard = null;
+    while (Date.now() < deadline) {
+      mergedCard = document.querySelector('.book-card[data-book-id="ui-merge-book"]');
+      if (mergedCard) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    // 触发 Markdown 导出按钮（拦截 a.click 验证生成有效 blob 下载）
+    let exportedFileName = '';
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () {
+      if (this.download && this.download.endsWith('.md')) exportedFileName = this.download;
+    };
+    try {
+      document.getElementById('btn-export-all')?.click();
+      await new Promise((r) => setTimeout(r, 150));
+    } finally {
+      HTMLAnchorElement.prototype.click = origClick;
+    }
+    await EpubStorage.removeBook('ui-merge-book');
+    return { mergedVisible: Boolean(mergedCard), exportedFileName };
+  })()`);
+  assert.equal(homeUiExportAndMerge.mergedVisible, true, 'Home UI #backup-file-input 合并恢复应立即可见');
+  assert.match(homeUiExportAndMerge.exportedFileName, /^epub_notes_\d{4}-\d{2}-\d{2}\.md$/, 'Home UI Markdown 导出应生成本地日期文件名');
+
   await pClient.send('Page.navigate', { url: urls.popup });
   await waitUntil(() => pClient.eval(`document.querySelectorAll('#recent-list .recent-item').length >= ${fixtures.length + 1}`), 10000, 40);
   const popupCheck = await pClient.eval(`(() => {

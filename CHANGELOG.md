@@ -4,6 +4,24 @@
 
 ---
 
+## [3.5.0] - 2026-12-19
+
+### Fixed — 数据一致性、持久化与生命周期（Wave 0）
+- **跨页/Popup 双倍累加阅读时长与速度样本根治 (`src/utils/storage.js`, `src/reader/reader-persistence.js`)**：`savePendingFlushSync` 改为按 `expectedEpoch` 隔离的原子条目列表并携带唯一 `flushToken`，`flushSessionBundle` 在单次 IDB 事务内以 `_appliedFlushTokens` 环缓冲实现跨标签幂等去重；`removeBook`/`removeAllBooks` 同步清理 pending flush，`replayPendingFlushes` 禁止复活已删书；`exportBackupJson` 导出前自动合流回放并剥离内部 token 字段。
+- **备份 `merge`/`replace` 与单调 LRU 加固 (`src/utils/storage.js`, `src/reader/highlights.js`, `src/reader/bookmarks.js`)**：高亮改色/写笔记记录 `updatedAt` 防止被同时间戳旧备份覆盖；`merge` 保留本地有效 `title`/`author`/`writingMode` 与有效字数版本，拦截无主孤儿标注；`replace` 同步清理孤儿 `struct:*` 并广播 `book-deleted`；`Highlights`/`Bookmarks` 正确响应 `bookId: '*'` 广播；`enforceFileLRU` 严格保证预算超限后的单调 LRU 淘汰；`connect()` 修复 `onblocked` 超时后迟到连接泄漏；`recordBookOpened` 合并为单 `[books, kv]` 事务。
+- **计时器空闲保护、Web Lock 释放与 bfcache 闭环 (`src/reader/reader-persistence.js`, `src/reader/reader-runtime.js`, `src/reader/reader.js`, `src/reader/reader-ui.js`, `src/home/home.js`)**：新增 3 分钟无交互自动暂停与回翻重读会话重置；`timer-released` 校验 `document.hasFocus()` 防唤醒失焦窗口；删书/切书回滚主动释放 Web Lock；阅读中导入坏文件改为非破坏性 Toast 不毁旧书；补齐 `home.js` 与 `reader.js` 的 `pageshow(persisted)` 状态恢复与校对、`pagehide` 定时器/退订清理及 `visibilitychange` pending 检测。
+
+### Fixed — 沙箱安全、Blob 回收与排版导航（Wave 1）
+- **沙箱清洗与 CSS 隔离加固 (`src/utils/utils.js`, `src/engine/epub-renderer.js`, `src/manifest.json`)**：修复 inline `style` 大小写敏感绕过（`URL(...)`）、剥离 CSS `image-set(...)` 远程裸串、覆盖 `input[src]`/`track[src]` 改写与 SVG `<use>`/`style` `#fragment` 保留、移除 SVG SMIL `<animate>`/`<set>` 与控制字符版 `javascript:`；作者 CSS 入层前词法配平花括号防逃逸 `@layer`/`@scope`；修复 `baseSheet` 模板字面量 `\:` 退化导致整条脚注链接选择器被 Chrome 丢弃的缺陷；收紧 `manifest.json` CSP（`object-src 'none'; base-uri 'self'; form-action 'none';`）。
+- **16 MB Blob URL 回收与多布局体验修复 (`src/engine/epub-book.js`, `src/engine/epub-renderer.js`, `src/reader/reader-runtime.js`, `src/reader/reader-ui.js`)**：CSS 改写引用图自动固定防止 16 MB LRU 造成样式图永久 404，滚动与分页统一通过 `_pruneChapterAssets()` 回收；修复滚动向上预载前章补偿跳动、跳至非首章章首无法上滚及 `_bindStageScroll` 未捕获异常；新增 180ms 滚轮/触控板主轴防抖与竖排滚动鼠标横滚映射；修复竖排键盘左右翻转读取 `metadata.writingMode`、避免横排阿拉伯/希伯来语 RTL 误转竖排、改用逻辑 `margin-block-end` 与 `linear="no"` 跳过；修复 `pre-paginated` 双重缩放与滚动占位断层。
+
+### Fixed — 坐标、核心功能模块、对比度与 DOM 安全（Wave 2）
+- **锚点、书签与划词交互修复 (`src/engine/epub-anchor.js`, `src/reader/bookmarks.js`, `src/reader/highlights.js`, `src/engine/epub-renderer.js`, `src/reader/reader.css`)**：`EpubAnchor.parse` 直接剥离 `#\d+` 后缀，`capturePageStart` 校验节点归属当前章防滚动跨章串读，二分跳过折叠空白零矩形；`Bookmarks.isBookmarked` 支持同章 `anchorDeferred` 空锚点匹配并按 `spineIndex` 防止跨章误删；划词拖出 iframe 松手不卡死、工具条优先锚定首行有效矩形；隐藏 `#note-popup`/`#selection-toolbar` 补 `visibility: hidden` 并在关闭时 `blur()` 彻底消除隐形 `<textarea>` 吞快捷键。
+- **看图器、脚注、目录、搜索与宿主 UI 加固 (`src/reader/image-viewer.js`, `src/reader/annotations.js`, `src/reader/toc.js`, `src/reader/search.js`, `src/home/home.js`, `src/popup/popup.js`, `src/styles/themes.css`)**：`ImageViewer` 延迟到移动 >4px 后再 `setPointerCapture` 修复单击图片误关窗与双击 2x 不可达，并修复无固有宽高 SVG 塌缩 `0×0`；`Annotations` 覆盖 `sectionEl` 自身扫描、解码百分比编码 CJK 锚点、支持 `<dl><dt>/<dd>` 脚注与属性级 Method 4 预筛；支持同文件多 `#fragment` 目录实时高亮与 `TOC` `T` 键空书守卫；`Search` 避免合成省略号 `'...'` 被 `<mark>` 误包；修复暗色自定义主题下 `.search-input` 对比度与 `dialog.annotation-popup` 边框；Home「仅笔记」筛选纳入带笔记高亮、收口 `createBookCard`/`buildAnnotationItemNode` 为 DOM API 构造并补 `.innerHTML` 守卫、加删除并发锁与 Markdown 换行清洗。
+
+### Testing & Docs
+- **测试基座保真度与 E2E 模块化 (`test/`)**：修复 Node 24 原生 Web Locks 泄漏并消除单测真实睡眠（223 用例 ~1.3s）；升级 IDB `onupgradeneeded` 索引操作/`readonly` 串行/`DataError` 与 DOM `el.attributes`/大小写不敏感选择器 Mock 保真度；将 `test/e2e/run_e2e.js` 拆分为 3 个场景模块并补齐 Home 备份/Markdown 导出 UI、冷热开书一致性与 `#image-viewer` 真点击缩放 E2E；同步校准 `docs/architecture.md`、`AGENTS.md`、`docs/ROADMAP.md`。
+
 ## [3.4.4] - 2026-12-14
 
 ### 优化与安全加固 (Lightweight Hardening)

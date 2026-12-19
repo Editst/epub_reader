@@ -1,8 +1,8 @@
 # EPUB Reader — 模块与架构参考
 
-版本：v3.4.4
+版本：v3.5.0
 
-更新：2026-12-13
+更新：2026-12-19
 
 本文档包含项目系统架构、核心数据模型、模块接口契约与关键调度约束。
 
@@ -229,8 +229,13 @@ interface BookStructureSnapshot {
   spreadMode: string;
   pageProgression: string;   // ltr | rtl | default
   writingMode: string;       // horizontal-tb | vertical-rl
+  coverMetaId?: string;
+  guideCoverHref?: string;
+  coverPropZipPath?: string;
+  coverHeuristicZipPath?: string;
+  zipEntries?: Array<object>; // ZIP 中央目录轻量条目缓存
   manifest: Array<{ id: string; href: string; zipPath: string; mediaType: string; properties: string }>;
-  spine: Array<{ idref: string; href: string; zipPath: string; linear: boolean; properties: string }>;
+  spine: Array<{ idref: string; href: string; zipPath: string; linear: boolean; properties: string; weight?: number }>;
   toc: Array<{ label: string; href: string; subitems?: any[] }>;
 }
 ```
@@ -275,7 +280,7 @@ interface IEpubStorage {
   getHighlights(bookId: string): Promise<HighlightItem[]>;
   putHighlight(bookId: string, item: HighlightItem, expectedEpoch?: string): Promise<HighlightItem | undefined>;
   deleteHighlight(bookId: string, highlightId: string, expectedEpoch?: string): Promise<boolean>;
-  replaceHighlightId(bookId: string, oldId: string, newItem: HighlightItem, expectedEpoch?: string): Promise<boolean>;
+  replaceHighlightId(bookId: string, oldId: string, newItem: HighlightItem, expectedEpoch?: string): Promise<HighlightItem | undefined>;
   saveHighlights(bookId: string, highlights: HighlightItem[], expectedEpoch?: string): Promise<void>;
   updateHighlights(bookId: string, mutator: (items: HighlightItem[]) => HighlightItem[] | false | Promise<HighlightItem[] | false>, expectedEpoch?: string): Promise<HighlightItem[] | undefined>;
   getAllHighlights(): Promise<Record<string, HighlightItem[]>>;
@@ -359,7 +364,7 @@ Utils.safeNavigate(navigateFn: Function | null, renderer: object | null, target:
 Utils.isEditableTarget(target?: EventTarget | null): boolean
 Utils.renderList(container: HTMLElement, items: any[], renderItem: Function, emptyEl?: HTMLElement | null): void
 Utils.delegate(container: HTMLElement, eventType: string, selector: string, handler: Function, options?: object): () => void
-Utils.showToast(message: string, options?: { type?: 'info' | 'success' | 'error'; duration?: number }): void
+Utils.showToast(message: string, type?: 'info' | 'warn' | 'error' | 'success', durationMs?: number): void
 Utils.formatRemoveBookConfirm(title: string): string
 Utils.formatClearShelfConfirm(count: number): string
 Utils.safeSetTimeout(fn: Function, delay: number): number
@@ -417,6 +422,7 @@ interface IReaderPersistence {
   flushSessionBundle(bookId?: string): Promise<BookMeta | undefined>;
   updateReadingStats(location?: object): void;
   startReadingTimer(): void;
+  stopReadingTimer(notifyPeers?: boolean): void;
 }
 ```
 
@@ -430,9 +436,9 @@ interface IReaderPersistence {
 | `SPEED_MIN_SESSION_SECONDS` | `30s` | 有效速度会话最短持续秒数 |
 | `JUMP_DETECTION_THRESHOLD` | `0.05` | 跳读判定阈值 (进度差 > 5% 判定为跳转) |
 | `READING_TIMER_INTERVAL_MS` | `1000ms` | 活跃阅读计时器滴答周期 |
-| `READING_TIME_FLUSH_INTERVAL_S` | `30s` | 阅读时长自动落盘周期 |
-| `PERIODIC_BUNDLE_FLUSH_MS` | `30000ms` | 周期性位置与阅读数据聚合刷盘周期 |
-| `READING_STATS_UPDATE_INTERVAL_S` | `60s` | 底部 ETA 与平均字速刷新周期 |
+| `READING_TIME_FLUSH_INTERVAL_S` | `30s` | 阅读时长与速度样本聚合落盘周期 |
+| `READING_STATS_UPDATE_INTERVAL_S` | `60s` | 底部 ETA 与平均字速刷新周期（前 60s 每 10s 快刷） |
+| `USER_IDLE_PAUSE_MS` | `180000ms` | 无交互 3 分钟自动暂停累计，防聚焦挂机污染时长与字速 |
 
 位置写入携带 `observedAt`（观察到该位置的时刻）与 `bookEpoch`：`EpubStorage.savePosition` / `flushSessionBundle` 优先校验当前书 `epoch`，再比较已存 `pos.observedAt`（缺少时回退 `pos.timestamp`），防止旧标签页关闭或已删除重导标签页覆盖新进度。
 
@@ -475,9 +481,6 @@ interface IReaderUi {
 |---|---|---|
 | `RESIZE_DEBOUNCE_MS` | `250ms` | 窗口 Resize 重排与位置恢复防抖延迟 |
 | `TYPOGRAPHY_REFLOW_DEBOUNCE_MS` | `200ms` | 字号/行距滑块实时样式与重排防抖延迟 |
-| `DEFAULT_FONT_SIZE` | `18` | 默认字号 (px) |
-| `DEFAULT_LINE_HEIGHT` | `1.8` | 默认行距 |
-| `DEFAULT_THEME` | `'light'` | 默认主题 |
 
 重排上下文 `_beginReflow(owner)` 持有唯一 `_reflowOwner` 与递增 `_reflowSeq` 令牌；`_releaseReflow(token)` 仅在 `_reflowSeq === token.seq && _reflowOwner === token.owner` 时释放锁，`cancelReflow()` 在布局切换、切书与容器销毁前主动递增代次并清空 `_reflowOwner`。
 
@@ -524,12 +527,12 @@ interface LifecycleContext {
 ### 6.1 `reader.html` 脚本按序加载列表
 
 ```html
-<!-- 1. 底层工具与统一存储层 -->
+<!-- 1. 底层工具、ZIP 解压与统一存储层 -->
 <script src="../utils/utils.js"></script>
+<script src="../engine/epub-zip.js"></script>
 <script src="../utils/storage.js"></script>
 
-<!-- 2. 零依赖原生 EPUB 引擎 -->
-<script src="../engine/epub-zip.js"></script>
+<!-- 2. 零依赖原生 EPUB 引擎（锚点、解析与沙箱渲染） -->
 <script src="../engine/epub-anchor.js"></script>
 <script src="../engine/epub-book.js"></script>
 <script src="../engine/epub-renderer.js"></script>

@@ -10,16 +10,19 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 test.describe('Manifest 配置检查', () => {
-  test.it('manifest 版本升级到 3.4.4 且声明 minimum_chrome_version 为 120 与最小权限集', () => {
+  test.it('manifest 版本升级到 3.5.0 且声明 minimum_chrome_version 为 120 与最小权限集', () => {
     const manifest = JSON.parse(fs.readFileSync(path.join('src', 'manifest.json'), 'utf8'));
-    assert.strictEqual(manifest.version, '3.4.4');
+    assert.strictEqual(manifest.version, '3.5.0');
     assert.strictEqual(manifest.minimum_chrome_version, '120');
     assert.deepStrictEqual(manifest.permissions, ['unlimitedStorage']);
   });
 
-  test.it('P-6: manifest CSP 已配置 style-src 与 connect-src，且不再放行外部字体', () => {
+  test.it('P-6: manifest CSP 已配置严格 object-src/base-uri/form-action/style-src/connect-src，且不再放行外部字体', () => {
     const manifest = JSON.parse(fs.readFileSync(path.join('src', 'manifest.json'), 'utf8'));
     const csp = manifest.content_security_policy?.extension_pages || '';
+    assert.ok(csp.includes("object-src 'none'"), 'object-src 应收紧为 none');
+    assert.ok(csp.includes("base-uri 'self'"), '应声明 base-uri 限制');
+    assert.ok(csp.includes("form-action 'none'"), '应声明 form-action 限制');
     assert.ok(csp.includes("style-src 'self' 'unsafe-inline'"), 'style-src 应仅允许本地与内联样式');
     assert.ok(!csp.includes('fonts.googleapis.com'), 'style-src 不应再放行 Google Fonts');
     assert.ok(!csp.includes('fonts.gstatic.com'), 'font-src 不应再放行 Google Fonts');

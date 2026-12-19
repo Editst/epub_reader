@@ -9,9 +9,73 @@ const { delay, waitUntil, waitReaderSettled } = require('../cdp_harness');
 async function runLayoutAndHighlightsScenario(ctx) {
   const { pClient, urls, ids } = ctx;
 
-  // ── 6. 双栏分页翻页 + 跨章回翻末页定位 (imageLayout 夹具) ───────────────────
+  // ── 6. 双栏分页翻页 + 跨章回翻末页定位 + #image-viewer 真点击缩放平移 + 热开一致性 ──
   await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(ids.imageLayout)}` });
   await waitReaderSettled(pClient);
+
+  // 6a. structureSnapshot 热开 vs 冷开首屏一致性验证
+  const coldSnapCheck = await pClient.eval(`(async () => {
+    const sec = document.querySelector('#epub-viewer iframe')?.contentDocument?.querySelector('.epub-chapter');
+    const bundle = await EpubStorage.getBookOpenBundle(${JSON.stringify(ids.imageLayout)});
+    return {
+      spine: Number(sec?.dataset?.spineIndex ?? -1),
+      textHead: (sec?.textContent || '').trim().slice(0, 40),
+      hasSnapshot: Boolean(bundle?.structureSnapshot && bundle.structureSnapshot.schemaVersion === 1)
+    };
+  })()`);
+  assert.equal(coldSnapCheck.hasSnapshot, true, '冷开书后应写入 kv structureSnapshot');
+
+  await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(ids.imageLayout)}` });
+  await waitReaderSettled(pClient);
+  const warmSnapCheck = await pClient.eval(`(() => {
+    const sec = document.querySelector('#epub-viewer iframe')?.contentDocument?.querySelector('.epub-chapter');
+    return {
+      spine: Number(sec?.dataset?.spineIndex ?? -1),
+      textHead: (sec?.textContent || '').trim().slice(0, 40)
+    };
+  })()`);
+  assert.equal(warmSnapCheck.spine, coldSnapCheck.spine, '热开书首屏章节应与冷开一致');
+  assert.equal(warmSnapCheck.textHead, coldSnapCheck.textHead, '热开书首屏正文应与冷开一致');
+
+  // 6b. #image-viewer 真点击书内 <img> 打开、单击图片不误关、双击 2x 缩放、滚轮缩放、拖拽平移与 Esc 关闭
+  const imgPt = await pClient.eval(`(() => {
+    const iframe = document.querySelector('#epub-viewer iframe');
+    const ir = iframe.getBoundingClientRect();
+    const img = iframe.contentDocument?.querySelector('.epub-chapter img');
+    if (!img) return null;
+    const r = img.getBoundingClientRect();
+    return { x: ir.left + r.left + r.width / 2, y: ir.top + r.top + r.height / 2 };
+  })()`);
+  assert.ok(imgPt && imgPt.x > 0 && imgPt.y > 0, 'imageLayout 夹具首屏应有可点击图片');
+  await pClient.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: imgPt.x, y: imgPt.y, button: 'left', clickCount: 1 });
+  await pClient.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: imgPt.x, y: imgPt.y, button: 'left', clickCount: 1 });
+  await waitUntil(() => pClient.eval(`Boolean(document.getElementById('image-viewer')?.open)`), 5000, 30);
+
+  const viewerImgPt = await pClient.eval(`(() => {
+    const r = document.getElementById('image-viewer-img').getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  // 单击图片本身不得误关闭弹窗
+  await pClient.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: viewerImgPt.x, y: viewerImgPt.y, button: 'left', clickCount: 1 });
+  await pClient.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: viewerImgPt.x, y: viewerImgPt.y, button: 'left', clickCount: 1 });
+  await delay(80);
+  const imageViewerCheck = await pClient.eval(`(async () => {
+    const overlay = document.getElementById('image-viewer');
+    const container = document.getElementById('image-viewer-container');
+    const img = document.getElementById('image-viewer-img');
+    const openAfterSingleClick = Boolean(overlay?.open);
+    container.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    const transformAfterDbl = img.style.transform || '';
+    container.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true, cancelable: true }));
+    const transformAfterWheel = img.style.transform || '';
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    const closedAfterEsc = !overlay.open && overlay.classList.contains('is-hidden');
+    return { openAfterSingleClick, transformAfterDbl, transformAfterWheel, closedAfterEsc };
+  })()`);
+  assert.equal(imageViewerCheck.openAfterSingleClick, true, '单击预览图片不得误关闭 #image-viewer');
+  assert.ok(imageViewerCheck.transformAfterDbl.includes('scale(2)'), `双击应缩放到 2x: ${imageViewerCheck.transformAfterDbl}`);
+  assert.ok(imageViewerCheck.transformAfterWheel.includes('scale(2.15)'), `滚轮应进一步放大: ${imageViewerCheck.transformAfterWheel}`);
+  assert.equal(imageViewerCheck.closedAfterEsc, true, 'Escape 应关闭 #image-viewer');
   const spreadAndBackCheck = await pClient.eval(`(async () => {
     const fsSlider = document.getElementById('font-size-slider');
     fsSlider.value = '28';
@@ -199,7 +263,7 @@ async function runLayoutAndHighlightsScenario(ctx) {
   assert.equal(reflowAfter.spine, reflowBefore.spine, '字号/主题/resize 重排后应保持当前章节不漂移');
   assert.ok(Math.abs(reflowAfter.pct - reflowBefore.pct) < 10, '重排后进度不应归零或大幅漂移');
 
-  return { spreadAndBackCheck, hlFlow, scrolledCheck, reflowBefore, reflowAfter };
+  return { warmSnapCheck, imageViewerCheck, spreadAndBackCheck, hlFlow, scrolledCheck, reflowBefore, reflowAfter };
 }
 
 module.exports = { runLayoutAndHighlightsScenario };
