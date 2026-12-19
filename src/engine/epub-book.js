@@ -628,10 +628,12 @@
         return /(?:^|[},;<>])\s*(?:html|body|:root)(?:[^{]*)\{[^}]*writing-mode\s*:\s*vertical-rl/i.test(stripped);
       }
 
-      // 检测竖排（vertical-rl）：严格基于 OPF page-progression-direction="rtl" 或根元素/body 样式
+      // 检测竖排（vertical-rl）：阿拉伯/希伯来/波斯等横排 RTL 语种不强行旋转为竖排
+      const direction = pageProgression === 'rtl' ? 'rtl' : 'ltr';
+      const isHorizontalRtlLang = /^(?:ar|he|iw|fa|ur|ps|sd|yi)\b/i.test(String(language || '').trim());
       let writingMode = (hydratedFromSnapshot && (snap.writingMode === 'vertical-rl' || snap.writingMode === 'horizontal-tb'))
         ? snap.writingMode
-        : (pageProgression === 'rtl' ? 'vertical-rl' : 'horizontal-tb');
+        : (pageProgression === 'rtl' && !isHorizontalRtlLang ? 'vertical-rl' : 'horizontal-tb');
 
       async function getSectionRawHtml(s) {
         if (destroyed || s < 0 || s >= spine.length) return '';
@@ -651,16 +653,27 @@
         return text;
       }
 
-      async function getAssetBlobUrl(zipPath) {
+      async function getAssetBlobUrl(zipPath, opts = null) {
         if (destroyed || !zipPath) return '';
+        const shouldPin = Boolean(opts && opts.pinned);
         const norm = (typeof zip.resolveCanonicalPath === 'function' ? zip.resolveCanonicalPath(zipPath) : '') ||
           EpubZip.normalizePath(zipPath);
         if (blobUrls.has(norm)) {
           const meta = blobUrlMeta.get(norm);
-          if (meta) meta.lastUsed = ++blobAccessSeq;
+          if (meta) {
+            meta.lastUsed = ++blobAccessSeq;
+            if (shouldPin) meta.pinned = true;
+          }
           return blobUrls.get(norm);
         }
-        if (pendingBlobUrls.has(norm)) return pendingBlobUrls.get(norm);
+        if (pendingBlobUrls.has(norm)) {
+          const url = await pendingBlobUrls.get(norm);
+          if (shouldPin) {
+            const meta = blobUrlMeta.get(norm);
+            if (meta) meta.pinned = true;
+          }
+          return url;
+        }
 
         const task = (async () => {
           const manifestMeta = manifestByZipPath.get(norm) || manifestByLower.get(norm.toLowerCase());
@@ -669,7 +682,10 @@
           if (!blob || destroyed) return '';
           if (blobUrls.has(norm)) {
             const meta = blobUrlMeta.get(norm);
-            if (meta) meta.lastUsed = ++blobAccessSeq;
+            if (meta) {
+              meta.lastUsed = ++blobAccessSeq;
+              if (shouldPin) meta.pinned = true;
+            }
             return blobUrls.get(norm);
           }
           const url = URL.createObjectURL(blob);
@@ -681,7 +697,7 @@
           blobUrlMeta.set(norm, {
             url,
             bytes: Number.isFinite(blob.size) ? blob.size : 0,
-            pinned: PINNED_ASSET_RE.test(norm) || /^font\//i.test(mime) || mime === 'text/css',
+            pinned: shouldPin || PINNED_ASSET_RE.test(norm) || /^font\//i.test(mime) || mime === 'text/css',
             lastUsed: ++blobAccessSeq
           });
           return url;
@@ -733,7 +749,7 @@
           const rawRef = (m[1] || m[2] || m[3] || '').trim();
           if (!rawRef || /^(data:|blob:|#)/i.test(rawRef) || isRemoteUrl(rawRef)) continue;
           const resolvedRef = resolveHref(basePath, rawRef);
-          const blobUrl = await getAssetBlobUrl(resolvedRef.zipPath);
+          const blobUrl = await getAssetBlobUrl(resolvedRef.zipPath, { pinned: true });
           if (destroyed) return '';
           if (blobUrl) {
             const outUrl = resolvedRef.fragment ? `${blobUrl}#${resolvedRef.fragment}` : blobUrl;
@@ -1055,7 +1071,8 @@
           identifier,
           layout: layoutMode,
           spread: spreadMode,
-          writingMode
+          writingMode,
+          direction
         },
         opfPath,
         spine,

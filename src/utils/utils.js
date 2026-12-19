@@ -646,6 +646,19 @@ const Utils = {
       return Utils.isRemoteResourceUrl(ref) ? 'none' : full;
     });
 
+    result = result.replace(/(?:-webkit-)?image-set\(\s*([^)]*)\)/gi, (full, inner) => {
+      let changed = false;
+      const cleanedInner = inner.replace(/(?:"([^"]*)"|'([^']*)')/g, (quoted, q1, q2) => {
+        const ref = (q1 !== undefined ? q1 : q2).trim();
+        if (Utils.isRemoteResourceUrl(ref)) {
+          changed = true;
+          return 'url("data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")';
+        }
+        return quoted;
+      });
+      return changed ? full.replace(inner, cleanedInner) : full;
+    });
+
     return result.replace(/\/\*__REMOTE_CSS_CMT_(\d+)__\*\//g, (_, idxStr) => comments[Number(idxStr)] || '');
   },
 
@@ -768,18 +781,18 @@ const Utils = {
   sanitizeSubtree(root, profile = 'footnote') {
     if (!root || typeof root.querySelectorAll !== 'function') return root;
     if (profile === 'chapter') {
-      root.querySelectorAll('script, base, meta[http-equiv="refresh" i], object, embed, iframe').forEach((el) => el.remove());
+      root.querySelectorAll('script, base, meta[http-equiv="refresh" i], object, embed, iframe, animate, set, animateTransform, animateMotion').forEach((el) => el.remove());
       for (const el of root.querySelectorAll('*')) {
         if (typeof el.hasAttribute === 'function' && el.hasAttribute('target')) el.removeAttribute('target');
         for (const attr of Array.from(el.attributes || [])) {
           const name = String(attr.name || '').toLowerCase();
           if (name.startsWith('on') || name === 'ping' || name === 'formaction' || name === 'srcdoc') {
             el.removeAttribute(attr.name);
-          } else if (
-            (name === 'href' || name === 'src' || name === 'xlink:href' || name === 'poster') &&
-            /^\s*javascript:/i.test(String(attr.value || ''))
-          ) {
-            el.removeAttribute(attr.name);
+          } else if (name === 'href' || name === 'src' || name === 'xlink:href' || name === 'poster') {
+            const compactVal = String(attr.value || '').replace(/[\u0000-\u0020]+/g, '');
+            if (/^(?:javascript|vbscript):|^data:text\/html/i.test(compactVal)) {
+              el.removeAttribute(attr.name);
+            }
           }
         }
       }

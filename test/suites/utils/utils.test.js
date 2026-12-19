@@ -522,11 +522,21 @@ test.describe('安全与注入防护 (Utils)', () => {
     };
 
     const formBtn = makeEl('button', { formaction: 'javascript:alert(1)', onclick: 'x()', class: 'ok' });
-    const chapterRoot = { querySelectorAll: (sel) => (sel === '*' ? [formBtn] : []) };
+    const tabJsLink = makeEl('a', { href: 'java\tscript:alert(1)' });
+    const smilAnimate = makeEl('animate', { attributeName: 'href', to: 'https://evil.example' });
+    const chapterRoot = {
+      querySelectorAll: (sel) => (sel === '*' ? [formBtn, tabJsLink] : (sel.includes('animate') ? [smilAnimate] : []))
+    };
     Utils.sanitizeSubtree(chapterRoot, 'chapter');
     assert.equal(formBtn.hasAttribute('formaction'), false);
     assert.equal(formBtn.hasAttribute('onclick'), false);
     assert.equal(formBtn.hasAttribute('class'), true);
+    assert.equal(tabJsLink.hasAttribute('href'), false, '含控制字符的 java\\tscript: 必须被剥离');
+    assert.equal(smilAnimate.removed, true, 'SVG SMIL <animate> 必须被移除');
+
+    const strippedImgSet = Utils.stripRemoteCssResources('div { background-image: image-set("https://evil.test/a.png" 1x, "local.png" 2x); }');
+    assert.ok(!strippedImgSet.includes('https://evil.test'), 'image-set 远程裸串必须被剥离');
+    assert.ok(strippedImgSet.includes('"local.png"'), 'image-set 本地图片应保留');
 
     const svgEl = makeEl('svg', { onload: 'alert(1)' });
     const mathEl = makeEl('math', {});

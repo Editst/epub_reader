@@ -1260,4 +1260,41 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
     EpubStorage.subscribeSync(() => {}, { signal: ac2.signal });
     assert.equal(EpubStorage._syncListeners.size, beforeSize);
   });
+
+  test.it('Wave 1: 大小写 URL(/image-set 剥离、作者 CSS 括号配平、baseSheet 双反斜杠 noteref、滚动 releaseChapterAssets 与 linear=no 跳过', async () => {
+    const sb = createDomSandbox({ width: 768, height: 600 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const releasedKeepSets = [];
+      const book = createFakeBook([
+        {
+          href: 'c0.xhtml',
+          html: '<head><style>} body { color: red; </style></head><body><div style="background: URL(https://evil.example/a.png); background-image: image-set(\'https://evil.example/b.png\' 1x)"><p>Ch0</p><img src="img/a.png"/></div></body>'
+        },
+        { href: 'c1.xhtml', html: '<body><p>NonLinear Cover/Notes</p></body>' },
+        { href: 'c2.xhtml', html: '<body><p>Ch2</p></body>' }
+      ]);
+      book.spine[1].linear = false;
+      book.releaseChapterAssets = (keepUrls) => { releasedKeepSets.push(keepUrls); return 0; };
+
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+      await renderer.display(0);
+
+      const baseCss = sb.iframeDoc.adoptedStyleSheets[0].text;
+      assert.ok(baseCss.includes('a[epub\\:type~="noteref"]'), `baseSheet 必须输出合法转义选择器: ${baseCss}`);
+      const authorCss = sb.iframeDoc.adoptedStyleSheets[1].text;
+      const openBraces = (authorCss.match(/\{/g) || []).length;
+      const closeBraces = (authorCss.match(/\}/g) || []).length;
+      assert.equal(openBraces, closeBraces, `authorSheet 花括号必须配平: ${authorCss}`);
+      const divEl = sb.iframeDoc.body.querySelector('div');
+      assert.ok(!String(divEl?.getAttribute('style') || '').includes('evil.example'), '大写 URL() 与 image-set 远程地址应被剥离');
+
+      await renderer.next();
+      assert.equal(renderer.getCurrentLocation().spineIndex, 2, 'next() 应跳过 linear=false 章节');
+      const beforeReleaseCalls = releasedKeepSets.length;
+      await renderer.setLayout('scrolled');
+      assert.ok(releasedKeepSets.length > beforeReleaseCalls, '滚动模式渲染也应调用 releaseChapterAssets');
+      renderer.destroy();
+    });
+  });
 });

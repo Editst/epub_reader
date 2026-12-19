@@ -456,12 +456,25 @@
           }
           if (typeof ui.handleKeyNav === 'function') ui.handleKeyNav(e);
         }, bookSigOpt),
-        renderer.on('wheel', ({ deltaX = 0, deltaY = 0 } = {}) => {
-          persistence.ensureReadingTimer?.();
-          if (state.prefs.layout === 'scrolled') return;
-          if (deltaY > 0 || deltaX > 0) next();
-          else prev();
-        }, bookSigOpt),
+        renderer.on('wheel', (() => {
+          let lastWheelNavAt = 0;
+          return ({ deltaX = 0, deltaY = 0 } = {}) => {
+            persistence.ensureReadingTimer?.();
+            if (state.prefs.layout === 'scrolled') return;
+            const absX = Math.abs(deltaX);
+            const absY = Math.abs(deltaY);
+            if (Math.max(absX, absY) < 8) return;
+            const now = Date.now();
+            if (now - lastWheelNavAt < 180) return;
+            lastWheelNavAt = now;
+            const isVert = state.book?.metadata?.writingMode === 'vertical-rl';
+            const forward = absY >= absX
+              ? deltaY > 0
+              : (isVert ? deltaX < 0 : deltaX > 0);
+            if (forward) next();
+            else prev();
+          };
+        })(), bookSigOpt),
         renderer.on('blank-click', () => {
           persistence.ensureReadingTimer?.();
           if (typeof ui.hasAnyPanelOpen === 'function' && ui.hasAnyPanelOpen()) {

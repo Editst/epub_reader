@@ -555,7 +555,10 @@
       if (e.altKey) return;
       const key = e.key;
       const keyLower = String(key || '').toLowerCase();
-      const isRtlTurn = state.book?.writingMode === 'vertical-rl' || state.book?.direction === 'rtl';
+      const isRtlTurn = state.book?.metadata?.writingMode === 'vertical-rl' ||
+        state.book?.metadata?.direction === 'rtl' ||
+        state.book?.writingMode === 'vertical-rl' ||
+        state.book?.direction === 'rtl';
       switch (keyLower) {
         case 'escape':
           e.preventDefault(); closeAllPanels(); break;
@@ -586,14 +589,14 @@
           }
           break;
         case 'o':
-          if (!e.ctrlKey && !e.metaKey) dom.fileInput && dom.fileInput.click(); break;
+          if (!e.repeat && !e.ctrlKey && !e.metaKey) dom.fileInput && dom.fileInput.click(); break;
         case 's':
-          if (!e.ctrlKey && !e.metaKey) { e.preventDefault(); toggleSettings(); } break;
+          if (!e.repeat && !e.ctrlKey && !e.metaKey) { e.preventDefault(); toggleSettings(); } break;
         case 'b':
-          if (!e.ctrlKey && !e.metaKey) { e.preventDefault(); _toggleBookmarkAtCurrent(); }
+          if (!e.repeat && !e.ctrlKey && !e.metaKey) { e.preventDefault(); _toggleBookmarkAtCurrent(); }
           break;
         case 'h':
-          if (!e.ctrlKey && !e.metaKey) {
+          if (!e.repeat && !e.ctrlKey && !e.metaKey) {
             e.preventDefault();
             chrome.tabs.create({ url: chrome.runtime.getURL('home/home.html') });
           } break;
