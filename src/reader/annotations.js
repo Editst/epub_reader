@@ -530,10 +530,6 @@ const Annotations = {
       this.renderer.on('chapter-rendered', (payload) => {
         this._hookChapter(payload, mountCtx);
       }, sigOpt);
-      this.renderer.on('link-click', (payload) => {
-        if (!payload || payload._handledByAnnotations) return;
-        this.tryHandleLinkClick(payload, mountCtx);
-      }, sigOpt);
     }
   },
 
@@ -1151,10 +1147,16 @@ const Annotations = {
         const escapedPattern = idCandidates.map((s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
         const attrPreFilterRe = new RegExp(`(?:id|name)\\s*=\\s*(?:"(?:${escapedPattern})"|'(?:${escapedPattern})')`);
         const count = _getSpineItemCount(activeBook);
-        for (let i = count - 1; i >= 0; i--) {
+        const MAX_SCAN_SECTIONS = 24;
+        const SCAN_BUDGET_MS = 180;
+        const scanStart = Date.now();
+        let scanned = 0;
+        for (let i = count - 1; i >= 0 && scanned < MAX_SCAN_SECTIONS; i--) {
           if (cancelToken?.cancelled || !this._isCurrentContext(context)) return null;
+          if (scanned > 0 && (Date.now() - scanStart) >= SCAN_BUDGET_MS) break;
           const item = _getSpineItemAt(activeBook, i);
           if (!item) continue;
+          scanned++;
           const idx = _asSpineIndex(item.index) >= 0 ? item.index : i;
           try {
             const rawHtml = await activeBook.getSectionRawHtml(idx);

@@ -1004,4 +1004,24 @@ test.describe('ReaderPersistence', () => {
     persistence.updateReadingStats();
     assert.match(uiCalls.statsTexts.at(-1), /阅读速度: 500字\/分钟/);
   });
+
+  test.it('Cycle 1 回归：syncFallback 写入 localStorage 后 IDB 失败不重复回滚内存，避免重放双倍累计', async () => {
+    const origSaveSync = EpubStorage.savePendingFlushSync;
+    const origFlush = EpubStorage.flushSessionBundle;
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      EpubStorage.savePendingFlushSync = () => 'tok-1';
+      EpubStorage.flushSessionBundle = async () => { throw new Error('idb fail'); };
+      const { state, persistence } = createHarness();
+      state.pendingReadingSeconds = 45;
+
+      await persistence.flushSessionBundle(state.currentBookId, { syncFallback: true });
+      assert.equal(state.pendingReadingSeconds, 0, '已有 syncFallback token 时不应回滚 pendingReadingSeconds 防双倍累计');
+    } finally {
+      EpubStorage.savePendingFlushSync = origSaveSync;
+      EpubStorage.flushSessionBundle = origFlush;
+      console.warn = origWarn;
+    }
+  });
 });

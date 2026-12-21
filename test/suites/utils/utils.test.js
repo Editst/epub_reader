@@ -515,7 +515,7 @@ test.describe('安全与注入防护 (Utils)', () => {
     const tabJsLink = makeEl('a', { href: 'java\tscript:alert(1)' });
     const smilAnimate = makeEl('animate', { attributeName: 'href', to: 'https://evil.example' });
     const chapterRoot = {
-      querySelectorAll: (sel) => (sel === '*' ? [formBtn, tabJsLink] : (sel.includes('animate') ? [smilAnimate] : []))
+      querySelectorAll: (sel) => (sel === '*' ? [formBtn, tabJsLink, smilAnimate] : (sel.includes('animate') ? [smilAnimate] : []))
     };
     Utils.sanitizeSubtree(chapterRoot, 'chapter');
     assert.equal(formBtn.hasAttribute('formaction'), false);
@@ -591,5 +591,63 @@ test.describe('安全与注入防护 (Utils)', () => {
     });
     assert.equal(corrupted.unitsPerMinute, null);
     assert.equal(corrupted.isEstimating, true);
+  });
+
+  test.it('Cycle 1 回归：expandSelfClosingNonVoidTags 防 ReDoS、sanitizeSubtree 清洗 template/命名空间/form 与 delegate 边界限制', () => {
+    // 1) 长属性非自闭合标签必须在极短时间内线性完成（防灾难回溯 ReDoS）
+    const nasty = '<div ' + 'a="1"   '.repeat(600) + '/>';
+    const t0 = performance.now();
+    const expanded = Utils.expandSelfClosingNonVoidTags(nasty);
+    const elapsed = performance.now() - t0;
+    assert.ok(elapsed < 100, `线性状态机耗时应 <100ms，实际 ${elapsed.toFixed(1)}ms`);
+    assert.ok(expanded.endsWith('</div>'));
+    assert.equal(Utils.expandSelfClosingNonVoidTags('<textarea><a/></textarea><br/>'), '<textarea><a/></textarea><br/>');
+
+    // 2) sanitizeSubtree: chapter 递归清洗 <template>.content 并剥离 form/action/data:image/svg+xml；footnote 用 localName 拦截 svg:svg
+    const makeEl = (tag, attrs = {}, extra = {}) => {
+      const attrMap = new Map(Object.entries(attrs));
+      return {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        localName: extra.localName || (tag.includes(':') ? tag.split(':').pop().toLowerCase() : tag.toLowerCase()),
+        parentNode: null,
+        removed: false,
+        replacedWith: null,
+        content: extra.content || null,
+        get attributes() { return Array.from(attrMap.entries()).map(([name, value]) => ({ name, value })); },
+        hasAttribute: (n) => attrMap.has(n),
+        removeAttribute: (n) => { attrMap.delete(n); },
+        remove() { this.removed = true; },
+        replaceWith(node) { this.replacedWith = node; this.removed = true; }
+      };
+    };
+    const innerScript = makeEl('script');
+    const tplEl = makeEl('template', {}, { content: { querySelectorAll: () => [innerScript] } });
+    const formEl = makeEl('form', { action: 'https://evil.test' });
+    const svgImg = makeEl('img', { src: 'data:image/svg+xml,<svg onload=1>' });
+    Utils.sanitizeSubtree({ querySelectorAll: () => [tplEl, formEl, svgImg] }, 'chapter');
+    assert.equal(innerScript.removed, true, '<template>.content 内 script 必须被递归移除');
+    assert.equal(formEl.removed, true, '<form> 必须被移除');
+    assert.equal(svgImg.hasAttribute('src'), false, 'data:image/svg+xml 必须被剥离');
+
+    const nsSvg = makeEl('svg:svg', { onload: 'alert(1)' });
+    Utils.sanitizeSubtree({
+      ownerDocument: { createTextNode: (t) => ({ nodeType: 3, textContent: t }) },
+      querySelectorAll: () => [nsSvg]
+    }, 'footnote');
+    assert.equal(nsSvg.removed, true, '带 XML 前缀的 <svg:svg> 必须按 localName 封禁');
+
+    // 3) delegate 禁止 closest 向上穿越 root 命中外部祖先
+    let calls = 0;
+    const outer = { id: 'outer' };
+    let capturedListener = null;
+    const root = {
+      addEventListener: (_t, fn) => { capturedListener = fn; },
+      removeEventListener: () => {},
+      contains: (node) => node !== outer
+    };
+    Utils.delegate(root, 'click', '.item', () => { calls++; });
+    capturedListener({ target: { closest: () => outer } });
+    assert.equal(calls, 0, 'delegate 不得响应 root 之外的祖先匹配');
   });
 });

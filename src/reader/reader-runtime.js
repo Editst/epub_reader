@@ -518,6 +518,7 @@
       _assertOpenActive(openLifecycleSeq);
 
       let openAborted = false;
+      let openFailed = false;
       state.isRestoringPosition = true;
       state.isLayoutStable = false;
       try {
@@ -550,9 +551,10 @@
         }
       } catch (openErr) {
         if (openErr?.name === 'AbortError') openAborted = true;
+        else openFailed = true;
         throw openErr;
       } finally {
-        if (!openAborted && isMounted && openLifecycleSeq === lifecycleSeq) {
+        if (!openAborted && !openFailed && isMounted && openLifecycleSeq === lifecycleSeq) {
           state.isBookLoaded = true;
           const settledLoc = typeof renderer.getCurrentLocation === 'function'
             ? renderer.getCurrentLocation()
@@ -655,7 +657,6 @@
 
     async function _openBook(fileData, bookId, fileName, targetCfi, openLifecycleSeq) {
       const openStartedAt = Date.now();
-      layoutSeq++;
       _assertOpenActive(openLifecycleSeq);
 
       const hasActiveBook = Boolean(state.book || state.renderer);
@@ -731,6 +732,7 @@
         throw preflightErr;
       }
 
+      layoutSeq++;
       await _teardownActiveBookForReplacement();
       try {
         _assertOpenActive(openLifecycleSeq);
@@ -750,7 +752,8 @@
         if (nativeBook && state.book !== nativeBook) {
           try { nativeBook.destroy?.(); } catch (destroyErr) { console.warn('[Runtime] destroy preflight book failed:', destroyErr); }
         }
-        await _teardownActiveBookForReplacement();
+        layoutSeq++;
+      await _teardownActiveBookForReplacement();
         throw error;
       }
     }

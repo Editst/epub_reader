@@ -104,6 +104,7 @@ test.describe('ReaderRuntime', () => {
   const origGetBookmarks = EpubStorage.getBookmarks;
   const origGetOpenBundle = EpubStorage.getBookOpenBundle;
   const origRecordBookOpened = EpubStorage.recordBookOpened;
+  const origTouchBookOpened = EpubStorage.touchBookOpened;
 
   test.beforeEach(() => {
     EpubStorage.getPreferences = async () => ({});
@@ -142,6 +143,7 @@ test.describe('ReaderRuntime', () => {
     EpubStorage.getBookmarks = origGetBookmarks;
     EpubStorage.getBookOpenBundle = origGetOpenBundle;
     EpubStorage.recordBookOpened = origRecordBookOpened;
+    EpubStorage.touchBookOpened = origTouchBookOpened;
   });
 
   test.it('纯辅助函数 isTocHrefMatch / findTocItem / resolveTargetToNative 准确', () => {
@@ -583,14 +585,17 @@ test.describe('ReaderRuntime', () => {
     state.renderer = renderer;
     state.book = { spine: [{ index: 0, zipPath: 'c0.xhtml' }] };
     state.isBookLoaded = true;
+    state.isLayoutStable = true;
 
-    const rFail = await ReaderRuntime.safeNavigate(null, renderer, 'bad.xhtml', 'test');
-    assert.ok(!rFail);
+    const rFail = await runtime.navigateTo('bad.xhtml');
+    assert.equal(rFail, false);
     assert.equal(state.navLock, false);
 
     shouldFail = false;
-    const rOk = await ReaderRuntime.safeNavigate(null, renderer, 'good.xhtml', 'test');
-    assert.ok(rOk);
+    const rOk = await runtime.navigateTo('good.xhtml');
+    assert.equal(rOk, true);
+    assert.equal(state.navLock, false);
+    assert.deepEqual(renderer.displays, ['bad.xhtml', 'good.xhtml']);
   });
 
   test.it('reader-runtime.js createReaderState 默认值符合契约 (navLock=false, layout=paginated)', () => {
@@ -636,6 +641,8 @@ test.describe('ReaderRuntime', () => {
     global.EpubRenderer = { create() { return renderer; } };
     EpubStorage.touchBookOpened = async () => {};
 
+    const origHistory = global.window.history;
+    const origLocation = global.window.location;
     const origReplaceState = global.window?.history?.replaceState;
     const origSearch = global.window?.location?.search;
     const replacedUrls = [];
@@ -656,8 +663,12 @@ test.describe('ReaderRuntime', () => {
       assert.equal(bookADestroyed, false, '打开坏书 B 失败时不应提前销毁已打开的 A 书');
       assert.equal(state.book, bookA);
     } finally {
-      if (origReplaceState) global.window.history.replaceState = origReplaceState;
-      if (origSearch !== undefined) global.window.location.search = origSearch;
+      if (origHistory === undefined) delete global.window.history;
+      else if (origReplaceState !== undefined) global.window.history.replaceState = origReplaceState;
+      else delete global.window.history.replaceState;
+      if (origLocation === undefined) delete global.window.location;
+      else if (origSearch !== undefined) global.window.location.search = origSearch;
+      else delete global.window.location.search;
     }
   });
 
@@ -728,5 +739,62 @@ test.describe('ReaderRuntime', () => {
     } finally {
       global.window.open = origWindowOpen;
     }
+  });
+
+  test.it('Cycle 1 回归：开书 display 异常不误置 isBookLoaded/不覆写旧进度；坏书 preflight 失败不锁死旧书 setLayout', async () => {
+    const flushedIds = [];
+    const rendererFail = createFakeRenderer({
+      async onDisplay() { throw new Error('render fatal'); }
+    });
+    global.EpubBook = {
+      async open() {
+        return {
+          metadata: { title: 'FailBook' },
+          spine: [{ index: 0, zipPath: 'c0.xhtml' }],
+          async getCoverBlob() { return null; },
+          destroy() {}
+        };
+      }
+    };
+    global.EpubRenderer = { create() { return rendererFail; } };
+    const { state, runtime, persistence } = createHarness();
+    persistence.flushSessionBundle = async (id) => { flushedIds.push(id); };
+
+    await assert.rejects(() => runtime.openBook(new Uint8Array([1]), 'b-fail', 'fail.epub'), /render fatal/);
+    assert.equal(state.isBookLoaded, false);
+    assert.deepEqual(flushedIds, [], '开书失败回滚绝不能把失败的 p:0:0 刷盘覆盖原进度');
+
+    // 旧书正在 setLayout 时打开坏书 preflight 失败，旧书 setLayout 必须正常解锁
+    let releaseLayout;
+    const oldRenderer = createFakeRenderer({
+      onSetLayout() { return new Promise((r) => { releaseLayout = r; }); }
+    });
+    const oldBook = {
+      metadata: { title: 'Old' },
+      spine: [{ index: 0, zipPath: 'o0.xhtml' }],
+      async getCoverBlob() { return null; },
+      destroy() {}
+    };
+    let openStep = 0;
+    global.EpubBook = {
+      async open() {
+        openStep++;
+        if (openStep === 1) return oldBook;
+        throw new Error('bad zip preflight');
+      }
+    };
+    global.EpubRenderer = { create() { return oldRenderer; } };
+    await runtime.openBook(new Uint8Array([2]), 'b-old', 'old.epub');
+    assert.equal(state.isLayoutStable, true);
+
+    const layoutPromise = runtime.setLayout('scrolled');
+    await flushAsync();
+    await assert.rejects(() => runtime.openBook(new Uint8Array([3]), 'b-bad', 'bad.epub'), /bad zip preflight/);
+    releaseLayout();
+    const layoutOk = await layoutPromise;
+    assert.equal(layoutOk, true);
+    assert.equal(state.isLayoutStable, true, 'preflight 失败后旧书 isLayoutStable 必须正常复位');
+    assert.equal(state.isRestoringPosition, false, 'preflight 失败后旧书 isRestoringPosition 必须正常复位');
+    assert.equal(state.navLock, false);
   });
 });

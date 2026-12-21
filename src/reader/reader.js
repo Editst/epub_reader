@@ -60,9 +60,9 @@
         typeof Bookmarks !== 'undefined' && Bookmarks.isBookmarked
           ? Bookmarks.isBookmarked(anchor, chapter, progress, spineIndex)
           : false,
-      toggleBookmark: (anchor, chapter, progress) =>
+      toggleBookmark: (anchor, chapter, progress, spineIndex) =>
         typeof Bookmarks !== 'undefined' && Bookmarks.toggle
-          ? Bookmarks.toggle(anchor, chapter, progress)
+          ? Bookmarks.toggle(anchor, chapter, progress, spineIndex)
           : undefined,
       toggleToc: () => typeof TOC !== 'undefined' && TOC.toggle?.(),
       closeToc: () => typeof TOC !== 'undefined' && TOC.close?.(),

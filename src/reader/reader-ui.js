@@ -611,8 +611,8 @@
         const tocItem = ReaderRuntime.findTocItem(state.book?.toc || [], loc.href || '');
         const chapterName = ReaderRuntime.getTocItemLabel(tocItem);
         const progress = Number.isFinite(loc.percentage) ? Math.min(1, Math.max(0, loc.percentage / 100)) : 0;
-        await _hooks.toggleBookmark?.(loc.anchor, chapterName, progress);
-        const isBookmarked = await _hooks.isBookmarked?.(loc.anchor, chapterName, progress);
+        await _hooks.toggleBookmark?.(loc.anchor, chapterName, progress, loc.spineIndex);
+        const isBookmarked = await _hooks.isBookmarked?.(loc.anchor, chapterName, progress, loc.spineIndex);
         updateBookmarkButtonState(isBookmarked);
       } catch (err) {
         console.warn('[ReaderUi] toggle bookmark failed:', err);

@@ -139,14 +139,19 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
   const upmBeforeJump = Number(speedAfterTurnMatch[1]);
   assert.ok(upmBeforeJump >= 40 && upmBeforeJump <= 1500, `真实翻页字速须在合理区间 [40, 1500]，实际: ${upmBeforeJump}`);
 
-  // 3) 通过目录跳至全书中段，验证跳转不会制造上万字/分钟的虚假高速度
-  await pClient.eval(`(() => {
+  // 3) 通过目录跳至全书中段，验证跳转真实发生且不会制造上万字/分钟的虚假高速度
+  const tocJumpRes = await pClient.eval(`(() => {
+    const beforePct = Number(document.getElementById('progress-slider')?.value || 0);
     document.getElementById('btn-toc')?.click();
-    const items = [...document.querySelectorAll('#toc-list .toc-item')];
+    const items = [...document.querySelectorAll('#toc-container .toc-item')];
     const mid = items[Math.floor(items.length / 2)] || items[items.length - 1];
     mid?.click();
+    return { count: items.length, clickedText: mid?.textContent?.trim() || '', beforePct };
   })()`);
+  assert.ok(tocJumpRes.count >= 2, `目录应包含至少 2 项以验证真实跳转，实际: ${tocJumpRes.count}`);
   await delay(500);
+  const pctAfterJump = await pClient.eval(`Number(document.getElementById('progress-slider')?.value || 0)`);
+  assert.ok(pctAfterJump > tocJumpRes.beforePct + 10, `目录点击应真实跳至书中段: before=${tocJumpRes.beforePct}%, after=${pctAfterJump}%`);
 
   const timerCheck = await pClient.eval(`(async () => {
     window.dispatchEvent(new Event('pagehide'));

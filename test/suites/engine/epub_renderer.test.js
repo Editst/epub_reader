@@ -1089,14 +1089,15 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       try {
         const sharedCss = 'body { color: #222; }';
         const book = createFakeBook([
-          { href: 'ch0.xhtml', html: '<html><head><link rel="stylesheet" href="common.css"/></head><body><p>Chapter 0</p></body></html>', css: { 'common.css': sharedCss } },
-          { href: 'ch1.xhtml', html: '<html><head><link rel="stylesheet" href="common.css"/></head><body><p>Chapter 1</p></body></html>', css: { 'common.css': sharedCss } }
-        ]);
+          { href: 'ch0.xhtml', html: '<html><head><link rel="stylesheet" href="common.css"/></head><body><p>Chapter 0</p></body></html>' },
+          { href: 'ch1.xhtml', html: '<html><head><link rel="stylesheet" href="common.css"/></head><body><p>Chapter 1</p></body></html>' }
+        ], { cssByPath: { 'OEBPS/common.css': sharedCss } });
         const renderer = EpubRenderer.create(sb.container);
         await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
         await renderer.display(0);
         assert.equal(renderer.isAtChapterStart(), false, '首章第 1 页无前章可回退，isAtChapterStart 应为 false');
         const stripBeforeCh1 = stripCalls;
+        assert.equal(stripBeforeCh1, 1, '首章加载应触发 1 次 common.css 清洗');
         await renderer.display({ spineIndex: 1 });
         assert.equal(stripCalls, stripBeforeCh1, '跨章共享 common.css 应命中 sanitizedCssCache 不重复清洗');
 
@@ -1317,22 +1318,27 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       global.EpubAnchor.capturePageStart = () => mockOffset;
       try {
         const renderer = EpubRenderer.create(sb.container);
+        let qsCalls = 0;
         await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+        const stage = sb.iframeDoc.getElementById('epub-stage');
+        const origAppend = stage.appendChild.bind(stage);
+        stage.appendChild = (node) => {
+          if (node && node.tagName === 'SECTION' && typeof node.querySelector === 'function') {
+            const origQs = node.querySelector.bind(node);
+            node.querySelector = (sel) => {
+              qsCalls++;
+              return origQs(sel);
+            };
+          }
+          return origAppend(node);
+        };
         await renderer.display(0);
 
-        const sectionEl = sb.iframeDoc.getElementById('epub-stage').querySelector('section');
-        let qsCalls = 0;
-        const origQs = sectionEl.querySelector.bind(sectionEl);
-        sectionEl.querySelector = (sel) => {
-          qsCalls++;
-          return origQs(sel);
-        };
-
-        // 首次定位已在 display(0) 内预热或本轮触发，先重置到 sec1 再测连续切换
         mockOffset = 0;
         const loc1 = renderer.getCurrentLocation();
         assert.equal(loc1.href, 'OEBPS/c0.xhtml#sec1');
         const callsAfterFirst = qsCalls;
+        assert.ok(callsAfterFirst >= 2, `首次构建 tocFragments 缓存应查询两个片段 DOM，实际 ${callsAfterFirst}`);
 
         mockOffset = 22;
         const loc2 = renderer.getCurrentLocation();
@@ -1342,6 +1348,29 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       } finally {
         global.EpubAnchor.capturePageStart = origCapture;
       }
+    });
+  });
+
+  test.it('Cycle 1 回归：滚动模式末尾为 linear="no" 章节且不足一屏时不进入死循环', async () => {
+    const sb = createDomSandbox({ width: 800, height: 900 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const book = createFakeBook([
+        { href: 'ch0.xhtml', html: '<html><body><p>Short chapter 0</p></body></html>' },
+        { href: 'ch1.xhtml', html: '<html><body><p>Endnotes</p></body></html>' }
+      ]);
+      book.spine[0].linear = true;
+      book.spine[1].linear = false;
+
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, { layout: 'scrolled', spread: 'none' });
+      const stage = sb.iframeDoc.getElementById('epub-stage');
+      stage.clientHeight = 900;
+      stage.scrollHeight = 200; // 故意小于 clientHeight + 360 触发填充循环
+      await renderer.display(0);
+      await new Promise((r) => setTimeout(r, 30));
+      const loc = renderer.getCurrentLocation();
+      assert.equal(loc.spineIndex, 0, '遇到末尾 linear="no" 章节应优雅终止填充循环');
+      renderer.destroy();
     });
   });
 });

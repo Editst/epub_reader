@@ -49,7 +49,7 @@ const PREF_SCHEMA = Object.freeze({
   homeTheme: {
     default: null,
     sanitize: (v) => (v === 'light' || v === 'dark' ? v : null),
-    category: 'theme'
+    category: 'home'
   },
   customBg: {
     default: DEFAULT_CUSTOM_BG,
@@ -94,7 +94,7 @@ const PREF_SCHEMA = Object.freeze({
   homeView: {
     default: 'grid',
     sanitize: (v) => (v === 'list' ? 'list' : 'grid'),
-    category: 'layout'
+    category: 'home'
   }
 });
 
@@ -608,7 +608,9 @@ const Utils = {
       const target = e?.target && typeof e.target.closest === 'function'
         ? e.target.closest(selector)
         : null;
-      if (target) handler(e, target);
+      if (target && (typeof root.contains !== 'function' || root.contains(target))) {
+        handler(e, target);
+      }
     };
     root.addEventListener(eventType, listener, options);
     return () => root.removeEventListener(eventType, listener, options);
@@ -616,21 +618,98 @@ const Utils = {
 
   /**
    * 回退 text/html 解析前，将非 Void 自闭合标签（如 <title/>、<a id="fn1"/>、<content/>）展开为显式闭合标签，避免吞噬后续正文。
+   * 使用 O(N) 线性状态机扫描，杜绝嵌套量词正则 ReDoS 并正确跳过注释/CDATA/原始文本标签与引号属性。
    * @param {string} raw
    * @returns {string}
    */
   expandSelfClosingNonVoidTags(raw) {
     if (!raw || typeof raw !== 'string' || !raw.includes('/>')) return String(raw || '');
-    return raw.replace(
-      /(<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<script\b(?![^>]*\/>)[^>]*>[\s\S]*?<\/script>|<style\b(?![^>]*\/>)[^>]*>[\s\S]*?<\/style>)|<([a-zA-Z][a-zA-Z0-9:-]*)((?:\s+(?:[^>"'\s/]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)|\s+)*?)\s*\/>/g,
-      (full, special, tagName, attrs = '') => {
-        if (special) return special;
-        const lower = tagName.toLowerCase();
-        const local = lower.includes(':') ? lower.split(':').pop() : lower;
-        if (HTML5_VOID_TAGS.has(local)) return full;
-        return `<${tagName}${attrs}></${tagName}>`;
+    const len = raw.length;
+    const out = [];
+    let i = 0;
+    let lastEmit = 0;
+    const rawTextTags = new Set(['script', 'style', 'textarea', 'title']);
+
+    while (i < len) {
+      const lt = raw.indexOf('<', i);
+      if (lt < 0) break;
+
+      if (raw.startsWith('<!--', lt)) {
+        const end = raw.indexOf('-->', lt + 4);
+        i = end < 0 ? len : end + 3;
+        continue;
       }
-    );
+      if (raw.startsWith('<![CDATA[', lt)) {
+        const end = raw.indexOf(']]>', lt + 9);
+        i = end < 0 ? len : end + 3;
+        continue;
+      }
+
+      const firstCh = raw.charCodeAt(lt + 1);
+      const isAlpha = (firstCh >= 65 && firstCh <= 90) || (firstCh >= 97 && firstCh <= 122);
+      if (!isAlpha) {
+        i = lt + 1;
+        continue;
+      }
+
+      let nameEnd = lt + 2;
+      while (nameEnd < len) {
+        const c = raw.charCodeAt(nameEnd);
+        const ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 58 || c === 45;
+        if (!ok) break;
+        nameEnd++;
+      }
+      const tagName = raw.slice(lt + 1, nameEnd);
+      const lower = tagName.toLowerCase();
+      const local = lower.includes(':') ? lower.split(':').pop() : lower;
+
+      // 扫描至标签结束 `>`，正确跳过单双引号属性值
+      let j = nameEnd;
+      let quote = '';
+      while (j < len) {
+        const ch = raw[j];
+        if (quote) {
+          if (ch === quote) quote = '';
+        } else if (ch === '"' || ch === '\'') {
+          quote = ch;
+        } else if (ch === '>') {
+          break;
+        }
+        j++;
+      }
+      if (j >= len) break;
+
+      // 检查是否为自闭合 `/>`（且 `/` 之前不是无引号属性的一部分）
+      let k = j - 1;
+      while (k >= nameEnd && (raw[k] === ' ' || raw[k] === '\t' || raw[k] === '\r' || raw[k] === '\n')) k--;
+      const isSelfClosing = raw[k] === '/';
+
+      if (isSelfClosing) {
+        if (!HTML5_VOID_TAGS.has(local)) {
+          let attrEnd = k;
+          while (attrEnd > nameEnd && (raw[attrEnd - 1] === ' ' || raw[attrEnd - 1] === '\t' || raw[attrEnd - 1] === '\r' || raw[attrEnd - 1] === '\n')) {
+            attrEnd--;
+          }
+          const attrs = raw.slice(nameEnd, attrEnd);
+          out.push(raw.slice(lastEmit, lt), `<${tagName}${attrs}></${tagName}>`);
+          lastEmit = j + 1;
+        }
+        i = j + 1;
+        continue;
+      }
+
+      i = j + 1;
+      if (rawTextTags.has(local)) {
+        const closeRe = new RegExp(`<\\/${tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*>`, 'ig');
+        closeRe.lastIndex = i;
+        const m = closeRe.exec(raw);
+        i = m ? m.index + m[0].length : len;
+      }
+    }
+
+    if (lastEmit === 0) return raw;
+    out.push(raw.slice(lastEmit));
+    return out.join('');
   },
 
   /**
@@ -951,14 +1030,19 @@ const Utils = {
    * @returns {HTMLImageElement}
    */
   createCoverImg(hostEl, coverBlob) {
+    this.releaseElementCoverUrl(hostEl);
     const objectUrl = URL.createObjectURL(coverBlob);
     if (hostEl && hostEl.dataset) hostEl.dataset.coverUrl = objectUrl;
     const img = document.createElement('img');
     img.className = 'cover-img';
     img.alt = 'Cover';
-    const release = () => this.releaseElementCoverUrl(hostEl);
-    img.addEventListener('load', release, { once: true });
-    img.addEventListener('error', release, { once: true });
+    img.addEventListener('error', () => {
+      if (hostEl?.dataset?.coverUrl === objectUrl) {
+        this.releaseElementCoverUrl(hostEl);
+      } else {
+        this.releaseCoverObjectUrl(objectUrl);
+      }
+    }, { once: true });
     img.src = objectUrl;
     return img;
   },
@@ -990,21 +1074,45 @@ const Utils = {
    */
   sanitizeSubtree(root, profile = 'footnote') {
     if (!root || typeof root.querySelectorAll !== 'function') return root;
+    const getLocalTag = (el) => {
+      const raw = String(el?.localName || el?.tagName || '').toLowerCase();
+      return raw.includes(':') ? raw.split(':').pop() : raw;
+    };
+
     if (profile === 'chapter') {
-      root.querySelectorAll('script, base, meta[http-equiv="refresh" i], object, embed, iframe, animate, set, animateTransform, animateMotion').forEach((el) => el.remove());
-      for (const el of root.querySelectorAll('*')) {
+      const CHAPTER_BLOCKED = new Set([
+        'script', 'base', 'object', 'embed', 'iframe', 'frame', 'frameset',
+        'applet', 'portal', 'form', 'foreignobject',
+        'animate', 'set', 'animatetransform', 'animatemotion'
+      ]);
+      const cleanChapterElement = (el) => {
+        const local = getLocalTag(el);
+        if (CHAPTER_BLOCKED.has(local) || (local === 'meta' && typeof el.hasAttribute === 'function' && el.hasAttribute('http-equiv'))) {
+          el.remove();
+          return false;
+        }
+        if (local === 'template' && el.content && typeof el.content.querySelectorAll === 'function') {
+          this.sanitizeSubtree(el.content, 'chapter');
+        }
         if (typeof el.hasAttribute === 'function' && el.hasAttribute('target')) el.removeAttribute('target');
         for (const attr of Array.from(el.attributes || [])) {
           const name = String(attr.name || '').toLowerCase();
-          if (name.startsWith('on') || name === 'ping' || name === 'formaction' || name === 'srcdoc') {
+          if (name.startsWith('on') || name === 'ping' || name === 'formaction' || name === 'action' || name === 'srcdoc') {
             el.removeAttribute(attr.name);
           } else if (name === 'href' || name === 'src' || name === 'xlink:href' || name === 'poster') {
             const compactVal = String(attr.value || '').replace(/[\u0000-\u0020]+/g, '');
-            if (/^(?:javascript|vbscript):|^data:text\/html/i.test(compactVal)) {
+            if (/^(?:javascript|vbscript):|^data:(?:text\/html|image\/svg\+xml|application\/xhtml\+xml)/i.test(compactVal)) {
               el.removeAttribute(attr.name);
             }
           }
         }
+        return true;
+      };
+      if (root.nodeType === 1) {
+        if (!cleanChapterElement(root)) return root;
+      }
+      for (const el of Array.from(root.querySelectorAll('*'))) {
+        cleanChapterElement(el);
       }
       return root;
     }
@@ -1021,17 +1129,17 @@ const Utils = {
       'script', 'style', 'template', 'iframe', 'frame', 'frameset', 'object', 'embed',
       'applet', 'link', 'meta', 'base', 'form', 'input', 'button', 'textarea',
       'select', 'option', 'img', 'picture', 'source', 'video', 'audio', 'track',
-      'svg', 'math', 'canvas', 'marquee',
+      'svg', 'math', 'canvas', 'marquee', 'portal', 'foreignobject',
       'title', 'xmp', 'noembed', 'noframes', 'plaintext', 'noscript'
     ]);
     const removedBlocked = new Set();
-    root.querySelectorAll('*').forEach((el) => {
+    const cleanFootnoteElement = (el) => {
       let anc = el.parentNode;
       while (anc && anc !== root) {
         if (removedBlocked.has(anc)) return;
         anc = anc.parentNode;
       }
-      const tagName = String(el.tagName || '').toLowerCase();
+      const tagName = getLocalTag(el);
       if (FOOTNOTE_BLOCKED_TAGS.has(tagName)) {
         removedBlocked.add(el);
         const placeholder = FOOTNOTE_MEDIA_PLACEHOLDERS[tagName];
@@ -1051,7 +1159,9 @@ const Utils = {
       Array.from(el.attributes || []).forEach((attr) => {
         el.removeAttribute(attr.name);
       });
-    });
+    };
+    if (root.nodeType === 1) cleanFootnoteElement(root);
+    Array.from(root.querySelectorAll('*')).forEach(cleanFootnoteElement);
     return root;
   },
 

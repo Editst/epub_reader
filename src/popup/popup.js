@@ -86,11 +86,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const item = e.target.closest('.recent-item');
     if (item && item.dataset?.bookId) {
-      chrome.tabs.create({
-        url: chrome.runtime.getURL('reader/reader.html') + '?bookId=' + encodeURIComponent(item.dataset.bookId)
-      });
-      window.close();
+      openRecentItem(item);
     }
+  }
+  function openRecentItem(item) {
+    if (!item?.dataset?.bookId) return;
+    if (item.dataset.evicted === 'true') {
+      chrome.tabs.create({ url: chrome.runtime.getURL('home/home.html') });
+      window.close();
+      return;
+    }
+    chrome.tabs.create({
+      url: chrome.runtime.getURL('reader/reader.html') + '?bookId=' + encodeURIComponent(item.dataset.bookId)
+    });
+    window.close();
   }
   recentList.addEventListener('click', onRecentListClick);
   recentList.addEventListener('keydown', (e) => {
@@ -99,10 +108,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const item = e.target.closest?.('.recent-item');
     if (item && item.dataset?.bookId) {
       e.preventDefault();
-      chrome.tabs.create({
-        url: chrome.runtime.getURL('reader/reader.html') + '?bookId=' + encodeURIComponent(item.dataset.bookId)
-      });
-      window.close();
+      openRecentItem(item);
     }
   });
 

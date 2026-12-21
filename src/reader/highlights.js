@@ -372,6 +372,7 @@
           _renderer?.clearNativeSelection?.();
         }
         if (!isCurrentContext(contextSeq, bookId, renderer)) return;
+        _pendingSelection = null;
         closeToolbar();
       });
     });
@@ -487,42 +488,48 @@
   function closePanels() {
     closeToolbar();
     closeNotePopup();
+    _pendingSelection = null;
+    _activeHighlightId = null;
   }
 
-  async function _persistRepairedHighlights(bookId, repairs) {
-    if (!Array.isArray(repairs) || repairs.length === 0) return;
+  function _persistRepairedHighlights(bookId, repairs) {
+    if (!Array.isArray(repairs) || repairs.length === 0) return Promise.resolve();
     const contextSeq = _contextSeq;
-    if (bookId !== _bookId) return;
-    const byOldId = new Map();
-    for (const repair of repairs) {
-      if (repair && repair.oldId) byOldId.set(repair.oldId, repair);
-    }
-    if (byOldId.size === 0) return;
-    const prevLen = highlights.length;
-    const memResult = _applyRepairsWithDedup(highlights, byOldId);
-    if (!memResult.changed) return;
-    highlights = memResult.list;
-    _repaintRenderer();
-
-    const epoch = _bookEpoch || (_getBookEpoch && bookId === _bookId ? _getBookEpoch() : '') || undefined;
-    try {
-      if (byOldId.size === 1 && memResult.list.length === prevLen && typeof EpubStorage.replaceHighlightId === 'function') {
-        const [[oldId, repair]] = byOldId.entries();
-        const repairedId = repair.newId || oldId;
-        const repairedItem = highlights.find((h) => h.id === repairedId);
-        if (repairedItem) {
-          await EpubStorage.replaceHighlightId(bookId, oldId, repairedItem, epoch);
-          if (contextSeq !== _contextSeq) return;
-          return;
-        }
+    const task = async () => {
+      if (contextSeq !== _contextSeq || bookId !== _bookId) return;
+      const byOldId = new Map();
+      for (const repair of repairs) {
+        if (repair && repair.oldId) byOldId.set(repair.oldId, repair);
       }
-      await EpubStorage.updateHighlights(bookId, (current) => {
-        return _applyRepairsWithDedup(current, byOldId).list;
-      }, epoch);
-    } catch (e) {
-      console.warn('[Highlights] persist repaired highlight anchors failed:', e);
-    }
-    if (contextSeq !== _contextSeq) return;
+      if (byOldId.size === 0) return;
+      const prevLen = highlights.length;
+      const memResult = _applyRepairsWithDedup(highlights, byOldId);
+      if (!memResult.changed) return;
+      highlights = memResult.list;
+      _repaintRenderer();
+
+      const epoch = _bookEpoch || (_getBookEpoch && bookId === _bookId ? _getBookEpoch() : '') || undefined;
+      try {
+        if (byOldId.size === 1 && memResult.list.length === prevLen && typeof EpubStorage.replaceHighlightId === 'function') {
+          const [[oldId, repair]] = byOldId.entries();
+          const repairedId = repair.newId || oldId;
+          const repairedItem = highlights.find((h) => h.id === repairedId);
+          if (repairedItem) {
+            await EpubStorage.replaceHighlightId(bookId, oldId, repairedItem, epoch);
+            if (contextSeq !== _contextSeq) return;
+            return;
+          }
+        }
+        await EpubStorage.updateHighlights(bookId, (current) => {
+          return _applyRepairsWithDedup(current, byOldId).list;
+        }, epoch);
+      } catch (e) {
+        console.warn('[Highlights] persist repaired highlight anchors failed:', e);
+      }
+    };
+    const next = _writeQueue.then(task, task);
+    _writeQueue = next.catch(() => {});
+    return next;
   }
 
   async function setBookDetails(bookId, renderer, bookEpoch = '', initialHighlights = null, signal = null) {
@@ -621,18 +628,24 @@
     }
   }
 
-  async function _reloadHighlightsFromStorage() {
+  function _reloadHighlightsFromStorage() {
     const contextSeq = _contextSeq;
     const bookId = _bookId;
     const renderer = _renderer;
-    if (!bookId || !renderer) return;
-    const loaded = await EpubStorage.getHighlights(bookId) || [];
-    if (!isCurrentContext(contextSeq, bookId, renderer)) return;
-    highlights = loaded.map((h) => ({
-      ...h,
-      color: h.color === 'transparent' ? 'transparent' : Utils.resolveDisplayColor(h.color)
-    }));
-    _repaintRenderer();
+    if (!bookId || !renderer) return Promise.resolve();
+    const task = async () => {
+      if (!isCurrentContext(contextSeq, bookId, renderer)) return;
+      const loaded = await EpubStorage.getHighlights(bookId) || [];
+      if (!isCurrentContext(contextSeq, bookId, renderer)) return;
+      highlights = loaded.map((h) => ({
+        ...h,
+        color: h.color === 'transparent' ? 'transparent' : Utils.resolveDisplayColor(h.color)
+      }));
+      _repaintRenderer();
+    };
+    const next = _writeQueue.then(task, task);
+    _writeQueue = next.catch(() => {});
+    return next;
   }
 
   function unmount() {

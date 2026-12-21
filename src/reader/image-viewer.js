@@ -56,8 +56,8 @@
 
       let dragStartX = 0;
       let dragStartY = 0;
-      let pendingPointerId = null;
-      let activePointerId = null;
+      this._pendingPointerId = null;
+      this._activePointerId = null;
 
       this._onMouseMove = (e) => {
         if (!this.isDragging) return;
@@ -65,9 +65,9 @@
         if (moved > 4) {
           this._suppressNextClick = true;
           // 延迟到真实拖动发生后才捕获指针，避免单击图片时 target 被重定向到 container 触发误关窗和阻断 dblclick
-          if (activePointerId === null && pendingPointerId !== null && this.container?.setPointerCapture) {
-            activePointerId = pendingPointerId;
-            try { this.container.setPointerCapture(activePointerId); } catch (err) {
+          if (this._activePointerId === null && this._pendingPointerId !== null && this.container?.setPointerCapture) {
+            this._activePointerId = this._pendingPointerId;
+            try { this.container.setPointerCapture(this._activePointerId); } catch (err) {
               console.warn('[ImageViewer] setPointerCapture failed:', err);
             }
           }
@@ -79,13 +79,6 @@
       };
 
       this._onMouseUp = () => {
-        if (activePointerId !== null && this.container?.releasePointerCapture) {
-          try { this.container.releasePointerCapture(activePointerId); } catch (err) {
-            console.warn('[ImageViewer] releasePointerCapture failed:', err);
-          }
-        }
-        activePointerId = null;
-        pendingPointerId = null;
         this._stopDragging();
       };
 
@@ -96,7 +89,7 @@
         this.isDragging = true;
         dragStartX = e.clientX || 0;
         dragStartY = e.clientY || 0;
-        pendingPointerId = (usePointer && e.pointerId !== undefined) ? e.pointerId : null;
+        this._pendingPointerId = (usePointer && e.pointerId !== undefined) ? e.pointerId : null;
         if (this.img) this.img.style.transition = 'none';
         this.startX = e.clientX - this.translateX;
         this.startY = e.clientY - this.translateY;
@@ -145,6 +138,13 @@
     },
 
     _stopDragging() {
+      if (this._activePointerId !== null && this.container?.releasePointerCapture) {
+        try { this.container.releasePointerCapture(this._activePointerId); } catch (err) {
+          console.warn('[ImageViewer] releasePointerCapture failed:', err);
+        }
+      }
+      this._activePointerId = null;
+      this._pendingPointerId = null;
       if (this.isDragging) {
         this.isDragging = false;
         if (this.img) this.img.style.transition = 'transform 0.2s ease';

@@ -210,20 +210,26 @@ test.describe('Popup 弹出页安全契约与交互行为', () => {
     assert.equal(items[1].classList.contains('is-evicted'), true);
     assert.ok(items[1].textContent.includes('需重导'));
 
-    // 首张图片 load 立即释放，其余未 load 封面在 pagehide 时统一释放
+    // 图片 load 成功不提前释放（防离屏回收裂图），error 与 pagehide 时释放全部 Object URL
     items[0].querySelector('img.cover-img').dispatch('load');
+    assert.equal(revokedUrls.length, 0);
+    items[0].querySelector('img.cover-img').dispatch('error');
     assert.equal(revokedUrls.length, 1);
     windowMock.dispatchWindowEvent('pagehide');
     assert.equal(revokedUrls.length, 6);
 
-    // 重新渲染后点击卡片打开对应书籍（已释放后再点击）
+    // 点击正常卡片打开对应书籍；点击已淘汰卡片引导跳转 home.html 重导
     const clickCtx = loadPopupInSandbox({
-      mockStorage: { async getShelfSnapshot() { return [books[0]]; } }
+      mockStorage: { async getShelfSnapshot() { return [books[0], books[1]]; } }
     });
     await clickCtx.dispatchReady();
-    clickCtx.recentList.querySelector('.recent-item').click();
+    const renderedItems = clickCtx.recentList.querySelectorAll('.recent-item');
+    renderedItems[0].click();
     assert.ok(clickCtx.createdTabs[0].url.includes('reader/reader.html?bookId=book-0'));
     assert.equal(clickCtx.getWindowClosed(), true);
+
+    renderedItems[1].click();
+    assert.ok(clickCtx.createdTabs[1].url.includes('home/home.html'), '已淘汰书籍应跳转书架页引导重导');
   });
 
   test.it('删除取消、防双击重入、删除异常提示与解锁、及过期 renderSeq 丢弃', async () => {

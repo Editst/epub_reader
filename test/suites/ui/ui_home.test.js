@@ -286,14 +286,16 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
     assert.equal(card.querySelector('.book-author').textContent, '<script>alert(1)</script>');
     assert.equal(windowMock.__XSS, undefined);
 
-    // 触发可见懒加载 -> 生成 Object URL -> load 释放
+    // 触发可见懒加载 -> 生成 Object URL -> load 不提前释放防离屏位图回收裂图，error/pagehide 时释放
     observerInstances[0].triggerIntersect(card);
     await flushAsync();
     assert.equal(createdUrls.length, 1);
     const img = card.querySelector('img.cover-img');
     assert.ok(img);
     img.dispatch('load');
-    assert.deepEqual(revokedUrls, [createdUrls[0].url]);
+    assert.deepEqual(revokedUrls, [], 'load 成功不应立即 revoke，防长列表离屏回收裂图');
+    img.dispatch('error');
+    assert.deepEqual(revokedUrls, [createdUrls[0].url], '图片加载失败应释放 Object URL');
 
     // 验证 pagehide 兜底清理未释放封面并断开 Observer
     const mockStorage2 = {

@@ -41,6 +41,8 @@
       _lastTocBookId = '';
       _lastTocHref = '';
       _pendingSpeedSamples = [];
+      _pendingPositionSave = null;
+      _anchorDirty = false;
     }
 
     // ── Position ─────────────────────────────────────────────────────────────
@@ -121,6 +123,10 @@
         let percentToSave = pending.percent;
         let observedToSave = pending.observedAt;
         if (!anchorToSave || _anchorDirty) {
+          if (state.isRestoringPosition || state.isResizing) {
+            schedulePositionSave(pending.bookId, pending.anchor, pending.percent, pending.observedAt);
+            return;
+          }
           _refreshStablePositionFromRenderer();
           anchorToSave = state.currentStableAnchor;
           percentToSave = state.lastPercent;
@@ -749,10 +755,11 @@
           return meta;
         })
         .catch((e) => {
-          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && readingSeconds > 0) {
-            state.pendingReadingSeconds = _getPendingReadingSeconds() + readingSeconds;
-          }
-          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined)) {
+          // 若已成功写入 localStorage syncFallback，不再把同一批时长/样本回滚进内存，避免后续刷盘 + 重放造成双倍累计
+          if (!syncFlushToken && bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined)) {
+            if (readingSeconds > 0) {
+              state.pendingReadingSeconds = _getPendingReadingSeconds() + readingSeconds;
+            }
             if (Array.isArray(speedPayload?.drainedSamples) && speedPayload.drainedSamples.length > 0) {
               _pendingSpeedSamples = speedPayload.drainedSamples.concat(_pendingSpeedSamples);
             }
@@ -768,6 +775,9 @@
                   activeSeconds: (Number(speedPayload.prevSession.activeSeconds) || 0) + extraActive
                 };
               }
+            }
+            if (pos && pos.anchor && !state.posTimer && state.currentStableAnchor === pos.anchor) {
+              schedulePositionSave(bookId, pos.anchor, pos.percentage, pos.observedAt);
             }
           }
           console.warn('[Persistence] flush session bundle failed:', e);

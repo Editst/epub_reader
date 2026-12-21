@@ -97,19 +97,25 @@
       if (idx >= 0) {
         return index.starts[idx] + Math.max(0, Math.min(container.data.length, offset));
       }
-      // 若落在被过滤节点（如 <rt>、aria-hidden="true"）内部，回退至紧邻其后的有效文本起点
+      // 若落在被过滤节点（如 <rt>、aria-hidden="true"）内部，回退至紧邻其后的有效文本起点；游离节点直接返回 null
       if (typeof container.compareDocumentPosition === 'function') {
+        let sawConnected = false;
         for (let i = 0; i < index.nodes.length; i++) {
-          if (container.compareDocumentPosition(index.nodes[i]) & 4 /* FOLLOWING */) {
+          const rel = container.compareDocumentPosition(index.nodes[i]);
+          if (rel & 1 /* DISCONNECTED */) continue;
+          sawConnected = true;
+          if (rel & 4 /* FOLLOWING */) {
             return index.starts[i];
           }
         }
+        if (!sawConnected && index.nodes.length > 0) return null;
       }
       return index.totalLength;
     }
     const targetChild = container.childNodes && container.childNodes[offset];
     const refNode = targetChild || container;
     const allowContained = Boolean(targetChild);
+    let sawConnectedEl = false;
     for (let i = 0; i < index.nodes.length; i++) {
       const tn = index.nodes[i];
       if (targetChild && (targetChild === tn || (typeof targetChild.contains === 'function' && targetChild.contains(tn)))) {
@@ -117,10 +123,15 @@
       }
       if (typeof refNode.compareDocumentPosition === 'function') {
         const pos = refNode.compareDocumentPosition(tn);
+        if (pos & 1 /* DISCONNECTED */) continue;
+        sawConnectedEl = true;
         if ((pos & 4 /* FOLLOWING */) && (allowContained || !(pos & 16 /* CONTAINED_BY */))) {
           return index.starts[i];
         }
       }
+    }
+    if (!sawConnectedEl && typeof refNode.compareDocumentPosition === 'function' && index.nodes.length > 0) {
+      return null;
     }
     return index.totalLength;
   }
@@ -311,18 +322,39 @@
         }
       }
       if (!rect) {
-        lo = mid + 1;
+        // 跨越连续空白段，避免长缩进/换行触发盲目右移丢弃左半段可见文本
+        let leftIdx = mid - 1;
+        while (leftIdx >= lo && /\s/.test(str[leftIdx])) leftIdx--;
+        let rightIdx = mid + 1;
+        while (rightIdx <= hi && /\s/.test(str[rightIdx])) rightIdx++;
+        if (leftIdx >= lo) {
+          const leftRect = probeChar(leftIdx);
+          if (leftRect) {
+            const leftPos = leftRect.width >= 0 && leftRect.height >= 0 ? classifyRect(leftRect) : -1;
+            if (leftPos === 0) {
+              ans = leftIdx;
+              foundVisible = true;
+              hi = leftIdx - 1;
+              continue;
+            }
+            if (leftPos > 0) {
+              hi = leftIdx - 1;
+              continue;
+            }
+          }
+        }
+        lo = rightIdx;
         continue;
       }
       const pos = rect.width >= 0 && rect.height >= 0 ? classifyRect(rect) : -1;
       if (pos === 0) {
         ans = probedIdx;
         foundVisible = true;
-        hi = mid - 1;
+        hi = Math.min(mid, probedIdx) - 1;
       } else if (pos < 0) {
-        lo = mid + 1;
+        lo = Math.max(mid, probedIdx) + 1;
       } else {
-        hi = mid - 1;
+        hi = Math.min(mid, probedIdx) - 1;
       }
     }
     return foundVisible ? ans : 0;

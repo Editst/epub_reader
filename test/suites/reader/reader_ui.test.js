@@ -623,4 +623,30 @@ test.describe('ReaderUi 界面与交互模块', () => {
     assert.deepEqual(calls, ['next', 'prev', 'next', 'prev']);
     ui.unmount();
   });
+
+  test.it('Cycle 1 回归：跨标签变更 homeView/homeTheme 不得触发阅读器 setLayout 重排或主题重绘', () => {
+    let syncCb = null;
+    const setLayoutCalls = [];
+    const setThemeCalls = [];
+    const renderer = createMockRenderer({ setTheme(t) { setThemeCalls.push(t); } });
+    const { ReaderUi } = createReaderUiHarness({
+      EpubStorage: {
+        subscribeSync(cb) { syncCb = cb; return () => {}; }
+      }
+    });
+    const state = {
+      prefs: { theme: 'light', homeTheme: 'light', homeView: 'grid', layout: 'paginated', spread: 'auto', fontSize: 18, lineHeight: 1.8, fontFamily: '', paragraphIndent: true, customBg: '#ffffff', customText: '#333333' },
+      isBookLoaded: true,
+      renderer,
+      book: { toc: [] }
+    };
+    const ui = ReaderUi.createReaderUi({ state });
+    ui.bindRuntime({ setLayout(l) { setLayoutCalls.push(l); return Promise.resolve(true); } }, {});
+    ui.mount();
+
+    syncCb({ type: 'prefs', prefs: { ...state.prefs, homeView: 'list', homeTheme: 'dark' } });
+    assert.deepEqual(setLayoutCalls, [], '书架切换列表视图不得触发阅读器 setLayout');
+    assert.deepEqual(setThemeCalls, [], '书架切换深浅主题不得触发阅读器主题重绘');
+    ui.unmount();
+  });
 });

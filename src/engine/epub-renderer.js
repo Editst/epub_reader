@@ -1253,7 +1253,8 @@
           if (hasOverflow) break;
           const loaded = Array.from(chapterIndices.keys()).sort((a, b) => a - b);
           if (!loaded.length || loaded[loaded.length - 1] + 1 >= book.spine.length) break;
-          await _extendScrolledWindow('next');
+          const extended = await _extendScrolledWindow('next');
+          if (!extended) break;
         }
       }
 
@@ -1317,21 +1318,23 @@
       }
 
       async function _extendScrolledWindow(direction) {
-        if (scrollAdjusting || layout !== 'scrolled' || !book) return;
+        if (scrollAdjusting || layout !== 'scrolled' || !book) return false;
         const seq = renderSeq;
         const loaded = Array.from(chapterIndices.keys()).sort((a, b) => a - b);
-        if (!loaded.length) return;
+        if (!loaded.length) return false;
 
         scrollAdjusting = true;
+        let didExtend = false;
         try {
           if (direction === 'next') {
             const nextS = _findNextLinearSpine(loaded[loaded.length - 1], 1);
-            if (nextS < 0) return;
+            if (nextS < 0) return false;
             const { sectionEl, combinedCss } = await _buildChapterSection(nextS);
-            if (destroyed || seq !== renderSeq) return;
+            if (destroyed || seq !== renderSeq) return false;
             scrolledCssMap.set(nextS, combinedCss);
             stage.appendChild(sectionEl);
             chapterIndices.set(nextS, { sectionEl, textIndex: EpubAnchor.buildTextIndex(sectionEl) });
+            didExtend = true;
             emit('chapter-rendered', { spineIndex: nextS, doc, sectionEl, window: win });
             if (chapterIndices.size > MAX_SCROLLED_CHAPTERS) {
               const oldestS = loaded[0];
@@ -1358,9 +1361,9 @@
             _pruneChapterAssets();
           } else {
             const prevS = _findNextLinearSpine(loaded[0], -1);
-            if (prevS < 0) return;
+            if (prevS < 0) return false;
             const { sectionEl, combinedCss } = await _buildChapterSection(prevS);
-            if (destroyed || seq !== renderSeq) return;
+            if (destroyed || seq !== renderSeq) return false;
             scrolledCssMap.set(prevS, combinedCss);
             const anchorEl = chapterIndices.get(loaded[0])?.sectionEl || null;
             const anchorBeforeRect = (anchorEl && typeof anchorEl.getBoundingClientRect === 'function')
@@ -1369,6 +1372,7 @@
             const prevSpan = _isVerticalMode() ? stage.scrollWidth : stage.scrollHeight;
             stage.prepend(sectionEl);
             chapterIndices.set(prevS, { sectionEl, textIndex: EpubAnchor.buildTextIndex(sectionEl) });
+            didExtend = true;
             if (chapterIndices.size > MAX_SCROLLED_CHAPTERS) {
               const tailS = loaded[loaded.length - 1];
               chapterIndices.get(tailS)?.sectionEl?.remove();
@@ -1378,7 +1382,7 @@
             // 先注入新章 @scope CSS 并等待图片解码后再按原首章锚点坐标差补偿，避免删尾章扣减差值引起剧烈跳动
             _rebuildScrolledAuthorSheet(scrolledCssMap);
             await _waitForChapterImages(sectionEl, seq);
-            if (destroyed || seq !== renderSeq) return;
+            if (destroyed || seq !== renderSeq) return false;
             emit('chapter-rendered', { spineIndex: prevS, doc, sectionEl, window: win });
             const anchorAfterRect = (anchorEl && typeof anchorEl.getBoundingClientRect === 'function')
               ? anchorEl.getBoundingClientRect()
@@ -1402,6 +1406,7 @@
             _pruneChapterAssets();
           }
           _reapplyHighlights();
+          return didExtend;
         } finally {
           scrollAdjusting = false;
         }

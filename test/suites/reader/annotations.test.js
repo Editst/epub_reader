@@ -38,7 +38,7 @@ test.describe('Annotations 注释与脚注模块', () => {
     const r2 = createMockRenderer();
     Annotations.mount({ book: { spine: [] }, renderer: r1 });
     Annotations.mount({ book: { spine: [] }, renderer: r2 });
-    assert.equal(unsubCount, 2, '重复 mount 应清理前一次订阅（chapter-rendered + link-click）');
+    assert.equal(unsubCount, 1, '重复 mount 应清理前一次订阅（chapter-rendered）');
 
     Annotations.unmount();
     Annotations.mount({ book: { spine: [] }, renderer: r2 });
@@ -407,7 +407,8 @@ test.describe('Annotations 注释与脚注模块', () => {
       closest: () => null,
       getAttribute: (n) => (n === 'data-footnote-href' ? '#fn-ok' : null)
     };
-    renderer.emit('link-click', { element: okLink });
+    const handledOk = Annotations.tryHandleLinkClick({ element: okLink });
+    assert.equal(handledOk, true);
     await flushAsync();
     assert.equal(document.getElementById('annotation-popup').classList.contains('is-visible'), true);
     assert.match(document.getElementById('annotation-body').textContent, /同章脚注内容/);
@@ -419,7 +420,8 @@ test.describe('Annotations 注释与脚注模块', () => {
       closest: (s) => (s === '.epub-chapter' ? sec : null),
       getAttribute: (n) => (n === 'data-footnote-href' ? '#fn-missing' : null)
     };
-    renderer.emit('link-click', { element: missLink });
+    const handledMiss = Annotations.tryHandleLinkClick({ element: missLink });
+    assert.equal(handledMiss, true);
     await flushAsync();
     assert.equal(navigated.length, 1);
     assert.equal(navigated[0]?.spineIndex, 0);

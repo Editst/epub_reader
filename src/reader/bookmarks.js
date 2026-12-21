@@ -19,6 +19,13 @@
     _cachedBookId: '',
     _cachedBookmarks: null,
     _syncUnsub: null,
+    _writeQueue: Promise.resolve(),
+
+    _enqueueWrite(task) {
+      const next = this._writeQueue.then(task, task);
+      this._writeQueue = next.catch(() => {});
+      return next;
+    },
 
     init() {
       this.panel = document.getElementById('bookmarks-panel');
@@ -30,47 +37,50 @@
       document.getElementById('btn-bookmarks')?.addEventListener('click', () => this.togglePanel());
       document.getElementById('btn-bookmarks-close')?.addEventListener('click', () => this.closePanel());
 
-      Utils.delegate(this.listEl, 'click', '.bookmark-item-remove', async (e, btn) => {
+      Utils.delegate(this.listEl, 'click', '.bookmark-item-remove', (e, btn) => {
         e.stopPropagation();
         const item = btn.closest('.bookmark-item');
         const id = item?.dataset?.bmId;
         if (!id || !this.bookId) return;
         const bookId = this.bookId;
-        try {
-          const epoch = this.bookEpoch || this._getBookEpoch?.() || undefined;
-          let bms = null;
-          if (typeof EpubStorage.deleteBookmark === 'function') {
-            const ok = await EpubStorage.deleteBookmark(bookId, id, epoch);
-            if (bookId !== this.bookId || !ok) return;
-            const base = (this._cachedBookmarks !== null && this._cachedBookId === bookId)
-              ? this._cachedBookmarks
-              : (await EpubStorage.getBookmarks(bookId) || []);
-            if (bookId !== this.bookId) return;
-            bms = base.filter((b) => b.id !== id);
-          } else {
-            bms = await EpubStorage.updateBookmarks(
-              bookId,
-              (current) => (bookId === this.bookId ? current.filter((b) => b.id !== id) : false),
-              epoch
-            );
-            if (bookId !== this.bookId || !Array.isArray(bms)) return;
+        return this._enqueueWrite(async () => {
+          if (bookId !== this.bookId) return;
+          try {
+            const epoch = this.bookEpoch || this._getBookEpoch?.() || undefined;
+            let bms = null;
+            if (typeof EpubStorage.deleteBookmark === 'function') {
+              const ok = await EpubStorage.deleteBookmark(bookId, id, epoch);
+              if (bookId !== this.bookId || !ok) return;
+              const base = (this._cachedBookmarks !== null && this._cachedBookId === bookId)
+                ? this._cachedBookmarks
+                : (await EpubStorage.getBookmarks(bookId) || []);
+              if (bookId !== this.bookId) return;
+              bms = base.filter((b) => b.id !== id);
+            } else {
+              bms = await EpubStorage.updateBookmarks(
+                bookId,
+                (current) => (bookId === this.bookId ? current.filter((b) => b.id !== id) : false),
+                epoch
+              );
+              if (bookId !== this.bookId || !Array.isArray(bms)) return;
+            }
+            this._cachedBookId = bookId;
+            this._cachedBookmarks = bms.slice();
+            this.renderList(bms);
+            const loc = this.renderer?.getCurrentLocation?.();
+            if (loc && this.panelController?.updateBookmarkButtonState) {
+              const tocItem = typeof Utils !== 'undefined' && Utils.findTocItem ? Utils.findTocItem(this.book?.toc || [], loc.href || '')
+                : null;
+              const chapterName = tocItem && typeof Utils !== 'undefined' && Utils.getTocItemLabel ? Utils.getTocItemLabel(tocItem)
+                : '';
+              const progress = typeof loc.percentage === 'number' ? loc.percentage / 100 : null;
+              const active = await this.isBookmarked(loc.anchor, chapterName, progress, loc.spineIndex);
+              this.panelController.updateBookmarkButtonState(active);
+            }
+          } catch (err) {
+            console.warn('[Bookmarks] remove bookmark failed:', err);
           }
-          this._cachedBookId = bookId;
-          this._cachedBookmarks = bms.slice();
-          this.renderList(bms);
-          const loc = this.renderer?.getCurrentLocation?.();
-          if (loc && this.panelController?.updateBookmarkButtonState) {
-            const tocItem = typeof Utils !== 'undefined' && Utils.findTocItem ? Utils.findTocItem(this.book?.toc || [], loc.href || '')
-              : null;
-            const chapterName = tocItem && typeof Utils !== 'undefined' && Utils.getTocItemLabel ? Utils.getTocItemLabel(tocItem)
-              : '';
-            const progress = typeof loc.percentage === 'number' ? loc.percentage / 100 : null;
-            const active = await this.isBookmarked(loc.anchor, chapterName, progress);
-            this.panelController.updateBookmarkButtonState(active);
-          }
-        } catch (err) {
-          console.warn('[Bookmarks] remove bookmark failed:', err);
-        }
+        });
       });
 
       Utils.delegate(this.listEl, 'click', '.bookmark-item-info', (_e, infoEl) => {
@@ -182,68 +192,72 @@
       });
     },
 
-    async toggle(anchor, chapterName, progress) {
+    toggle(anchor, chapterName, progress, spineIndex = null) {
       const bookId = this.bookId;
-      if (!bookId || !anchor) return;
-      const parsed = typeof EpubAnchor !== 'undefined' ? EpubAnchor.parse(anchor) : null;
-      const progressPercent = Number.isFinite(progress) ? Math.round(progress * 1000) / 10 : null;
-      const safeProgress = progressPercent === null ? 0 : progressPercent;
-      try {
-        const epoch = this.bookEpoch || this._getBookEpoch?.() || undefined;
-        let bookmarks = null;
-        if (typeof EpubStorage.putBookmark === 'function' && typeof EpubStorage.deleteBookmark === 'function') {
-          const base = (this._cachedBookmarks !== null && this._cachedBookId === bookId)
-            ? this._cachedBookmarks.slice()
-            : ((await EpubStorage.getBookmarks(bookId)) || []).slice();
-          if (bookId !== this.bookId) return;
-          const existing = this._findBookmarkIndex(base, anchor, chapterName, progressPercent);
-          if (existing >= 0) {
-            const targetId = base[existing].id;
-            const ok = await EpubStorage.deleteBookmark(bookId, targetId, epoch);
-            if (bookId !== this.bookId || !ok) return;
-            base.splice(existing, 1);
-          } else {
-            const rec = {
-              id: anchor,
-              s: parsed ? parsed.s : 0,
-              o: parsed ? parsed.o : 0,
-              chapter: chapterName,
-              progress: safeProgress,
-              timestamp: Date.now()
-            };
-            const saved = await EpubStorage.putBookmark(bookId, rec, epoch);
-            if (bookId !== this.bookId || !saved) return;
-            base.push(saved);
-            base.sort((a, b) => a.progress - b.progress);
-          }
-          bookmarks = base;
-        } else {
-          bookmarks = await EpubStorage.updateBookmarks(bookId, (current) => {
-            if (bookId !== this.bookId) return false;
-            const existing = this._findBookmarkIndex(current, anchor, chapterName, progressPercent);
+      if (!bookId || !anchor) return Promise.resolve();
+      return this._enqueueWrite(async () => {
+        if (bookId !== this.bookId) return;
+        const parsed = typeof EpubAnchor !== 'undefined' ? EpubAnchor.parse(anchor) : null;
+        const resolvedSpine = Number.isInteger(spineIndex) ? spineIndex : (parsed ? parsed.s : null);
+        const progressPercent = Number.isFinite(progress) ? Math.round(progress * 1000) / 10 : null;
+        const safeProgress = progressPercent === null ? 0 : progressPercent;
+        try {
+          const epoch = this.bookEpoch || this._getBookEpoch?.() || undefined;
+          let bookmarks = null;
+          if (typeof EpubStorage.putBookmark === 'function' && typeof EpubStorage.deleteBookmark === 'function') {
+            const base = (this._cachedBookmarks !== null && this._cachedBookId === bookId)
+              ? this._cachedBookmarks.slice()
+              : ((await EpubStorage.getBookmarks(bookId)) || []).slice();
+            if (bookId !== this.bookId) return;
+            const existing = this._findBookmarkIndex(base, anchor, chapterName, progressPercent, resolvedSpine);
             if (existing >= 0) {
-              current.splice(existing, 1);
+              const targetId = base[existing].id;
+              const ok = await EpubStorage.deleteBookmark(bookId, targetId, epoch);
+              if (bookId !== this.bookId || !ok) return;
+              base.splice(existing, 1);
             } else {
-              current.push({
+              const rec = {
                 id: anchor,
-                  s: parsed ? parsed.s : 0,
+                s: parsed ? parsed.s : 0,
                 o: parsed ? parsed.o : 0,
                 chapter: chapterName,
                 progress: safeProgress,
                 timestamp: Date.now()
-              });
-              current.sort((a, b) => a.progress - b.progress);
+              };
+              const saved = await EpubStorage.putBookmark(bookId, rec, epoch);
+              if (bookId !== this.bookId || !saved) return;
+              base.push(saved);
+              base.sort((a, b) => a.progress - b.progress);
             }
-            return current;
-          }, epoch);
-          if (bookId !== this.bookId || !Array.isArray(bookmarks)) return;
+            bookmarks = base;
+          } else {
+            bookmarks = await EpubStorage.updateBookmarks(bookId, (current) => {
+              if (bookId !== this.bookId) return false;
+              const existing = this._findBookmarkIndex(current, anchor, chapterName, progressPercent, resolvedSpine);
+              if (existing >= 0) {
+                current.splice(existing, 1);
+              } else {
+                current.push({
+                  id: anchor,
+                  s: parsed ? parsed.s : 0,
+                  o: parsed ? parsed.o : 0,
+                  chapter: chapterName,
+                  progress: safeProgress,
+                  timestamp: Date.now()
+                });
+                current.sort((a, b) => a.progress - b.progress);
+              }
+              return current;
+            }, epoch);
+            if (bookId !== this.bookId || !Array.isArray(bookmarks)) return;
+          }
+          this._cachedBookId = bookId;
+          this._cachedBookmarks = bookmarks.slice();
+          this.renderList(bookmarks);
+        } catch (err) {
+          console.warn('[Bookmarks] toggle bookmark failed:', err);
         }
-        this._cachedBookId = bookId;
-        this._cachedBookmarks = bookmarks.slice();
-        this.renderList(bookmarks);
-      } catch (err) {
-        console.warn('[Bookmarks] toggle bookmark failed:', err);
-      }
+      });
     },
 
     async isBookmarked(anchor, chapterName, progress, spineIndex = null) {

@@ -1326,7 +1326,6 @@
           }
         }
       });
-      this._broadcast({ type: 'book-deleted', bookId: '*', cleared: true });
       this._broadcast({ type: 'shelf', cleared: true });
     },
 

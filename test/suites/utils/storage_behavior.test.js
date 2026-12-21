@@ -508,7 +508,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     await EpubStorage.addRecentBook({ id: bookId, title: 'T', epoch: 'ep1', lastOpened: 100 });
     await EpubStorage.touchBookOpened(bookId, 'ep1');
     const touched = await EpubStorage.getBookMeta(bookId);
-    assert.ok(touched.lastOpened >= 100);
+    assert.ok(touched.lastOpened > 100);
 
     // 非法样本与错误 epoch 拒绝
     assert.equal(await EpubStorage.addReadingSpeedSample(bookId, 0, 0.1, 'ep1'), undefined);
