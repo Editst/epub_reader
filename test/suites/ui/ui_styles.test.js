@@ -90,9 +90,10 @@ test.describe('样式与 WCAG 对比度契约', () => {
     assert.match(themesCss, /\.drag-overlay\.is-hidden\s*\{[^}]*display:\s*none\s*!important;/s);
     assert.ok(readerCss.includes('.custom-theme-options.is-visible'));
 
-    // 图片弹窗全屏规则（支持 dialog top-layer 全屏覆写）
+    // 图片弹窗全屏规则（支持 dialog top-layer 全屏覆写，归属 reader.css）
     assert.match(readerCss, /\.image-viewer-overlay\s*\{[^}]*width:\s*100vw;[^}]*height:\s*100vh;/s);
-    assert.match(themesCss, /dialog\.image-viewer-overlay\s*\{[^}]*max-width:\s*none;[^}]*max-height:\s*none;/s);
+    assert.match(readerCss, /dialog\.image-viewer-overlay\s*\{[^}]*max-width:\s*none;[^}]*max-height:\s*none;/s);
+    assert.equal(themesCss.includes('dialog.image-viewer-overlay'), false, 'reader 专用 dialog 样式不应混入共享 themes.css');
   });
 
   test.it('4 套预设主题 (light/dark/sepia/green) 文本与控件对比度均满足 WCAG AA (>= 4.5:1)', () => {
@@ -183,9 +184,10 @@ test.describe('样式与 WCAG 对比度契约', () => {
     const themesCss = fs.readFileSync('src/styles/themes.css', 'utf8');
     const readerCss = fs.readFileSync('src/reader/reader.css', 'utf8');
 
-    const imgOverlayAndPopupCombined = /dialog\.image-viewer-overlay[\s\S]*?dialog\.annotation-popup\s*\{[^}]*max-width:\s*none/.test(themesCss);
-    assert.equal(imgOverlayAndPopupCombined, false, 'themes.css 不得对 dialog.annotation-popup 设置 max-width: none');
-    assert.match(themesCss, /dialog\.annotation-popup\s*\{[^}]*margin:\s*0/s, 'themes.css 应显式清除 dialog 默认 auto margin');
+    assert.equal(themesCss.includes('dialog.annotation-popup'), false, 'reader 专用 dialog.annotation-popup 不应混入共享 themes.css');
+    const imgOverlayAndPopupCombined = /dialog\.image-viewer-overlay[\s\S]*?dialog\.annotation-popup\s*\{[^}]*max-width:\s*none/.test(readerCss);
+    assert.equal(imgOverlayAndPopupCombined, false, 'reader.css 不得对 dialog.annotation-popup 设置 max-width: none');
+    assert.match(readerCss, /dialog\.annotation-popup\s*\{[^}]*margin:\s*0/s, 'reader.css 应显式清除 dialog 默认 auto margin');
 
     assert.match(readerCss, /\.toolbar-left\s*(?:,\s*\.toolbar-right)?\s*\{[^}]*min-width:\s*0/s, '.toolbar-left 需允许 flex 子项收缩以启用省略号截断');
     assert.match(readerCss, /\.toolbar-right\s*\{[^}]*flex-shrink:\s*0/s, '.toolbar-right 按钮组应禁止被标题挤出视口');

@@ -33,6 +33,7 @@ test.describe('项目工程完整性检查', () => {
       ],
       'src/reader/reader.html': [
         '../utils/utils.js',
+        '../engine/epub-sanitizer.js',
         '../engine/epub-zip.js',
         '../utils/storage.js',
         '../engine/epub-anchor.js',
@@ -171,10 +172,10 @@ test.describe('项目工程完整性检查', () => {
       const adjHtml = src.match(/\.insertAdjacentHTML\s*\(/g) || [];
       assert.deepEqual(adjHtml, [], `${file} 不得调用 insertAdjacentHTML`);
     }
-    const utilsSrc = fs.readFileSync('src/utils/utils.js', 'utf8');
+    const sanitizerSrc = fs.readFileSync('src/engine/epub-sanitizer.js', 'utf8');
     const rendererSrc = fs.readFileSync('src/engine/epub-renderer.js', 'utf8');
-    assert.ok(utilsSrc.includes('balanceCssBraces(cssText)'), 'utils.js 应作为 balanceCssBraces 单一真源');
-    assert.ok(utilsSrc.includes('sanitizeAuthorCss(cssText)'), 'utils.js 应作为 sanitizeAuthorCss 单一真源');
+    assert.ok(sanitizerSrc.includes('balanceCssBraces(cssText)'), 'epub-sanitizer.js 应作为 balanceCssBraces 单一真源');
+    assert.ok(sanitizerSrc.includes('sanitizeAuthorCss(cssText)'), 'epub-sanitizer.js 应作为 sanitizeAuthorCss 单一真源');
     assert.ok(rendererSrc.includes('Utils.sanitizeAuthorCss'), 'epub-renderer.js 应委托 Utils.sanitizeAuthorCss');
     assert.ok(!rendererSrc.includes('function _sanitizeAuthorCss'), 'epub-renderer.js 不应保留独立 _sanitizeAuthorCss');
     assert.ok(!rendererSrc.includes('function _balanceCssBraces'), 'epub-renderer.js 不应保留独立 _balanceCssBraces');

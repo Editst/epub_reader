@@ -434,7 +434,6 @@
             box-sizing: border-box;
           }
           body, p, div, li, blockquote, dd, dt {
-            font-size: var(--r-font-size);
             line-height: var(--r-line-height);
             font-family: var(--r-font-family);
           }
@@ -443,7 +442,7 @@
             font-family: var(--r-font-family);
             line-height: inherit;
           }
-          p { text-indent: var(--r-indent); text-align: justify; margin-block-end: 0.5em; }
+          p { text-indent: var(--r-indent); margin-block-end: 0.5em; }
           svg { color: var(--r-color); }
           a { color: var(--r-accent); }
         `;
@@ -513,11 +512,8 @@
           });
           if (!resolved) continue;
           if (resolved.repaired) {
-            const oldId = hl.id;
-            hl.o = resolved.o;
-            hl.e = resolved.e;
             repairedList.push({
-              oldId,
+              oldId: hl.id,
               newId: EpubAnchor.encodeRange(s, resolved.o, resolved.e),
               s,
               o: resolved.o,
@@ -1350,8 +1346,7 @@
           if (linkEl) {
             const href = linkEl.getAttribute('href') ||
               linkEl.getAttribute('xlink:href') ||
-              linkEl.getAttributeNS?.('http://www.w3.org/1999/xlink', 'href') ||
-              linkEl.getAttribute('data-footnote-href');
+              linkEl.getAttributeNS?.('http://www.w3.org/1999/xlink', 'href');
             if (href) {
               e.preventDefault();
               if (/^(https?:|mailto:|tel:)/i.test(href)) {

@@ -54,10 +54,13 @@ test.describe('Bookmarks 书签模块', () => {
     const { Bookmarks, document } = createBookmarksHarness({
       EpubStorage: {
         async getBookmarks() { getCalls++; return items.slice(); },
-        async updateBookmarks(_id, mutator) {
-          const next = mutator(items.slice());
-          if (next !== false) items = next;
-          return items;
+        async putBookmark(_id, rec) {
+          items = [...items.filter((x) => x.id !== rec.id), { ...rec }].sort((a, b) => a.progress - b.progress);
+          return rec;
+        },
+        async deleteBookmark(_id, targetId) {
+          items = items.filter((x) => x.id !== targetId);
+          return true;
         },
         subscribeSync: () => () => {}
       }
@@ -110,11 +113,13 @@ test.describe('Bookmarks 书签模块', () => {
           }
           return [{ id: 'new-bm', chapter: '新书章节', progress: 20, timestamp: 1 }];
         },
-        async updateBookmarks(bookId, mutator) {
-          const cur = await this.getBookmarks(bookId);
-          const next = mutator(cur);
-          if (next !== false) saveCalls.push({ bookId, next });
-          return next === false ? cur : next;
+        async putBookmark(bookId, rec) {
+          saveCalls.push({ bookId, rec });
+          return rec;
+        },
+        async deleteBookmark(bookId, targetId) {
+          saveCalls.push({ bookId, targetId });
+          return true;
         },
         subscribeSync: () => () => {}
       }

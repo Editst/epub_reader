@@ -731,4 +731,29 @@ body {
   z-index: 2;
 }
 
+@media (max-width: 760px) {
+  .app-container {
+    padding: 0 16px;
+  }
+
+  .home-header {
+    height: auto;
+    min-height: var(--header-height);
+    padding: 12px 0;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 24px;
+  }
+
+  .header-left {
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .header-right {
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+}
+
 

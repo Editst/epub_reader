@@ -156,7 +156,6 @@
     let openBookQueue = Promise.resolve();
     let openPendingCount = 0;
     let appliedLayout = null;
-    let rendererOffs = [];
     let bookAbort = null;
     const lifecycleAbortWaiters = new Set();
 
@@ -220,17 +219,6 @@
       return data;
     }
 
-    function _clearRendererSubscriptions() {
-      while (rendererOffs.length > 0) {
-        const off = rendererOffs.pop();
-        try {
-          if (typeof off === 'function') off();
-        } catch (e) {
-          console.warn('[Runtime] renderer unsubscribe failed:', e);
-        }
-      }
-    }
-
     function _destroyActiveBookResources() {
       if (typeof ui.cancelReflow === 'function') ui.cancelReflow();
       appliedLayout = null;
@@ -238,7 +226,6 @@
         try { bookAbort.abort(); } catch (e) { console.warn('[Runtime] bookAbort failed:', e); }
         bookAbort = null;
       }
-      _clearRendererSubscriptions();
       try {
         moduleLifecycle.unmount();
       } catch (e) {
@@ -250,6 +237,25 @@
       if (state.book && typeof state.book.destroy === 'function') {
         try { state.book.destroy(); } catch (e) { console.warn('[Runtime] book destroy failed:', e); }
       }
+    }
+
+    function _clearActiveBookState() {
+      if (persistence && typeof persistence.stopReadingTimer === 'function') {
+        persistence.stopReadingTimer(true);
+      }
+      if (persistence && typeof persistence.clearAnchorCache === 'function') {
+        persistence.clearAnchorCache();
+      }
+      _destroyActiveBookResources();
+
+      state.book = null;
+      state.renderer = null;
+      state.currentBookId = '';
+      state.currentFileName = '';
+      state.isBookLoaded = false;
+      state.isLayoutStable = false;
+      state.navLock = false;
+      resetReadingSession(state);
     }
 
     async function _teardownActiveBookForReplacement() {
@@ -287,23 +293,7 @@
         }
       }
 
-      if (persistence && typeof persistence.stopReadingTimer === 'function') {
-        persistence.stopReadingTimer(true);
-      }
-      if (persistence && typeof persistence.clearAnchorCache === 'function') {
-        persistence.clearAnchorCache();
-      }
-
-      _destroyActiveBookResources();
-
-      state.book = null;
-      state.renderer = null;
-      state.currentBookId = '';
-      state.currentFileName = '';
-      state.isBookLoaded = false;
-      state.isLayoutStable = false;
-      state.navLock = false;
-      resetReadingSession(state);
+      _clearActiveBookState();
     }
 
     function _resolveInitialTarget(book, targetArg, savedPos) {
@@ -410,88 +400,83 @@
       bookAbort = typeof AbortController === 'function' ? new AbortController() : null;
       const bookSigOpt = bookAbort ? { signal: bookAbort.signal } : undefined;
 
-      rendererOffs.push(
-        renderer.on('relocated', (loc) => persistence.onRelocated(loc), bookSigOpt),
-        renderer.on('link-click', (payload) => {
-          const { href, element, sourceSpineIndex } = payload || {};
-          if (_hooks.tryHandleLinkClick?.(payload)) {
+      renderer.on('relocated', (loc) => persistence.onRelocated(loc), bookSigOpt);
+      renderer.on('link-click', (payload) => {
+        const { href, sourceSpineIndex } = payload || {};
+        if (_hooks.tryHandleLinkClick?.(payload)) {
+          return;
+        }
+        if (!href) return;
+        const baseZip = Number.isInteger(sourceSpineIndex) && state.book?.spine?.[sourceSpineIndex]?.zipPath
+          ? state.book.spine[sourceSpineIndex].zipPath
+          : '';
+        if (baseZip && typeof state.book?.resolveHref === 'function') {
+          const resolved = state.book.resolveHref(baseZip, href);
+          if (resolved && resolved.spineIndex >= 0) {
+            navigateTo({ spineIndex: resolved.spineIndex, fragment: resolved.fragment });
             return;
           }
-          if (element && typeof element.hasAttribute === 'function' && element.hasAttribute('data-footnote-href')) {
+        }
+        navigateTo(href);
+      }, bookSigOpt);
+      renderer.on('keydown', (e) => {
+        persistence.ensureReadingTimer?.();
+        if (typeof document.querySelector === 'function' && document.querySelector('dialog[open]')) return;
+        const key = String(e?.key || '').toLowerCase();
+        if (key === 't' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          if (typeof Utils === 'undefined' || !Utils.isEditableTarget?.(e.target)) {
+            e.preventDefault?.();
+            _hooks.toggleToc?.();
             return;
           }
-          if (!href) return;
-          const baseZip = Number.isInteger(sourceSpineIndex) && state.book?.spine?.[sourceSpineIndex]?.zipPath
-            ? state.book.spine[sourceSpineIndex].zipPath
-            : '';
-          if (baseZip && typeof state.book?.resolveHref === 'function') {
-            const resolved = state.book.resolveHref(baseZip, href);
-            if (resolved && resolved.spineIndex >= 0) {
-              navigateTo({ spineIndex: resolved.spineIndex, fragment: resolved.fragment });
-              return;
-            }
+        }
+        if (key === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          if (typeof Utils === 'undefined' || !Utils.isEditableTarget?.(e.target)) {
+            e.preventDefault?.();
+            _hooks.toggleSearch?.();
+            return;
           }
-          navigateTo(href);
-        }, bookSigOpt),
-        renderer.on('keydown', (e) => {
+        }
+        if (typeof ui.handleKeyNav === 'function') ui.handleKeyNav(e);
+      }, bookSigOpt);
+      renderer.on('wheel', (() => {
+        let lastWheelNavAt = 0;
+        return ({ deltaX = 0, deltaY = 0 } = {}) => {
           persistence.ensureReadingTimer?.();
-          if (typeof document.querySelector === 'function' && document.querySelector('dialog[open]')) return;
-          const key = String(e?.key || '').toLowerCase();
-          if (key === 't' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-            if (typeof Utils === 'undefined' || !Utils.isEditableTarget?.(e.target)) {
-              e.preventDefault?.();
-              _hooks.toggleToc?.();
-              return;
-            }
-          }
-          if (key === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-            if (typeof Utils === 'undefined' || !Utils.isEditableTarget?.(e.target)) {
-              e.preventDefault?.();
-              _hooks.toggleSearch?.();
-              return;
-            }
-          }
-          if (typeof ui.handleKeyNav === 'function') ui.handleKeyNav(e);
-        }, bookSigOpt),
-        renderer.on('wheel', (() => {
-          let lastWheelNavAt = 0;
-          return ({ deltaX = 0, deltaY = 0 } = {}) => {
-            persistence.ensureReadingTimer?.();
-            if (state.prefs.layout === 'scrolled') return;
-            const absX = Math.abs(deltaX);
-            const absY = Math.abs(deltaY);
-            if (Math.max(absX, absY) < 8) return;
-            const now = Date.now();
-            if (now - lastWheelNavAt < 180) return;
-            lastWheelNavAt = now;
-            const isVert = state.book?.metadata?.writingMode === 'vertical-rl';
-            const forward = absY >= absX
-              ? deltaY > 0
-              : (isVert ? deltaX < 0 : deltaX > 0);
-            if (forward) next();
-            else prev();
-          };
-        })(), bookSigOpt),
-        renderer.on('blank-click', () => {
-          persistence.ensureReadingTimer?.();
-          if (typeof ui.hasAnyPanelOpen === 'function' && ui.hasAnyPanelOpen()) {
-            ui.closeAllPanels?.();
-          }
-        }, bookSigOpt),
-        renderer.on('selected', () => {
-          persistence.ensureReadingTimer?.();
-        }, bookSigOpt),
-        renderer.on('scroll-activity', () => {
-          persistence.ensureReadingTimer?.();
-        }, bookSigOpt),
-        renderer.on('external-link-click', ({ href } = {}) => {
-          if (typeof href !== 'string') return;
-          const trimmed = href.trim();
-          if (/^(?:https?:|mailto:)/i.test(trimmed) && typeof window !== 'undefined' && typeof window.open === 'function') {
-            window.open(trimmed, '_blank', 'noopener,noreferrer');
-          }
-        }, bookSigOpt)
-      );
+          if (state.prefs.layout === 'scrolled') return;
+          const absX = Math.abs(deltaX);
+          const absY = Math.abs(deltaY);
+          if (Math.max(absX, absY) < 8) return;
+          const now = Date.now();
+          if (now - lastWheelNavAt < 180) return;
+          lastWheelNavAt = now;
+          const isVert = state.book?.metadata?.writingMode === 'vertical-rl';
+          const forward = absY >= absX
+            ? deltaY > 0
+            : (isVert ? deltaX < 0 : deltaX > 0);
+          if (forward) next();
+          else prev();
+        };
+      })(), bookSigOpt);
+      renderer.on('blank-click', () => {
+        persistence.ensureReadingTimer?.();
+        if (typeof ui.hasAnyPanelOpen === 'function' && ui.hasAnyPanelOpen()) {
+          ui.closeAllPanels?.();
+        }
+      }, bookSigOpt);
+      renderer.on('selected', () => {
+        persistence.ensureReadingTimer?.();
+      }, bookSigOpt);
+      renderer.on('scroll-activity', () => {
+        persistence.ensureReadingTimer?.();
+      }, bookSigOpt);
+      renderer.on('external-link-click', ({ href } = {}) => {
+        if (typeof href !== 'string') return;
+        const trimmed = href.trim();
+        if (/^(?:https?:|mailto:)/i.test(trimmed) && typeof window !== 'undefined' && typeof window.open === 'function') {
+          window.open(trimmed, '_blank', 'noopener,noreferrer');
+        }
+      }, bookSigOpt);
 
       moduleLifecycle.mount({
         book: state.book,
@@ -1029,22 +1014,7 @@
       _bumpLifecycle();
       layoutSeq++;
       navigationSeq++;
-      if (persistence && typeof persistence.stopReadingTimer === 'function') {
-        persistence.stopReadingTimer(true);
-      }
-      if (persistence && typeof persistence.clearAnchorCache === 'function') {
-        persistence.clearAnchorCache();
-      }
-      _destroyActiveBookResources();
-
-      state.book = null;
-      state.renderer = null;
-      state.currentBookId = '';
-      state.currentFileName = '';
-      state.isBookLoaded = false;
-      state.isLayoutStable = false;
-      state.navLock = false;
-      resetReadingSession(state);
+      _clearActiveBookState();
       return true;
     }
 
@@ -1053,22 +1023,7 @@
       _bumpLifecycle();
       layoutSeq++;
       navigationSeq++;
-      if (persistence && typeof persistence.stopReadingTimer === 'function') {
-        persistence.stopReadingTimer(true);
-      }
-      if (persistence && typeof persistence.clearAnchorCache === 'function') {
-        persistence.clearAnchorCache();
-      }
-      _destroyActiveBookResources();
-
-      state.book = null;
-      state.renderer = null;
-      state.currentBookId = '';
-      state.currentFileName = '';
-      state.isBookLoaded = false;
-      state.isLayoutStable = false;
-      state.navLock = false;
-      resetReadingSession(state);
+      _clearActiveBookState();
     }
 
     return {

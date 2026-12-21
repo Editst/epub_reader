@@ -19,6 +19,7 @@ const {
 } = require('../../fixtures/epub_fixtures');
 
 loadWindowScript(path.resolve('src/utils/utils.js'));
+loadWindowScript(path.resolve('src/engine/epub-sanitizer.js'));
 loadWindowScript(path.resolve('src/engine/epub-zip.js'));
 loadWindowScript(path.resolve('src/engine/epub-book.js'));
 

@@ -47,23 +47,13 @@
           if (bookId !== this.bookId) return;
           try {
             const epoch = this.bookEpoch || this._getBookEpoch?.() || undefined;
-            let bms = null;
-            if (typeof EpubStorage.deleteBookmark === 'function') {
-              const ok = await EpubStorage.deleteBookmark(bookId, id, epoch);
-              if (bookId !== this.bookId || !ok) return;
-              const base = (this._cachedBookmarks !== null && this._cachedBookId === bookId)
-                ? this._cachedBookmarks
-                : (await EpubStorage.getBookmarks(bookId) || []);
-              if (bookId !== this.bookId) return;
-              bms = base.filter((b) => b.id !== id);
-            } else {
-              bms = await EpubStorage.updateBookmarks(
-                bookId,
-                (current) => (bookId === this.bookId ? current.filter((b) => b.id !== id) : false),
-                epoch
-              );
-              if (bookId !== this.bookId || !Array.isArray(bms)) return;
-            }
+            const ok = await EpubStorage.deleteBookmark(bookId, id, epoch);
+            if (bookId !== this.bookId || !ok) return;
+            const base = (this._cachedBookmarks !== null && this._cachedBookId === bookId)
+              ? this._cachedBookmarks
+              : (await EpubStorage.getBookmarks(bookId) || []);
+            if (bookId !== this.bookId) return;
+            const bms = base.filter((b) => b.id !== id);
             this._cachedBookId = bookId;
             this._cachedBookmarks = bms.slice();
             this.renderList(bms);
@@ -113,13 +103,14 @@
         this._syncUnsub = null;
       }
       if (typeof EpubStorage !== 'undefined' && typeof EpubStorage.subscribeSync === 'function') {
+        const syncOpts = context.signal ? { signal: context.signal } : undefined;
         this._syncUnsub = EpubStorage.subscribeSync((msg) => {
           if (msg && msg.type === 'bookmarks' && (msg.bookId === '*' || (msg.bookId && msg.bookId === this.bookId))) {
             this._syncFromStorage().catch((err) => {
               console.warn('[Bookmarks] cross-tab sync failed:', err);
             });
           }
-        });
+        }, syncOpts);
       }
     },
 
@@ -203,57 +194,33 @@
         const safeProgress = progressPercent === null ? 0 : progressPercent;
         try {
           const epoch = this.bookEpoch || this._getBookEpoch?.() || undefined;
-          let bookmarks = null;
-          if (typeof EpubStorage.putBookmark === 'function' && typeof EpubStorage.deleteBookmark === 'function') {
-            const base = (this._cachedBookmarks !== null && this._cachedBookId === bookId)
-              ? this._cachedBookmarks.slice()
-              : ((await EpubStorage.getBookmarks(bookId)) || []).slice();
-            if (bookId !== this.bookId) return;
-            const existing = this._findBookmarkIndex(base, anchor, chapterName, progressPercent, resolvedSpine);
-            if (existing >= 0) {
-              const targetId = base[existing].id;
-              const ok = await EpubStorage.deleteBookmark(bookId, targetId, epoch);
-              if (bookId !== this.bookId || !ok) return;
-              base.splice(existing, 1);
-            } else {
-              const rec = {
-                id: anchor,
-                s: parsed ? parsed.s : 0,
-                o: parsed ? parsed.o : 0,
-                chapter: chapterName,
-                progress: safeProgress,
-                timestamp: Date.now()
-              };
-              const saved = await EpubStorage.putBookmark(bookId, rec, epoch);
-              if (bookId !== this.bookId || !saved) return;
-              base.push(saved);
-              base.sort((a, b) => a.progress - b.progress);
-            }
-            bookmarks = base;
+          const base = (this._cachedBookmarks !== null && this._cachedBookId === bookId)
+            ? this._cachedBookmarks.slice()
+            : ((await EpubStorage.getBookmarks(bookId)) || []).slice();
+          if (bookId !== this.bookId) return;
+          const existing = this._findBookmarkIndex(base, anchor, chapterName, progressPercent, resolvedSpine);
+          if (existing >= 0) {
+            const targetId = base[existing].id;
+            const ok = await EpubStorage.deleteBookmark(bookId, targetId, epoch);
+            if (bookId !== this.bookId || !ok) return;
+            base.splice(existing, 1);
           } else {
-            bookmarks = await EpubStorage.updateBookmarks(bookId, (current) => {
-              if (bookId !== this.bookId) return false;
-              const existing = this._findBookmarkIndex(current, anchor, chapterName, progressPercent, resolvedSpine);
-              if (existing >= 0) {
-                current.splice(existing, 1);
-              } else {
-                current.push({
-                  id: anchor,
-                  s: parsed ? parsed.s : 0,
-                  o: parsed ? parsed.o : 0,
-                  chapter: chapterName,
-                  progress: safeProgress,
-                  timestamp: Date.now()
-                });
-                current.sort((a, b) => a.progress - b.progress);
-              }
-              return current;
-            }, epoch);
-            if (bookId !== this.bookId || !Array.isArray(bookmarks)) return;
+            const rec = {
+              id: anchor,
+              s: parsed ? parsed.s : 0,
+              o: parsed ? parsed.o : 0,
+              chapter: chapterName,
+              progress: safeProgress,
+              timestamp: Date.now()
+            };
+            const saved = await EpubStorage.putBookmark(bookId, rec, epoch);
+            if (bookId !== this.bookId || !saved) return;
+            base.push(typeof saved === 'object' && saved ? saved : rec);
+            base.sort((a, b) => a.progress - b.progress);
           }
           this._cachedBookId = bookId;
-          this._cachedBookmarks = bookmarks.slice();
-          this.renderList(bookmarks);
+          this._cachedBookmarks = base.slice();
+          this.renderList(base);
         } catch (err) {
           console.warn('[Bookmarks] toggle bookmark failed:', err);
         }
@@ -342,7 +309,11 @@
       } else {
         if (this.panelController) this.panelController.openExclusivePanel(this.panel);
         else this.panel?.classList.add('open');
-        this._loadBookmarksSafely();
+        if (this._cachedBookmarks !== null && this._cachedBookId === this.bookId) {
+          this.renderList(this._cachedBookmarks);
+        } else {
+          this._loadBookmarksSafely();
+        }
       }
     },
 

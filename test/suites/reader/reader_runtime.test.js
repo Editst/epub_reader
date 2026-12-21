@@ -58,7 +58,8 @@ function createHarness(overrides = {}) {
     moduleLifecycle,
     featureHooks: {
       toggleToc: () => global.TOC?.toggle?.(),
-      toggleSearch: () => global.Search?.togglePanel?.()
+      toggleSearch: () => global.Search?.togglePanel?.(),
+      ...(overrides.featureHooks || {})
     }
   });
   return { state, ui, persistence, moduleLifecycle, runtime };
@@ -190,6 +191,9 @@ test.describe('ReaderRuntime', () => {
           order.push('modules.mount');
           moduleLifecycle.mounts.push(ctx);
         }
+      },
+      featureHooks: {
+        tryHandleLinkClick: (payload) => payload?.href === '#fn1'
       }
     });
 

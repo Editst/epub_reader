@@ -34,6 +34,7 @@
   let _boundDocument = null;
   let _keydownHandler = null;
   let _isKeyDownBound = false;
+  let _resultDataMap = new WeakMap();
 
   function _buildExcerptParts(text, index, matchLen) {
     if (text.length < 150) {
@@ -78,6 +79,21 @@
 
     document.getElementById('btn-search')?.addEventListener('click', togglePanel);
     document.getElementById('btn-search-close')?.addEventListener('click', closePanel);
+
+    const activateDelegated = (itemEl) => {
+      const payload = _resultDataMap.get(itemEl);
+      if (!payload || payload.searchId !== currentSearchId || payload.activeBook !== book) return;
+      resultsList?.querySelector('.search-result-item.active')?.classList.remove('active');
+      itemEl.classList.add('active');
+      navigateTo(payload.target);
+    };
+    Utils.delegate(resultsList, 'click', '.search-result-item', (_e, itemEl) => activateDelegated(itemEl));
+    Utils.delegate(resultsList, 'keydown', '.search-result-item', (e, itemEl) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        activateDelegated(itemEl);
+      }
+    });
 
     if (searchBtn && searchInput) {
       searchBtn.addEventListener('click', () => {
@@ -176,12 +192,15 @@
     navigate = null;
   }
 
-  async function doSearch(query) {
-    if (!book || !query || typeof query !== 'string' || !query.trim()) return;
+  async function doSearch(rawQuery) {
+    if (!book || !rawQuery || typeof rawQuery !== 'string') return;
+    const query = rawQuery.trim();
+    if (!query) return;
 
     const searchId = ++currentSearchId;
     const activeBook = book;
     isSearching = true;
+    _resultDataMap = new WeakMap();
     if (resultsList?.children?.length > 0) clearSearchHighlight();
     if (resultsList) resultsList.innerHTML = '';
     if (statusEl) {
@@ -321,24 +340,16 @@
       }
       itemEl.appendChild(textEl);
 
-      const activateResult = () => {
-        if (searchId !== currentSearchId || activeBook !== book) return;
-        resultsList.querySelector('.search-result-item.active')?.classList.remove('active');
-        itemEl.classList.add('active');
-        navigateTo({
+      _resultDataMap.set(itemEl, {
+        searchId,
+        activeBook,
+        target: {
           spineIndex: res.spineIndex,
           searchQuery: res.query,
           occurrenceIndex: res.occurrenceIndex,
           text: res.text,
           prefix: res.prefix,
           suffix: res.suffix
-        });
-      };
-      itemEl.addEventListener('click', activateResult);
-      itemEl.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          activateResult();
         }
       });
 

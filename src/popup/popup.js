@@ -73,7 +73,6 @@ document.addEventListener('DOMContentLoaded', () => {
         .catch((err) => {
           console.warn('[Popup] remove recent book failed:', err);
           if (typeof Utils !== 'undefined' && typeof Utils.showToast === 'function') Utils.showToast('删除失败，请重试', 'error');
-          else if (typeof alert === 'function') alert('删除失败，请重试');
         })
         .finally(() => {
           removingBookIds.delete(bookId);
@@ -113,14 +112,17 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   function applyPopupTheme(prefs) {
-    const raw = prefs?.homeTheme || prefs?.theme || '';
-    const isLight = raw === 'light' || raw === 'sepia' || raw === 'green';
-    const isDark = raw === 'dark';
     let resolved = 'dark';
-    if (isLight) resolved = 'light';
-    else if (isDark) resolved = 'dark';
-    else if (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: light)').matches) {
+    if (prefs?.homeTheme === 'light' || prefs?.homeTheme === 'dark') {
+      resolved = prefs.homeTheme;
+    } else if (prefs?.theme === 'light' || prefs?.theme === 'sepia' || prefs?.theme === 'green') {
       resolved = 'light';
+    } else if (prefs?.theme === 'dark') {
+      resolved = 'dark';
+    } else if (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: light)').matches) {
+      resolved = 'light';
+    } else if (typeof Utils !== 'undefined' && typeof Utils.resolveHomeTheme === 'function' && prefs?.theme) {
+      resolved = Utils.resolveHomeTheme(prefs);
     }
     if (document.documentElement) {
       if (document.documentElement.dataset) document.documentElement.dataset.theme = resolved;

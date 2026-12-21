@@ -112,7 +112,7 @@ html, body {
   width: 48px;
   height: 48px;
   border: 3px solid rgba(128, 128, 128, 0.2);
-  border-top-color: #e94560;
+  border-top-color: var(--text-accent, #c82342);
   border-radius: 50%;
   animation: spin 0.8s linear infinite;
 }
@@ -721,7 +721,7 @@ html, body {
 }
 
 .reader-error-detail {
-  color: #e94560;
+  color: var(--text-accent, #c82342);
   text-align: center;
   max-width: 80%;
   margin-bottom: 20px;
@@ -838,8 +838,17 @@ html, body {
 }
 
 /* --- Image Viewer --- */
+dialog.image-viewer-overlay {
+  border: none;
+  padding: 0;
+  color: inherit;
+  max-width: none;
+  max-height: none;
+}
+
+dialog.image-viewer-overlay:not([open]).is-hidden,
 .image-viewer-overlay.is-hidden {
-  display: none;
+  display: none !important;
 }
 
 .image-viewer-overlay {
@@ -958,6 +967,16 @@ html, body {
 }
 
 /* --- Annotation Popup --- */
+dialog.annotation-popup {
+  padding: 0;
+  margin: 0;
+  color: inherit;
+}
+
+dialog.annotation-popup::backdrop {
+  background: var(--bg-overlay, rgba(0, 0, 0, 0.4));
+}
+
 .annotation-popup {
   position: fixed;
   top: 50%;
@@ -1137,7 +1156,7 @@ html, body {
   width: 24px;
   height: 24px;
   border: none;
-  background: rgba(255,255,255,0.1);
+  background: var(--bg-hover, rgba(128, 128, 128, 0.14));
   border-radius: 50%;
   color: var(--text-muted);
   cursor: pointer;
@@ -1149,12 +1168,13 @@ html, body {
   flex-shrink: 0;
 }
 
-.bookmark-item:hover .bookmark-item-remove {
+.bookmark-item:hover .bookmark-item-remove,
+.bookmark-item:focus-within .bookmark-item-remove {
   opacity: 1;
 }
 
 .bookmark-item-remove:hover {
-  background: rgba(233, 69, 96, 0.2);
+  background: color-mix(in srgb, var(--text-accent) 18%, transparent);
   color: var(--text-accent);
 }
 

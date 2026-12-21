@@ -116,7 +116,10 @@
           el.dataset.href = rawHref;
           const hashIdx = rawHref.indexOf('#');
           const fragment = hashIdx >= 0 ? rawHref.slice(hashIdx + 1) : '';
-          const zipKey = item.zipPath || (hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref);
+          const rawBase = item.zipPath || (hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref);
+          const zipKey = typeof Utils !== 'undefined' && typeof Utils.normalizePath === 'function'
+            ? Utils.normalizePath(rawBase)
+            : rawBase;
           if (zipKey) {
             let list = this._zipPathItemMap.get(zipKey);
             if (!list) {
@@ -135,7 +138,10 @@
       if (!this.container) return;
       const targetStr = String(href || '');
       const hashIdx = targetStr.indexOf('#');
-      const base = hashIdx >= 0 ? targetStr.slice(0, hashIdx) : targetStr;
+      const rawBase = hashIdx >= 0 ? targetStr.slice(0, hashIdx) : targetStr;
+      const base = typeof Utils !== 'undefined' && typeof Utils.normalizePath === 'function'
+        ? Utils.normalizePath(rawBase)
+        : rawBase;
       const targetFragment = hashIdx >= 0 ? targetStr.slice(hashIdx + 1) : '';
       let activeItem = null;
       const candidates = base ? this._zipPathItemMap.get(base) : null;
@@ -182,7 +188,7 @@
         this.sidebar?.classList.add('open');
         this.overlay?.classList.add('visible');
       }
-      const activeItem = this.container?.querySelector('.toc-item.active');
+      const activeItem = this._activeEl || this.container?.querySelector('.toc-item.active');
       if (activeItem && typeof activeItem.scrollIntoView === 'function') {
         activeItem.scrollIntoView({ block: 'nearest' });
       }

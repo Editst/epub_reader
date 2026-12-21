@@ -618,12 +618,26 @@
       _listen(dom.btnPrev, 'click', () => _runtime && _runtime.prev());
       _listen(dom.btnNext, 'click', () => _runtime && _runtime.next());
 
+      let lastOuterWheelNavAt = 0;
       _listen(dom.readerMain, 'wheel', (e) => {
         if (!state.isBookLoaded || !state.renderer) return;
         if (state.prefs.layout === 'scrolled') return;
         e.preventDefault();
         if (!_runtime) return;
-        if (e.deltaY > 0 || e.deltaX > 0) _runtime.next();
+        const deltaX = Number(e.deltaX) || 0;
+        const deltaY = Number(e.deltaY) || 0;
+        const absX = Math.abs(deltaX);
+        const absY = Math.abs(deltaY);
+        if (Math.max(absX, absY) < 8) return;
+        const now = Date.now();
+        if (now - lastOuterWheelNavAt < 180) return;
+        lastOuterWheelNavAt = now;
+        const isVert = state.book?.metadata?.writingMode === 'vertical-rl' ||
+          state.book?.writingMode === 'vertical-rl';
+        const forward = absY >= absX
+          ? deltaY > 0
+          : (isVert ? deltaX < 0 : deltaX > 0);
+        if (forward) _runtime.next();
         else _runtime.prev();
       }, { passive: false });
 
@@ -668,7 +682,15 @@
           e.preventDefault();
           e.stopImmediatePropagation();
           if (!_runtime) return;
-          if (e.key === 'ArrowLeft') _runtime.prev(); else _runtime.next();
+          const isRtlTurn = state.book?.metadata?.writingMode === 'vertical-rl' ||
+            state.book?.metadata?.direction === 'rtl' ||
+            state.book?.writingMode === 'vertical-rl' ||
+            state.book?.direction === 'rtl';
+          if (e.key === 'ArrowLeft') {
+            if (isRtlTurn) _runtime.next(); else _runtime.prev();
+          } else {
+            if (isRtlTurn) _runtime.prev(); else _runtime.next();
+          }
         }
       });
     }
@@ -740,8 +762,6 @@
     }
 
     function bindTypography() {
-      if (!dom.fontSizeSlider) return;
-
       _listen(dom.fontSizeSlider, 'input', (e) => {
         const size = PREF_SCHEMA.fontSize.sanitize(Number(e.target.value));
         e.target.value = size;

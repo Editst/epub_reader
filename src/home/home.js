@@ -159,35 +159,40 @@ document.addEventListener('DOMContentLoaded', async () => {
         await EpubStorage.removeBook(bookId);
       } catch (err) {
         console.warn('[Home] remove book failed:', err);
-        showToast('删除失败，请重试');
+        showToast('删除失败，请重试', 'error');
       } finally {
         _removingBookIds.delete(bookId);
         deleteBtn.disabled = false;
-        _cachedRawHighlights = null;
-        _cachedShelfBooks = null;
-        await loadBookshelfSafely();
-        if (document.getElementById('pane-annotations')?.classList.contains('active')) {
-          const activeFilter = document.querySelector('.filter-btn.active');
-          await loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
-        } else {
-          _annotationsLoaded = false;
-        }
+        await invalidateAndRefresh();
       }
       return;
     }
 
     const card = e.target.closest('.book-card');
     if (card && card.dataset?.bookId) {
-      if (card.dataset.evicted === 'true') {
-        const bookLabel = card.dataset.bookLabel || '该书籍';
-        showToast(`《${bookLabel}》文件缓存已清理，请选择原 EPUB 重新导入以恢复阅读进度与笔记`);
-        fileInput?.click();
-        return;
-      }
-      window.location.href = chrome.runtime.getURL('reader/reader.html') + '?bookId=' + encodeURIComponent(card.dataset.bookId);
+      openShelfCard(card);
     }
   }
+  function openShelfCard(card) {
+    if (!card?.dataset?.bookId) return;
+    if (card.dataset.evicted === 'true') {
+      const bookLabel = card.dataset.bookLabel || '该书籍';
+      showToast(`《${bookLabel}》文件缓存已清理，请选择原 EPUB 重新导入以恢复阅读进度与笔记`, 'warn');
+      fileInput?.click();
+      return;
+    }
+    window.location.href = chrome.runtime.getURL('reader/reader.html') + '?bookId=' + encodeURIComponent(card.dataset.bookId);
+  }
   booksContainer?.addEventListener('click', onShelfClick);
+  booksContainer?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.target.closest?.('.book-delete')) return;
+    const card = e.target.closest?.('.book-card');
+    if (card && card.dataset?.bookId) {
+      e.preventDefault();
+      openShelfCard(card);
+    }
+  });
 
   // ── Annotations Event Delegation ─────────────────────────────────────────
 
@@ -205,22 +210,29 @@ document.addEventListener('DOMContentLoaded', async () => {
       const bookId = item?.dataset?.bookId;
       const hlKey = item?.dataset?.hlId;
       const rawTs = item?.dataset?.timestamp || '';
-      if (!bookId || !hlKey) return;
+      const lockKey = `${bookId}\0${hlKey}`;
+      if (!bookId || !hlKey || _removingAnnotationKeys.has(lockKey)) return;
       if (typeof confirm === 'function' && !confirm('确定要删除这条标注吗？')) return;
+      _removingAnnotationKeys.add(lockKey);
+      deleteBtn.disabled = true;
       const prevRenderedCount = Math.max(_renderedAnnotationCount - 1, 0);
       try {
-        await EpubStorage.updateHighlights(bookId, (highlights) =>
-          (highlights || []).filter((h) => {
-            const k = h.id;
-            return !(k === hlKey && (rawTs ? String(h.timestamp ?? '') === String(rawTs) : true));
-          })
-        );
+        if (typeof EpubStorage.deleteHighlight === 'function') {
+          await EpubStorage.deleteHighlight(bookId, hlKey);
+        } else {
+          await EpubStorage.updateHighlights(bookId, (highlights) =>
+            (highlights || []).filter((h) => !(h.id === hlKey && (rawTs ? String(h.timestamp ?? '') === String(rawTs) : true)))
+          );
+        }
         _cachedRawHighlights = null;
         const activeFilter = document.querySelector('.filter-btn.active');
         loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true, prevRenderedCount);
       } catch (err) {
         console.warn('[Home] remove annotation failed:', err);
-        showToast('删除标注失败，请重试');
+        showToast('删除标注失败，请重试', 'error');
+      } finally {
+        _removingAnnotationKeys.delete(lockKey);
+        deleteBtn.disabled = false;
       }
       return;
     }
@@ -513,15 +525,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     } finally {
       _isClearingShelf = false;
       btnClearAll.disabled = false;
-      _cachedRawHighlights = null;
-      _cachedShelfBooks = null;
-      await loadBookshelfSafely();
-      if (document.getElementById('pane-annotations')?.classList.contains('active')) {
-        const activeFilter = document.querySelector('.filter-btn.active');
-        await loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
-      } else {
-        _annotationsLoaded = false;
-      }
+      await invalidateAndRefresh({ shelf: true, annotations: true });
     }
   });
 
@@ -784,13 +788,12 @@ document.addEventListener('DOMContentLoaded', async () => {
           ? await file.text()
           : new TextDecoder().decode(await file.arrayBuffer());
         const summary = await EpubStorage.importBackupJson(rawText);
-        _cachedRawHighlights = null;
-        _cachedShelfBooks = null;
-        _annotationsLoaded = false;
         try {
           const nextPrefs = await EpubStorage.getPreferences();
           if (nextPrefs) {
-            currentTheme = nextPrefs.homeTheme || (nextPrefs.theme === 'dark' ? 'dark' : 'light');
+            currentTheme = typeof Utils !== 'undefined' && typeof Utils.resolveHomeTheme === 'function'
+              ? Utils.resolveHomeTheme(nextPrefs)
+              : (nextPrefs.homeTheme || (nextPrefs.theme === 'dark' ? 'dark' : 'light'));
             currentView = nextPrefs.homeView === 'list' ? 'list' : 'grid';
             setTheme(currentTheme);
             setView(currentView);
@@ -798,12 +801,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         } catch (prefErr) {
           console.warn('[Home] reload prefs after backup restore failed:', prefErr);
         }
-        await loadBookshelfSafely();
-        if (document.getElementById('pane-annotations')?.classList.contains('active')) {
-          const activeFilter = document.querySelector('.filter-btn.active');
-          await loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
-        }
-        showToast(`备份恢复成功（${summary?.booksRestored ?? 0} 本书记录）`);
+        await invalidateAndRefresh({ shelf: true, annotations: true });
+        showToast(`备份恢复成功（${summary?.booksRestored ?? 0} 本书记录）`, 'success');
       } catch (err) {
         console.warn('[Home] import backup failed:', err);
         showToast('备份恢复失败：' + (err?.message || '文件格式无效'));
@@ -825,7 +824,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     console.warn('[Home] get preferences failed:', err);
   }
   if (!_userChangedTheme) {
-    currentTheme = currentPrefs.homeTheme || (currentPrefs.theme === 'dark' ? 'dark' : 'light');
+    currentTheme = typeof Utils !== 'undefined' && typeof Utils.resolveHomeTheme === 'function'
+      ? Utils.resolveHomeTheme(currentPrefs)
+      : (currentPrefs.homeTheme || (currentPrefs.theme === 'dark' ? 'dark' : 'light'));
     setTheme(currentTheme);
   }
   if (!_userChangedView) {
@@ -833,31 +834,43 @@ document.addEventListener('DOMContentLoaded', async () => {
     setView(currentView);
   }
 
+  async function invalidateAndRefresh({ shelf = true, annotations = true } = {}) {
+    if (annotations) _cachedRawHighlights = null;
+    if (shelf) _cachedShelfBooks = null;
+    if (shelf) await loadBookshelfSafely();
+    if (annotations) {
+      if (document.getElementById('pane-annotations')?.classList.contains('active')) {
+        const activeFilter = document.querySelector('.filter-btn.active');
+        await loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
+      } else {
+        _annotationsLoaded = false;
+      }
+    }
+  }
+
   await loadBookshelfSafely();
   if (document.getElementById('pane-annotations')?.classList.contains('active')) {
     await loadAnnotationsSafely('all');
   }
 
-  let _needsRefresh = false;
+  let _needsRefreshShelf = false;
+  let _needsRefreshAnnotations = false;
   let _syncRefreshTimer = null;
   let _unsubscribeSync = null;
 
-  function _scheduleSyncRefresh() {
-    _cachedRawHighlights = null;
-    _cachedShelfBooks = null;
+  function _scheduleSyncRefresh(opts = { shelf: true, annotations: true }) {
+    if (opts.shelf) _needsRefreshShelf = true;
+    if (opts.annotations) _needsRefreshAnnotations = true;
     if (_syncRefreshTimer !== null) {
       clearTimeout(_syncRefreshTimer);
     }
     _syncRefreshTimer = setTimeout(() => {
       _syncRefreshTimer = null;
-      _needsRefresh = false;
-      loadBookshelfSafely();
-      if (document.getElementById('pane-annotations')?.classList.contains('active')) {
-        const activeFilter = document.querySelector('.filter-btn.active');
-        loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
-      } else {
-        _annotationsLoaded = false;
-      }
+      const doShelf = _needsRefreshShelf;
+      const doAnno = _needsRefreshAnnotations;
+      _needsRefreshShelf = false;
+      _needsRefreshAnnotations = false;
+      invalidateAndRefresh({ shelf: doShelf, annotations: doAnno });
     }, 100);
   }
 
@@ -866,7 +879,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     _unsubscribeSync = EpubStorage.subscribeSync((msg) => {
       if (!msg) return;
       if (msg.type === 'prefs' && msg.prefs) {
-        const nextTheme = msg.prefs.homeTheme || (msg.prefs.theme === 'dark' ? 'dark' : 'light');
+        const nextTheme = typeof Utils !== 'undefined' && typeof Utils.resolveHomeTheme === 'function'
+          ? Utils.resolveHomeTheme(msg.prefs)
+          : (msg.prefs.homeTheme || (msg.prefs.theme === 'dark' ? 'dark' : 'light'));
         if (nextTheme !== currentTheme) {
           currentTheme = nextTheme;
           setTheme(currentTheme);
@@ -877,11 +892,20 @@ document.addEventListener('DOMContentLoaded', async () => {
           setView(currentView);
         }
       }
-      if (msg.type === 'shelf' || msg.type === 'book-deleted' || msg.type === 'highlights' || msg.type === 'cover') {
+      // 按广播消息类型精准局部刷新：高亮变更不再销毁重建整个书架 DOM
+      if (msg.type === 'highlights') {
         if (document.visibilityState === 'visible') {
-          _scheduleSyncRefresh();
+          _scheduleSyncRefresh({ shelf: false, annotations: true });
         } else {
-          _needsRefresh = true;
+          _needsRefreshAnnotations = true;
+        }
+      } else if (msg.type === 'shelf' || msg.type === 'book-deleted' || msg.type === 'cover') {
+        const opts = { shelf: true, annotations: msg.type !== 'cover' };
+        if (document.visibilityState === 'visible') {
+          _scheduleSyncRefresh(opts);
+        } else {
+          _needsRefreshShelf = true;
+          if (opts.annotations) _needsRefreshAnnotations = true;
         }
       }
     });
@@ -902,31 +926,18 @@ document.addEventListener('DOMContentLoaded', async () => {
   window.addEventListener('pageshow', (e) => {
     if (e?.persisted) {
       _attachSyncSubscription();
-      _cachedRawHighlights = null;
-      _cachedShelfBooks = null;
-      loadBookshelfSafely();
-      if (document.getElementById('pane-annotations')?.classList.contains('active')) {
-        const activeFilter = document.querySelector('.filter-btn.active');
-        loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
-      } else {
-        _annotationsLoaded = false;
-      }
+      invalidateAndRefresh({ shelf: true, annotations: true });
     }
   });
 
   document.addEventListener('visibilitychange', () => {
     const hasPending = typeof EpubStorage.hasPendingFlushes === 'function' && EpubStorage.hasPendingFlushes();
-    if (document.visibilityState === 'visible' && (_needsRefresh || hasPending)) {
-      _needsRefresh = false;
-      _cachedRawHighlights = null;
-      _cachedShelfBooks = null;
-      loadBookshelfSafely();
-      if (document.getElementById('pane-annotations')?.classList.contains('active')) {
-        const activeFilter = document.querySelector('.filter-btn.active');
-        loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true);
-      } else {
-        _annotationsLoaded = false;
-      }
+    if (document.visibilityState === 'visible' && (_needsRefreshShelf || _needsRefreshAnnotations || hasPending)) {
+      const doShelf = _needsRefreshShelf || hasPending;
+      const doAnno = _needsRefreshAnnotations || hasPending;
+      _needsRefreshShelf = false;
+      _needsRefreshAnnotations = false;
+      invalidateAndRefresh({ shelf: doShelf, annotations: doAnno });
     }
   });
 });

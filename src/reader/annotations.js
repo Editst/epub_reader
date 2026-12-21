@@ -55,15 +55,9 @@ const _RE = Object.freeze({
   backlinkCls     : /\b(backlink|footnote-backref|back[-_]?ref|noteref[-_]?back|fn[-_]?back|return[-_]?link)\b/i,
   backlinkFrag    : /^#(backref|back_ref|fnref|noteref|src_|return)/i,
   backlinkGlyph   : /^[↩←⏎↲↑\u21A9\u2190^]$/,
-  backlinkWord    : /^(\[back\]|返回|回到正文|跳回|back|return)$/i,
-
-  // ── Popup content cleanup ─────────────────────────────────────────────────
-  cleanBackref    : /<a[^>]*class="[^"]*\bfootnote-backref\b[^"]*"[^>]*>[\s\S]*?<\/a>/gi,
-  cleanFnref      : /<a[^>]*href="#(fnref|noteref|backref)[^"]*"[^>]*>[\s\S]*?<\/a>/gi,
+  backlinkWord    : /^(\[back\]|返回|回到正文|跳回|back|return)$/i
 });
 
-const _FN_DATA_ATTR = 'data-footnote-href';
-const _FN_CSS_CLASS = '__epub-fn-ref';
 const _BLOCK_TAGS = new Set([
   'p', 'div', 'li', 'aside', 'section', 'blockquote',
   'dd', 'dt', 'figure', 'figcaption', 'article'
@@ -312,7 +306,6 @@ function _checkFootnoteTextSignals(link, ctx, signals) {
   if (_RE.navCls.test(cls)) return false;
   if (text.length > 6 && _RE.chapterText.test(text)) return false;
   if (_RE.structFragNeg.test(fragment)) return false;
-  if (ctx.hasFootnoteSections && ctx.footnoteSectionNodes.has(link)) return false;
   if (_isIsolatedSourceLink(link, text)) return false;
   if (_isFourDigitNumberMarker(text)) return false;
 
@@ -397,25 +390,32 @@ function _isIsolatedSourceLink(link, text) {
 }
 
 function _sanitizePopupHtml(html) {
-  const stripped = String(html || '')
-    .replace(_RE.cleanBackref, '')
-    .replace(_RE.cleanFnref, '');
-
+  const raw = String(html || '');
   const template = document.createElement('template');
   if (!template || !('innerHTML' in template) || !template.content) {
     const p = document.createElement('p');
-    p.textContent = _stripHtmlToText(stripped);
+    p.textContent = _stripHtmlToText(raw);
     return p;
   }
 
   if (typeof Utils === 'undefined' || typeof Utils.sanitizeSubtree !== 'function') {
     const p = document.createElement('p');
-    p.textContent = _stripHtmlToText(stripped);
+    p.textContent = _stripHtmlToText(raw);
     return p;
   }
 
-  template.innerHTML = stripped;
+  template.innerHTML = raw;
   const root = template.content;
+  // 直接基于解析后的 DOM 移除脚注内回链，替代易碎正则 cleanBackref/cleanFnref
+  if (typeof root.querySelectorAll === 'function') {
+    for (const a of Array.from(root.querySelectorAll('a'))) {
+      const cls = a.getAttribute?.('class') || a.className || '';
+      const href = a.getAttribute?.('href') || '';
+      if (/\bfootnote-backref\b/i.test(cls) || /^#(fnref|noteref|backref)/i.test(href)) {
+        a.remove?.();
+      }
+    }
+  }
   Utils.sanitizeSubtree(root, 'footnote');
   return root.nodeType === 11 ? root : template.innerHTML;
 }
@@ -639,12 +639,8 @@ const Annotations = {
     const queryRoot = typeof doc?.querySelectorAll === 'function' ? doc : root;
     const ctx = {
       doc,
-      isGlobalTocDoc       : false,   // whole spine item is a nav/TOC file
-      hasNavBlocks         : false,   // document contains <nav> elements
-      tocLinkNodes         : new WeakSet(),
-      hasTocLinks          : false,
-      footnoteSectionNodes : new WeakSet(),  // links inside epub:type footnote sections
-      hasFootnoteSections  : false,
+      isGlobalTocDoc       : false,
+      hasNavBlocks         : false,
       currentSpineIndex    : -1,
       currentSpineHref     : '',
       spineIndexesByHref   : new Map(),
@@ -665,57 +661,6 @@ const Annotations = {
     if (ctx.isGlobalTocDoc) return ctx;
 
     ctx.hasNavBlocks = (allNavs && allNavs.length > 0) || !!queryRoot.querySelector?.('nav');
-
-    // Index links inside TOC-like lists so per-link checks are O(1)
-    queryRoot.querySelectorAll('ol, ul').forEach((list) => {
-      if (!this._isTocList(list)) return;
-      const anchors = list.querySelectorAll('a');
-      for (let i = 0; i < anchors.length; i++) {
-        ctx.tocLinkNodes.add(anchors[i]);
-        ctx.hasTocLinks = true;
-      }
-    });
-
-    // Index links inside semantically-marked footnote/endnote sections.
-    // Only present in well-formed EPUB3 books; Calibre books won't populate this.
-    // The structural heuristics in isBackLink/isFootnoteLink cover the Calibre case.
-    try {
-      const fnSectionSel =
-        '.footnotes, .endnotes, ' +
-        'body[name="notes"], body[name="comments"], ' +
-        'body[name="notes"] section, body[name="comments"] section, ' +
-        '[data-body-name="notes"], [data-body-name="comments"], ' +
-        '[data-body-name="notes"] section, [data-body-name="comments"] section, ' +
-        'section[data-body-name="notes"], section[data-body-name="comments"]';
-      const fnSectionList = Array.from(queryRoot.querySelectorAll(fnSectionSel) || []);
-      const nsTokenRe = /\b(?:footnotes|endnotes|footnote)\b/i;
-      // 兼顾 queryRoot 自身（EpubRenderer 会将 <body name="notes"/class="footnotes"/epub:type="endnotes"> 迁移到 sectionEl 自身）
-      if (
-        (typeof queryRoot.matches === 'function' && queryRoot.matches(fnSectionSel)) ||
-        _hasEpubTypeToken(queryRoot, nsTokenRe) ||
-        queryRoot.dataset?.bodyName === 'notes' ||
-        queryRoot.dataset?.bodyName === 'comments'
-      ) {
-        fnSectionList.push(queryRoot);
-      }
-      const allEls = queryRoot.querySelectorAll('*') || [];
-      for (let i = 0; i < allEls.length; i++) {
-        const el = allEls[i];
-        if (_hasEpubTypeToken(el, nsTokenRe)) {
-          fnSectionList.push(el);
-        }
-      }
-      for (let i = 0; i < fnSectionList.length; i++) {
-        const anchors = fnSectionList[i].querySelectorAll('a[href]');
-        for (let j = 0; j < anchors.length; j++) {
-          ctx.footnoteSectionNodes.add(anchors[j]);
-          ctx.hasFootnoteSections = true;
-        }
-      }
-    } catch (err) {
-      console.warn('[Annotations] _buildSectionContext scan error:', err);
-    }
-
     return ctx;
   },
 
@@ -805,7 +750,7 @@ const Annotations = {
       if (!_hasSup(link)) {
         const block = link.closest('p, li, div, dd, td') || link.parentElement;
         if (block) {
-          const blockText = block.textContent.trim();
+          const blockText = String(block.textContent || '').trim();
           if (blockText.startsWith(text) && blockText.length > text.length + 3) return true;
         }
       }
@@ -835,7 +780,15 @@ const Annotations = {
     if (!href) return false;
     if (/^(https?:|mailto:|javascript:|data:|tel:)/i.test(href)) return false;
     if (ctx.isGlobalTocDoc) return false;
-    if (ctx.hasTocLinks && ctx.tocLinkNodes.has(link)) return false;
+    // 点击态 O(depth) TOC 列表与脚注容器判定（替代全章 querySelectorAll('*') 预扫描）
+    const parentList = typeof link.closest === 'function' ? link.closest('ol, ul') : null;
+    if (parentList && this._isTocList(parentList)) return false;
+    if (
+      _isInEpubTypeContainer(link, /\b(?:footnotes|endnotes|footnote)\b/i) ||
+      link.closest?.('.footnotes, .endnotes, [role="doc-footnote"], [role="doc-endnotes"], body[name="notes"], body[name="comments"], [data-body-name="notes"], [data-body-name="comments"]')
+    ) {
+      return false;
+    }
 
     // Stage 1: EPUB3 semantics — trust epub:type and role when present ─────────
     const epubType = link.getAttributeNS('http://www.idpf.org/2007/ops', 'type') ||
@@ -1192,21 +1145,25 @@ const Annotations = {
    */
   _displayContent(html, href, context = this._currentContext(), options = {}) {
     if (!this._isCurrentContext(context) || !this.body || !this.titleEl || !this.popup) return;
-    // EPUB 注释内容来自书籍包内，进入宿主扩展页前必须逐属性清洗，并直接挂载清洗后节点避免二次序列化。
-    const sanitizedNode = _sanitizePopupHtml(html);
-    if (sanitizedNode && typeof sanitizedNode === 'object') {
-      if (typeof this.body.replaceChildren === 'function') {
-        this.body.replaceChildren(sanitizedNode);
-      } else {
-        this.body.innerHTML = '';
-        this.body.appendChild?.(sanitizedNode);
-      }
-    } else {
-      this.body.innerHTML = String(sanitizedNode || '');
-    }
     if (options?.isFallbackHint) {
-      const hintP = this.body.querySelector?.('p');
-      if (hintP && hintP.classList) hintP.classList.add('annotation-fallback-hint');
+      const hintP = document.createElement('p');
+      hintP.className = 'annotation-fallback-hint';
+      hintP.textContent = '点击下方链接查看注释内容';
+      if (typeof this.body.replaceChildren === 'function') this.body.replaceChildren(hintP);
+      else { this.body.innerHTML = ''; this.body.appendChild?.(hintP); }
+    } else {
+      // EPUB 注释内容来自书籍包内，进入宿主扩展页前必须逐属性清洗，并直接挂载清洗后节点避免二次序列化。
+      const sanitizedNode = _sanitizePopupHtml(html);
+      if (sanitizedNode && typeof sanitizedNode === 'object') {
+        if (typeof this.body.replaceChildren === 'function') {
+          this.body.replaceChildren(sanitizedNode);
+        } else {
+          this.body.innerHTML = '';
+          this.body.appendChild?.(sanitizedNode);
+        }
+      } else {
+        this.body.innerHTML = String(sanitizedNode || '');
+      }
     }
 
     this.titleEl.textContent = '注释';
@@ -1284,8 +1241,7 @@ const Annotations = {
   tryHandleLinkClick(payload, mountCtx = this._currentContext()) {
     const element = payload?.element;
     if (!element || !this._isCurrentContext(mountCtx)) return false;
-    const preStampedHref = element.getAttribute?.(_FN_DATA_ATTR);
-    const rawHref = preStampedHref || payload?.href || element.getAttribute?.('href') || '';
+    const rawHref = payload?.href || element.getAttribute?.('href') || '';
     if (!rawHref) return false;
 
     const chapterEl = element.closest?.('.epub-chapter');
@@ -1296,14 +1252,11 @@ const Annotations = {
     const doc = element.ownerDocument;
     const root = chapterEl || doc;
 
-    if (!preStampedHref) {
-      if (!root) return false;
-      const ctx = this._getOrBuildDocContext(root, spineIndex, mountCtx.book || this.book);
-      if (ctx.isGlobalTocDoc) return false;
-      if (this.isBackLink(element, ctx)) return false;
-      if (!this.isFootnoteLink(element, ctx)) return false;
-      element.classList?.add?.(_FN_CSS_CLASS);
-    }
+    if (!root) return false;
+    const ctx = this._getOrBuildDocContext(root, spineIndex, mountCtx.book || this.book);
+    if (ctx.isGlobalTocDoc) return false;
+    if (this.isBackLink(element, ctx)) return false;
+    if (!this.isFootnoteLink(element, ctx)) return false;
 
     if (payload && typeof payload === 'object') payload._handledByAnnotations = true;
 

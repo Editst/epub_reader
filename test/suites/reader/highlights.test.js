@@ -101,13 +101,18 @@ test.describe('Highlights 高亮与笔记模块', () => {
     const { Highlights, colorButtons } = createHighlightsHarness({
       EpubStorage: {
         async getHighlights(bookId) { return savedByBook.get(bookId) || []; },
-        async updateHighlights(bookId, mutator) {
+        async putHighlight(bookId, item) {
           if (bookId === 'book-1') await new Promise((r) => { releaseFirstSave = r; });
-          const cur = savedByBook.get(bookId) || [];
-          const next = mutator(cur);
-          if (next === false) return cur;
-          savedByBook.set(bookId, next);
-          return next;
+          const cur = (savedByBook.get(bookId) || []).slice();
+          const idx = cur.findIndex((h) => h.id === item.id);
+          if (idx >= 0) cur[idx] = { ...item };
+          else cur.push({ ...item });
+          savedByBook.set(bookId, cur);
+          return item;
+        },
+        async deleteHighlight(bookId, id) {
+          savedByBook.set(bookId, (savedByBook.get(bookId) || []).filter((h) => h.id !== id));
+          return true;
         },
         subscribeSync: () => () => {}
       }
@@ -170,8 +175,8 @@ test.describe('Highlights 高亮与笔记模块', () => {
       await Highlights.setBookDetails('book-1', renderer, 'epoch-1');
       assert.equal(renderer.highlights.length, 1);
 
-      // epoch 失配：storage 返回 undefined，删除操作必须回滚
-      EpubStorage.updateHighlights = async () => undefined;
+      // epoch 失配：storage 返回 false/undefined，删除操作必须回滚
+      EpubStorage.deleteHighlight = async () => false;
       renderer.emit('highlight-click', {
         highlight: EpubStorage._items[0],
         rect: { top: 100, bottom: 120, left: 50, width: 30 }
@@ -182,7 +187,7 @@ test.describe('Highlights 高亮与笔记模块', () => {
       assert.equal(renderer.highlights[0].id, 'r:0:1:5');
 
       // 写入异常：新建高亮必须回滚
-      EpubStorage.updateHighlights = async () => { throw new Error('epoch conflict'); };
+      EpubStorage.putHighlight = async () => { throw new Error('epoch conflict'); };
       renderer.emit('selected', {
         anchor: 'r:0:5:10',
         s: 0,
@@ -303,9 +308,9 @@ test.describe('Highlights 高亮与笔记模块', () => {
       const { Highlights, colorButtons } = createHighlightsHarness({
         EpubStorage: {
           async getHighlights() { return initial.map((x) => ({ ...x })); },
-          updateHighlights(_bookId, mutator) {
+          putHighlight(_bookId, item) {
             return new Promise((resolve, reject) => {
-              pendingWrites.push({ mutator, resolve, reject });
+              pendingWrites.push({ item, resolve, reject });
             });
           },
           subscribeSync: () => () => {}
@@ -334,8 +339,7 @@ test.describe('Highlights 高亮与笔记模块', () => {
       assert.equal(renderer.highlights[0].color, '#90caf9');
 
       // 第二次写盘成功提交
-      const nextList = pendingWrites[1].mutator(initial.map((x) => ({ ...x })));
-      pendingWrites[1].resolve(nextList);
+      pendingWrites[1].resolve(pendingWrites[1].item);
       await flushAsync();
       assert.equal(Highlights.getHighlights()[0].color, '#90caf9');
     } finally {
@@ -363,7 +367,7 @@ test.describe('Highlights 高亮与笔记模块', () => {
       assert.equal(EpubStorage._items.length, 0);
       assert.equal(renderer.highlights.length, 0);
 
-      EpubStorage.updateHighlights = async () => { throw new Error('disk full'); };
+      EpubStorage.putHighlight = async () => { throw new Error('disk full'); };
       renderer.emit('selected', {
         anchor: 'r:0:5:10',
         s: 0,

@@ -359,13 +359,24 @@ function createBookmarksHarness(overrides = {}) {
   const storage = overrides.EpubStorage || {
     _items: [],
     async getBookmarks() { return this._items.map((x) => ({ ...x })); },
-    async saveBookmarks(_bookId, list) { this._items = list.map((x) => ({ ...x })); },
+    async putBookmark(_bookId, item) {
+      const idx = this._items.findIndex((x) => x.id === item.id);
+      const copy = { ...item };
+      if (idx >= 0) this._items[idx] = copy;
+      else this._items.push(copy);
+      this._items.sort((a, b) => a.progress - b.progress);
+      return copy;
+    },
+    async deleteBookmark(_bookId, id) {
+      this._items = this._items.filter((x) => x.id !== id);
+      return true;
+    },
     async updateBookmarks(bookId, mutator) {
       const current = await this.getBookmarks(bookId);
       const next = mutator(current.map((x) => ({ ...x })));
       if (next === false) return current;
       const updated = next || current;
-      await this.saveBookmarks(bookId, updated);
+      this._items = updated.map((x) => ({ ...x }));
       return updated;
     },
     subscribeSync(fn, opts = null) {
@@ -486,13 +497,29 @@ function createHighlightsHarness(overrides = {}) {
   const storage = overrides.EpubStorage || {
     _items: [],
     async getHighlights() { return this._items.map((x) => ({ ...x })); },
-    async saveHighlights(_bookId, list) { this._items = list.map((x) => ({ ...x })); },
+    async putHighlight(_bookId, item) {
+      const idx = this._items.findIndex((x) => x.id === item.id);
+      const copy = { ...item };
+      if (idx >= 0) this._items[idx] = copy;
+      else this._items.push(copy);
+      return copy;
+    },
+    async deleteHighlight(_bookId, id) {
+      this._items = this._items.filter((x) => x.id !== id);
+      return true;
+    },
+    async replaceHighlightId(_bookId, oldId, item) {
+      this._items = this._items.filter((x) => x.id !== oldId && x.id !== item.id);
+      const copy = { ...item };
+      this._items.push(copy);
+      return copy;
+    },
     async updateHighlights(bookId, mutator) {
       const current = await this.getHighlights(bookId);
       const next = mutator(current.map((x) => ({ ...x })));
       if (next === false) return current;
       const updated = next || current;
-      await this.saveHighlights(bookId, updated);
+      this._items = updated.map((x) => ({ ...x }));
       return updated;
     },
     subscribeSync(fn, opts = null) {

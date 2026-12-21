@@ -7,6 +7,7 @@ const path = require('node:path');
 const { loadWindowScript, createFakeClock, flushAsync, withPatchedGlobals } = require('../../helpers/browser_env');
 
 loadWindowScript('src/utils/utils.js');
+loadWindowScript('src/engine/epub-sanitizer.js');
 loadWindowScript('src/engine/epub-anchor.js');
 loadWindowScript('src/engine/epub-renderer.js');
 
@@ -666,14 +667,16 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       const renderer = EpubRenderer.create(sb.container);
       const selectedEvents = [];
       const clickEvents = [];
+      const repairedEvents = [];
       renderer.on('selected', (e) => selectedEvents.push(e));
       renderer.on('highlight-click', (e) => clickEvents.push(e));
+      renderer.on('highlights-repaired', (e) => repairedEvents.push(e));
 
       const book = createFakeBook([{ href: 'ch0.xhtml', html: '<body><p>Highlight clickable target green blue red note text</p></body>' }]);
       await renderer.loadBook(book, { layout: 'paginated' });
       await renderer.display(0);
 
-      // 测试全部 6 桶 + 错偏移凭 quote 自愈并回写 hl.o/hl.e + 非法色回退 hl-yellow
+      // 测试全部 6 桶 + 错偏移凭 quote 自愈发射 highlights-repaired（不就地篡改入参对象）+ 非法色回退 hl-yellow
       const driftedHl = { id: 'h-y', s: 0, o: 999, e: 1005, text: 'Highlight', prefix: '', suffix: ' clickable', color: '#invalid' };
       renderer.setHighlights([
         driftedHl,
@@ -683,8 +686,10 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
         { id: 'h-n', s: 0, o: 42, e: 46, text: 'note', color: 'transparent' }
       ]);
 
-      assert.equal(driftedHl.o, 0, '自愈后应回写修正 hl.o');
-      assert.equal(driftedHl.e, 9, '自愈后应回写修正 hl.e');
+      assert.equal(driftedHl.o, 999, 'renderer 不应就地篡改外部传入高亮对象');
+      assert.equal(repairedEvents.length, 1, '自愈后应触发 highlights-repaired 事件交由上层持久化');
+      assert.equal(repairedEvents[0][0].o, 0, '自愈事件应携带修正后偏移 o=0');
+      assert.equal(repairedEvents[0][0].e, 9, '自愈事件应携带修正后偏移 e=9');
       assert.equal(sb.win.CSS.highlights.get('hl-yellow')?.priority, 5);
       assert.equal(sb.win.CSS.highlights.get('hl-green')?.size, 1);
       assert.equal(sb.win.CSS.highlights.get('hl-blue')?.size, 1);

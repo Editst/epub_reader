@@ -212,12 +212,18 @@ test.describe('Annotations 注释与脚注模块', () => {
 
   test.it('识别 XML 命名空间 epub:type、FB2 notes body、_isTocList 短路与 _hookChapter 两阶段标记', () => {
     const { Annotations } = createAnnotationsHarness();
-    const fnAnchor = { getAttribute: (n) => (n === 'href' ? '#ref1' : null), getAttributeNS: () => null, textContent: '↩' };
     const asideFootnote = {
       tagName: 'ASIDE',
       getAttribute: () => null,
       getAttributeNS: (ns, local) => (ns === 'http://www.idpf.org/2007/ops' && local === 'type' ? 'footnote' : null),
-      querySelectorAll: (sel) => (String(sel).includes('a[href]') ? [fnAnchor] : [])
+      parentElement: null
+    };
+    const fnAnchor = {
+      getAttribute: (n) => (n === 'href' ? '#ref1' : null),
+      getAttributeNS: () => null,
+      textContent: '↩',
+      parentElement: asideFootnote,
+      closest: () => null
     };
     const navToc = {
       tagName: 'NAV',
@@ -226,18 +232,24 @@ test.describe('Annotations 注释与脚注模块', () => {
     };
     const docToc = {
       tagName: 'SECTION', querySelector: () => null,
-      querySelectorAll: (s) => (String(s).includes('nav') ? [navToc] : (s === '*' ? [asideFootnote] : []))
+      querySelectorAll: (s) => (String(s).includes('nav') ? [navToc] : [])
     };
     assert.equal(Annotations._buildDocContext(docToc, { doc: docToc, sectionEl: docToc, zipPath: 'nav.xhtml' }, { spine: [] }).isGlobalTocDoc, true);
 
     const docFn = {
       tagName: 'SECTION', querySelector: () => null,
-      querySelectorAll: (s) => (s === '*' ? [asideFootnote] : (String(s).includes('data-body-name="notes"') ? [{ querySelectorAll: () => [fnAnchor] }] : []))
+      querySelectorAll: () => []
     };
     const ctxFn = Annotations._buildDocContext(docFn, { doc: docFn, sectionEl: docFn, zipPath: 'ch1.xhtml' }, { spine: [] });
-    assert.equal(ctxFn.hasFootnoteSections, true);
-    assert.equal(ctxFn.footnoteSectionNodes.has(fnAnchor), true);
-    assert.equal(Annotations.isFootnoteLink(fnAnchor, ctxFn), false);
+    assert.equal(Annotations.isFootnoteLink(fnAnchor, ctxFn), false, '点击态祖先链识别 epub:type="footnote" 容器内链接为非脚注触发源');
+    const fb2NotesAnchor = {
+      getAttribute: (n) => (n === 'href' ? '#ref2' : null),
+      getAttributeNS: () => null,
+      textContent: '[1]',
+      parentElement: null,
+      closest: (sel) => (String(sel).includes('data-body-name="notes"') ? {} : null)
+    };
+    assert.equal(Annotations.isFootnoteLink(fb2NotesAnchor, ctxFn), false, '点击态 closest 识别 FB2 notes body 容器内链接为非脚注触发源');
 
     assert.equal(Annotations._isTocList(null), false);
     assert.equal(Annotations._isTocList({ children: [{ tagName: 'LI', querySelector: () => ({ textContent: 'Short' }) }] }), false);
@@ -404,10 +416,13 @@ test.describe('Annotations 注释与脚注模块', () => {
     };
     const okLink = {
       ownerDocument: fakeDoc,
-      closest: () => null,
-      getAttribute: (n) => (n === 'data-footnote-href' ? '#fn-ok' : null)
+      closest: (s) => (s === 'sup' ? { tagName: 'SUP' } : null),
+      parentElement: { tagName: 'SUP', textContent: '[1]' },
+      textContent: '[1]',
+      getAttributeNS: () => null,
+      getAttribute: (n) => (n === 'href' ? '#fn-ok' : null)
     };
-    const handledOk = Annotations.tryHandleLinkClick({ element: okLink });
+    const handledOk = Annotations.tryHandleLinkClick({ element: okLink, href: '#fn-ok' });
     assert.equal(handledOk, true);
     await flushAsync();
     assert.equal(document.getElementById('annotation-popup').classList.contains('is-visible'), true);
@@ -417,10 +432,13 @@ test.describe('Annotations 注释与脚注模块', () => {
     // 同文档目标未找到时 showFootnote 返回 false -> 回退触发 navigate
     const missLink = {
       ownerDocument: { getElementById: () => null, querySelector: () => null },
-      closest: (s) => (s === '.epub-chapter' ? sec : null),
-      getAttribute: (n) => (n === 'data-footnote-href' ? '#fn-missing' : null)
+      closest: (s) => (s === 'sup' ? { tagName: 'SUP' } : (s === '.epub-chapter' ? sec : null)),
+      parentElement: { tagName: 'SUP', textContent: '[2]' },
+      textContent: '[2]',
+      getAttributeNS: () => null,
+      getAttribute: (n) => (n === 'href' ? '#fn-missing' : null)
     };
-    const handledMiss = Annotations.tryHandleLinkClick({ element: missLink });
+    const handledMiss = Annotations.tryHandleLinkClick({ element: missLink, href: '#fn-missing' });
     assert.equal(handledMiss, true);
     await flushAsync();
     assert.equal(navigated.length, 1);
