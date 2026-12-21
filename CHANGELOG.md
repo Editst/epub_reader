@@ -4,6 +4,13 @@
 
 ---
 
+## [3.5.2] - 2026-12-21
+
+### Refactored & Optimized — 架构精简、流式搜索与全链路交互加固
+- **备份冷路径按需拆出与存储精简 (`src/utils/storage-backup.js`, `src/utils/storage.js`, `src/home/home.html`, `src/utils/utils.js`, `src/popup/popup.js`, `src/home/home.js`)**：将 `exportBackupJson` / `importBackupJson` 独立拆至 `src/utils/storage-backup.js`（仅 `home.html` 加载，`reader.html` 与 `popup.html` 零加载开销并由 `sys_integrity.test.js` 守卫）；统一 `_appliedFlushTokens` 环缓冲上限为 `32`；停止 `pos.cfi` 双写（保留读/导入边界向下兼容）；在 `utils.js` 抽离 `createLazyCoverObserver` 复用至 Home 与 Popup，并移除 Popup 重复的 `replayPendingFlushes()` 与 `metaMap`。
+- **逐章流式全文搜索与书签坐标邻近匹配 (`src/engine/epub-book.js`, `src/reader/search.js`, `src/reader/bookmarks.js`)**：新增 `book.getSectionPlainText(s)`，搜索优先逐章流式扫描，避免全书双份语料常驻内存、首章命中立即可见且关闭面板时立即中止后续解压；书签识别升级为同 `spineIndex` 下 `±200` 字符偏移精确邻近匹配，彻底解决大书 `±0.5%` 误吞邻页书签的问题（仅对无 `p:s:o` 坐标的历史书签保留 `±0.5%` 兜底）。
+- **高亮串行写队列、光标锚定缩放与 Popup 主题/键盘无障碍 (`src/reader/highlights.js`, `src/reader/image-viewer.js`, `src/popup/popup.html`, `src/popup/popup.js`, `test/`)**：`highlights.js` 引入单串行写队列消除 `putHighlight` / `deleteHighlight` 并发落盘乱序风险并保留失败回滚与乐观保护；`image-viewer.js` 支持以鼠标光标为锚点的滚轮缩放并在 `close()` / `error` 时通过 `AbortController` 及时清理图片 `load` 监听；Popup 自动同步 `homeTheme` 浅/深色主题、补齐 `:focus-visible` 与 `Enter`/`Space` 键盘打开最近书籍，并新增真实 Chromium E2E 与 GB18030 ZIP 中文文件名回归测试。
+
 ## [3.5.1] - 2026-12-21
 
 ### Fixed — 局部增量测速、安全净化单一真源与反假绿测试

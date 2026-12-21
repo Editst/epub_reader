@@ -53,12 +53,12 @@ node --test-name-pattern="ReaderPersistence" test/run_tests.js  # 按名称过�
 ## 5. 功能模块防回归约束
 
 - **`annotations.js`**：跨章 DOM LRU 上限 5（`_FOOTNOTE_SECTION_CACHE_LIMIT`）；`_targetIdIndex` 缓存映射；完整保留 24 条脚注启发式（含 `body[name="notes"/"comments"]`、`<dd>`/`<dt>`/`<figure>`/`<figcaption>`）；点击态经 `tryHandleLinkClick` 实时判定（移除渲染期全量 `a[href]` 扫描）；Method 4 在 `book.getSectionRawHtml` 预筛唯一章节后再单章 `DOMParser`；弹窗与章节正文统一经 `Utils.sanitizeSubtree(root, profile)`（`'chapter'` / `'footnote'` 双档位单一安全边界，`chapter` 剥离 `on*`/`ping`/`formaction`/`srcdoc`/`javascript:`，`footnote` 封禁媒体与脚本标签并剥离全部属性，清洗器缺失时 fail-closed 降级纯文本）清洗入沙箱与原生 `<dialog>`。
-- **`search.js`**：`_SEARCH_MAX_RESULTS = 1000`（每章按余量裁剪）、`_SEARCH_TIME_BUDGET_MS = 5` 帧让步（优先 `scheduler.yield()`，回退 `setTimeout(0)`）；复用 `book.ensureMetricsAndCorpus()` 与 `EpubAnchor.findNthOccurrence`。
-- **`highlights.js`**：6 桶 `CSS.highlights`；仅显式 `color === 'transparent'` 视为纯笔记，非法或缺失颜色回退默认可见色；支持 `initialHighlights` 零 IDB 读水合及 O(1) `putHighlight` / `deleteHighlight` / `replaceHighlightId` 写入。
-- **`bookmarks.js` / `toc.js`**：UI 更新委托 `panelController`；书签精确 `anchor` 优先（支持 `initialBookmarks` 零 IDB 读水合与 O(1) `putBookmark` / `deleteBookmark`），同章 + 进度 ±0.5% 兜底；跳转统一走注入的 `navigate` / `Utils.safeNavigate`（禁止反向引用 `ReaderRuntime`）。
+- **`search.js`**：`_SEARCH_MAX_RESULTS = 1000`（每章按余量裁剪）、`_SEARCH_TIME_BUDGET_MS = 5` 帧让步（优先 `scheduler.yield()`，回退 `setTimeout(0)`）；优先通过 `book.getSectionPlainText(s)` 逐章流式扫描（避免全书语料常驻），回退 `ensureSearchCorpus()` / `ensureMetricsAndCorpus()`，配合 `EpubAnchor.findNthOccurrence`。
+- **`highlights.js`**：6 桶 `CSS.highlights`；仅显式 `color === 'transparent'` 视为纯笔记，非法或缺失颜色回退默认可见色；单串行写队列（`_writeQueue`）保障并发改色/笔记/删除 FIFO 落盘，支持 `initialHighlights` 零 IDB 读水合及 O(1) `putHighlight` / `deleteHighlight` / `replaceHighlightId` 写入。
+- **`bookmarks.js` / `toc.js`**：UI 更新委托 `panelController`；书签精确 `anchor` 优先（支持 `initialBookmarks` 零 IDB 读水合与 O(1) `putBookmark` / `deleteBookmark`），同 `spineIndex` 按 `±200` 字符偏移邻近匹配（仅无坐标旧书签回退同章 ±0.5%）；跳转统一走注入的 `navigate` / `Utils.safeNavigate`（禁止反向引用 `ReaderRuntime`）。
 - **`image-viewer.js`**：平移时临时关 CSS transition；缩放范围 `0.2`~`8`；SVG `<image>` 相对 href 按文档 `baseURI` 归一化。
 - **`home.js`**：启动自动执行 `replayPendingFlushes()`；选择与拖放统一走 `importEpubFiles()`，反馈统一经非阻塞 `Utils.showToast`（零 `alert()`），备份恢复默认 `mode: 'merge'`；单卡封面或元数据失败局部降级（`card` 在 `try` 外声明防 TDZ）；标注内存缓存筛选排序，书名经 `getBookMetaBatch()` 补齐；导出遍历 `getAllHighlights()` 全量，无 20 本上限截断。
-- **`popup.js`**：内联 `<style>`；前 6 本首屏加载封面、其余经 `IntersectionObserver` 懒加载，提示统一走 `Utils.showToast`；系统文件框触发 popup 失焦销毁（close-on-deactivate），“打开文件”统一跳转 `reader/reader.html` 发起，禁止在 popup 内处理文件流。
+- **`popup.js`**：内联 `<style>`；同步 `homeTheme` 浅/深色主题并支持 `.recent-item` 的 `Enter`/`Space` 键盘打开；前 6 本首屏加载封面、其余经 `Utils.createLazyCoverObserver` 懒加载，提示统一走 `Utils.showToast`；系统文件框触发 popup 失焦销毁（close-on-deactivate），“打开文件”统一跳转 `reader/reader.html` 发起，禁止在 popup 内处理文件流；备份逻辑由 `src/utils/storage-backup.js` 独立承载且仅 `home.html` 加载。
 
 ## 6. 安全与资源清理
 

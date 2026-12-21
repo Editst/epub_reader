@@ -1,6 +1,6 @@
 # EPUB Reader — Roadmap
 
-> 更新：2026-12-21（v3.5.1）
+> 更新：2026-12-21（v3.5.2）
 
 本文件只记录未来方向和仍需评估的工作。已完成版本、修复细节与历史演进统一归档到 `CHANGELOG.md`；架构约束与设计决策统一维护在 `docs/architecture.md`。
 
@@ -32,6 +32,6 @@
 
 当前无未决 P0/P1 技术债（`v3.5.0` 已收口跨页双倍计时幂等保护、备份 `merge` 安全合并、沙箱安全/CSS 隔离加固、滚动/竖排/固定版式/看图器/脚注/书签/自定义暗色对比度修复、Home DOM 模板收敛与真机 E2E 边缘场景补齐）；以下为持续评估的 P2 架构演进项：
 
-- [ ] **P2 — 超大单文件职责拆分评估**：在保持零构建与对外契约不变的前提下，评估拆出 `src/utils/storage.js`（备份导入/导出）、`src/reader/annotations.js`（脚注启发式识别）或 `src/engine/epub-renderer.js`（布局/事件子职责）的纯逻辑模块，降低单文件认知负担。
+- [ ] **P2 — 超大单文件职责拆分评估**：在保持零构建与对外契约不变的前提下，评估拆出 `src/reader/annotations.js`（脚注启发式识别）或 `src/engine/epub-renderer.js`（布局/事件子职责）的纯逻辑模块（`src/utils/storage-backup.js` 已于 v3.5.2 独立拆出），降低单文件认知负担。
 
 > 注：原 `M3`（滚动模式 relocated 热路径写放大）、`M12`（统一导航锁）已随 v3.2.0 收口；`M6`（双可见标签页同书阅读时长重复累计）已随 v3.3.1 引入 `navigator.locks` 单 Leader 锁，并于 v3.4.2–v3.4.3 完成 iframe 焦点兼容、锁释放串行化、多标签时长同步与真实双标签 Chromium E2E 闭环验证，详情见 `CHANGELOG.md`。
