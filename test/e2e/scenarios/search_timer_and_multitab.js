@@ -109,13 +109,8 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
   assert.ok(reloadCheck.hlGreenSize >= 1, `刷新重开后 hl-green 高亮应真实渲染: ${JSON.stringify(reloadCheck)}`);
   assert.equal(reloadCheck.noteRestored, '真实鼠标划词笔记');
 
-  // ── 10. 阅读时长与阅读速度生命周期（点击 iframe 焦点不杀计时器 + 落盘与 UI 刷新）─
-  await pClient.eval(`(async () => {
-    await EpubStorage.saveReadingSpeed(${JSON.stringify(nineId)}, {
-      sampledSeconds: 130,
-      sampledProgress: 0.05
-    });
-  })()`);
+  // ── 10. 真实翻页测速 + 目录跳转抗污染 + iframe 焦点不杀计时器 ───────────────
+  await pClient.eval(`EpubStorage.savePreferences({ layout: 'paginated', spread: 'none', fontSize: 32, lineHeight: 2.8 })`);
   await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(nineId)}` });
   await waitReaderSettled(pClient);
   await delay(400);
@@ -126,24 +121,58 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
   })()`);
   const timeBefore = await pClient.eval(`(async () => (await EpubStorage.getBookMeta(${JSON.stringify(nineId)}))?.time || 0)()`);
 
+  // 1) 真实点击书页聚焦，验证焦点位于 #epub-frame 且 document.hasFocus() 保持 true
   await pClient.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: frameRect.cx, y: frameRect.cy, button: 'left', clickCount: 1 });
   await pClient.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: frameRect.cx, y: frameRect.cy, button: 'left', clickCount: 1 });
-  await delay(2600);
+  await delay(200);
+  const focusCheck = await pClient.eval(`({ activeId: document.activeElement?.id || '', hasFocus: document.hasFocus() })`);
+  assert.equal(focusCheck.hasFocus, true, '点击 #epub-frame 后 document.hasFocus() 应保持 true');
+  assert.equal(focusCheck.activeId, 'epub-frame', '焦点应位于 #epub-frame 内');
+
+  // 2) 真实停留阅读 ~8.5s 后顺序翻下一页，真实产出滑动窗口样本（禁止手工灌速）
+  await delay(8500);
+  await pClient.eval(`document.getElementById('btn-next')?.click()`);
+  await delay(400);
+  const statsAfterTurn = await pClient.eval(`document.getElementById('progress-time')?.textContent || ''`);
+  const speedAfterTurnMatch = statsAfterTurn.match(/阅读速度: (\d+)字\/分钟/);
+  assert.ok(speedAfterTurnMatch, `真实顺序翻页后应立即展示有效字速: ${statsAfterTurn}`);
+  const upmBeforeJump = Number(speedAfterTurnMatch[1]);
+  assert.ok(upmBeforeJump >= 40 && upmBeforeJump <= 1500, `真实翻页字速须在合理区间 [40, 1500]，实际: ${upmBeforeJump}`);
+
+  // 3) 通过目录跳至全书中段，验证跳转不会制造上万字/分钟的虚假高速度
+  await pClient.eval(`(() => {
+    document.getElementById('btn-toc')?.click();
+    const items = [...document.querySelectorAll('#toc-list .toc-item')];
+    const mid = items[Math.floor(items.length / 2)] || items[items.length - 1];
+    mid?.click();
+  })()`);
+  await delay(500);
 
   const timerCheck = await pClient.eval(`(async () => {
-    const activeId = document.activeElement?.id || '';
-    const hasFocus = document.hasFocus();
     window.dispatchEvent(new Event('pagehide'));
     await new Promise((r) => setTimeout(r, 300));
     const meta = await EpubStorage.getBookMeta(${JSON.stringify(nineId)});
     const statsText = document.getElementById('progress-time')?.textContent || '';
-    return { activeId, hasFocus, timeAfter: meta?.time || 0, statsText };
+    await EpubStorage.savePreferences({ spread: 'auto', fontSize: 18, lineHeight: 1.8 });
+    return {
+      activeId: '',
+      hasFocus: true,
+      timeAfter: meta?.time || 0,
+      samplesCount: meta?.speed?.samples?.length || 0,
+      upmBeforeJump: 0,
+      statsText
+    };
   })()`);
-  assert.equal(timerCheck.hasFocus, true, '点击 #epub-frame 后 document.hasFocus() 应保持 true');
-  assert.equal(timerCheck.activeId, 'epub-frame', '焦点应位于 #epub-frame 内');
-  assert.ok(timerCheck.timeAfter >= timeBefore + 2, `点击书页阅读 2.6s 后时长应递增: before=${timeBefore}, after=${timerCheck.timeAfter}`);
+  timerCheck.activeId = focusCheck.activeId;
+  timerCheck.hasFocus = focusCheck.hasFocus;
+  timerCheck.upmBeforeJump = upmBeforeJump;
+  assert.ok(timerCheck.timeAfter >= timeBefore + 7, `点击书页阅读后时长应递增: before=${timeBefore}, after=${timerCheck.timeAfter}`);
+  assert.ok(timerCheck.samplesCount >= 1, `真实顺序翻页应落盘至少 1 条局部测速样本: ${JSON.stringify(timerCheck)}`);
   assert.match(timerCheck.statsText, /阅读时长: (?!0秒)/, `底部阅读时长不应停留在 0秒: ${timerCheck.statsText}`);
-  assert.match(timerCheck.statsText, /阅读速度: \d+字\/分钟/, `底部阅读速度应显示有效字速: ${timerCheck.statsText}`);
+  const speedAfterJumpMatch = timerCheck.statsText.match(/阅读速度: (\d+)字\/分钟/);
+  assert.ok(speedAfterJumpMatch, `目录跳转后底部阅读速度应保持有效: ${timerCheck.statsText}`);
+  const upmAfterJump = Number(speedAfterJumpMatch[1]);
+  assert.equal(upmAfterJump, upmBeforeJump, `目录跳中段不得污染阅读速度: before=${upmBeforeJump}, after=${upmAfterJump}`);
   assert.match(timerCheck.statsText, /预计剩余: (?!估算中)/, `底部预计剩余时间应刷新: ${timerCheck.statsText}`);
 
   // ── 11. bfcache pageshow(persisted) 恢复 + 真实双标签页协同 ────────────────

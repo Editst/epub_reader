@@ -177,4 +177,9 @@ test.describe('项目工程完整性检查', () => {
     assert.ok(rendererSrc.includes('Utils.balanceCssBraces'), 'epub-renderer.js 应委托 Utils.balanceCssBraces');
     assert.ok(!rendererSrc.includes('inComment'), 'epub-renderer.js 不应重复手写 CSS 大括号配平循环');
   });
+
+  test.it('E2E 测速场景禁止手工调用 saveReadingSpeed 绕过真实翻页链路', () => {
+    const e2eSpeedSrc = fs.readFileSync('test/e2e/scenarios/search_timer_and_multitab.js', 'utf8');
+    assert.ok(!e2eSpeedSrc.includes('saveReadingSpeed'), 'E2E 测速场景不得通过 saveReadingSpeed 人工灌数据');
+  });
 });
