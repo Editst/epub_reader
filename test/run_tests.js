@@ -745,6 +745,7 @@ global.window = global;
 global.Utils = loadWindowExport('src/utils/utils.js', 'Utils');
 global.EpubZip = loadWindowExport('src/engine/epub-zip.js', 'EpubZip');
 global.EpubStorage = loadWindowExport('src/utils/storage.js', 'EpubStorage');
+loadWindowExport('src/utils/storage-backup.js', 'EpubStorage');
 
 function resetAll() {
   _idbDatabases.clear();

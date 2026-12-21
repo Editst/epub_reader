@@ -383,7 +383,8 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     });
     const meta = await EpubStorage.getBookMeta('book_meta_modern');
     assert.ok(meta.epoch);
-    assert.equal(meta.pos.cfi, 'p:0:12');
+    assert.equal(meta.pos.anchor, 'p:0:12');
+    assert.equal(meta.pos.cfi, undefined);
     assert.equal(meta.pos.locator, undefined, '遗留 pos.locator 应被剥离');
     assert.equal(meta.time, 180);
     assert.deepEqual(meta.speed, {
@@ -399,7 +400,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     const identityMeta = await EpubStorage.getBookMeta('book_meta_modern');
     assert.equal(identityMeta.title, '真实书名');
     assert.equal(identityMeta.author, '真实作者');
-    assert.equal(identityMeta.pos.cfi, 'p:0:12');
+    assert.equal(identityMeta.pos.anchor, 'p:0:12');
     assert.equal(identityMeta.time, 180);
 
     // addRecentBook 传入文件名派生标题时不得覆写已有真实书名
@@ -483,7 +484,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     await EpubStorage.savePosition(id, 'p:2:50', 40, 2000);
     await EpubStorage.savePosition(id, 'p:1:10', 10, 1500);
     const meta = await EpubStorage.getBookMeta(id);
-    assert.equal(meta.pos.cfi, 'p:2:50');
+    assert.equal(meta.pos.anchor, 'p:2:50');
 
     // 旧记录缺少 observedAt 但有 pos.timestamp=5000
     const db = await EpubStorage.connect();
@@ -1215,9 +1216,9 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       ]);
       const item = snap.find((b) => b.id === bookId);
       assert.equal(item.time, 18);
-      assert.equal(item.pos.cfi, 'p:2:42');
+      assert.equal(item.pos.anchor, 'p:2:42');
       assert.equal(bundle.meta.time, 18);
-      assert.equal(bundle.meta.pos.cfi, 'p:2:42');
+      assert.equal(bundle.meta.pos.anchor, 'p:2:42');
       assert.equal(store.size, 0, '回放完成后应清理 pending flush');
     } finally {
       global.localStorage = origLS;

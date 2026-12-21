@@ -961,6 +961,18 @@ const Utils = {
     return img;
   },
 
+  createLazyCoverObserver(onVisible, options = {}) {
+    if (typeof IntersectionObserver !== 'function' || typeof onVisible !== 'function') return null;
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        observer.unobserve(entry.target);
+        onVisible(entry.target, observer);
+      }
+    }, options);
+    return observer;
+  },
+
   releaseCoverObjectUrl(url) {
     if (typeof url === 'string' && url.startsWith('blob:') && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
       try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ }

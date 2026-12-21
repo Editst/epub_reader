@@ -520,7 +520,6 @@
       return this._mutateBookRecord(bookId, expectedEpoch, (current) => {
         if (this._isStalePositionWrite(current, observedAt)) return false;
         current.pos = {
-          cfi: anchor,
           anchor,
           percentage: Number.isFinite(percentage) ? Math.min(100, Math.max(0, percentage)) : null,
           timestamp: Date.now()
@@ -663,7 +662,7 @@
       let didMutate = false;
       const updated = await this._mutateBookRecord(bookId, expectedEpoch, (current) => {
         const appliedTokens = Array.isArray(current._appliedFlushTokens)
-          ? current._appliedFlushTokens.slice(-16)
+          ? current._appliedFlushTokens.slice(-32)
           : [];
         const appliedSet = new Set(appliedTokens);
 
@@ -677,7 +676,6 @@
           let itemAppliedPos = false;
           if (pos && typeof anchor === 'string' && anchor && !this._isStalePositionWrite(current, pos.observedAt)) {
             current.pos = {
-              cfi: anchor,
               anchor,
               percentage: Number.isFinite(pos.percentage) ? Math.min(100, Math.max(0, pos.percentage)) : null,
               timestamp: Date.now()
@@ -737,7 +735,7 @@
         }
 
         if (appliedTokens.length > 0) {
-          current._appliedFlushTokens = appliedTokens.slice(-16);
+          current._appliedFlushTokens = appliedTokens.slice(-32);
         }
         return didMutate ? current : false;
       }, createIfMissing);
@@ -1371,233 +1369,6 @@
       this._broadcast({ type: 'shelf', cleared: true });
     },
 
-    async exportBackupJson() {
-      await this._ensurePendingFlushesReplayed();
-      const db = await this.connect();
-      const tx = db.transaction([STORES.kv, STORES.books, STORES.highlights, STORES.bookmarks], 'readonly');
-      const [prefsRec, books, highlights, bookmarks] = await Promise.all([
-        _reqToPromise(tx.objectStore(STORES.kv).get('preferences')),
-        _reqToPromise(tx.objectStore(STORES.books).getAll()),
-        _reqToPromise(tx.objectStore(STORES.highlights).getAll()),
-        _reqToPromise(tx.objectStore(STORES.bookmarks).getAll())
-      ]);
-      const cleanBooks = (Array.isArray(books) ? books : []).map((b) => {
-        if (!this._isRecord(b) || !Object.prototype.hasOwnProperty.call(b, '_appliedFlushTokens')) return b;
-        const copy = { ...b };
-        delete copy._appliedFlushTokens;
-        return copy;
-      });
-      const payload = {
-        schema: 'epub-reader-backup-v5',
-        exportedAt: new Date().toISOString(),
-        preferences: prefsRec?.value || DEFAULT_PREFERENCES,
-        books: cleanBooks,
-        highlights: Array.isArray(highlights) ? highlights : [],
-        bookmarks: Array.isArray(bookmarks) ? bookmarks : []
-      };
-      return JSON.stringify(payload, null, 2);
-    },
-
-    async importBackupJson(rawBackup, options = {}) {
-      const mode = options?.mode === 'replace' ? 'replace' : 'merge';
-      let data = null;
-      if (typeof rawBackup === 'string') {
-        try {
-          data = JSON.parse(rawBackup);
-        } catch (_parseErr) {
-          throw new Error('Invalid backup JSON');
-        }
-      } else {
-        data = rawBackup;
-      }
-      if (
-        !this._isRecord(data) ||
-        data.schema !== 'epub-reader-backup-v5' ||
-        !Array.isArray(data.books)
-      ) {
-        throw new Error('Invalid backup schema');
-      }
-
-      const rawHighlights = Array.isArray(data.highlights) ? data.highlights : [];
-      const rawBookmarks = Array.isArray(data.bookmarks) ? data.bookmarks : [];
-      let nextPrefs = null;
-      const summary = await this._runReadWriteTx(
-        [STORES.kv, STORES.books, STORES.highlights, STORES.bookmarks, STORES.files, STORES.covers],
-        'importBackupJson',
-        async (tx) => {
-          const kvStore = tx.objectStore(STORES.kv);
-          const booksStore = tx.objectStore(STORES.books);
-          const hlStore = tx.objectStore(STORES.highlights);
-          const bmStore = tx.objectStore(STORES.bookmarks);
-          const filesStore = tx.objectStore(STORES.files);
-          const coversStore = tx.objectStore(STORES.covers);
-
-          if (this._isRecord(data.preferences)) {
-            const existingPrefRec = await _reqToPromise(kvStore.get('preferences'));
-            const currentPrefs = this._isRecord(existingPrefRec?.value) ? existingPrefRec.value : DEFAULT_PREFERENCES;
-            const mergedPrefs = { ...DEFAULT_PREFERENCES, ...currentPrefs, ...data.preferences };
-            nextPrefs = typeof Utils !== 'undefined' && typeof Utils.normalizePreferences === 'function'
-              ? Utils.normalizePreferences(mergedPrefs)
-              : mergedPrefs;
-            kvStore.put({ key: 'preferences', value: nextPrefs });
-          }
-
-          let booksRestored = 0;
-          const restoredBookIds = new Set();
-          if (mode === 'replace') {
-            booksStore.clear();
-          }
-          for (const rawBook of data.books) {
-            if (!this._isRecord(rawBook) || typeof rawBook.id !== 'string' || !rawBook.id.trim()) continue;
-            const bookId = rawBook.id.trim();
-            restoredBookIds.add(bookId);
-            const fileCount = await _reqToPromise(filesStore.count(bookId));
-            const normBook = this._normalizeBookRecord(rawBook, bookId, { ensureEpoch: true });
-            if (mode === 'merge') {
-              const existingRaw = await _reqToPromise(booksStore.get(bookId));
-              const existing = this._normalizeBookRecord(existingRaw, bookId);
-              if (existing) {
-                const existingTs = Number(existing.pos?.observedAt ?? existing.pos?.timestamp ?? 0);
-                const incomingTs = Number(normBook.pos?.observedAt ?? normBook.pos?.timestamp ?? 0);
-                normBook.pos = existingTs > incomingTs ? existing.pos : (normBook.pos || existing.pos);
-                normBook.time = Math.max(existing.time || 0, normBook.time || 0);
-                normBook.lastOpened = Math.max(existing.lastOpened || 0, normBook.lastOpened || 0);
-                if (existing.title && existing.title !== '未知书名' && (!normBook.title || normBook.title === '未知书名')) {
-                  normBook.title = existing.title;
-                }
-                if (existing.author && !normBook.author) normBook.author = existing.author;
-                if (existing.writingMode && !normBook.writingMode) normBook.writingMode = existing.writingMode;
-                if (existing.epoch) normBook.epoch = existing.epoch;
-                if (existing.contentHash && !normBook.contentHash) normBook.contentHash = existing.contentHash;
-                if (Number.isFinite(existing.fileSize) && !Number.isFinite(normBook.fileSize)) {
-                  normBook.fileSize = existing.fileSize;
-                }
-                if (existing.fileTs) normBook.fileTs = Math.max(existing.fileTs, normBook.fileTs || 0);
-                if (existing.speed) {
-                  const exSp = existing.speed;
-                  const inSp = normBook.speed || this._createDefaultSpeed();
-                  const keepExSamples = (exSp.sampledSeconds || 0) > (inSp.sampledSeconds || 0);
-                  const exVer = Number(exSp.contentUnitVersion) || 0;
-                  const inVer = Number(inSp.contentUnitVersion) || 0;
-                  const exCount = Number.isFinite(exSp.contentUnitCount) ? exSp.contentUnitCount : null;
-                  const inCount = Number.isFinite(inSp.contentUnitCount) ? inSp.contentUnitCount : null;
-                  const useExUnits = exVer > inVer || (exVer === inVer && (exCount > 0) && !(inCount > 0));
-                  const chosenUnits = useExUnits ? exSp : inSp;
-                  const exWindow = this._sanitizeSpeedSamples(exSp.samples);
-                  const inWindow = this._sanitizeSpeedSamples(inSp.samples);
-                  const mergedWindow = exWindow.length >= inWindow.length ? exWindow : inWindow;
-                  normBook.speed = {
-                    sampledSeconds: keepExSamples ? exSp.sampledSeconds : inSp.sampledSeconds,
-                    sampledProgress: keepExSamples ? exSp.sampledProgress : inSp.sampledProgress,
-                    contentUnitCount: chosenUnits.contentUnitCount ?? (useExUnits ? inCount : exCount) ?? null,
-                    contentUnitVersion: useExUnits ? exVer : inVer,
-                    ...(Array.isArray(chosenUnits.chapterUnits)
-                      ? { chapterUnits: chosenUnits.chapterUnits }
-                      : (Array.isArray(exSp.chapterUnits) ? { chapterUnits: exSp.chapterUnits } : {})),
-                    ...(mergedWindow.length > 0 ? { samples: mergedWindow } : {})
-                  };
-                }
-              }
-            }
-            normBook.hasFile = fileCount > 0;
-            booksStore.put(normBook);
-            booksRestored++;
-          }
-
-          const validBookIds = new Set(restoredBookIds);
-          if (mode === 'merge' && typeof booksStore.getAllKeys === 'function') {
-            const existingKeys = await _reqToPromise(booksStore.getAllKeys());
-            for (const k of (Array.isArray(existingKeys) ? existingKeys : [])) {
-              if (typeof k === 'string' && k) validBookIds.add(k);
-            }
-          }
-
-          // replace 模式清理不在恢复书架中的孤儿 files、covers 与 struct:* 快照
-          if (mode === 'replace') {
-            if (typeof filesStore.getAllKeys === 'function') {
-              const fileKeys = await _reqToPromise(filesStore.getAllKeys());
-              for (const key of (Array.isArray(fileKeys) ? fileKeys : [])) {
-                if (!restoredBookIds.has(key)) filesStore.delete(key);
-              }
-            }
-            if (typeof coversStore.getAllKeys === 'function') {
-              const coverKeys = await _reqToPromise(coversStore.getAllKeys());
-              for (const key of (Array.isArray(coverKeys) ? coverKeys : [])) {
-                if (!restoredBookIds.has(key)) coversStore.delete(key);
-              }
-            }
-            if (typeof kvStore.getAllKeys === 'function') {
-              const kvKeys = await _reqToPromise(kvStore.getAllKeys());
-              for (const key of (Array.isArray(kvKeys) ? kvKeys : [])) {
-                if (typeof key === 'string' && key.startsWith('struct:') && !restoredBookIds.has(key.slice(7))) {
-                  kvStore.delete(key);
-                }
-              }
-            }
-          }
-
-          let highlightsRestored = 0;
-          if (mode === 'replace') {
-            hlStore.clear();
-          }
-          for (const rawHl of rawHighlights) {
-            if (!this._isRecord(rawHl) || typeof rawHl.bookId !== 'string' || !rawHl.bookId) continue;
-            if (!validBookIds.has(rawHl.bookId)) continue;
-            const normHl = this._normalizeRecordWithKey(rawHl, rawHl.bookId);
-            if (normHl) {
-              normHl.color = typeof Utils !== 'undefined' && typeof Utils.sanitizeColor === 'function'
-                ? Utils.sanitizeColor(normHl.color)
-                : normHl.color;
-              if (mode === 'merge') {
-                const existingHl = await _reqToPromise(hlStore.get([normHl.bookId, normHl.id]));
-                if (existingHl) {
-                  const exEditTs = Number(existingHl.updatedAt || existingHl.timestamp || 0);
-                  const inEditTs = Number(normHl.updatedAt || normHl.timestamp || 0);
-                  if (exEditTs > inEditTs || (exEditTs === inEditTs && Boolean(existingHl.note) && !normHl.note)) {
-                    continue;
-                  }
-                }
-              }
-              hlStore.put(normHl);
-              highlightsRestored++;
-            }
-          }
-
-          let bookmarksRestored = 0;
-          if (mode === 'replace') {
-            bmStore.clear();
-          }
-          for (const rawBm of rawBookmarks) {
-            if (!this._isRecord(rawBm) || typeof rawBm.bookId !== 'string' || !rawBm.bookId) continue;
-            if (!validBookIds.has(rawBm.bookId)) continue;
-            const normBm = this._normalizeRecordWithKey(rawBm, rawBm.bookId);
-            if (normBm) {
-              if (mode === 'merge') {
-                const existingBm = await _reqToPromise(bmStore.get([normBm.bookId, normBm.id]));
-                if (existingBm && Number(existingBm.timestamp || 0) >= Number(normBm.timestamp || 0)) {
-                  continue;
-                }
-              }
-              bmStore.put(normBm);
-              bookmarksRestored++;
-            }
-          }
-
-          return { mode, booksRestored, highlightsRestored, bookmarksRestored };
-        }
-      );
-
-      if (mode === 'replace') {
-        this._clearAllPendingFlushesSync();
-        this._broadcast({ type: 'book-deleted', bookId: '*', replaced: true });
-      }
-      this._broadcast({ type: 'shelf' });
-      this._broadcast({ type: 'highlights', bookId: '*' });
-      this._broadcast({ type: 'bookmarks', bookId: '*' });
-      if (nextPrefs) this._broadcast({ type: 'prefs', prefs: nextPrefs });
-      return summary;
-    },
-
     async generateBookId(filename, data) {
       if (!data) throw new Error('No data provided for bookId generation');
       const chunkBytes = await this._readPrefixBytes(data, 65536);
@@ -1914,6 +1685,10 @@
       };
     },
 
+    _STORES: STORES,
+    _DEFAULT_PREFERENCES: DEFAULT_PREFERENCES,
+    _reqToPromise,
+
     _createDefaultSpeed() {
       return {
         sampledSeconds: 0,
@@ -1935,12 +1710,12 @@
       if (this._isRecord(raw.pos) && typeof rawPosAnchor === 'string' && rawPosAnchor) {
         pos = {
           ...raw.pos,
-          cfi: typeof raw.pos.cfi === 'string' && raw.pos.cfi ? raw.pos.cfi : rawPosAnchor,
           anchor: rawPosAnchor,
           percentage: Number.isFinite(raw.pos.percentage)
             ? Math.min(100, Math.max(0, raw.pos.percentage))
             : null
         };
+        delete pos.cfi;
         delete pos.locator;
       }
       return {

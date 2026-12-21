@@ -481,16 +481,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     btnClearAll.classList.remove('is-hidden');
     clearRenderedBookCards();
 
-    if (typeof IntersectionObserver === 'function') {
-      _coverObserver = new IntersectionObserver((entries, observer) => {
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          const card = entry.target;
-          observer.unobserve(card);
-          loadCardCoverInto(card, card.dataset.bookId, Number(card.dataset.renderSeq));
-        }
-      }, { rootMargin: '200px' });
-    }
+    _coverObserver = Utils.createLazyCoverObserver((card) => {
+      loadCardCoverInto(card, card.dataset.bookId, Number(card.dataset.renderSeq));
+    }, { rootMargin: '200px' });
 
     Utils.renderList(booksContainer, books, (book) => {
       try {

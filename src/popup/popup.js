@@ -95,14 +95,7 @@ document.addEventListener('DOMContentLoaded', () => {
   recentList.addEventListener('click', onRecentListClick);
 
   async function loadRecentBooks(renderSeq) {
-    if (typeof EpubStorage.replayPendingFlushes === 'function') {
-      await EpubStorage.replayPendingFlushes().catch((err) => {
-        console.warn('[Popup] replayPendingFlushes failed:', err);
-      });
-    }
     const books = (await EpubStorage.getShelfSnapshot()).slice(0, 20);
-    const metaMap = {};
-    for (const b of books) metaMap[b.id] = b;
     if (renderSeq !== recentBooksRenderSeq) return;
     if (books.length === 0) {
       showEmptyState();
@@ -119,7 +112,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
     for (let i = 0; i < books.length; i++) {
       const book = books[i];
-      const meta = metaMap[book.id] || book;
       const item = document.createElement('div');
       const isEvicted = book.hasFile === false;
       item.className = isEvicted ? 'recent-item is-evicted' : 'recent-item';
@@ -159,8 +151,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
       item.append(iconEl, infoEl);
 
-      if (meta && meta.pos && meta.pos.percentage != null) {
-        const percent = Utils.normalizePercent(meta.pos.percentage);
+      if (book.pos && book.pos.percentage != null) {
+        const percent = Utils.normalizePercent(book.pos.percentage);
         const progressEl = document.createElement('div');
         progressEl.className = 'recent-item-progress';
         progressEl.textContent = percent.toFixed(1) + '%';
@@ -202,24 +194,22 @@ document.addEventListener('DOMContentLoaded', () => {
     if (renderSeq !== recentBooksRenderSeq) return;
 
     const restSlice = itemEls.slice(MAX_POPUP_COVERS);
-    if (restSlice.length > 0 && typeof IntersectionObserver === 'function') {
+    if (restSlice.length > 0) {
       const entryMap = new WeakMap();
-      const observer = new IntersectionObserver((entries) => {
+      const observer = Utils.createLazyCoverObserver((target, obs) => {
         if (renderSeq !== recentBooksRenderSeq) {
-          observer.disconnect();
+          obs.disconnect();
           return;
         }
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          const meta = entryMap.get(entry.target);
-          observer.unobserve(entry.target);
-          if (meta) renderSingleCover(meta);
-        }
+        const meta = entryMap.get(target);
+        if (meta) renderSingleCover(meta);
       }, { root: recentList, rootMargin: '80px 0px' });
-      _coverObserver = observer;
-      for (const entry of restSlice) {
-        entryMap.set(entry.item, entry);
-        observer.observe(entry.item);
+      if (observer) {
+        _coverObserver = observer;
+        for (const entry of restSlice) {
+          entryMap.set(entry.item, entry);
+          observer.observe(entry.item);
+        }
       }
     }
   }

@@ -29,6 +29,7 @@ test.describe('项目工程完整性检查', () => {
         '../utils/utils.js',
         '../engine/epub-zip.js',
         '../utils/storage.js',
+        '../utils/storage-backup.js',
         'home.js'
       ],
       'src/reader/reader.html': [
@@ -181,5 +182,14 @@ test.describe('项目工程完整性检查', () => {
   test.it('E2E 测速场景禁止手工调用 saveReadingSpeed 绕过真实翻页链路', () => {
     const e2eSpeedSrc = fs.readFileSync('test/e2e/scenarios/search_timer_and_multitab.js', 'utf8');
     assert.ok(!e2eSpeedSrc.includes('saveReadingSpeed'), 'E2E 测速场景不得通过 saveReadingSpeed 人工灌数据');
+  });
+
+  test.it('storage-backup.js 仅由 home.html 加载，reader.html 与 popup.html 不得引入', () => {
+    const homeHtml = fs.readFileSync('src/home/home.html', 'utf8');
+    const readerHtml = fs.readFileSync('src/reader/reader.html', 'utf8');
+    const popupHtml = fs.readFileSync('src/popup/popup.html', 'utf8');
+    assert.ok(homeHtml.includes('../utils/storage-backup.js'), 'home.html 应引入 storage-backup.js');
+    assert.ok(!readerHtml.includes('storage-backup.js'), 'reader.html 不应引入 storage-backup.js');
+    assert.ok(!popupHtml.includes('storage-backup.js'), 'popup.html 不应引入 storage-backup.js');
   });
 });
