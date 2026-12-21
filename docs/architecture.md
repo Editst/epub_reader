@@ -1,6 +1,6 @@
 # EPUB Reader — 模块与架构参考
 
-版本：v3.5.2
+版本：v3.5.3
 
 更新：2026-12-21
 
@@ -318,8 +318,8 @@ interface IEpubStorage {
 
 - **`EpubZip` (`src/engine/epub-zip.js`)**：`EpubZip.open(blobOrBuf)` → `{ entries, has, readBytes, readText, readBlob, close }`；`Blob.slice` 仅读取 EOCD/CD 与按需条目，单次切片读取 LFH+正文与原生 `DecompressionStream('deflate-raw')` 解压，支持 ZIP64、GB18030 文件名与 UTF-16LE/BE BOM，显式拒绝多盘 ZIP、加密条目与损坏的 ZIP64 结构。
 - **`EpubAnchor` (`src/engine/epub-anchor.js`)**：基于渲染后 DOM `TreeWalker(SHOW_TEXT)` 的唯一权威文本索引；编码 `"p:s:o"` / `"r:s:o:e"`；支持 W3C `prefix`/`text`/`suffix` 自愈重定位、跳过节点的 `findFirstVisibleOffset` / 邻近有效偏移回落与章内第 `n` 次搜索匹配（含 `\u00a0` 归一化）。
-- **`EpubBook` (`src/engine/epub-book.js`)**：`EpubBook.open(source)` → EPUB2/3 OPF/NAV/NCX 解析（含 XHTML 自闭合标签展开后 `text/html` 回退）、5 级封面回退提取、`getRewrittenCss` 跨章 CSS 改写缓存、章节按需资源 Blob URL 改写与 `releaseChapterAssets()` / `destroy()` 释放、`t=0` 字节权重进度估算、`computeReadingUnitsOnly()` / `hydrateCachedUnits()` 持久化字词统计与按需 `releaseSearchCorpus()`；`resolveHref` 支持章节相对路径、ZIP 根路径与 OPF 相对路径多级匹配及 URI 编码兼容。
-- **`EpubRenderer` (`src/engine/epub-renderer.js`)**：`EpubRenderer.create(containerEl)` → 单持久化 `sandbox="allow-same-origin"` `<iframe>`，支持 `@namespace`/`@font-face` 提层与 `@layer epub-author` 隔离、渲染前剥离书内 CSS/DOM 远程子资源（`http:`/`https:`/`ftp:`/`//`，仅放行 `<a href>` 点击外跳）、分页/滚动定位及跨章回翻末页前等待图片布局就绪（`400ms` 上限）并按原目标意图处理慢图重排、CSS Multi-Column 分页与 1–3 章滚动滑动窗口就地切换（共享 `_applyChapterTarget` 处理片段锚点/搜索/偏移定位）、书籍级 `sanitizedCssCache` 清洗缓存、翻页单次 `capturePageStart` 去重与 O(1) `isAtChapterStart()`、16 MB 窗口化 Blob URL LRU、6 桶 `CSS.highlights`、分级安全清洗、`destroy()` 对未完成 `mount()` 立即 `AbortError` 解锁与键盘/点击/选区事件桥接。
+- **`EpubBook` (`src/engine/epub-book.js`)**：`EpubBook.open(source)` → EPUB2/3 OPF/NAV/NCX 解析（含 XHTML 自闭合标签展开后 `text/html` 回退）、5 级封面回退提取、`getRewrittenCss` 跨章 CSS 改写缓存、章节按需资源 Blob URL 改写与 `releaseChapterAssets()` / `destroy()` 释放、`t=0` 字节权重进度估算、`computeReadingUnitsOnly()` / `hydrateCachedUnits()` 持久化字词统计与 `getSectionPlainText(s)` 逐章流式纯文本读取（无全书语料常驻）；`resolveHref` 支持章节相对路径、ZIP 根路径与 OPF 相对路径多级匹配及 URI 编码兼容。
+- **`EpubRenderer` (`src/engine/epub-renderer.js`)**：`EpubRenderer.create(containerEl)` → 单持久化 `sandbox="allow-same-origin"` `<iframe>`，支持 `@namespace`/`@font-face` 提层与 `@layer epub-author` 隔离、渲染前剥离书内 CSS/DOM 远程子资源（`http:`/`https:`/`ftp:`/`//`，仅放行 `<a href>` 点击外跳）、分页/滚动定位及跨章回翻末页前等待图片布局就绪（`400ms` 上限）并按原目标意图处理慢图重排、CSS Multi-Column 分页与 1–3 章滚动滑动窗口就地切换（共享 `_applyChapterTarget` 处理片段锚点/搜索/偏移定位）、书籍级 `sanitizedCssCache` 清洗缓存（委托 `Utils.sanitizeAuthorCss` 单一入口）、章节级 `tocFragments` 偏移缓存、翻页单次 `capturePageStart` 去重与 O(1) `isAtChapterStart()`、16 MB 窗口化 Blob URL LRU、6 桶 `CSS.highlights`、分级安全清洗、`destroy()` 对未完成 `mount()` 立即 `AbortError` 解锁与键盘/点击/选区事件桥接。
 
 ### 3.3 Utils (`src/utils/utils.js`)
 
@@ -336,7 +336,8 @@ Utils.sanitizeColor(colorStr: string): string
 Utils.resolveDisplayColor(color: string): string
 Utils.normalizePercent(value: any): number
 Utils.countReadingUnits(text: any): number
-Utils.computeSessionWeight(deltaProgress: number, deltaSeconds: number): number
+Utils.sanitizeSpeedSamples(rawSamples: any[]): Array<{ units: number; seconds: number }>
+Utils.computeWindowSpeed(samples: Array<{ units: number; seconds: number }>): number | null
 Utils.estimateReadingSpeed(cachedSpeed: ReadingSpeed | null, contentStatus?: string): {
   unitsPerMinute: number | null;
   isEstimating: boolean;
@@ -356,6 +357,8 @@ Utils.expandSelfClosingNonVoidTags(raw: string): string
 Utils.normalizeHexColor(color: any): string
 Utils.isRemoteResourceUrl(rawUrl: any): boolean
 Utils.stripRemoteCssResources(cssText: any): string
+Utils.balanceCssBraces(cssText: any): string
+Utils.sanitizeAuthorCss(cssText: any): string
 Utils.normalizePath(path: string): string
 Utils.isTocHrefMatch(itemHref: string, currentHref: string): boolean
 Utils.findTocItem(items: object[], href: string): object | null

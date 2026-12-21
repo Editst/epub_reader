@@ -4,6 +4,13 @@
 
 ---
 
+## [3.5.3] - 2026-12-21
+
+### Refactored & Cleaned Up — 彻底清尾、单点安全收口与文档对齐
+- **移除全书常驻搜索语料死路径 (`src/engine/epub-book.js`, `src/reader/search.js`, `src/reader/reader-runtime.js`)**：彻底删除 `corpusResult` / `ensureSearchCorpus()` / `releaseSearchCorpus()` / `ensureMetricsAndCorpus()` 及其旧回退分支，全文搜索与字数统计完全收敛至 `getSectionPlainText(s)` 与 `computeReadingUnitsOnly()`；同步迁移相关单测夹具并在 `sys_integrity.test.js` 增加防回退静态守卫。
+- **关页挂起刷盘瘦身 (`src/utils/storage.js`)**：移除 `savePendingFlushSync` 中未被 `replayPendingFlushes()` 读取的冗余 `bundle` 合并计算与 `_pickNewerPos` 辅助方法，保留按 `flushToken` 幂等防并发双计能力，将挂起条目队列与 `_appliedFlushTokens` 上限对称收紧为 `8`（仍向下兼容一次性排空旧版 `{ bundle }` 残留数据）。
+- **CSS 净化单一真源、章节 TOC `#fragment` 偏移缓存与死代码清理 (`src/utils/utils.js`, `src/engine/epub-renderer.js`)**：将作者样式表清洗逻辑整体收口为 `Utils.sanitizeAuthorCss(cssText)`，移除渲染器内独立的 `_sanitizeAuthorCss` 与 `_balanceCssBraces`；`EpubRenderer.getCurrentLocation()` 按章节懒缓存 `entry.tocFragments` 偏移表，消除同文件多小节翻页时的重复 DOM 查询与 `Range` 分配；删除零调用的旧权重函数 `Utils.computeSessionWeight`；全面对齐 `docs/architecture.md`、`AGENTS.md` 及发版清单。
+
 ## [3.5.2] - 2026-12-21
 
 ### Refactored & Optimized — 架构精简、流式搜索与全链路交互加固
