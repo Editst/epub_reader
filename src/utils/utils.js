@@ -741,7 +741,47 @@ const Utils = {
       return Utils.isRemoteResourceUrl(ref) ? 'none' : full;
     });
 
-    result = result.replace(/(?:-webkit-)?image-set\(\s*([^)]*)\)/gi, (full, inner) => {
+    result = Utils._stripRemoteImageSetCalls(result);
+
+    return result.replace(/\/\*__REMOTE_CSS_CMT_(\d+)__\*\//g, (_, idxStr) => comments[Number(idxStr)] || '');
+  },
+
+  /**
+   * 括号计数扫描 (-webkit-)?image-set(...)，防止嵌套 url(...) 导致正则提前截断漏放远程源。
+   * @param {string} cssText
+   * @returns {string}
+   */
+  _stripRemoteImageSetCalls(cssText) {
+    const s = String(cssText || '');
+    const re = /(?:-webkit-)?image-set\(/gi;
+    let out = '';
+    let cursor = 0;
+    let match;
+    while ((match = re.exec(s)) !== null) {
+      const callStart = match.index;
+      const innerStart = callStart + match[0].length;
+      let depth = 1;
+      let inStr = '';
+      let i = innerStart;
+      while (i < s.length && depth > 0) {
+        const ch = s[i];
+        if (inStr) {
+          if (ch === '\\' && i + 1 < s.length) {
+            i += 2;
+            continue;
+          }
+          if (ch === inStr) inStr = '';
+        } else if (ch === '"' || ch === "'") {
+          inStr = ch;
+        } else if (ch === '(') {
+          depth++;
+        } else if (ch === ')') {
+          depth--;
+        }
+        i++;
+      }
+      const innerEnd = depth === 0 ? i - 1 : s.length;
+      const inner = s.slice(innerStart, innerEnd);
       let changed = false;
       const cleanedInner = inner.replace(/(?:"([^"]*)"|'([^']*)')/g, (quoted, q1, q2) => {
         const ref = (q1 !== undefined ? q1 : q2).trim();
@@ -751,10 +791,71 @@ const Utils = {
         }
         return quoted;
       });
-      return changed ? full.replace(inner, cleanedInner) : full;
-    });
+      out += s.slice(cursor, innerStart) + (changed ? cleanedInner : inner) + (depth === 0 ? ')' : '');
+      cursor = i;
+      re.lastIndex = i;
+    }
+    return cursor === 0 ? s : out + s.slice(cursor);
+  },
 
-    return result.replace(/\/\*__REMOTE_CSS_CMT_(\d+)__\*\//g, (_, idxStr) => comments[Number(idxStr)] || '');
+  /**
+   * 配平作者 CSS 中的未闭合或多余大括号，避免破坏外层 @layer epub-author 作用域。
+   * @param {*} cssText
+   * @returns {string}
+   */
+  balanceCssBraces(cssText) {
+    const s = String(cssText || '');
+    let out = '';
+    let depth = 0;
+    let inStr = '';
+    let inComment = false;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      const next = s[i + 1];
+      if (inComment) {
+        out += ch;
+        if (ch === '*' && next === '/') {
+          out += next;
+          i++;
+          inComment = false;
+        }
+        continue;
+      }
+      if (inStr) {
+        out += ch;
+        if (ch === '\\' && next !== undefined) {
+          out += next;
+          i++;
+        } else if (ch === inStr) {
+          inStr = '';
+        }
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        out += '/*';
+        i++;
+        inComment = true;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inStr = ch;
+        out += ch;
+        continue;
+      }
+      if (ch === '{') {
+        depth++;
+        out += ch;
+      } else if (ch === '}') {
+        if (depth > 0) {
+          depth--;
+          out += ch;
+        }
+      } else {
+        out += ch;
+      }
+    }
+    if (depth > 0) out += '}'.repeat(depth);
+    return out;
   },
 
   PREF_SCHEMA,

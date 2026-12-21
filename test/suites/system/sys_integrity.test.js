@@ -161,11 +161,20 @@ test.describe('项目工程完整性检查', () => {
     }
   });
 
-  test.it('Home 与 Popup 禁止在 .innerHTML 赋值中拼接动态模板变量（防 DOM XSS）', () => {
+  test.it('Home 与 Popup 禁止动态 .innerHTML 拼接或 insertAdjacentHTML（防 DOM XSS），CSS 大括号配平唯一归属 utils.js', () => {
     for (const file of ['src/home/home.js', 'src/popup/popup.js']) {
       const src = fs.readFileSync(file, 'utf8');
-      const dynamicInnerHtml = src.match(/\.innerHTML\s*=\s*`[^`]*\$\{[^`]*`/g) || [];
-      assert.deepEqual(dynamicInnerHtml, [], `${file} 不得使用含动态插值的 .innerHTML 模板`);
+      const dynamicTemplate = src.match(/\.innerHTML\s*\+?\=\s*`[^`]*\$\{[^`]*`/g) || [];
+      assert.deepEqual(dynamicTemplate, [], `${file} 不得使用含动态插值的 .innerHTML 模板`);
+      const concatInnerHtml = src.match(/\.innerHTML\s*\+=|\.innerHTML\s*=[^;\n]*\+/g) || [];
+      assert.deepEqual(concatInnerHtml, [], `${file} 不得使用 + 拼接 .innerHTML`);
+      const adjHtml = src.match(/\.insertAdjacentHTML\s*\(/g) || [];
+      assert.deepEqual(adjHtml, [], `${file} 不得调用 insertAdjacentHTML`);
     }
+    const utilsSrc = fs.readFileSync('src/utils/utils.js', 'utf8');
+    const rendererSrc = fs.readFileSync('src/engine/epub-renderer.js', 'utf8');
+    assert.ok(utilsSrc.includes('balanceCssBraces(cssText)'), 'utils.js 应作为 balanceCssBraces 单一真源');
+    assert.ok(rendererSrc.includes('Utils.balanceCssBraces'), 'epub-renderer.js 应委托 Utils.balanceCssBraces');
+    assert.ok(!rendererSrc.includes('inComment'), 'epub-renderer.js 不应重复手写 CSS 大括号配平循环');
   });
 });

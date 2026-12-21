@@ -38,58 +38,10 @@
   }
 
   function _balanceCssBraces(cssText) {
-    const s = String(cssText || '');
-    let out = '';
-    let depth = 0;
-    let inStr = '';
-    let inComment = false;
-    for (let i = 0; i < s.length; i++) {
-      const ch = s[i];
-      const next = s[i + 1];
-      if (inComment) {
-        out += ch;
-        if (ch === '*' && next === '/') {
-          out += next;
-          i++;
-          inComment = false;
-        }
-        continue;
-      }
-      if (inStr) {
-        out += ch;
-        if (ch === '\\' && next !== undefined) {
-          out += next;
-          i++;
-        } else if (ch === inStr) {
-          inStr = '';
-        }
-        continue;
-      }
-      if (ch === '/' && next === '*') {
-        out += '/*';
-        i++;
-        inComment = true;
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        inStr = ch;
-        out += ch;
-        continue;
-      }
-      if (ch === '{') {
-        depth++;
-        out += ch;
-      } else if (ch === '}') {
-        if (depth > 0) {
-          depth--;
-          out += ch;
-        }
-      } else {
-        out += ch;
-      }
+    if (typeof Utils !== 'undefined' && typeof Utils.balanceCssBraces === 'function') {
+      return Utils.balanceCssBraces(cssText);
     }
-    if (depth > 0) out += '}'.repeat(depth);
-    return out;
+    return String(cssText || '');
   }
 
   function _sanitizeInlineStyleUrls(el, chapterZipPath, book, pendingTasks) {

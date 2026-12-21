@@ -553,4 +553,42 @@ test.describe('安全与注入防护 (Utils)', () => {
     assert.equal(pEl.attributes.length, 0);
   });
 
+
+  test.it('stripRemoteCssResources 支持嵌套 url() 的 image-set() 与 balanceCssBraces 括号配平', () => {
+    const css = 'div { background-image: image-set(url("local.png") 1x, "https://evil.example/2x.png" 2x, -webkit-image-set(url("local2.png") 1x, "http://evil2.example/3x.png" 3x)); }';
+    const cleaned = Utils.stripRemoteCssResources(css);
+    assert.ok(!cleaned.includes('https://evil.example/2x.png'), '嵌套 url() 后的远程 image-set 源必须被剥离');
+    assert.ok(!cleaned.includes('http://evil2.example/3x.png'), '嵌套 -webkit-image-set 远程源必须被剥离');
+    assert.ok(cleaned.includes('url("local.png")'), '本地 url() 应保留');
+
+    assert.equal(Utils.balanceCssBraces('p { color: red; }} /* } */ div { margin: 0;'), 'p { color: red; } /* } */ div { margin: 0;}');
+  });
+
+  test.it('computeWindowSpeed 与 estimateReadingSpeed 支持滑动窗口去极值均值并自动拦截异常历史速度', () => {
+    assert.equal(Utils.computeWindowSpeed([]), null);
+    assert.equal(Utils.computeWindowSpeed([{ units: 10, seconds: 5 }]), null, '<40 字样本应过滤');
+    assert.equal(Utils.computeWindowSpeed([{ units: 500, seconds: 1 }]), null, '>1500 字/分钟异常样本应过滤');
+
+    // 7 个样本含 1 个偏低(120)与 1 个偏高(1200)，10% 截尾去掉首尾各 1 条，剩余 5 条均值为 500
+    const samples = [
+      { units: 60, seconds: 30 },   // 120
+      { units: 250, seconds: 30 },  // 500
+      { units: 250, seconds: 30 },  // 500
+      { units: 250, seconds: 30 },  // 500
+      { units: 250, seconds: 30 },  // 500
+      { units: 250, seconds: 30 },  // 500
+      { units: 600, seconds: 30 }   // 1200
+    ];
+    assert.equal(Utils.computeWindowSpeed(samples), 500);
+
+    // 历史损坏的 13000 字/分钟应被拦截回退为估算中，而不直接展示
+    const corrupted = Utils.estimateReadingSpeed({
+      sampledSeconds: 130,
+      sampledProgress: 0.28,
+      contentUnitCount: 100000,
+      contentUnitVersion: 1
+    });
+    assert.equal(corrupted.unitsPerMinute, null);
+    assert.equal(corrupted.isEstimating, true);
+  });
 });
