@@ -37,13 +37,6 @@
     return /^(?:(?:https?|ftp|wss?):|\/\/)/i.test(String(raw || '').trim());
   }
 
-  function _balanceCssBraces(cssText) {
-    if (typeof Utils !== 'undefined' && typeof Utils.balanceCssBraces === 'function') {
-      return Utils.balanceCssBraces(cssText);
-    }
-    return String(cssText || '');
-  }
-
   function _sanitizeInlineStyleUrls(el, chapterZipPath, book, pendingTasks) {
     const rawStyle = el.getAttribute('style');
     if (!rawStyle) return;
@@ -84,20 +77,6 @@
       }
       el.setAttribute('style', nextStyle);
     })());
-  }
-
-  function _sanitizeAuthorCss(cssText) {
-    if (!cssText) return '';
-    const cleaned = _balanceCssBraces(
-      String(cssText)
-        .replace(/@charset\s+[^;]+;/gi, '')
-        .replace(/<!\[CDATA\[|\]\]>/g, '')
-        .replace(/\s*!important\b/gi, '')
-    );
-    if (typeof Utils !== 'undefined' && typeof Utils.stripRemoteCssResources === 'function') {
-      return Utils.stripRemoteCssResources(cleaned);
-    }
-    return cleaned;
   }
 
   function _extractHoistedCssRules(cssText) {
@@ -383,7 +362,7 @@
               let cleanCss = sanitizedCssCache.get(cssPath);
               if (cleanCss === undefined) {
                 const txt = await activeBook.getRewrittenCss(cssPath);
-                cleanCss = txt ? _sanitizeAuthorCss(txt) : '';
+                cleanCss = txt ? Utils.sanitizeAuthorCss(txt) : '';
                 sanitizedCssCache.set(cssPath, cleanCss);
               }
               if (destroyed || seq !== renderSeq || book !== activeBook) return;
@@ -394,7 +373,7 @@
                 ? await activeBook.rewriteCssText(st, spineItem.zipPath)
                 : st;
               if (destroyed || seq !== renderSeq || book !== activeBook) return;
-              if (txt) cssChunks.push(_sanitizeAuthorCss(txt));
+              if (txt) cssChunks.push(Utils.sanitizeAuthorCss(txt));
             }
             prefetchedChapter = { bookRef: activeBook, spineIndex: nextIndex, srcDoc, cssChunks };
           } catch (err) {
@@ -763,37 +742,52 @@
         const progress = book.progressFromAnchor(activeSpine, offset, chapterLen);
         const spineItem = book.spine[activeSpine];
         let href = spineItem ? spineItem.zipPath : '';
-        if (href && entry && Array.isArray(book.toc) && book.toc.length > 0 && typeof doc?.createRange === 'function') {
-          const frags = [];
-          const collectFrags = (items) => {
-            for (const it of (items || [])) {
-              const rawH = String(it?.href || '');
-              const hashIdx = rawH.indexOf('#');
-              const zKey = it?.zipPath || (hashIdx >= 0 ? rawH.slice(0, hashIdx) : rawH);
-              if (hashIdx >= 0 && zKey === href) {
-                const f = rawH.slice(hashIdx + 1);
-                if (f) frags.push(f);
-              }
-              if (it?.subitems?.length) collectFrags(it.subitems);
-            }
-          };
-          collectFrags(book.toc);
-          if (frags.length > 1 && entry.sectionEl?.querySelector) {
-            let bestFrag = '';
-            let bestOff = -1;
-            for (const frag of frags) {
-              try {
-                const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(frag) : frag.replace(/["\\]/g, '\\$&');
-                const el = entry.sectionEl.querySelector(`[id="${esc}"], [name="${esc}"]`);
-                if (!el) continue;
-                const rg = doc.createRange();
-                rg.selectNodeContents(el);
-                const offRes = EpubAnchor.rangeToOffset(entry.textIndex, rg);
-                if (offRes && offRes.o <= offset && offRes.o >= bestOff) {
-                  bestOff = offRes.o;
-                  bestFrag = frag;
+        if (href && entry) {
+          if (entry.tocFragments === undefined) {
+            let cached = null;
+            if (Array.isArray(book.toc) && book.toc.length > 0 && typeof doc?.createRange === 'function' && entry.sectionEl?.querySelector) {
+              const frags = [];
+              const collectFrags = (items) => {
+                for (const it of (items || [])) {
+                  const rawH = String(it?.href || '');
+                  const hashIdx = rawH.indexOf('#');
+                  const zKey = it?.zipPath || (hashIdx >= 0 ? rawH.slice(0, hashIdx) : rawH);
+                  if (hashIdx >= 0 && zKey === href) {
+                    const f = rawH.slice(hashIdx + 1);
+                    if (f) frags.push(f);
+                  }
+                  if (it?.subitems?.length) collectFrags(it.subitems);
                 }
-              } catch (_fragErr) { /* ignore malformed selector */ }
+              };
+              collectFrags(book.toc);
+              if (frags.length > 1) {
+                const resolved = [];
+                for (const frag of frags) {
+                  try {
+                    const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(frag) : frag.replace(/["\\]/g, '\\$&');
+                    const el = entry.sectionEl.querySelector(`[id="${esc}"], [name="${esc}"]`);
+                    if (!el) continue;
+                    const rg = doc.createRange();
+                    rg.selectNodeContents(el);
+                    const offRes = EpubAnchor.rangeToOffset(entry.textIndex, rg);
+                    if (offRes && Number.isFinite(offRes.o)) {
+                      resolved.push({ frag, offset: offRes.o });
+                    }
+                  } catch (_fragErr) { /* ignore malformed selector */ }
+                }
+                if (resolved.length > 0) {
+                  resolved.sort((a, b) => a.offset - b.offset);
+                  cached = resolved;
+                }
+              }
+            }
+            entry.tocFragments = cached;
+          }
+          if (entry.tocFragments) {
+            let bestFrag = '';
+            for (const item of entry.tocFragments) {
+              if (item.offset <= offset) bestFrag = item.frag;
+              else break;
             }
             if (bestFrag) href = `${href}#${bestFrag}`;
           }
@@ -871,7 +865,7 @@
             let cleanCss = sanitizedCssCache.get(cssPath);
             if (cleanCss === undefined) {
               const txt = await book.getRewrittenCss(cssPath);
-              cleanCss = txt ? _sanitizeAuthorCss(txt) : '';
+              cleanCss = txt ? Utils.sanitizeAuthorCss(txt) : '';
               sanitizedCssCache.set(cssPath, cleanCss);
             }
             if (cleanCss) cssChunks.push(cleanCss);
@@ -880,7 +874,7 @@
             const txt = typeof book.rewriteCssText === 'function'
               ? await book.rewriteCssText(st, spineItem.zipPath)
               : st;
-            if (txt) cssChunks.push(_sanitizeAuthorCss(txt));
+            if (txt) cssChunks.push(Utils.sanitizeAuthorCss(txt));
           }
         }
         await Promise.all(urlTasks);

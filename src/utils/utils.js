@@ -361,20 +361,6 @@ const Utils = {
   },
 
   /**
-   * 计算会话样本权重，用于区分连续阅读与跳读样本。
-   *
-   * @param {number} deltaProgress  会话进度增量（0-1）
-   * @param {number} deltaSeconds   会话耗时（秒）
-   * @returns {number} 0.2 / 0.6 / 1
-   */
-  computeSessionWeight(deltaProgress, deltaSeconds) {
-    if (!Number.isFinite(deltaProgress) || !Number.isFinite(deltaSeconds)) return 0.2;
-    if (deltaProgress >= 0.2 || deltaSeconds < 20) return 0.2;
-    if (deltaProgress >= 0.08 || deltaSeconds < 45) return 0.6;
-    return 1;
-  },
-
-  /**
    * 清洗并裁剪局部翻页测速样本窗口（每条 { units, seconds }，保留最近 25 条合理样本）。
    *
    * @param {Array} rawSamples
@@ -856,6 +842,22 @@ const Utils = {
     }
     if (depth > 0) out += '}'.repeat(depth);
     return out;
+  },
+
+  /**
+   * 作者样式表统一净化入口：移除 @charset / CDATA / !important、配平大括号并剥离远程资源。
+   * @param {*} cssText
+   * @returns {string}
+   */
+  sanitizeAuthorCss(cssText) {
+    if (!cssText) return '';
+    const cleaned = this.balanceCssBraces(
+      String(cssText)
+        .replace(/@charset\s+[^;]+;/gi, '')
+        .replace(/<!\[CDATA\[|\]\]>/g, '')
+        .replace(/\s*!important\b/gi, '')
+    );
+    return this.stripRemoteCssResources(cleaned);
   },
 
   PREF_SCHEMA,

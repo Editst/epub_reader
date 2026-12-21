@@ -175,7 +175,10 @@ test.describe('项目工程完整性检查', () => {
     const utilsSrc = fs.readFileSync('src/utils/utils.js', 'utf8');
     const rendererSrc = fs.readFileSync('src/engine/epub-renderer.js', 'utf8');
     assert.ok(utilsSrc.includes('balanceCssBraces(cssText)'), 'utils.js 应作为 balanceCssBraces 单一真源');
-    assert.ok(rendererSrc.includes('Utils.balanceCssBraces'), 'epub-renderer.js 应委托 Utils.balanceCssBraces');
+    assert.ok(utilsSrc.includes('sanitizeAuthorCss(cssText)'), 'utils.js 应作为 sanitizeAuthorCss 单一真源');
+    assert.ok(rendererSrc.includes('Utils.sanitizeAuthorCss'), 'epub-renderer.js 应委托 Utils.sanitizeAuthorCss');
+    assert.ok(!rendererSrc.includes('function _sanitizeAuthorCss'), 'epub-renderer.js 不应保留独立 _sanitizeAuthorCss');
+    assert.ok(!rendererSrc.includes('function _balanceCssBraces'), 'epub-renderer.js 不应保留独立 _balanceCssBraces');
     assert.ok(!rendererSrc.includes('inComment'), 'epub-renderer.js 不应重复手写 CSS 大括号配平循环');
   });
 
@@ -191,5 +194,22 @@ test.describe('项目工程完整性检查', () => {
     assert.ok(homeHtml.includes('../utils/storage-backup.js'), 'home.html 应引入 storage-backup.js');
     assert.ok(!readerHtml.includes('storage-backup.js'), 'reader.html 不应引入 storage-backup.js');
     assert.ok(!popupHtml.includes('storage-backup.js'), 'popup.html 不应引入 storage-backup.js');
+  });
+
+  test.it('已清理的旧版全书语料与权重接口不得重新引入 src/', () => {
+    const walkJs = (dir, out = []) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = `${dir}/${ent.name}`;
+        if (ent.isDirectory()) walkJs(p, out);
+        else if (ent.name.endsWith('.js')) out.push(p);
+      }
+      return out;
+    };
+    for (const file of walkJs('src')) {
+      const src = fs.readFileSync(file, 'utf8');
+      assert.equal(src.includes('ensureSearchCorpus'), false, `${file} 不得重新引入 ensureSearchCorpus`);
+      assert.equal(src.includes('ensureMetricsAndCorpus'), false, `${file} 不得重新引入 ensureMetricsAndCorpus`);
+      assert.equal(src.includes('computeSessionWeight'), false, `${file} 不得重新引入 computeSessionWeight`);
+    }
   });
 });

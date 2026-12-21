@@ -366,16 +366,6 @@ test.describe('Utils 业务逻辑 (速度模型与 ETA)', () => {
     }
   });
 
-  test.it('computeSessionWeight: 三档权重阈值与非法数值兜底', () => {
-    assert.equal(Utils.computeSessionWeight(0.04, 180), 1);
-    assert.equal(Utils.computeSessionWeight(0.08, 60), 0.6);
-    assert.equal(Utils.computeSessionWeight(0.03, 30), 0.6);
-    assert.equal(Utils.computeSessionWeight(0.20, 120), 0.2);
-    assert.equal(Utils.computeSessionWeight(0.01, 19), 0.2);
-    assert.equal(Utils.computeSessionWeight(NaN, 120), 0.2);
-    assert.equal(Utils.computeSessionWeight(0.05, Infinity), 0.2);
-  });
-
   test.it('estimateRemainingMinutes: 完成/历史/实时会话/低样本边界与阈值判断', () => {
     const done = Utils.estimateRemainingMinutes({ remainingProgress: 0, cachedSpeed: { sampledSeconds: 100, sampledProgress: 0.1 } });
     assert.deepEqual(done, { minutes: 0, isEstimating: false, source: 'done' });
@@ -553,6 +543,17 @@ test.describe('安全与注入防护 (Utils)', () => {
     assert.equal(pEl.attributes.length, 0);
   });
 
+
+  test.it('sanitizeAuthorCss 单点入口清理 @charset / CDATA / !important、配平括号并剥离远程资源', () => {
+    const raw = '@charset "UTF-8"; <![CDATA[ p { color: red !important; background: url("https://evil.test/x.png"); ]]>';
+    const cleaned = Utils.sanitizeAuthorCss(raw);
+    assert.equal(/@charset/i.test(cleaned), false);
+    assert.equal(/CDATA/i.test(cleaned), false);
+    assert.equal(/!important/i.test(cleaned), false);
+    assert.equal(cleaned.includes('evil.test'), false);
+    assert.equal(cleaned.endsWith('}'), true);
+    assert.equal(Utils.sanitizeAuthorCss(''), '');
+  });
 
   test.it('stripRemoteCssResources 支持嵌套 url() 的 image-set() 与 balanceCssBraces 括号配平', () => {
     const css = 'div { background-image: image-set(url("local.png") 1x, "https://evil.example/2x.png" 2x, -webkit-image-set(url("local2.png") 1x, "http://evil2.example/3x.png" 3x)); }';

@@ -1297,4 +1297,51 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       renderer.destroy();
     });
   });
+
+  test.it('同文件多 #fragment 目录偏移按章节缓存，连续定位零重复 DOM 查询', async () => {
+    const sb = createDomSandbox({ width: 768, height: 600 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const book = createFakeBook([
+        {
+          href: 'c0.xhtml',
+          html: '<body><h2 id="sec1">第一节</h2><p>第一段正文内容用于拉开偏移距离。</p><h2 id="sec2">第二节</h2><p>第二段正文内容。</p></body>'
+        }
+      ]);
+      book.toc = [
+        { label: '第一节', href: 'OEBPS/c0.xhtml#sec1', zipPath: 'OEBPS/c0.xhtml' },
+        { label: '第二节', href: 'OEBPS/c0.xhtml#sec2', zipPath: 'OEBPS/c0.xhtml' }
+      ];
+
+      const origCapture = global.EpubAnchor.capturePageStart;
+      let mockOffset = 0;
+      global.EpubAnchor.capturePageStart = () => mockOffset;
+      try {
+        const renderer = EpubRenderer.create(sb.container);
+        await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+        await renderer.display(0);
+
+        const sectionEl = sb.iframeDoc.getElementById('epub-stage').querySelector('section');
+        let qsCalls = 0;
+        const origQs = sectionEl.querySelector.bind(sectionEl);
+        sectionEl.querySelector = (sel) => {
+          qsCalls++;
+          return origQs(sel);
+        };
+
+        // 首次定位已在 display(0) 内预热或本轮触发，先重置到 sec1 再测连续切换
+        mockOffset = 0;
+        const loc1 = renderer.getCurrentLocation();
+        assert.equal(loc1.href, 'OEBPS/c0.xhtml#sec1');
+        const callsAfterFirst = qsCalls;
+
+        mockOffset = 22;
+        const loc2 = renderer.getCurrentLocation();
+        assert.equal(loc2.href, 'OEBPS/c0.xhtml#sec2');
+        assert.equal(qsCalls, callsAfterFirst, '同章后续定位应直接命中 entry.tocFragments 缓存，不再调用 querySelector');
+        renderer.destroy();
+      } finally {
+        global.EpubAnchor.capturePageStart = origCapture;
+      }
+    });
+  });
 });
