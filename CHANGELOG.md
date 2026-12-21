@@ -4,6 +4,13 @@
 
 ---
 
+## [3.5.1] - 2026-12-21
+
+### Fixed — 局部增量测速、安全净化单一真源与反假绿测试
+- **阅读速度统计第一性原理重构 (`src/engine/epub-renderer.js`, `src/reader/reader-persistence.js`, `src/utils/utils.js`, `src/utils/storage.js`)**：彻底剥离测速对全局 `progress` 与 `contentUnitCount` 权重切换的依赖，改为基于渲染器已缓存 `textIndex.text` 的局部 `Δunits / Δt` 滑动窗口（`N=25` 去极值均值/中位数，合理区间 `[40, 1500]` 字/分钟）；`relocated` 携带 `turnType` 与跨章卸载前预计算的 `prevTurnTailUnits`，目录跳转（含 `<=5%`）、回翻重读与极速连翻严格隔离不污染速度，图文短页（`<40` 字）结转累计，并向下兼容 IDB v7 与异常历史值自动拦截。
+- **CSS 安全净化单一真源与静态 XSS 加固 (`src/utils/utils.js`, `src/engine/epub-renderer.js`, `test/suites/system/sys_integrity.test.js`)**：将 `balanceCssBraces` 收口到 `utils.js` 唯一实现；用括号深度扫描重写 `image-set()` 远程源剥离逻辑以防嵌套 `url(...)` 截断；加固 `sys_integrity.test.js` 同步拦截 `.innerHTML +=`、`+` 拼接与 `insertAdjacentHTML`。
+- **测速测试反假绿改造 (`test/suites/reader/reader_persistence.test.js`, `test/e2e/scenarios/search_timer_and_multitab.js`)**：移除 E2E 场景 10 人工注入 `saveReadingSpeed` 的假绿写法并加入静态守卫，改由真实顺序翻页产出速度样本并在目录跳至全书中段后校验速度不发生畸变；补齐跨章短章 `prevTurnTailUnits`、图文页结转、权重切换与极速翻页边界单测。
+
 ## [3.5.0] - 2026-12-19
 
 ### Fixed — 数据一致性、持久化与生命周期（Wave 0）
