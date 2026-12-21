@@ -170,7 +170,7 @@ test.describe('ReaderRuntime', () => {
       toc: [{ label: '第一章', href: 'ch1.xhtml' }],
       async getCoverBlob() { return null; },
       anchorFromProgress() { return { s: 0, o: 0, anchor: 'p:0:0' }; },
-      async ensureMetricsAndCorpus() { return { totalUnits: 5000, corpus: [] }; },
+      async computeReadingUnitsOnly() { return { totalUnits: 5000, chapterUnits: [2500, 2500] }; },
       destroy() { order.push('book.destroy'); }
     };
 
@@ -252,7 +252,7 @@ test.describe('ReaderRuntime', () => {
       spine: [{ index: 0, zipPath: 'c1.xhtml' }],
       async getCoverBlob() { return null; },
       anchorFromProgress(pct) { return { s: 0, o: Math.round(pct * 100), anchor: `p:0:${Math.round(pct * 100)}` }; },
-      async ensureMetricsAndCorpus() { return { totalUnits: 100, corpus: [] }; },
+      async computeReadingUnitsOnly() { return { totalUnits: 100, chapterUnits: [100] }; },
       destroy() {}
     };
     global.EpubBook = { async open() { return fakeBook; } };
@@ -298,7 +298,7 @@ test.describe('ReaderRuntime', () => {
           metadata: { title: 'Layout Book' },
           spine: [{ index: 0, zipPath: 'c1.xhtml' }],
           async getCoverBlob() { return null; },
-          async ensureMetricsAndCorpus() { return { totalUnits: 100, corpus: [] }; },
+          async computeReadingUnitsOnly() { return { totalUnits: 100, chapterUnits: [100] }; },
           destroy() {}
         };
       }
@@ -372,7 +372,7 @@ test.describe('ReaderRuntime', () => {
           metadata: { title: 'Second Book', layout: 'reflowable', direction: 'ltr' },
           spine: [{ index: 0, zipPath: 'c1.xhtml' }],
           async getCoverBlob() { return new Blob(['img']); },
-          async ensureMetricsAndCorpus() { return { totalUnits: 50, corpus: [] }; },
+          async computeReadingUnitsOnly() { return { totalUnits: 50, chapterUnits: [50] }; },
           destroy() {}
         };
       }
@@ -425,7 +425,7 @@ test.describe('ReaderRuntime', () => {
           metadata: { title: 'Interactive Book' },
           spine: [{ index: 0, zipPath: 'c1.xhtml' }],
           async getCoverBlob() { return null; },
-          async ensureMetricsAndCorpus() { return { totalUnits: 0, corpus: [] }; },
+          async computeReadingUnitsOnly() { return { totalUnits: 0, chapterUnits: [0] }; },
           destroy() {}
         };
       }

@@ -257,8 +257,8 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
       }
       assert.ok((await book.getSectionRawHtml(0)).includes('第1章'));
 
-      // ensureMetricsAndCorpus 完成后切换为字符阅读单位权重
-      const metrics = await book.ensureMetricsAndCorpus();
+      // computeReadingUnitsOnly 完成后切换为字符阅读单位权重
+      const metrics = await book.computeReadingUnitsOnly();
       assert.ok(metrics.totalUnits > 0);
       const unitPos = book.anchorFromProgress(0.5);
       assert.ok(unitPos.s > 0 && unitPos.s < 18);
@@ -288,7 +288,7 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
       ]);
       await assert.rejects(() => EpubBook.open(new Uint8Array(emptySpine)), /no readable chapters|spine/i);
 
-      // 2. ensureMetricsAndCorpus 失败可重试 + destroy 中途打断返回 null/empty
+      // 2. computeReadingUnitsOnly 失败可重试 + destroy 中途打断返回 null/empty
       const origZipOpen = global.EpubZip.open.bind(global.EpubZip);
       let failOnce = true;
       let opened = false;
@@ -304,7 +304,7 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
         };
         return z;
       };
-      // 使用 4 章夹具：EpubBook.open 只扫描前 3 章检测竖排，spine[3] 未进缓存，ensureMetricsAndCorpus 必然触发 readText
+      // 使用 4 章夹具：EpubBook.open 只扫描前 3 章检测竖排，spine[3] 未进缓存，computeReadingUnitsOnly 必然触发 readText
       const fourChapBuf = buildBasicEpub({
         id: 'retry-4',
         title: 'Retry 4',
@@ -322,8 +322,8 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
         global.EpubZip.open = origZipOpen;
       }
 
-      await assert.rejects(() => book.ensureMetricsAndCorpus(), /transient read fail/);
-      const recovered = await book.ensureMetricsAndCorpus();
+      await assert.rejects(() => book.computeReadingUnitsOnly(), /transient read fail/);
+      const recovered = await book.computeReadingUnitsOnly();
       assert.ok(recovered.totalUnits > 0);
 
       book.destroy();
@@ -334,7 +334,7 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
   });
 
 
-  test.it('computeReadingUnitsOnly / hydrateCachedUnits / releaseSearchCorpus / releaseChapterAssets 全链路契约', async () => {
+  test.it('computeReadingUnitsOnly / hydrateCachedUnits / getSectionPlainText / releaseChapterAssets 全链路契约', async () => {
     await withPatchedGlobals({ DOMParser: MiniDOMParser }, async () => {
       const buf = buildBasicEpub({
         id: 'units-cache-book',
@@ -357,12 +357,12 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
       assert.equal((await book2.computeReadingUnitsOnly()).totalUnits, computed.totalUnits);
       assert.equal(book2.hydrateCachedUnits([1]), false, '章数不匹配应拒绝水合');
 
-      // 按需构建搜索语料后可释放，且释放后可按需重建
-      const corpus = await book2.ensureMetricsAndCorpus();
-      assert.equal(corpus.corpus.length, 2);
-      book2.releaseSearchCorpus();
-      const rebuilt = await book2.ensureMetricsAndCorpus();
-      assert.equal(rebuilt.corpus.length, 2);
+      // 流式单章纯文本读取取代全书语料常驻（确认旧接口已移除）
+      assert.equal(book2.ensureSearchCorpus, undefined);
+      assert.equal(book2.releaseSearchCorpus, undefined);
+      assert.equal(book2.ensureMetricsAndCorpus, undefined);
+      assert.match(await book2.getSectionPlainText(0), /第一章正文内容/);
+      assert.match(await book2.getSectionPlainText(1), /Second chapter English/);
 
       // releaseChapterAssets 精准回收指定章资源
       const released = book2.releaseChapterAssets(0);

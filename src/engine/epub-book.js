@@ -618,8 +618,6 @@
       const pendingCssMap = new Map();
       let unitsResult = null;
       let unitsPromise = null;
-      let corpusResult = null;
-      let corpusPromise = null;
       let destroyed = false;
 
       function _hasRootVerticalWritingMode(cssText) {
@@ -954,80 +952,6 @@
         return res;
       }
 
-      async function ensureSearchCorpus() {
-        if (corpusResult) return { ...(unitsResult || { totalUnits: 0, chapterUnits: [] }), corpus: corpusResult };
-        if (corpusPromise) return corpusPromise;
-
-        corpusPromise = (async () => {
-          const needUnits = !unitsResult;
-          const entries = await _mapWithConcurrency(
-            spine.length,
-            DECOMPRESS_CONCURRENCY,
-            async (i) => {
-              const rawHtml = sectionHtmlCache.has(i)
-                ? sectionHtmlCache.get(i)
-                : await zip.readText(spine[i].zipPath);
-              const text = extractSectionPlainText(rawHtml);
-              const units = needUnits
-                ? (typeof Utils !== 'undefined' && typeof Utils.countReadingUnits === 'function'
-                  ? Utils.countReadingUnits(text)
-                  : text.length)
-                : 0;
-              return {
-                spineIndex: i,
-                href: spine[i].zipPath,
-                text,
-                lower: text.toLowerCase(),
-                units
-              };
-            },
-            () => destroyed
-          );
-          if (!entries || destroyed) return null;
-
-          const corpus = new Array(spine.length);
-          const chapterUnits = needUnits ? new Array(spine.length) : null;
-          let totalUnits = 0;
-          for (let i = 0; i < spine.length; i++) {
-            const entry = entries[i];
-            if (needUnits) {
-              spine[i].unitStart = totalUnits;
-              spine[i].unitCount = entry.units;
-              totalUnits += entry.units;
-              chapterUnits[i] = entry.units;
-            }
-            corpus[i] = {
-              spineIndex: entry.spineIndex,
-              href: entry.href,
-              text: entry.text,
-              lower: entry.lower
-            };
-          }
-
-          if (needUnits) {
-            unitsResult = { totalUnits, chapterUnits };
-          }
-          corpusResult = corpus;
-          return { ...(unitsResult || { totalUnits: 0, chapterUnits: [] }), corpus: corpusResult };
-        })().catch((err) => {
-          corpusPromise = null;
-          throw err;
-        });
-
-        const res = await corpusPromise;
-        if (!res && corpusPromise) corpusPromise = null;
-        return res;
-      }
-
-      function releaseSearchCorpus() {
-        corpusResult = null;
-        corpusPromise = null;
-      }
-
-      async function ensureMetricsAndCorpus() {
-        return ensureSearchCorpus();
-      }
-
       // 快速竖排检测：若已持久化 cachedMeta.writingMode 则 0ms 复用；否则仅扫 <head> 正则提取去重 CSS（免 3 次 DOMParser）
       if (hydratedFromSnapshot && (snap.writingMode === 'vertical-rl' || snap.writingMode === 'horizontal-tb')) {
         writingMode = snap.writingMode;
@@ -1124,9 +1048,6 @@
         anchorFromProgress,
         hydrateCachedUnits,
         computeReadingUnitsOnly,
-        ensureSearchCorpus,
-        releaseSearchCorpus,
-        ensureMetricsAndCorpus,
         hydratedFromSnapshot,
         exportStructureSnapshot(contentHash = '') {
           if (destroyed) return null;
@@ -1171,8 +1092,6 @@
           pendingBlobUrls.clear();
           unitsPromise = null;
           unitsResult = null;
-          corpusPromise = null;
-          corpusResult = null;
           for (const url of blobUrls.values()) {
             try {
               URL.revokeObjectURL(url);

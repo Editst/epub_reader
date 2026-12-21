@@ -6,6 +6,21 @@ const assert = require('node:assert/strict');
 const { createFakeClock, flushAsync } = require('../../helpers/browser_env');
 const { createSearchHarness, createMockRenderer } = require('../../helpers/reader_mocks');
 
+function createStreamBook(chapters, extra = {}) {
+  return {
+    toc: extra.toc || [],
+    spine: chapters.map((ch, idx) => ({
+      index: Number.isInteger(ch.spineIndex) ? ch.spineIndex : idx,
+      zipPath: ch.href || `c${idx}.xhtml`,
+      href: ch.href || `c${idx}.xhtml`
+    })),
+    async getSectionPlainText(idx) {
+      return chapters[idx]?.text || '';
+    },
+    ...extra
+  };
+}
+
 test.describe('Search 全文搜索模块', () => {
   test.it('init 重复调用不叠加顶层监听，unmount 后重新 mount 仍可响应 F 键', () => {
     const { Search, document } = createSearchHarness();
@@ -36,9 +51,10 @@ test.describe('Search 全文搜索模块', () => {
     Search.init();
     let resolveLoad;
     const book = {
-      async ensureMetricsAndCorpus() {
+      spine: [{ index: 0, zipPath: 'c0.xhtml' }],
+      async getSectionPlainText() {
         await new Promise((r) => { resolveLoad = r; });
-        return { corpus: [] };
+        return '';
       }
     };
     Search.setBook(book, createMockRenderer());
@@ -69,12 +85,13 @@ test.describe('Search 全文搜索模块', () => {
 
     let resolveOldLoad;
     const oldBook = {
-      async ensureMetricsAndCorpus() {
+      spine: [{ index: 0, zipPath: 'old.xhtml' }],
+      async getSectionPlainText() {
         await new Promise((r) => { resolveOldLoad = r; });
-        return { corpus: [{ spineIndex: 0, href: 'old.xhtml', text: '旧书关键词', lower: '旧书关键词' }] };
+        return '旧书关键词';
       }
     };
-    const newBook = { async ensureMetricsAndCorpus() { return { corpus: [] }; } };
+    const newBook = createStreamBook([]);
 
     Search.init();
     Search.mount({ book: oldBook, renderer: oldRenderer, navigate: async () => {} });
@@ -98,54 +115,33 @@ test.describe('Search 全文搜索模块', () => {
     const longLine = Array.from({ length: 1005 }, () => '关键词').join(' ');
 
     Search.init();
-    Search.setBook({
-      async ensureMetricsAndCorpus() {
-        return {
-          corpus: [
-            { spineIndex: 0, href: 'c1.xhtml', text: '第一处关键词在这里', lower: '第一处关键词在这里' },
-            { spineIndex: 1, href: 'c2.xhtml', text: '第二处关键词在这里', lower: '第二处关键词在这里' }
-          ]
-        };
-      }
-    }, createMockRenderer());
+    Search.setBook(createStreamBook([
+      { spineIndex: 0, href: 'c1.xhtml', text: '第一处关键词在这里' },
+      { spineIndex: 1, href: 'c2.xhtml', text: '第二处关键词在这里' }
+    ]), createMockRenderer());
     await Search.doSearch('关键词');
     assert.equal(document.getElementById('search-results-list').children.length, 2);
     assert.match(document.getElementById('search-status').textContent, /共找到 2 个结果/);
 
-    Search.setBook({
-      async ensureMetricsAndCorpus() {
-        return { corpus: [{ spineIndex: 0, href: 'c1.xhtml', text: longLine, lower: longLine }] };
-      }
-    }, createMockRenderer());
+    Search.setBook(createStreamBook([
+      { spineIndex: 0, href: 'c1.xhtml', text: longLine }
+    ]), createMockRenderer());
     await Search.doSearch('关键词');
     assert.equal(document.getElementById('search-results-list').children.length, 1000);
     assert.match(document.getElementById('search-status').textContent, /仅显示前 1000 条/);
 
-    Search.setBook({
-      async ensureMetricsAndCorpus() {
-        return {
-          corpus: [{
-            spineIndex: 0,
-            href: 'c1.xhtml',
-            text: 'Version 1.5 with C++ [1] (foo)*? support',
-            lower: 'version 1.5 with c++ [1] (foo)*? support'
-          }]
-        };
-      }
-    }, createMockRenderer());
+    Search.setBook(createStreamBook([
+      { spineIndex: 0, href: 'c1.xhtml', text: 'Version 1.5 with C++ [1] (foo)*? support' }
+    ]), createMockRenderer());
     await Search.doSearch('C++ [1] (foo)*?');
     const mark = document.getElementById('search-results-list').querySelector('mark.search-highlight');
     assert.ok(mark);
     assert.equal(mark.textContent, 'C++ [1] (foo)*?');
 
     // 搜索 '.' 不得把摘要人工拼接的省略号 '...' 包进 <mark>
-    Search.setBook({
-      async ensureMetricsAndCorpus() {
-        return {
-          corpus: [{ spineIndex: 0, href: 'c0.xhtml', text: 'A'.repeat(120) + 'hello.world' + 'B'.repeat(120), lower: ('A'.repeat(120) + 'hello.world' + 'B'.repeat(120)).toLowerCase() }]
-        };
-      }
-    }, createMockRenderer());
+    Search.setBook(createStreamBook([
+      { spineIndex: 0, href: 'c0.xhtml', text: 'A'.repeat(120) + 'hello.world' + 'B'.repeat(120) }
+    ]), createMockRenderer());
     await Search.doSearch('.');
     const dotMarks = document.getElementById('search-results-list').querySelectorAll('mark.search-highlight');
     assert.equal(dotMarks.length, 1, '省略号 ... 不得被误高亮为搜索命中');
@@ -168,17 +164,11 @@ test.describe('Search 全文搜索模块', () => {
 
     try {
       Search.init();
-      Search.setBook({
-        async ensureMetricsAndCorpus() {
-          return {
-            corpus: [
-              { spineIndex: 0, href: 'c0.xhtml', text: 'hit 0', lower: 'hit 0' },
-              { spineIndex: 1, href: 'c1.xhtml', text: 'hit 1', lower: 'hit 1' },
-              { spineIndex: 2, href: 'c2.xhtml', text: 'hit 2', lower: 'hit 2' }
-            ]
-          };
-        }
-      }, createMockRenderer());
+      Search.setBook(createStreamBook([
+        { spineIndex: 0, href: 'c0.xhtml', text: 'hit 0' },
+        { spineIndex: 1, href: 'c1.xhtml', text: 'hit 1' },
+        { spineIndex: 2, href: 'c2.xhtml', text: 'hit 2' }
+      ]), createMockRenderer());
 
       // 在执行第 2 章前将帧耗时推进到 >5ms 触发帧让步
       const origRender = document.getElementById('search-results-list').appendChild.bind(document.getElementById('search-results-list'));
@@ -221,17 +211,10 @@ test.describe('Search 全文搜索模块', () => {
     Search.init();
     const longPrefix = 'A'.repeat(200);
     Search.mount({
-      book: {
-        toc: [{ href: 'ch1.xhtml', label: '第一章 起源' }],
-        async ensureMetricsAndCorpus() {
-          return {
-            corpus: [
-              { spineIndex: 0, href: 'ch1.xhtml', text: 'hello\u00a0world ' + longPrefix, lower: 'hello\u00a0world ' + longPrefix.toLowerCase() },
-              { spineIndex: 1, href: 'ch2.xhtml', text: '第二章 hello world 和第二个 hello world', lower: '第二章 hello world 和第二个 hello world' }
-            ]
-          };
-        }
-      },
+      book: createStreamBook([
+        { spineIndex: 0, href: 'ch1.xhtml', text: 'hello\u00a0world ' + longPrefix },
+        { spineIndex: 1, href: 'ch2.xhtml', text: '第二章 hello world 和第二个 hello world' }
+      ], { toc: [{ href: 'ch1.xhtml', label: '第一章 起源' }] }),
       renderer,
       navigate: async (t) => navigatedTargets.push(t)
     });
@@ -264,10 +247,11 @@ test.describe('Search 全文搜索模块', () => {
     let corpusCalls = 0;
     let shouldFail = true;
     Search.setBook({
-      async ensureMetricsAndCorpus() {
+      spine: [{ index: 0, zipPath: 'ch1.xhtml' }],
+      async getSectionPlainText() {
         corpusCalls++;
-        if (shouldFail) throw new Error('corrupted corpus');
-        return { corpus: [{ spineIndex: 0, href: 'ch1.xhtml', text: 'found keyword', lower: 'found keyword' }] };
+        if (shouldFail) throw new Error('corrupted chapter');
+        return 'found keyword';
       }
     }, createMockRenderer());
 
@@ -317,16 +301,10 @@ test.describe('Search 全文搜索模块', () => {
     };
     try {
       Search.init();
-      const book = {
-        spine: [{ href: 'c1.xhtml' }, { href: 'c2.xhtml' }],
-        toc: [],
-        ensureMetricsAndCorpus: async () => ({
-          corpus: [
-            { spineIndex: 0, href: 'c1.xhtml', text: 'alpha beta', lower: 'alpha beta' },
-            { spineIndex: 1, href: 'c2.xhtml', text: 'alpha gamma', lower: 'alpha gamma' }
-          ]
-        })
-      };
+      const book = createStreamBook([
+        { spineIndex: 0, href: 'c1.xhtml', text: 'alpha beta' },
+        { spineIndex: 1, href: 'c2.xhtml', text: 'alpha gamma' }
+      ]);
       Search.mount({ book, renderer: createMockRenderer() });
       await Search.doSearch('alpha');
       assert.ok(yieldCalls >= 1, '存在 scheduler.yield 时应在超过 5ms 帧预算后优先调用');
@@ -339,7 +317,6 @@ test.describe('Search 全文搜索模块', () => {
   test.it('优先逐章流式调用 getSectionPlainText 避免全书语料常驻，且取消时中止后续章节解压', async () => {
     const { Search, document } = createSearchHarness();
     const readChapters = [];
-    let corpusBuildCalls = 0;
     let resolveCh1;
     const book = {
       spine: [
@@ -357,17 +334,13 @@ test.describe('Search 全文搜索模块', () => {
         }
         return '第2章 命中目标';
       },
-      async ensureSearchCorpus() {
-        corpusBuildCalls++;
-        throw new Error('should not build full corpus when getSectionPlainText exists');
-      }
+
     };
 
     Search.init();
     Search.mount({ book, renderer: createMockRenderer() });
     const p = Search.doSearch('命中目标');
     await flushAsync();
-    assert.equal(corpusBuildCalls, 0, '流式搜索不应触发全书 ensureSearchCorpus');
     assert.deepEqual(readChapters, [0, 1], '第 0 章应立即可见，第 1 章挂起时不应解压第 2 章');
     assert.equal(document.getElementById('search-results-list').children.length, 1);
 

@@ -621,7 +621,7 @@
       } else {
         const computeUnitsFn = typeof nativeBook.computeReadingUnitsOnly === 'function'
           ? () => nativeBook.computeReadingUnitsOnly()
-          : (typeof nativeBook.ensureMetricsAndCorpus === 'function' ? () => nativeBook.ensureMetricsAndCorpus() : null);
+          : null;
         if (computeUnitsFn) {
           computeUnitsFn().then((res) => {
             if (!isMounted || state.book !== nativeBook || state.currentBookId !== bookId) return;

@@ -164,7 +164,6 @@
     isSearching = false;
     currentSearchId++;
     if (searchBtn) searchBtn.disabled = false;
-    book?.releaseSearchCorpus?.();
   }
 
   function reset() {
@@ -192,17 +191,9 @@
     if (searchBtn) searchBtn.disabled = true;
 
     try {
-      const canStream = typeof activeBook.getSectionPlainText === 'function' && Array.isArray(activeBook.spine);
-      let corpus = null;
-      if (!canStream) {
-        const metrics = typeof activeBook.ensureSearchCorpus === 'function'
-          ? await activeBook.ensureSearchCorpus()
-          : await activeBook.ensureMetricsAndCorpus();
-        if (!metrics || searchId !== currentSearchId || !isSearching || activeBook !== book) return;
-        corpus = metrics.corpus || [];
-      }
+      if (typeof activeBook.getSectionPlainText !== 'function' || !Array.isArray(activeBook.spine)) return;
 
-      const totalChapters = canStream ? activeBook.spine.length : corpus.length;
+      const totalChapters = activeBook.spine.length;
       const normQuery = query.replace(/\u00a0/g, ' ');
       const lowerQuery = normQuery.toLowerCase();
       let results = [];
@@ -220,24 +211,12 @@
           if (searchId !== currentSearchId || !isSearching || activeBook !== book) break;
         }
 
-        let spineIndex;
-        let href;
-        let chText;
-        let chLower;
-        if (canStream) {
-          const sp = activeBook.spine[c];
-          spineIndex = Number.isInteger(sp?.index) ? sp.index : c;
-          href = sp?.zipPath || sp?.href || '';
-          chText = String(await activeBook.getSectionPlainText(c) || '');
-          if (searchId !== currentSearchId || !isSearching || activeBook !== book) break;
-          chLower = chText.replace(/\u00a0/g, ' ').toLowerCase();
-        } else {
-          const ch = corpus[c];
-          spineIndex = ch.spineIndex;
-          href = ch.href || '';
-          chText = String(ch.text || '');
-          chLower = String(ch.lower !== undefined ? ch.lower : chText.toLowerCase()).replace(/\u00a0/g, ' ');
-        }
+        const sp = activeBook.spine[c];
+        const spineIndex = Number.isInteger(sp?.index) ? sp.index : c;
+        const href = sp?.zipPath || sp?.href || '';
+        const chText = String(await activeBook.getSectionPlainText(c) || '');
+        if (searchId !== currentSearchId || !isSearching || activeBook !== book) break;
+        const chLower = chText.replace(/\u00a0/g, ' ').toLowerCase();
 
         const hits = [];
         let chapterLabel = null;
