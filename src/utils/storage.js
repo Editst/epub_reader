@@ -20,6 +20,7 @@
   const DEFAULT_FILE_LRU_MIN_COUNT = 10;
   const DEFAULT_FILE_LRU_MAX_COUNT = 200;
   const PENDING_FLUSH_KEY = 'epub_reader_pending_flush_v1';
+  const PENDING_FLUSH_MAX_ITEMS = 8;
   const LEGACY_KV_KEYS = Object.freeze([
     'migrated_v5',
     'migrated_anchor_v1',
@@ -662,7 +663,7 @@
       let didMutate = false;
       const updated = await this._mutateBookRecord(bookId, expectedEpoch, (current) => {
         const appliedTokens = Array.isArray(current._appliedFlushTokens)
-          ? current._appliedFlushTokens.slice(-32)
+          ? current._appliedFlushTokens.slice(-PENDING_FLUSH_MAX_ITEMS)
           : [];
         const appliedSet = new Set(appliedTokens);
 
@@ -735,7 +736,7 @@
         }
 
         if (appliedTokens.length > 0) {
-          current._appliedFlushTokens = appliedTokens.slice(-32);
+          current._appliedFlushTokens = appliedTokens.slice(-PENDING_FLUSH_MAX_ITEMS);
         }
         return didMutate ? current : false;
       }, createIfMissing);
@@ -771,15 +772,6 @@
       await this._pendingReplayPromise;
     },
 
-    _pickNewerPos(prevPos, nextPos) {
-      if (!nextPos) return prevPos || null;
-      if (!prevPos) return nextPos;
-      const prevTs = Number(prevPos.observedAt ?? prevPos.timestamp ?? 0);
-      const nextTs = Number(nextPos.observedAt ?? nextPos.timestamp ?? 0);
-      if (prevTs > 0 && nextTs > 0 && nextTs < prevTs) return prevPos;
-      return nextPos;
-    },
-
     savePendingFlushSync(bookId, bundle = {}, expectedEpoch = undefined) {
       if (!bookId || !this._isRecord(bundle)) return null;
       if (typeof localStorage === 'undefined' || typeof localStorage.setItem !== 'function') return null;
@@ -792,9 +784,8 @@
         }
         const prev = this._isRecord(map[bookId]) ? map[bookId] : null;
         const sameEpoch = Boolean(prev && prev.expectedEpoch === expectedEpoch);
-        const prevBundle = sameEpoch && this._isRecord(prev.bundle) ? prev.bundle : {};
         const prevItems = sameEpoch && Array.isArray(prev.items)
-          ? prev.items.slice(-31)
+          ? prev.items.slice(-(PENDING_FLUSH_MAX_ITEMS - 1))
           : (sameEpoch && this._isRecord(prev.bundle)
             ? [{
               token: prev.token || null,
@@ -805,50 +796,20 @@
             }]
             : []);
 
-        const prevSec = Number.isFinite(prevBundle.readingSeconds) ? prevBundle.readingSeconds : 0;
-        const nextSec = Number.isFinite(bundle.readingSeconds) ? bundle.readingSeconds : 0;
-        const prevSp = this._isRecord(prevBundle.speedSample) ? prevBundle.speedSample : null;
-        const nextSp = this._isRecord(bundle.speedSample) ? bundle.speedSample : null;
-        let mergedSpeedSample = null;
-        if (prevSp && nextSp) {
-          const prevList = Array.isArray(prevSp.samples)
-            ? prevSp.samples
-            : (Number.isFinite(prevSp.units) && Number.isFinite(prevSp.seconds) ? [{ units: prevSp.units, seconds: prevSp.seconds }] : []);
-          const nextList = Array.isArray(nextSp.samples)
-            ? nextSp.samples
-            : (Number.isFinite(nextSp.units) && Number.isFinite(nextSp.seconds) ? [{ units: nextSp.units, seconds: nextSp.seconds }] : []);
-          const mergedSamples = this._sanitizeSpeedSamples(prevList.concat(nextList));
-          mergedSpeedSample = {
-            sampledSeconds: (Number(prevSp.sampledSeconds) || 0) + (Number(nextSp.sampledSeconds) || 0),
-            sampledProgress: (Number(prevSp.sampledProgress) || 0) + (Number(nextSp.sampledProgress) || 0),
-            ...(mergedSamples.length > 0 ? { samples: mergedSamples } : {})
-          };
-        } else {
-          mergedSpeedSample = nextSp || prevSp || null;
-        }
         const token = `${Date.now()}_${++this._pendingFlushSeq}_${Math.random().toString(36).slice(2, 6)}`;
-        const nextItem = {
+        prevItems.push({
           token,
           pos: bundle.pos || null,
-          readingSeconds: nextSec,
-          speedSample: nextSp,
+          readingSeconds: Number.isFinite(bundle.readingSeconds) ? bundle.readingSeconds : 0,
+          speedSample: this._isRecord(bundle.speedSample) ? bundle.speedSample : null,
           speedPatch: this._isRecord(bundle.speedPatch) ? bundle.speedPatch : null
-        };
-        prevItems.push(nextItem);
+        });
         map[bookId] = {
           bookId,
           expectedEpoch,
           token,
           savedAt: Date.now(),
-          items: prevItems,
-          bundle: {
-            pos: this._pickNewerPos(prevBundle.pos, bundle.pos),
-            readingSeconds: prevSec + nextSec,
-            speedSample: mergedSpeedSample,
-            ...(nextItem.speedPatch || prevBundle.speedPatch
-              ? { speedPatch: nextItem.speedPatch || prevBundle.speedPatch }
-              : {})
-          }
+          items: prevItems
         };
         localStorage.setItem(PENDING_FLUSH_KEY, JSON.stringify(map));
         return token;

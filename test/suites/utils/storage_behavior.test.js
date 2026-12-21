@@ -1171,6 +1171,32 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       assert.equal(meta.time, 50);
       assert.equal(meta.speed.sampledSeconds, 50);
       assert.ok(Math.abs(meta.speed.sampledProgress - 0.03) < 1e-9);
+
+      // 验证单条目队列不冗余存储 bundle，且队列上限与 _appliedFlushTokens 均对称收紧为 8
+      for (let i = 0; i < 12; i++) {
+        EpubStorage.savePendingFlushSync(bookId, { readingSeconds: 1 });
+      }
+      const rawPending = JSON.parse(store.get('epub_reader_pending_flush_v1'));
+      assert.equal(rawPending[bookId].bundle, undefined, 'pending flush 不应冗余保存合并 bundle');
+      assert.equal(rawPending[bookId].items.length, 8, 'pending flush 队列上限应收紧为 8');
+      await EpubStorage.replayPendingFlushes();
+      const metaAfterCap = await EpubStorage.getBookMeta(bookId);
+      assert.equal(metaAfterCap.time, 58);
+      assert.ok(metaAfterCap._appliedFlushTokens.length <= 8, '_appliedFlushTokens 上限应收紧为 8');
+
+      // 兼容一次性排空旧版本残留的 { bundle } 格式
+      store.set('epub_reader_pending_flush_v1', JSON.stringify({
+        [bookId]: {
+          bookId,
+          token: 'legacy_tok_1',
+          savedAt: Date.now(),
+          bundle: { readingSeconds: 7 }
+        }
+      }));
+      await EpubStorage.replayPendingFlushes();
+      const metaAfterLegacy = await EpubStorage.getBookMeta(bookId);
+      assert.equal(metaAfterLegacy.time, 65);
+      assert.equal(store.size, 0);
     } finally {
       global.localStorage = origLS;
     }
