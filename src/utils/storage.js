@@ -543,6 +543,59 @@
       return updated ? updated.time : undefined;
     },
 
+    _sanitizeSpeedSamples(rawSamples) {
+      if (typeof Utils !== 'undefined' && typeof Utils.sanitizeSpeedSamples === 'function') {
+        return Utils.sanitizeSpeedSamples(rawSamples);
+      }
+      if (!Array.isArray(rawSamples)) return [];
+      return rawSamples
+        .filter((item) => {
+          if (!item || typeof item !== 'object') return false;
+          const u = Number(item.units);
+          const s = Number(item.seconds);
+          if (!Number.isFinite(u) || u < 40 || !Number.isFinite(s) || s < 3) return false;
+          const upm = (u * 60) / s;
+          return Number.isFinite(upm) && upm >= 40 && upm <= 1500;
+        })
+        .map((item) => ({
+          units: Math.round(Number(item.units)),
+          seconds: Math.round(Number(item.seconds) * 10) / 10
+        }))
+        .slice(-25);
+    },
+
+    _applySpeedSampleToRecord(currentSpeed, speedSample) {
+      if (!speedSample || !this._isRecord(speedSample)) return null;
+      let next = null;
+      const incomingList = Array.isArray(speedSample.samples)
+        ? speedSample.samples
+        : (Number.isFinite(speedSample.units) && Number.isFinite(speedSample.seconds)
+          ? [{ units: speedSample.units, seconds: speedSample.seconds }]
+          : null);
+      if (incomingList && incomingList.length > 0) {
+        const validIncoming = this._sanitizeSpeedSamples(incomingList);
+        if (validIncoming.length > 0) {
+          const prevSamples = this._sanitizeSpeedSamples(currentSpeed.samples);
+          next = {
+            ...(next || currentSpeed),
+            samples: this._sanitizeSpeedSamples(prevSamples.concat(validIncoming))
+          };
+        }
+      }
+      if (
+        Number.isFinite(speedSample.sampledSeconds) && speedSample.sampledSeconds > 0 &&
+        Number.isFinite(speedSample.sampledProgress) && speedSample.sampledProgress > 0
+      ) {
+        const base = next || currentSpeed;
+        next = {
+          ...base,
+          sampledSeconds: (Number.isFinite(base.sampledSeconds) ? base.sampledSeconds : 0) + speedSample.sampledSeconds,
+          sampledProgress: (Number.isFinite(base.sampledProgress) ? base.sampledProgress : 0) + speedSample.sampledProgress
+        };
+      }
+      return next;
+    },
+
     async saveReadingSpeed(bookId, speedPatch, expectedEpoch = undefined) {
       if (!bookId || !this._isRecord(speedPatch)) return;
       await this._mutateBookRecord(bookId, expectedEpoch, (current) => {
@@ -550,20 +603,36 @@
         const nextUnits = Array.isArray(speedPatch.chapterUnits)
           ? speedPatch.chapterUnits
           : (Array.isArray(s.chapterUnits) ? s.chapterUnits : undefined);
+        const nextSamples = Array.isArray(speedPatch.samples)
+          ? this._sanitizeSpeedSamples(speedPatch.samples)
+          : (Array.isArray(s.samples) ? this._sanitizeSpeedSamples(s.samples) : undefined);
         current.speed = {
           sampledSeconds:     speedPatch.sampledSeconds     ?? s.sampledSeconds,
           sampledProgress:    speedPatch.sampledProgress    ?? s.sampledProgress,
           contentUnitCount:   speedPatch.contentUnitCount   ?? s.contentUnitCount,
           contentUnitVersion: speedPatch.contentUnitVersion ?? s.contentUnitVersion,
-          ...(nextUnits ? { chapterUnits: nextUnits } : {})
+          ...(nextUnits ? { chapterUnits: nextUnits } : {}),
+          ...(nextSamples && nextSamples.length > 0 ? { samples: nextSamples } : {})
         };
         return current;
       });
     },
 
     async addReadingSpeedSample(bookId, sampledSeconds, sampledProgress, expectedEpoch = undefined) {
+      if (!bookId) return undefined;
+      if (this._isRecord(sampledSeconds)) {
+        const sampleObj = sampledSeconds;
+        const epochArg = sampledProgress;
+        const updated = await this._mutateBookRecord(bookId, epochArg, (current) => {
+          const s = current.speed || this._createDefaultSpeed();
+          const next = this._applySpeedSampleToRecord(s, sampleObj);
+          if (!next) return false;
+          current.speed = next;
+          return current;
+        });
+        return updated ? updated.speed : undefined;
+      }
       if (
-        !bookId ||
         !Number.isFinite(sampledSeconds) || sampledSeconds <= 0 ||
         !Number.isFinite(sampledProgress) || sampledProgress <= 0
       ) return undefined;
@@ -630,16 +699,9 @@
             }
 
             const currentSpeed = current.speed || this._createDefaultSpeed();
-            if (
-              speedSample &&
-              Number.isFinite(speedSample.sampledSeconds) && speedSample.sampledSeconds > 0 &&
-              Number.isFinite(speedSample.sampledProgress) && speedSample.sampledProgress > 0
-            ) {
-              current.speed = {
-                ...currentSpeed,
-                sampledSeconds: currentSpeed.sampledSeconds + speedSample.sampledSeconds,
-                sampledProgress: currentSpeed.sampledProgress + speedSample.sampledProgress
-              };
+            const appliedSpeed = this._applySpeedSampleToRecord(currentSpeed, speedSample);
+            if (appliedSpeed) {
+              current.speed = appliedSpeed;
               itemAppliedDelta = true;
               didMutate = true;
             }
@@ -648,12 +710,16 @@
               const nextUnits = Array.isArray(speedPatch.chapterUnits)
                 ? speedPatch.chapterUnits
                 : (Array.isArray(baseSpeed.chapterUnits) ? baseSpeed.chapterUnits : undefined);
+              const nextSamples = Array.isArray(speedPatch.samples)
+                ? this._sanitizeSpeedSamples(speedPatch.samples)
+                : (Array.isArray(baseSpeed.samples) ? this._sanitizeSpeedSamples(baseSpeed.samples) : undefined);
               current.speed = {
                 sampledSeconds:     speedPatch.sampledSeconds     ?? baseSpeed.sampledSeconds,
                 sampledProgress:    speedPatch.sampledProgress    ?? baseSpeed.sampledProgress,
                 contentUnitCount:   speedPatch.contentUnitCount   ?? baseSpeed.contentUnitCount,
                 contentUnitVersion: speedPatch.contentUnitVersion ?? baseSpeed.contentUnitVersion,
-                ...(nextUnits ? { chapterUnits: nextUnits } : {})
+                ...(nextUnits ? { chapterUnits: nextUnits } : {}),
+                ...(nextSamples && nextSamples.length > 0 ? { samples: nextSamples } : {})
               };
               itemAppliedDelta = true;
               didMutate = true;
@@ -745,12 +811,23 @@
         const nextSec = Number.isFinite(bundle.readingSeconds) ? bundle.readingSeconds : 0;
         const prevSp = this._isRecord(prevBundle.speedSample) ? prevBundle.speedSample : null;
         const nextSp = this._isRecord(bundle.speedSample) ? bundle.speedSample : null;
-        const mergedSpeedSample = (prevSp && nextSp)
-          ? {
+        let mergedSpeedSample = null;
+        if (prevSp && nextSp) {
+          const prevList = Array.isArray(prevSp.samples)
+            ? prevSp.samples
+            : (Number.isFinite(prevSp.units) && Number.isFinite(prevSp.seconds) ? [{ units: prevSp.units, seconds: prevSp.seconds }] : []);
+          const nextList = Array.isArray(nextSp.samples)
+            ? nextSp.samples
+            : (Number.isFinite(nextSp.units) && Number.isFinite(nextSp.seconds) ? [{ units: nextSp.units, seconds: nextSp.seconds }] : []);
+          const mergedSamples = this._sanitizeSpeedSamples(prevList.concat(nextList));
+          mergedSpeedSample = {
             sampledSeconds: (Number(prevSp.sampledSeconds) || 0) + (Number(nextSp.sampledSeconds) || 0),
-            sampledProgress: (Number(prevSp.sampledProgress) || 0) + (Number(nextSp.sampledProgress) || 0)
-          }
-          : (nextSp || prevSp || null);
+            sampledProgress: (Number(prevSp.sampledProgress) || 0) + (Number(nextSp.sampledProgress) || 0),
+            ...(mergedSamples.length > 0 ? { samples: mergedSamples } : {})
+          };
+        } else {
+          mergedSpeedSample = nextSp || prevSp || null;
+        }
         const token = `${Date.now()}_${++this._pendingFlushSeq}_${Math.random().toString(36).slice(2, 6)}`;
         const nextItem = {
           token,
@@ -1406,6 +1483,9 @@
                   const inCount = Number.isFinite(inSp.contentUnitCount) ? inSp.contentUnitCount : null;
                   const useExUnits = exVer > inVer || (exVer === inVer && (exCount > 0) && !(inCount > 0));
                   const chosenUnits = useExUnits ? exSp : inSp;
+                  const exWindow = this._sanitizeSpeedSamples(exSp.samples);
+                  const inWindow = this._sanitizeSpeedSamples(inSp.samples);
+                  const mergedWindow = exWindow.length >= inWindow.length ? exWindow : inWindow;
                   normBook.speed = {
                     sampledSeconds: keepExSamples ? exSp.sampledSeconds : inSp.sampledSeconds,
                     sampledProgress: keepExSamples ? exSp.sampledProgress : inSp.sampledProgress,
@@ -1413,7 +1493,8 @@
                     contentUnitVersion: useExUnits ? exVer : inVer,
                     ...(Array.isArray(chosenUnits.chapterUnits)
                       ? { chapterUnits: chosenUnits.chapterUnits }
-                      : (Array.isArray(exSp.chapterUnits) ? { chapterUnits: exSp.chapterUnits } : {}))
+                      : (Array.isArray(exSp.chapterUnits) ? { chapterUnits: exSp.chapterUnits } : {})),
+                    ...(mergedWindow.length > 0 ? { samples: mergedWindow } : {})
                   };
                 }
               }
@@ -1888,6 +1969,9 @@
             : 0,
           ...(Array.isArray(speed.chapterUnits)
             ? { chapterUnits: speed.chapterUnits.map((n) => (Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0)) }
+            : {}),
+          ...(Array.isArray(speed.samples) && this._sanitizeSpeedSamples(speed.samples).length > 0
+            ? { samples: this._sanitizeSpeedSamples(speed.samples) }
             : {})
         }
       };

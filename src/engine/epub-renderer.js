@@ -857,9 +857,26 @@
         };
       }
 
-      function _emitRelocated(precomputedLoc = null) {
+      function countUnitsInRange(spineIndex, startOffset, endOffset) {
+        const info = chapterIndices.get(spineIndex);
+        const text = info?.textIndex?.text;
+        if (typeof text !== 'string') return null;
+        const totalLen = text.length;
+        const s = Math.max(0, Math.min(totalLen, Math.floor(Number(startOffset) || 0)));
+        const rawEnd = endOffset === undefined || endOffset === null ? totalLen : Number(endOffset);
+        const e = Math.max(s, Math.min(totalLen, Math.floor(Number.isFinite(rawEnd) ? rawEnd : totalLen)));
+        if (e <= s) return 0;
+        const slice = text.slice(s, e);
+        return (typeof Utils !== 'undefined' && typeof Utils.countReadingUnits === 'function')
+          ? Utils.countReadingUnits(slice)
+          : slice.length;
+      }
+
+      function _emitRelocated(precomputedLoc = null, meta = null) {
         const loc = precomputedLoc || getCurrentLocation();
-        if (loc) emit('relocated', loc);
+        if (!loc) return;
+        const payload = meta ? { ...loc, ...meta } : loc;
+        emit('relocated', payload);
       }
 
       function _applyFixedSectionScale(sectionEl, vpWidth, vpHeight) {
@@ -1122,7 +1139,7 @@
                 _scrollToOffsetInChapter(target.spineIndex, target.stableOffset);
               }
             }
-            _emitRelocated();
+            _emitRelocated(null, { turnType: 'reflow' });
           }, 0);
         };
         for (const img of pending) {
@@ -1131,7 +1148,7 @@
         }
       }
 
-      async function _renderSingleChapter(s, targetOffset = 0, targetFragment = '', searchSpec = null, targetRatio = null, toEnd = false) {
+      async function _renderSingleChapter(s, targetOffset = 0, targetFragment = '', searchSpec = null, targetRatio = null, toEnd = false, navMeta = null) {
         if (!book || s < 0 || s >= book.spine.length) return;
         clearTimeout(imageReflowTimer);
         imageReflowTimer = null;
@@ -1211,7 +1228,7 @@
 
           _reapplyHighlights();
           emit('chapter-rendered', { spineIndex: s, doc, sectionEl, window: win });
-          _emitRelocated(initialLoc);
+          _emitRelocated(initialLoc, navMeta || { turnType: toEnd ? 'backward' : 'jump' });
         } finally {
           if (seq === renderSeq && stage?.classList) {
             stage.classList.remove('is-positioning');
@@ -1336,7 +1353,7 @@
           _pruneChapterAssets();
           _reapplyHighlights();
           emit('chapter-rendered', { spineIndex: centerSpine, doc, sectionEl, window: win });
-          _emitRelocated();
+          _emitRelocated(null, { turnType: 'jump' });
         } finally {
           if (seq === renderSeq && stage?.classList) {
             stage.classList.remove('is-positioning');
@@ -1642,7 +1659,7 @@
             }
           }
           clearTimeout(scrollTimer);
-          scrollTimer = setTimeout(() => _emitRelocated(), RELOCATED_DEBOUNCE_MS);
+          scrollTimer = setTimeout(() => _emitRelocated(null, { turnType: 'sequential' }), RELOCATED_DEBOUNCE_MS);
         }, iframeAbort ? { passive: true, signal: iframeAbort.signal } : { passive: true });
       }
 
@@ -1830,7 +1847,7 @@
             if (atEnd) await _extendScrolledWindow('next');
             stage.scrollBy({ top: step, behavior: 'auto' });
           }
-          _emitRelocated();
+          _emitRelocated(null, { turnType: 'sequential' });
           return true;
         }
         if (currentPage < totalPages) {
@@ -1838,12 +1855,23 @@
           _applyPageScroll(currentPage);
           const loc = _getLightLocation();
           _markManualStableOffset(loc);
-          _emitRelocated(loc);
+          _emitRelocated(loc, { turnType: 'sequential' });
           return true;
         }
         const nextSpine = _findNextLinearSpine(currentSpineIndex, 1);
         if (nextSpine >= 0) {
-          await _renderSingleChapter(nextSpine, 0);
+          const prevInfo = chapterIndices.get(currentSpineIndex);
+          const prevLen = prevInfo?.textIndex?.totalLength || 0;
+          const prevLight = _getLightLocation();
+          const prevOffset = Number.isFinite(prevLight?.offset) ? prevLight.offset : 0;
+          const prevTurnTailUnits = prevLen > prevOffset
+            ? countUnitsInRange(currentSpineIndex, prevOffset, prevLen)
+            : 0;
+          await _renderSingleChapter(nextSpine, 0, '', null, null, false, {
+            turnType: 'sequential',
+            prevSpineIndex: currentSpineIndex,
+            prevTurnTailUnits: Number.isFinite(prevTurnTailUnits) ? prevTurnTailUnits : 0
+          });
           return true;
         }
         return false;
@@ -1868,7 +1896,7 @@
             if (stage.scrollTop <= 8) await _extendScrolledWindow('prev');
             stage.scrollBy({ top: -step, behavior: 'auto' });
           }
-          _emitRelocated();
+          _emitRelocated(null, { turnType: 'backward' });
           return true;
         }
         if (currentPage > 1) {
@@ -1876,12 +1904,12 @@
           _applyPageScroll(currentPage);
           const loc = _getLightLocation();
           _markManualStableOffset(loc);
-          _emitRelocated(loc);
+          _emitRelocated(loc, { turnType: 'backward' });
           return true;
         }
         const prevSpine = _findNextLinearSpine(currentSpineIndex, -1);
         if (prevSpine >= 0) {
-          await _renderSingleChapter(prevSpine, 0, '', null, null, true);
+          await _renderSingleChapter(prevSpine, 0, '', null, null, true, { turnType: 'backward' });
           return true;
         }
         return false;
@@ -1904,7 +1932,7 @@
           _recalcPagination();
           _scrollToOffsetInChapter(loc.spineIndex, loc.offset);
           _markManualStableOffset(loc);
-          _emitRelocated();
+          _emitRelocated(null, { turnType: 'reflow' });
         }
       }
 
@@ -1916,7 +1944,7 @@
           if (layout !== 'scrolled') _recalcPagination();
           if (loc) _scrollToOffsetInChapter(loc.spineIndex, loc.offset);
           _markManualStableOffset(loc);
-          _emitRelocated();
+          _emitRelocated(null, { turnType: 'reflow' });
         }
       }
 
@@ -1939,7 +1967,7 @@
           if (layout !== 'scrolled') _recalcPagination();
           if (loc) _scrollToOffsetInChapter(loc.spineIndex, loc.offset);
           _markManualStableOffset(loc);
-          _emitRelocated();
+          _emitRelocated(null, { turnType: 'reflow' });
         }
       }
 
@@ -2017,6 +2045,7 @@
         setSearchHighlight,
         clearNativeSelection,
         getCurrentLocation,
+        countUnitsInRange,
         isAtChapterStart: () => layout !== 'scrolled' && currentSpineIndex > 0 && currentPage <= 1,
         on,
         destroy

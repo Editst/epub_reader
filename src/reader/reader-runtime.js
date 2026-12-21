@@ -565,9 +565,16 @@
               : 0;
             state.lastProgress = p;
             state.lastPercent = Math.round(p * 1000) / 10;
-            state.sessionStart = { progress: p, timestamp: Date.now(), activeSeconds: 0 };
+            state.sessionStart = {
+              spineIndex: Number.isInteger(settledLoc.spineIndex) ? settledLoc.spineIndex : 0,
+              offset: Number.isFinite(settledLoc.offset) ? settledLoc.offset : 0,
+              progress: p,
+              timestamp: Date.now(),
+              activeSeconds: 0,
+              carriedUnits: 0
+            };
             // 在 isRestoringPosition = true 期间同步章节标题、TOC 高亮和书签按钮状态，避免多写一次 storage
-            persistence.onRelocated(settledLoc);
+            persistence.onRelocated({ ...settledLoc, turnType: 'init' });
           }
         }
         state.isRestoringPosition = false;

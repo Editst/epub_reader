@@ -17,9 +17,10 @@
   'use strict';
 
   const POSITION_SAVE_DEBOUNCE_MS       = 500;
-  const SPEED_MIN_PROGRESS_DELTA        = 0.001;
-  const SPEED_MAX_PROGRESS_DELTA        = 0.30;
-  const SPEED_MIN_SESSION_SECONDS       = 30;
+  const SPEED_MIN_SAMPLE_UNITS          = 40;
+  const SPEED_MIN_SAMPLE_SECONDS        = 3;
+  const SPEED_MIN_UPM                   = 40;
+  const SPEED_MAX_UPM                   = 1500;
   const JUMP_DETECTION_THRESHOLD        = 0.05;
   const READING_TIMER_INTERVAL_MS       = 1000;
   const READING_TIME_FLUSH_INTERVAL_S   = 30;
@@ -34,10 +35,12 @@
     let _anchorDirty = false;
     let _lastTocBookId = '';
     let _lastTocHref = '';
+    let _pendingSpeedSamples = [];
 
     function _resetTocCache() {
       _lastTocBookId = '';
       _lastTocHref = '';
+      _pendingSpeedSamples = [];
     }
 
     // ── Position ─────────────────────────────────────────────────────────────
@@ -194,51 +197,171 @@
       return Math.max(0, Math.min(7200, wallSeconds));
     }
 
-    function _extractFlushSpeedPayload(newStartProgress = null, options = {}) {
-      if (!state.sessionStart || !state.currentBookId || !state.isBookLoaded) return null;
+    function _createSessionAnchor(location, progress, now = Date.now()) {
+      return {
+        spineIndex: Number.isInteger(location?.spineIndex) ? location.spineIndex : null,
+        offset: Number.isFinite(location?.offset) ? Math.max(0, Math.floor(location.offset)) : 0,
+        progress: Number.isFinite(progress) ? progress : (Number.isFinite(state.lastProgress) ? state.lastProgress : 0),
+        timestamp: now,
+        activeSeconds: 0,
+        carriedUnits: 0
+      };
+    }
 
-      const sessionStart = state.sessionStart;
-      const prevSession = { ...sessionStart };
+    function _recordWindowSample(units, seconds) {
+      const roundedUnits = Math.round(units);
+      const roundedSeconds = Math.round(seconds * 10) / 10;
+      const sample = { units: roundedUnits, seconds: roundedSeconds };
+      _pendingSpeedSamples.push(sample);
+      const existing = Array.isArray(state.cachedSpeed?.samples) ? state.cachedSpeed.samples : [];
+      const merged = typeof Utils !== 'undefined' && typeof Utils.sanitizeSpeedSamples === 'function'
+        ? Utils.sanitizeSpeedSamples(existing.concat(sample))
+        : existing.concat(sample).slice(-25);
+      state.cachedSpeed = {
+        sampledSeconds: 0,
+        sampledProgress: 0,
+        ...(state.cachedSpeed || {}),
+        samples: merged
+      };
+    }
+
+    function _updateLocalSpeedOnRelocated(location, progress) {
       const now = Date.now();
-      const deltaProgress = state.lastProgress - sessionStart.progress;
-      const deltaSeconds  = _getSessionActiveSeconds(sessionStart, now);
-      const preserveUnqualified = Boolean(options?.preserveUnqualified);
-      const isQualifiedSample =
-        deltaProgress > SPEED_MIN_PROGRESS_DELTA &&
-        deltaProgress < SPEED_MAX_PROGRESS_DELTA &&
-        deltaSeconds >= SPEED_MIN_SESSION_SECONDS;
+      const hidden = typeof document !== 'undefined' && document.hidden;
+      const turnType = location?.turnType || null;
+      const spineIndex = Number.isInteger(location?.spineIndex) ? location.spineIndex : null;
+      const offset = Number.isFinite(location?.offset) ? Math.max(0, Math.floor(location.offset)) : 0;
 
-      // 定期刷盘时若当前会话尚未攒够有效采样阈值（如大书 30s 推进不足 0.1%），
-      // 保留原 sessionStart 继续累加，避免每 30s 清零导致永远无法产出速度样本；
-      // 但若处于回翻重读（deltaProgress < 0），重置起点为当前进度以防重读秒数污染后续正向速度样本。
-      if (preserveUnqualified && !isQualifiedSample && deltaProgress < SPEED_MAX_PROGRESS_DELTA) {
-        if (deltaProgress < 0 && Number.isFinite(state.lastProgress)) {
-          state.sessionStart = { progress: state.lastProgress, timestamp: now, activeSeconds: 0 };
+      if (state.isRestoringPosition || turnType === 'init' || turnType === 'jump' || turnType === 'backward') {
+        if (!hidden) {
+          state.sessionStart = _createSessionAnchor(location, progress, now);
+        } else {
+          state.sessionStart = null;
         }
-        return null;
+        return;
       }
 
-      // 在任何 await 前转移会话所有权；迟到的旧写入不得清除后来建立的新会话。
-      const nextSession = (newStartProgress !== null && Number.isFinite(newStartProgress))
-        ? { progress: newStartProgress, timestamp: now, activeSeconds: 0 }
-        : null;
-      state.sessionStart = nextSession;
-
-      let sample = null;
-      if (isQualifiedSample) {
-        const weight = Utils.computeSessionWeight(deltaProgress, deltaSeconds);
-        sample = {
-          sampledSeconds: deltaSeconds * weight,
-          sampledProgress: deltaProgress * weight
-        };
+      if (turnType === 'reflow') {
+        if (state.sessionStart) {
+          state.sessionStart.spineIndex = spineIndex;
+          state.sessionStart.offset = offset;
+          if (progress !== null) state.sessionStart.progress = progress;
+        }
+        return;
       }
-      return { sample, prevSession, nextSession };
+
+      if (!state.sessionStart) {
+        if (!hidden) {
+          state.sessionStart = _createSessionAnchor(location, progress, now);
+        }
+        return;
+      }
+
+      const prevSpine = Number.isInteger(state.sessionStart.spineIndex) ? state.sessionStart.spineIndex : null;
+      const prevOffset = Number.isFinite(state.sessionStart.offset) ? state.sessionStart.offset : 0;
+
+      // 无显式 turnType 时按章节连续性与进度跳变兜底识别跳转
+      if (!turnType && progress !== null && Number.isFinite(state.lastProgress) && Math.abs(progress - state.lastProgress) > JUMP_DETECTION_THRESHOLD) {
+        state.sessionStart = _createSessionAnchor(location, progress, now);
+        return;
+      }
+
+      if (prevSpine === null || spineIndex === null) {
+        state.sessionStart = _createSessionAnchor(location, progress, now);
+        return;
+      }
+
+      // 跨章非顺序跳转或同章回翻均立即重置起点，不污染速度窗口
+      const isSameSpineForward = spineIndex === prevSpine && offset > prevOffset;
+      const isNextSpineSequential = spineIndex === prevSpine + 1 || (
+        Number.isInteger(location?.prevSpineIndex) && location.prevSpineIndex === prevSpine && spineIndex > prevSpine
+      );
+      if (!isSameSpineForward && !isNextSpineSequential) {
+        if (spineIndex !== prevSpine || offset !== prevOffset) {
+          state.sessionStart = _createSessionAnchor(location, progress, now);
+        }
+        return;
+      }
+
+      let stepUnits = null;
+      if (Number.isFinite(location?.deltaUnits) && location.deltaUnits >= 0) {
+        stepUnits = location.deltaUnits;
+      } else if (isSameSpineForward) {
+        if (typeof state.renderer?.countUnitsInRange === 'function') {
+          stepUnits = state.renderer.countUnitsInRange(spineIndex, prevOffset, offset);
+        }
+      } else if (isNextSpineSequential) {
+        const tailUnits = Number.isFinite(location?.prevTurnTailUnits) ? Math.max(0, location.prevTurnTailUnits) : 0;
+        const headUnits = (offset > 0 && typeof state.renderer?.countUnitsInRange === 'function')
+          ? Math.max(0, state.renderer.countUnitsInRange(spineIndex, 0, offset) || 0)
+          : 0;
+        stepUnits = tailUnits + headUnits;
+      }
+
+      if (!Number.isFinite(stepUnits) || stepUnits < 0) {
+        state.sessionStart = _createSessionAnchor(location, progress, now);
+        return;
+      }
+
+      const totalUnits = (Number(state.sessionStart.carriedUnits) || 0) + stepUnits;
+      if (totalUnits < SPEED_MIN_SAMPLE_UNITS) {
+        state.sessionStart.carriedUnits = totalUnits;
+        state.sessionStart.spineIndex = spineIndex;
+        state.sessionStart.offset = offset;
+        if (progress !== null) state.sessionStart.progress = progress;
+        return;
+      }
+
+      const deltaSeconds = _getSessionActiveSeconds(state.sessionStart, now);
+      const upm = deltaSeconds > 0 ? (totalUnits * 60) / deltaSeconds : Infinity;
+      if (deltaSeconds >= SPEED_MIN_SAMPLE_SECONDS && upm >= SPEED_MIN_UPM && upm <= SPEED_MAX_UPM) {
+        _recordWindowSample(totalUnits, deltaSeconds);
+      }
+      // 无论采样入窗还是极速快翻/长时间静置被丢弃，均重置下一段起点
+      state.sessionStart = _createSessionAnchor(location, progress, now);
+    }
+
+    function _extractFlushSpeedPayload(newStartProgress = null, options = {}) {
+      if (!state.currentBookId || !state.isBookLoaded) return null;
+      const preserveUnqualified = Boolean(options?.preserveUnqualified);
+      const drainedSamples = _pendingSpeedSamples.length > 0 ? _pendingSpeedSamples.splice(0) : [];
+      const prevSession = state.sessionStart ? { ...state.sessionStart } : null;
+      let nextSession = state.sessionStart;
+
+      if (!preserveUnqualified) {
+        const now = Date.now();
+        if (newStartProgress !== null && Number.isFinite(newStartProgress)) {
+          nextSession = {
+            spineIndex: state.sessionStart?.spineIndex ?? null,
+            offset: state.sessionStart?.offset ?? 0,
+            progress: newStartProgress,
+            timestamp: now,
+            activeSeconds: 0,
+            carriedUnits: 0
+          };
+        } else {
+          nextSession = null;
+        }
+        state.sessionStart = nextSession;
+      }
+
+      if (drainedSamples.length === 0) {
+        return prevSession && !preserveUnqualified
+          ? { sample: null, drainedSamples: [], prevSession, nextSession }
+          : null;
+      }
+      return {
+        sample: { samples: drainedSamples },
+        drainedSamples,
+        prevSession,
+        nextSession
+      };
     }
 
     /**
-     * 结束当前 speed session，有效样本累加到 cachedSpeed 并写入 storage。
+     * 将已沉淀的局部翻页测速样本持久化写入 storage。
      *
-     * @param {number|null} newStartProgress  null=session 结束；数字=跳跃后续期
+     * @param {number|null} newStartProgress  null=session 结束；数字=重设起点
      */
     async function flushSpeedSession(newStartProgress = null) {
       const bookId = state.currentBookId;
@@ -249,12 +372,11 @@
       if (sample) {
         try {
           if (!state.cachedSpeed) {
-            state.cachedSpeed = { sampledSeconds: 0, sampledProgress: 0 };
+            state.cachedSpeed = { sampledSeconds: 0, sampledProgress: 0, samples: [] };
           }
           const storedSpeed = await EpubStorage.addReadingSpeedSample(
             bookId,
-            sample.sampledSeconds,
-            sample.sampledProgress,
+            sample,
             expectedEpoch
           );
           if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && storedSpeed) {
@@ -262,8 +384,13 @@
             updateReadingStats();
           }
         } catch (e) {
-          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && speedPayload?.prevSession && !state.sessionStart) {
-            state.sessionStart = speedPayload.prevSession;
+          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined)) {
+            if (Array.isArray(speedPayload?.drainedSamples) && speedPayload.drainedSamples.length > 0) {
+              _pendingSpeedSamples = speedPayload.drainedSamples.concat(_pendingSpeedSamples);
+            }
+            if (speedPayload?.prevSession && !state.sessionStart) {
+              state.sessionStart = speedPayload.prevSession;
+            }
           }
           console.warn('[Persistence] Failed to save speed sample:', e);
         }
@@ -304,14 +431,7 @@
           ui.updateProgress(percent);
         }
 
-        // 惰性补建 sessionStart (M-C4)
-        if (!state.sessionStart && !(typeof document !== 'undefined' && document.hidden)) {
-          state.sessionStart = { progress, timestamp: Date.now(), activeSeconds: 0 };
-        } else if (state.sessionStart && Math.abs(progress - state.lastProgress) > JUMP_DETECTION_THRESHOLD) {
-          flushSpeedSession(progress).catch((e) => {
-            console.warn('[Persistence] flushSpeedSession failed:', e);
-          });
-        }
+        _updateLocalSpeedOnRelocated(location, progress);
         state.lastProgress = progress;
       }
 
@@ -632,17 +752,22 @@
           if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && readingSeconds > 0) {
             state.pendingReadingSeconds = _getPendingReadingSeconds() + readingSeconds;
           }
-          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && speedPayload?.prevSession) {
-            if (!state.sessionStart) {
-              state.sessionStart = speedPayload.prevSession;
-            } else if (speedPayload.nextSession && state.sessionStart === speedPayload.nextSession) {
-              const extraActive = Number.isFinite(state.sessionStart.activeSeconds)
-                ? Math.max(0, state.sessionStart.activeSeconds)
-                : 0;
-              state.sessionStart = {
-                ...speedPayload.prevSession,
-                activeSeconds: (Number(speedPayload.prevSession.activeSeconds) || 0) + extraActive
-              };
+          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined)) {
+            if (Array.isArray(speedPayload?.drainedSamples) && speedPayload.drainedSamples.length > 0) {
+              _pendingSpeedSamples = speedPayload.drainedSamples.concat(_pendingSpeedSamples);
+            }
+            if (speedPayload?.prevSession) {
+              if (!state.sessionStart) {
+                state.sessionStart = speedPayload.prevSession;
+              } else if (speedPayload.nextSession && state.sessionStart === speedPayload.nextSession) {
+                const extraActive = Number.isFinite(state.sessionStart.activeSeconds)
+                  ? Math.max(0, state.sessionStart.activeSeconds)
+                  : 0;
+                state.sessionStart = {
+                  ...speedPayload.prevSession,
+                  activeSeconds: (Number(speedPayload.prevSession.activeSeconds) || 0) + extraActive
+                };
+              }
             }
           }
           console.warn('[Persistence] flush session bundle failed:', e);
@@ -677,7 +802,10 @@
           state.lastProgress >= 0 &&
           state.lastProgress <= 1
         ) {
-          state.sessionStart = { progress: state.lastProgress, timestamp: Date.now(), activeSeconds: 0 };
+          const curLoc = typeof state.renderer?.getCurrentLocation === 'function'
+            ? state.renderer.getCurrentLocation()
+            : null;
+          state.sessionStart = _createSessionAnchor(curLoc, state.lastProgress, Date.now());
         }
         if (state.currentBookId && state.isBookLoaded) {
           startReadingTimer();

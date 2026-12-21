@@ -8,6 +8,11 @@
 
 const READING_SPEED_MIN_SAMPLED_PROGRESS = 0.01;
 const READING_SPEED_MIN_SAMPLED_SECONDS = 120;
+const READING_SPEED_MIN_UPM = 40;
+const READING_SPEED_MAX_UPM = 1500;
+const READING_SPEED_WINDOW_SIZE = 25;
+const READING_SPEED_MIN_SAMPLE_UNITS = 40;
+const READING_SPEED_MIN_SAMPLE_SECONDS = 3;
 const READING_CONTENT_UNIT_VERSION = 1;
 const CJK_CHAR_TEST_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const NON_CJK_WORD_CHAR_PATTERN = /[\p{L}\p{N}\p{M}]/u;
@@ -370,13 +375,83 @@ const Utils = {
   },
 
   /**
-   * 将历史进度速度换算为混合语言阅读单位/分钟。
+   * 清洗并裁剪局部翻页测速样本窗口（每条 { units, seconds }，保留最近 25 条合理样本）。
+   *
+   * @param {Array} rawSamples
+   * @returns {Array<{ units: number, seconds: number }>}
+   */
+  sanitizeSpeedSamples(rawSamples) {
+    if (!Array.isArray(rawSamples) || rawSamples.length === 0) return [];
+    const cleaned = [];
+    for (const item of rawSamples) {
+      if (!item || typeof item !== 'object') continue;
+      const units = Number(item.units);
+      const seconds = Number(item.seconds);
+      if (
+        !Number.isFinite(units) || units < READING_SPEED_MIN_SAMPLE_UNITS ||
+        !Number.isFinite(seconds) || seconds < READING_SPEED_MIN_SAMPLE_SECONDS
+      ) {
+        continue;
+      }
+      const upm = (units * 60) / seconds;
+      if (!Number.isFinite(upm) || upm < READING_SPEED_MIN_UPM || upm > READING_SPEED_MAX_UPM) {
+        continue;
+      }
+      cleaned.push({
+        units: Math.round(units),
+        seconds: Math.round(seconds * 10) / 10
+      });
+    }
+    return cleaned.slice(-READING_SPEED_WINDOW_SIZE);
+  },
+
+  /**
+   * 从滑动窗口样本计算稳健阅读速度（字/分钟）：
+   * 1-2 条取均值，3-4 条取中位数，>=5 条取 10% 截尾均值。
+   *
+   * @param {Array} rawSamples
+   * @returns {number|null}
+   */
+  computeWindowSpeed(rawSamples) {
+    const samples = Utils.sanitizeSpeedSamples(rawSamples);
+    if (samples.length === 0) return null;
+    const upms = samples
+      .map((s) => (s.units * 60) / s.seconds)
+      .sort((a, b) => a - b);
+    const n = upms.length;
+    let avg;
+    if (n <= 2) {
+      avg = upms.reduce((acc, v) => acc + v, 0) / n;
+    } else if (n <= 4) {
+      const mid = Math.floor(n / 2);
+      avg = n % 2 === 1 ? upms[mid] : (upms[mid - 1] + upms[mid]) / 2;
+    } else {
+      const trim = Math.max(1, Math.floor(n * 0.1));
+      const core = upms.slice(trim, n - trim);
+      avg = core.reduce((acc, v) => acc + v, 0) / core.length;
+    }
+    return Math.min(READING_SPEED_MAX_UPM, Math.max(READING_SPEED_MIN_UPM, Math.round(avg)));
+  },
+
+  /**
+   * 将局部翻页滑动窗口（优先）或历史进度速度换算为混合语言阅读单位/分钟。
    * 返回 { unitsPerMinute, isEstimating, source }。
    *
    * @param {object|null} cachedSpeed
    * @param {string} [contentStatus]
    */
   estimateReadingSpeed(cachedSpeed, contentStatus = '') {
+    const windowUpm = cachedSpeed && Array.isArray(cachedSpeed.samples)
+      ? Utils.computeWindowSpeed(cachedSpeed.samples)
+      : null;
+    if (windowUpm !== null) {
+      return {
+        unitsPerMinute: windowUpm,
+        isEstimating: false,
+        source: 'window'
+      };
+    }
+
     if (contentStatus === 'failed') {
       return { unitsPerMinute: null, isEstimating: false, source: 'unavailable' };
     }
@@ -394,14 +469,17 @@ const Utils = {
       cachedSpeed.sampledProgress > READING_SPEED_MIN_SAMPLED_PROGRESS &&
       cachedSpeed.sampledSeconds > READING_SPEED_MIN_SAMPLED_SECONDS
     ) {
-      return {
-        unitsPerMinute: Math.max(0, Math.round(
-          (cachedSpeed.contentUnitCount * cachedSpeed.sampledProgress * 60) /
-          cachedSpeed.sampledSeconds
-        )),
-        isEstimating: false,
-        source: 'history'
-      };
+      const legacyUpm = Math.round(
+        (cachedSpeed.contentUnitCount * cachedSpeed.sampledProgress * 60) /
+        cachedSpeed.sampledSeconds
+      );
+      if (legacyUpm >= READING_SPEED_MIN_UPM && legacyUpm <= READING_SPEED_MAX_UPM) {
+        return {
+          unitsPerMinute: legacyUpm,
+          isEstimating: false,
+          source: 'history'
+        };
+      }
     }
     return { unitsPerMinute: null, isEstimating: true, source: 'insufficient' };
   },
@@ -413,6 +491,23 @@ const Utils = {
   estimateRemainingMinutes({ remainingProgress, cachedSpeed, session }) {
     if (!Number.isFinite(remainingProgress) || remainingProgress <= 0) {
       return { minutes: 0, isEstimating: false, source: 'done' };
+    }
+
+    const windowUpm = cachedSpeed && Array.isArray(cachedSpeed.samples)
+      ? Utils.computeWindowSpeed(cachedSpeed.samples)
+      : null;
+    if (
+      windowUpm !== null &&
+      cachedSpeed.contentUnitVersion === READING_CONTENT_UNIT_VERSION &&
+      Number.isFinite(cachedSpeed.contentUnitCount) &&
+      cachedSpeed.contentUnitCount > 0
+    ) {
+      const remainingUnits = cachedSpeed.contentUnitCount * remainingProgress;
+      return {
+        minutes: Math.max(0, Math.round(remainingUnits / windowUpm)),
+        isEstimating: false,
+        source: 'window'
+      };
     }
 
     if (

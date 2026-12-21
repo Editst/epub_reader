@@ -223,32 +223,41 @@ test.describe('ReaderPersistence', () => {
     assert.equal(state.currentStableAnchor, 'p:0:80');
   });
 
-  test.it('onRelocated 惰性建立 sessionStart 并在跳跃 > 5% 时触发 flushSpeedSession', async () => {
+  test.it('onRelocated 顺序翻页沉淀局部 Δunits/Δt 样本，跳转（含 <=5% 目录跳）立即重置不污染速度', async () => {
     const { document, state, persistence } = createHarness();
     global.document = document;
     global.TOC = { setActive() {} };
     global.Bookmarks = { async isBookmarked() { return false; } };
+    state.renderer.countUnitsInRange = (_s, a, b) => Math.max(0, b - a);
 
     const speedWrites = [];
-    EpubStorage.addReadingSpeedSample = async (_id, s, p, epoch) => {
-      speedWrites.push({ s, p, epoch });
-      return { sampledSeconds: s, sampledProgress: p };
+    EpubStorage.addReadingSpeedSample = async (_id, sample, epoch) => {
+      speedWrites.push({ sample, epoch });
+      return { samples: sample.samples || [] };
     };
 
-    persistence.onRelocated({ anchor: 'p:0:100', spineIndex: 0, offset: 100, href: 'ch1.xhtml', percentage: 10 });
+    persistence.onRelocated({ anchor: 'p:0:100', spineIndex: 0, offset: 100, href: 'ch1.xhtml', percentage: 10, turnType: 'init' });
     assert.ok(state.sessionStart);
     assert.equal(state.sessionStart.progress, 0.1);
 
-    // 模拟已正常聚焦阅读 2% 达 40s（仅 activeSeconds 代表真实阅读时长）后突然跳跃 13%
-    state.sessionStart.timestamp = Date.now() - 40_000;
-    state.sessionStart.activeSeconds = 40;
-    persistence.onRelocated({ anchor: 'p:0:120', spineIndex: 0, offset: 120, href: 'ch1.xhtml', percentage: 12 });
-    persistence.onRelocated({ anchor: 'p:2:100', spineIndex: 2, offset: 100, href: 'ch2.xhtml', percentage: 25 });
-    await new Promise((r) => setImmediate(r));
+    // 正常聚焦阅读 250 字耗时 30s（500 字/分钟）
+    state.sessionStart.activeSeconds = 30;
+    persistence.onRelocated({ anchor: 'p:0:350', spineIndex: 0, offset: 350, href: 'ch1.xhtml', percentage: 12, turnType: 'sequential' });
+    assert.equal(state.cachedSpeed.samples.length, 1);
+    assert.deepEqual(state.cachedSpeed.samples[0], { units: 250, seconds: 30 });
 
+    // 目录跳转（即便进度差仅 3% <= 5% 或跨章大跳）只重置起点，不产生额外样本
+    state.sessionStart.activeSeconds = 20;
+    persistence.onRelocated({ anchor: 'p:5:500', spineIndex: 5, offset: 500, href: 'ch6.xhtml', percentage: 50, turnType: 'jump' });
+    assert.equal(state.cachedSpeed.samples.length, 1, '跳转不得污染速度窗口');
+    assert.equal(state.sessionStart.spineIndex, 5);
+    assert.equal(state.sessionStart.offset, 500);
+    assert.equal(state.sessionStart.activeSeconds, 0);
+
+    await persistence.flushSpeedSession(0.5);
     assert.equal(speedWrites.length, 1);
     assert.equal(speedWrites[0].epoch, 'epoch-1');
-    assert.equal(state.sessionStart.progress, 0.25);
+    assert.deepEqual(speedWrites[0].sample.samples, [{ units: 250, seconds: 30 }]);
   });
 
   test.it('挂机 300s 但 activeSeconds 仍为 0 时不产出速度样本', async () => {
@@ -301,7 +310,7 @@ test.describe('ReaderPersistence', () => {
     state.cachedSpeed = {
       sampledSeconds: 300,
       sampledProgress: 0.2,
-      contentUnitCount: 50000,
+      contentUnitCount: 15000,
       contentUnitVersion: 1
     };
     state.contentUnitStatus = 'ready';
@@ -580,7 +589,7 @@ test.describe('ReaderPersistence', () => {
     }]);
   });
 
-  test.it('30s 定期刷盘：进度不足 0.1% 保留 sessionStart 继续累计，达标后产出速度样本且失败回滚不丢秒数', async () => {
+  test.it('30s 定期刷盘：图文短页(<40字)结转继续累计，达标后沉淀窗口样本且写失败回滚不丢样本与秒数', async () => {
     const origSetInterval = global.setInterval;
     const origClearInterval = global.clearInterval;
     let tickFn = null;
@@ -591,8 +600,9 @@ test.describe('ReaderPersistence', () => {
     let shouldRejectNext = false;
     const { document, state, persistence } = createHarness();
     global.document = document;
+    state.renderer.countUnitsInRange = (_s, a, b) => Math.max(0, b - a);
     state.lastProgress = 0.1;
-    state.sessionStart = { progress: 0.1, timestamp: Date.now(), activeSeconds: 0 };
+    state.sessionStart = { spineIndex: 0, offset: 0, progress: 0.1, timestamp: Date.now(), activeSeconds: 0, carriedUnits: 0 };
     EpubStorage.flushSessionBundle = async (bookId, bundle) => {
       flushedBundles.push({ bookId, bundle });
       if (shouldRejectNext) {
@@ -606,37 +616,39 @@ test.describe('ReaderPersistence', () => {
       persistence.startReadingTimer();
       assert.equal(typeof tickFn, 'function');
 
-      // 前 30s 慢读仅推进 0.0006（< 0.001）：刷盘时长但不得重置 sessionStart
-      state.lastProgress = 0.1006;
+      // 前 30s 翻过一页仅 20 字（图文页 < 40 字）：刷盘时长但结转字数与活跃秒
       for (let i = 0; i < 30; i++) tickFn();
+      persistence.onRelocated({ anchor: 'p:0:20', spineIndex: 0, offset: 20, href: 'ch1.xhtml', percentage: 10.2, turnType: 'sequential' });
       await Promise.resolve();
       assert.equal(flushedBundles.length, 1);
       assert.equal(flushedBundles[0].bundle.readingSeconds, 30);
       assert.equal(flushedBundles[0].bundle.speedSample, null);
-      assert.equal(state.sessionStart.progress, 0.1, '未达标时应保留原起点');
+      assert.equal(state.sessionStart.carriedUnits, 20, '不足 40 字应结转字数');
       assert.equal(state.sessionStart.activeSeconds, 30, '未达标时应保留已累计活跃秒');
 
-      // 再读 30s 累计推进 0.002（> 0.001）且累计 60s（>= 30s）：正常产出速度样本并续期起点
-      state.lastProgress = 0.102;
-      for (let i = 0; i < 30; i++) tickFn();
+      // 再读 30s 翻过 280 字（合计 300 字 / 60s = 300 字/分钟），定期刷盘落盘窗口样本
+      for (let i = 0; i < 29; i++) tickFn();
+      persistence.onRelocated({ anchor: 'p:0:300', spineIndex: 0, offset: 300, href: 'ch1.xhtml', percentage: 12, turnType: 'sequential' });
+      tickFn();
       await Promise.resolve();
       assert.equal(flushedBundles.length, 2);
-      assert.ok(flushedBundles[1].bundle.speedSample, '累计达标后应产出速度样本');
-      assert.equal(flushedBundles[1].bundle.speedSample.sampledSeconds, 60);
-      assert.ok(Math.abs(flushedBundles[1].bundle.speedSample.sampledProgress - 0.002) < 1e-9);
-      assert.equal(state.sessionStart.progress, 0.102);
-      assert.equal(state.sessionStart.activeSeconds, 0);
+      assert.deepEqual(flushedBundles[1].bundle.speedSample, { samples: [{ units: 300, seconds: 59 }] });
+      assert.equal(state.sessionStart.carriedUnits, 0);
 
-      // 下一轮恰好 30s 且推进 0.003（>= 30s && > 0.001），模拟写失败应恢复原会话并合并新增活跃秒
+      // 下一轮产生样本并模拟写失败：应将待落盘样本与活跃秒回滚保留
       shouldRejectNext = true;
-      state.lastProgress = 0.105;
-      for (let i = 0; i < 30; i++) tickFn();
-      tickFn(); // 写盘异步拒绝前又多读了 1s
+      for (let i = 0; i < 29; i++) tickFn();
+      persistence.onRelocated({ anchor: 'p:0:600', spineIndex: 0, offset: 600, href: 'ch1.xhtml', percentage: 15, turnType: 'sequential' });
+      tickFn();
       await new Promise((r) => setImmediate(r));
       assert.equal(flushedBundles.length, 3);
-      assert.ok(flushedBundles[2].bundle.speedSample, '恰好 30s 且进度达标应产出样本');
-      assert.equal(state.sessionStart.progress, 0.102, '失败后应恢复原起点');
-      assert.equal(state.sessionStart.activeSeconds, 31, '失败后应合并原 30s 与期间新增 1s');
+      assert.deepEqual(flushedBundles[2].bundle.speedSample, { samples: [{ units: 300, seconds: 30 }] });
+      assert.equal(state.pendingReadingSeconds, 30, '失败后应回滚待落盘阅读秒数');
+
+      // 再次刷盘应携带回滚的样本重放
+      await persistence.flushSessionBundle();
+      assert.equal(flushedBundles.length, 4);
+      assert.deepEqual(flushedBundles[3].bundle.speedSample, { samples: [{ units: 300, seconds: 30 }] });
     } finally {
       persistence.unmount();
       global.setInterval = origSetInterval;
@@ -777,16 +789,18 @@ test.describe('ReaderPersistence', () => {
     try {
       state.activeReadingSeconds = 0;
       state.lastProgress = 0.0;
-      state.cachedSpeed = { sampledSeconds: 115, sampledProgress: 0.02, contentUnitCount: 6000, contentUnitVersion: 1 };
+      state.cachedSpeed = { sampledSeconds: 0, sampledProgress: 0, contentUnitCount: 6000, contentUnitVersion: 1, samples: [] };
       state.contentUnitStatus = 'ready';
-      state.sessionStart = { progress: 0.0, timestamp: Date.now(), activeSeconds: 0 };
+      state.renderer.countUnitsInRange = (_s, a, b) => Math.max(0, b - a);
+      state.sessionStart = { spineIndex: 0, offset: 0, progress: 0.0, timestamp: Date.now(), activeSeconds: 0, carriedUnits: 0 };
       EpubStorage.flushSessionBundle = async (_id, bundle) => ({
         time: bundle.readingSeconds,
         speed: {
-          sampledSeconds: 115 + (bundle.speedSample ? bundle.speedSample.sampledSeconds : 0),
-          sampledProgress: 0.02 + (bundle.speedSample ? bundle.speedSample.sampledProgress : 0),
+          sampledSeconds: 0,
+          sampledProgress: 0,
           contentUnitCount: 6000,
-          contentUnitVersion: 1
+          contentUnitVersion: 1,
+          samples: bundle.speedSample?.samples || []
         }
       });
 
@@ -796,20 +810,22 @@ test.describe('ReaderPersistence', () => {
       for (let i = 0; i < 10; i++) tickFn();
       assert.ok(uiCalls.statsTexts.some((t) => /10秒/.test(t)), '前 60 秒应每 10 秒刷新一次时长展示');
 
-      state.lastProgress = 0.005;
-      for (let i = 0; i < 20; i++) tickFn();
+      for (let i = 0; i < 19; i++) tickFn();
+      persistence.onRelocated({ anchor: 'p:0:290', spineIndex: 0, offset: 290, href: 'ch1.xhtml', percentage: 5, turnType: 'sequential' });
+      tickFn();
       await new Promise((r) => setImmediate(r));
       assert.ok(uiCalls.statsTexts.at(-1).includes('字/分钟'), '30s 刷盘拿到新速度样本后应立即刷新统计展示');
 
-      // 跳跃触发 flushSpeedSession 后也立即刷新统计
+      // flushSpeedSession 落盘后也立即刷新统计
       EpubStorage.addReadingSpeedSample = async () => ({
-        sampledSeconds: 180,
-        sampledProgress: 0.3,
+        sampledSeconds: 0,
+        sampledProgress: 0,
         contentUnitCount: 6000,
-        contentUnitVersion: 1
+        contentUnitVersion: 1,
+        samples: [{ units: 300, seconds: 30 }]
       });
-      state.sessionStart = { progress: 0.05, timestamp: Date.now(), activeSeconds: 30 };
-      state.lastProgress = 0.10;
+      state.sessionStart = { spineIndex: 0, offset: 290, progress: 0.05, timestamp: Date.now(), activeSeconds: 30, carriedUnits: 0 };
+      persistence.onRelocated({ anchor: 'p:0:590', spineIndex: 0, offset: 590, href: 'ch1.xhtml', percentage: 10, turnType: 'sequential' });
       const beforeCount = uiCalls.statsTexts.length;
       await persistence.flushSpeedSession(0.10);
       assert.ok(uiCalls.statsTexts.length > beforeCount, 'flushSpeedSession 完成后应刷新统计');
@@ -919,15 +935,12 @@ test.describe('ReaderPersistence', () => {
       tickFn();
       assert.equal(state.activeReadingSeconds, 1, '空闲超过 3 分钟应暂停累加阅读时长');
 
-      state.sessionStart = { progress: 0.25, timestamp: fakeNow, activeSeconds: 29 };
-      state.lastProgress = 0.23;
+      state.sessionStart = { spineIndex: 1, offset: 200, progress: 0.25, timestamp: fakeNow, activeSeconds: 29, carriedUnits: 0 };
+      state.lastProgress = 0.25;
       state.pendingReadingSeconds = 29;
       fakeNow += 1000;
-      persistence.onRelocated({ anchor: 'p:1:10', spineIndex: 1, offset: 10, href: 'ch1.xhtml', percentage: 23 });
-      EpubStorage.flushSessionBundle = async () => ({ time: state.activeReadingSeconds });
-      tickFn();
-      await new Promise((r) => setImmediate(r));
-      assert.ok(Math.abs(state.sessionStart.progress - 0.23) < 1e-6, '回翻重读定期刷盘应重置起点至当前进度');
+      persistence.onRelocated({ anchor: 'p:1:10', spineIndex: 1, offset: 10, href: 'ch1.xhtml', percentage: 23, turnType: 'backward' });
+      assert.ok(Math.abs(state.sessionStart.progress - 0.23) < 1e-6, '回翻重读应立即重置起点至当前进度');
       assert.equal(state.sessionStart.activeSeconds, 0);
 
       persistence.stopReadingTimer(false);
@@ -944,5 +957,51 @@ test.describe('ReaderPersistence', () => {
       global.setInterval = origSetInterval;
       global.clearInterval = origClearInterval;
     }
+  });
+
+  test.it('跨章顺序翻页借助 prevTurnTailUnits 准确计入短章尾页字数，避免 chapterIndices 清空丢失样本', () => {
+    const { document, state, persistence } = createHarness();
+    global.document = document;
+    state.renderer.countUnitsInRange = (_s, a, b) => Math.max(0, b - a);
+
+    persistence.onRelocated({ anchor: 'p:0:0', spineIndex: 0, offset: 0, href: 'ch1.xhtml', percentage: 0, turnType: 'init' });
+    state.sessionStart.activeSeconds = 25;
+    // 跨章 s=0 -> s=1，renderer 在 clear() 前预计算尾页 200 字传入 prevTurnTailUnits
+    persistence.onRelocated({
+      anchor: 'p:1:0',
+      spineIndex: 1,
+      offset: 0,
+      href: 'ch2.xhtml',
+      percentage: 10,
+      turnType: 'sequential',
+      prevSpineIndex: 0,
+      prevTurnTailUnits: 200
+    });
+    assert.equal(state.cachedSpeed.samples.length, 1);
+    assert.deepEqual(state.cachedSpeed.samples[0], { units: 200, seconds: 25 });
+    assert.equal(Utils.computeWindowSpeed(state.cachedSpeed.samples), 480);
+  });
+
+  test.it('极速连翻(>1500字/分钟)与权重切换导致全局百分比跳变均不污染阅读速度', () => {
+    const { document, state, uiCalls, persistence } = createHarness();
+    global.document = document;
+    state.renderer.countUnitsInRange = (_s, a, b) => Math.max(0, b - a);
+
+    persistence.onRelocated({ anchor: 'p:0:0', spineIndex: 0, offset: 0, href: 'ch1.xhtml', percentage: 5, turnType: 'init' });
+    // 1 秒内狂翻 400 字（24000 字/分钟）：应被直接丢弃
+    state.sessionStart.activeSeconds = 1;
+    persistence.onRelocated({ anchor: 'p:0:400', spineIndex: 0, offset: 400, href: 'ch1.xhtml', percentage: 8, turnType: 'sequential' });
+    assert.equal(state.cachedSpeed?.samples?.length || 0, 0, '极速快翻不得入窗');
+
+    // 正常阅读 300 字耗时 36s（500 字/分钟），即便全局 percentage 因权重切换剧烈跳变（8% -> 28%）也不受影响
+    state.sessionStart.activeSeconds = 36;
+    persistence.onRelocated({ anchor: 'p:0:700', spineIndex: 0, offset: 700, href: 'ch1.xhtml', percentage: 28, turnType: 'sequential' });
+    assert.equal(state.cachedSpeed.samples.length, 1);
+    assert.equal(Utils.computeWindowSpeed(state.cachedSpeed.samples), 500);
+
+    // 窗口速度不依赖 contentUnitCount（即使全书字数仍在后台统计中也能立即可见）
+    state.contentUnitStatus = 'pending';
+    persistence.updateReadingStats();
+    assert.match(uiCalls.statsTexts.at(-1), /阅读速度: 500字\/分钟/);
   });
 });
