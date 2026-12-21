@@ -259,4 +259,22 @@ test.describe('Bookmarks 书签模块', () => {
     await Bookmarks.toggle('p:1:20', '一', 0.25, 1, 20);
     assert.equal(putEpochs.at(-1).epoch, 'ep-b');
   });
+
+  test.it('同章按 (spineIndex, offset) ±200 字符精确匹配，不再被大书 ±0.5% 误吞邻页书签', async () => {
+    const { Bookmarks, EpubStorage } = createBookmarksHarness();
+    EpubStorage._items = [
+      { id: 'p:1:100', s: 1, o: 100, chapter: '第二章', progress: 50.0, timestamp: 1 }
+    ];
+    Bookmarks.init();
+    Bookmarks.mount({ bookId: 'book-big', renderer: createMockRenderer(), navigate: () => {} });
+    await flushAsync();
+
+    // 大书里进度仅差 0.2%（<=0.5%），但偏移相差 2400 字（>200）→ 不得误判为同一书签
+    assert.equal(await Bookmarks.isBookmarked('p:1:2500', '第二章', 0.502), false);
+    // 短书里进度差 3%（>0.5%），但同 spine 偏移仅差 80 字（<=200）→ 应命中书签
+    assert.equal(await Bookmarks.isBookmarked('p:1:180', '第二章', 0.53), true);
+    // 边界 200 字以内命中，201 字不命中
+    assert.equal(await Bookmarks.isBookmarked('p:1:300', '第二章', 0.55), true);
+    assert.equal(await Bookmarks.isBookmarked('p:1:301', '第二章', 0.55), false);
+  });
 });

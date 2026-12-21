@@ -335,4 +335,46 @@ test.describe('Search 全文搜索模块', () => {
     }
   });
 
+
+  test.it('优先逐章流式调用 getSectionPlainText 避免全书语料常驻，且取消时中止后续章节解压', async () => {
+    const { Search, document } = createSearchHarness();
+    const readChapters = [];
+    let corpusBuildCalls = 0;
+    let resolveCh1;
+    const book = {
+      spine: [
+        { index: 0, zipPath: 'c0.xhtml' },
+        { index: 1, zipPath: 'c1.xhtml' },
+        { index: 2, zipPath: 'c2.xhtml' }
+      ],
+      toc: [],
+      async getSectionPlainText(idx) {
+        readChapters.push(idx);
+        if (idx === 0) return '第0章 命中目标';
+        if (idx === 1) {
+          await new Promise((r) => { resolveCh1 = r; });
+          return '第1章 命中目标';
+        }
+        return '第2章 命中目标';
+      },
+      async ensureSearchCorpus() {
+        corpusBuildCalls++;
+        throw new Error('should not build full corpus when getSectionPlainText exists');
+      }
+    };
+
+    Search.init();
+    Search.mount({ book, renderer: createMockRenderer() });
+    const p = Search.doSearch('命中目标');
+    await flushAsync();
+    assert.equal(corpusBuildCalls, 0, '流式搜索不应触发全书 ensureSearchCorpus');
+    assert.deepEqual(readChapters, [0, 1], '第 0 章应立即可见，第 1 章挂起时不应解压第 2 章');
+    assert.equal(document.getElementById('search-results-list').children.length, 1);
+
+    Search.closePanel();
+    resolveCh1();
+    await p;
+    assert.deepEqual(readChapters, [0, 1], '关闭搜索面板后不得继续解压第 2 章');
+    assert.equal(document.getElementById('search-results-list').children.length, 1);
+  });
 });

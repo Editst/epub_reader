@@ -635,6 +635,14 @@
         ? snap.writingMode
         : (pageProgression === 'rtl' && !isHorizontalRtlLang ? 'vertical-rl' : 'horizontal-tb');
 
+      async function getSectionPlainText(s) {
+        if (destroyed || s < 0 || s >= spine.length) return '';
+        const rawHtml = sectionHtmlCache.has(s)
+          ? sectionHtmlCache.get(s)
+          : await zip.readText(spine[s].zipPath);
+        return extractSectionPlainText(rawHtml);
+      }
+
       async function getSectionRawHtml(s) {
         if (destroyed || s < 0 || s >= spine.length) return '';
         const item = spine[s];
@@ -1082,6 +1090,7 @@
         resolveHref,
         getCoverBlob,
         getSectionRawHtml,
+        getSectionPlainText,
         getAssetBlobUrl,
         releaseChapterAssets(keepUrls = null, maxBytes = 16 * 1024 * 1024) {
           if (destroyed) return 0;

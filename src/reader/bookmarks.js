@@ -1,5 +1,5 @@
 /**
- * src/reader/bookmarks.js — 书签模块（内存缓存 + (s, o) 坐标 + ±0.5% 容差）
+ * src/reader/bookmarks.js — 书签模块（内存缓存 + (s, o) 坐标邻近匹配）
  */
 (function () {
   'use strict';
@@ -155,16 +155,26 @@
       this._loadBookmarksSafely();
     },
 
+    _OFFSET_TOLERANCE_CHARS: 200,
+
     _findBookmarkIndex(bookmarks, anchor, chapterName, percent, spineIndex = null) {
       if (anchor) {
         const exact = bookmarks.findIndex((b) => b.id === anchor);
         if (exact >= 0) return exact;
       }
-      if (!Number.isFinite(percent)) return -1;
       const parsed = anchor && typeof EpubAnchor !== 'undefined' ? EpubAnchor.parse(anchor) : null;
       const targetSpine = Number.isInteger(spineIndex) ? spineIndex : (parsed ? parsed.s : null);
+      const targetOffset = parsed && Number.isFinite(parsed.o) ? parsed.o : null;
       return bookmarks.findIndex((b) => {
-        if (targetSpine !== null && Number.isInteger(b.s) && b.s !== targetSpine) return false;
+        const bParsed = b.id && typeof EpubAnchor !== 'undefined' ? EpubAnchor.parse(b.id) : null;
+        const bSpine = Number.isInteger(b.s) ? b.s : (bParsed ? bParsed.s : null);
+        const bOffset = Number.isInteger(b.o) ? b.o : (bParsed ? bParsed.o : null);
+        if (targetSpine !== null && bSpine !== null && bSpine !== targetSpine) return false;
+        if (targetSpine !== null && targetOffset !== null && bSpine !== null && bOffset !== null) {
+          if (chapterName && b.chapter && b.chapter !== chapterName) return false;
+          return Math.abs(bOffset - targetOffset) <= this._OFFSET_TOLERANCE_CHARS;
+        }
+        if (!Number.isFinite(percent)) return false;
         if (!chapterName && targetSpine === null) return false;
         return b.chapter === chapterName &&
           Number.isFinite(Number(b.progress)) &&

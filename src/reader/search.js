@@ -1,5 +1,5 @@
 /**
- * src/reader/search.js — 全文搜索模块（扁平纯文本语料 + 章内第 n 次 DOM 定位 + search-hit 槽位）
+ * src/reader/search.js — 全文搜索模块（逐章流式扫描 + 章内第 n 次 DOM 定位 + search-hit 槽位）
  */
 (function () {
   'use strict';
@@ -192,31 +192,53 @@
     if (searchBtn) searchBtn.disabled = true;
 
     try {
-      const metrics = typeof activeBook.ensureSearchCorpus === 'function'
-        ? await activeBook.ensureSearchCorpus()
-        : await activeBook.ensureMetricsAndCorpus();
-      if (!metrics || searchId !== currentSearchId || !isSearching || activeBook !== book) return;
+      const canStream = typeof activeBook.getSectionPlainText === 'function' && Array.isArray(activeBook.spine);
+      let corpus = null;
+      if (!canStream) {
+        const metrics = typeof activeBook.ensureSearchCorpus === 'function'
+          ? await activeBook.ensureSearchCorpus()
+          : await activeBook.ensureMetricsAndCorpus();
+        if (!metrics || searchId !== currentSearchId || !isSearching || activeBook !== book) return;
+        corpus = metrics.corpus || [];
+      }
 
-      const corpus = metrics.corpus || [];
+      const totalChapters = canStream ? activeBook.spine.length : corpus.length;
       const normQuery = query.replace(/\u00a0/g, ' ');
       const lowerQuery = normQuery.toLowerCase();
       let results = [];
       let lastYield = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
-      for (let c = 0; c < corpus.length; c++) {
-        if (searchId !== currentSearchId || !isSearching) break;
+      for (let c = 0; c < totalChapters; c++) {
+        if (searchId !== currentSearchId || !isSearching || activeBook !== book) break;
         if (results.length >= _SEARCH_MAX_RESULTS) break;
 
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
         if (now - lastYield >= _SEARCH_TIME_BUDGET_MS) {
-          if (statusEl) statusEl.textContent = `搜索中... (章节 ${c + 1}/${corpus.length})`;
+          if (statusEl) statusEl.textContent = `搜索中... (章节 ${c + 1}/${totalChapters})`;
           await _yieldToMain();
           lastYield = typeof performance !== 'undefined' ? performance.now() : Date.now();
-          if (searchId !== currentSearchId || !isSearching) break;
+          if (searchId !== currentSearchId || !isSearching || activeBook !== book) break;
         }
 
-        const ch = corpus[c];
-        const chLower = String(ch.lower || '').replace(/\u00a0/g, ' ');
+        let spineIndex;
+        let href;
+        let chText;
+        let chLower;
+        if (canStream) {
+          const sp = activeBook.spine[c];
+          spineIndex = Number.isInteger(sp?.index) ? sp.index : c;
+          href = sp?.zipPath || sp?.href || '';
+          chText = String(await activeBook.getSectionPlainText(c) || '');
+          if (searchId !== currentSearchId || !isSearching || activeBook !== book) break;
+          chLower = chText.replace(/\u00a0/g, ' ').toLowerCase();
+        } else {
+          const ch = corpus[c];
+          spineIndex = ch.spineIndex;
+          href = ch.href || '';
+          chText = String(ch.text || '');
+          chLower = String(ch.lower !== undefined ? ch.lower : chText.toLowerCase()).replace(/\u00a0/g, ' ');
+        }
+
         const hits = [];
         let chapterLabel = null;
         let pos = -1;
@@ -224,21 +246,21 @@
         while ((pos = chLower.indexOf(lowerQuery, pos + 1)) !== -1) {
           if (chapterLabel === null) {
             const tocMap = activeBook?.tocByZipPath;
-            const tocItem = (tocMap && typeof tocMap.get === 'function' ? tocMap.get(ch.href || '') : null) ||
-              (typeof Utils !== 'undefined' && Utils.findTocItem ? Utils.findTocItem(activeBook?.toc || [], ch.href || '') : null);
+            const tocItem = (tocMap && typeof tocMap.get === 'function' ? tocMap.get(href) : null) ||
+              (typeof Utils !== 'undefined' && Utils.findTocItem ? Utils.findTocItem(activeBook?.toc || [], href) : null);
             chapterLabel = tocItem && typeof Utils !== 'undefined' && Utils.getTocItemLabel ? Utils.getTocItemLabel(tocItem) : '';
           }
           const endPos = pos + normQuery.length;
-          const ex = _buildExcerptParts(ch.text, pos, normQuery.length);
+          const ex = _buildExcerptParts(chText, pos, normQuery.length);
           hits.push({
-            spineIndex: ch.spineIndex,
-            href: ch.href,
+            spineIndex,
+            href,
             chapterLabel,
             occurrenceIndex: occ++,
             query,
-            text: ch.text.slice(pos, endPos),
-            prefix: ch.text.slice(Math.max(0, pos - 32), pos),
-            suffix: ch.text.slice(endPos, Math.min(ch.text.length, endPos + 32)),
+            text: chText.slice(pos, endPos),
+            prefix: chText.slice(Math.max(0, pos - 32), pos),
+            suffix: chText.slice(endPos, Math.min(chText.length, endPos + 32)),
             excerpt: ex.body,
             leadingEllipsis: ex.leadingEllipsis,
             trailingEllipsis: ex.trailingEllipsis
