@@ -36,16 +36,12 @@
 
   function createReaderUi({ state, featureHooks = {} }) {
     const _hooks = featureHooks || {};
-    const _registeredPanels = new Map();
     let _runtime = null;
     let _isRuntimeBound = false;
     let _openLocalFileQueue = Promise.resolve();
     let _resizeTimer = null;
     let _persistence = null;
     let _typographyDebounceTimer = null;
-    let _typographyToken = null;
-    let _reflowSeq = 0;
-    let _reflowOwner = null;
     let _syncUnsubscribe = null;
     let _eventAbortController = null;
     let _lastRepeatNavAt = 0;
@@ -428,39 +424,7 @@
       });
     }
 
-    function _beginReflow(owner) {
-      if (!state.renderer || !state.isBookLoaded) return null;
-      _reflowSeq += 1;
-      const token = { owner, seq: _reflowSeq };
-      _reflowOwner = owner;
-      state.isResizing = true;
-      return token;
-    }
-
-    function _releaseReflow(token) {
-      if (!token) return false;
-      if (_reflowSeq !== token.seq || _reflowOwner !== token.owner) return false;
-      _reflowOwner = null;
-      state.isResizing = false;
-      return true;
-    }
-
-    function _syncPostReflowLocation() {
-      if (!state.renderer || !state.isBookLoaded) return;
-      const loc = state.renderer.getCurrentLocation?.();
-      if (!loc) return;
-      if (typeof loc.percentage === 'number' && Number.isFinite(loc.percentage) && !state.isScrubbing) {
-        updateProgress(loc.percentage);
-      }
-      if (_persistence && typeof _persistence.onRelocated === 'function') {
-        _persistence.onRelocated(loc);
-      }
-    }
-
     function cancelReflow() {
-      _reflowSeq += 1;
-      _reflowOwner = null;
-      _typographyToken = null;
       state.isResizing = false;
       if (_resizeTimer !== null) {
         _safeClearTimeout(_resizeTimer);
@@ -501,14 +465,10 @@
     function openExclusivePanel(panelElement) {
       if (!panelElement) return;
       _hooks.closeFloatingPanels?.();
-      const panels = new Set([..._sharedSidebarPanels(), ..._registeredPanels.keys()]);
-      panels.forEach((panel) => {
+      _sharedSidebarPanels().forEach((panel) => {
         if (panel !== panelElement && panel.classList.contains('open')) {
           panel.classList.remove('open');
-          const reg = _registeredPanels.get(panel);
-          if (reg && typeof reg.onClose === 'function') {
-            reg.onClose();
-          } else if (panel === dom.searchPanel) {
+          if (panel === dom.searchPanel) {
             _hooks.closeSearch?.();
           } else if (panel === dom.tocSidebar) {
             _hooks.closeToc?.();
@@ -529,7 +489,6 @@
 
     function closeAllPanels() {
       closeSettings();
-      for (const reg of _registeredPanels.values()) reg.onClose?.();
       _hooks.closeToc?.();
       _hooks.closeBookmarks?.();
       _hooks.closeSearch?.();
@@ -750,53 +709,33 @@
       }
     }
 
-    function _scheduleTypographyReflow(token) {
+    // 原生 EpubRenderer.setTypography()/resize() 均为同步方法并自带 { turnType: 'reflow' }，
+    // 无需过时异步重排锁拦截 relocated 事件，直接透传以保障测速抗重排污染。
+    function _scheduleTypographyReflow() {
       if (_typographyDebounceTimer !== null) {
         _safeClearTimeout(_typographyDebounceTimer);
       }
       _typographyDebounceTimer = _safeSetTimeout(() => {
         _typographyDebounceTimer = null;
-        if (_typographyToken === token) _typographyToken = null;
-        try {
-          _applyTypographyToRenderer();
-        } finally {
-          _releaseReflow(token);
-        }
-        _syncPostReflowLocation();
+        _applyTypographyToRenderer();
       }, TYPOGRAPHY_REFLOW_DEBOUNCE_MS);
     }
 
     function _flushTypographyReflow() {
-      const pendingToken = _typographyToken;
-      _typographyToken = null;
       if (_typographyDebounceTimer !== null) {
         _safeClearTimeout(_typographyDebounceTimer);
         _typographyDebounceTimer = null;
-        try {
-          _applyTypographyToRenderer();
-        } finally {
-          _releaseReflow(pendingToken);
-        }
-        _syncPostReflowLocation();
-      } else if (pendingToken) {
-        _releaseReflow(pendingToken);
+        _applyTypographyToRenderer();
       }
     }
 
-    function _applyImmediateTypography(owner, key, val) {
+    function _applyImmediateTypography(key, val) {
       state.prefs[key] = val;
       if (_typographyDebounceTimer !== null) {
         _safeClearTimeout(_typographyDebounceTimer);
         _typographyDebounceTimer = null;
       }
-      _typographyToken = null;
-      const token = _beginReflow(owner);
-      try {
-        _applyTypographyToRenderer();
-      } finally {
-        _releaseReflow(token);
-      }
-      _syncPostReflowLocation();
+      _applyTypographyToRenderer();
       _savePreferencesSafely({ [key]: val });
     }
 
@@ -808,8 +747,7 @@
         e.target.value = size;
         if (dom.fontSizeValue) dom.fontSizeValue.textContent = size + 'px';
         state.prefs.fontSize = size;
-        _typographyToken = _beginReflow('typography');
-        _scheduleTypographyReflow(_typographyToken);
+        _scheduleTypographyReflow();
       });
       _listen(dom.fontSizeSlider, 'change', (e) => {
         _flushTypographyReflow();
@@ -821,8 +759,7 @@
         e.target.value = Math.round(val * 10);
         if (dom.lineHeightValue) dom.lineHeightValue.textContent = val.toFixed(1);
         state.prefs.lineHeight = val;
-        _typographyToken = _beginReflow('typography');
-        _scheduleTypographyReflow(_typographyToken);
+        _scheduleTypographyReflow();
       });
       _listen(dom.lineHeightSlider, 'change', (e) => {
         _flushTypographyReflow();
@@ -832,11 +769,11 @@
       _listen(dom.fontFamilySelect, 'change', (e) => {
         const fontFamily = PREF_SCHEMA.fontFamily.sanitize(e.target.value);
         e.target.value = fontFamily;
-        _applyImmediateTypography('fontFamily', 'fontFamily', fontFamily);
+        _applyImmediateTypography('fontFamily', fontFamily);
       });
 
       _listen(dom.paragraphIndentCheckbox, 'change', (e) => {
-        _applyImmediateTypography('paragraphIndent', 'paragraphIndent', Boolean(e.target.checked));
+        _applyImmediateTypography('paragraphIndent', Boolean(e.target.checked));
       });
 
       _listen(dom.spreadSelect, 'change', (e) => {
@@ -905,20 +842,18 @@
       _resizeBound = true;
       _listen(window, 'resize', () => {
         if (!state.renderer || !state.isBookLoaded) return;
-        const token = _beginReflow('resize');
+        state.isResizing = true;
         if (_resizeTimer !== null) _safeClearTimeout(_resizeTimer);
         const resizeTimer = _safeSetTimeout(() => {
           if (_resizeTimer === resizeTimer) _resizeTimer = null;
+          state.isResizing = false;
           try {
             if (state.renderer && state.isBookLoaded && typeof state.renderer.resize === 'function') {
               state.renderer.resize();
             }
           } catch (e) {
             console.warn('[Ui] bindResize failed:', e);
-          } finally {
-            _releaseReflow(token);
           }
-          _syncPostReflowLocation();
         }, RESIZE_DEBOUNCE_MS);
         _resizeTimer = resizeTimer;
       });
@@ -998,13 +933,6 @@
         if (firstResult) {
           const { bookId, fileData } = firstResult.res;
           const fileName = firstResult.res.filename || firstResult.file?.name || fileList[0]?.name || '';
-          if (fileList.length > 1 && typeof EpubStorage.addRecentBook === 'function') {
-            await EpubStorage.addRecentBook({
-              id: bookId,
-              title: fileName.replace(/\.epub$/i, ''),
-              filename: fileName
-            });
-          }
           await runtime.openBook(fileData || firstResult.file, bookId, fileName);
           const readerUrl = chrome.runtime.getURL('reader/reader.html') +
             '?bookId=' + encodeURIComponent(bookId);
@@ -1108,9 +1036,6 @@
         _syncUnsubscribe();
         _syncUnsubscribe = null;
       }
-      _reflowSeq += 1;
-      _reflowOwner = null;
-      _typographyToken = null;
       state.isResizing = false;
     }
 
@@ -1139,7 +1064,6 @@
       handleKeyNav: (e) => _handleKeyNav(e, _runtime),
       hasAnyPanelOpen,
       closeAllPanels,
-      registerPanel(panelEl, handlers) { if (panelEl) _registeredPanels.set(panelEl, handlers || {}); },
       openExclusivePanel,
       closePanelWithOverlayCheck,
       syncPrefsToControls,

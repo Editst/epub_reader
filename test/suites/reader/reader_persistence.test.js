@@ -424,33 +424,40 @@ test.describe('ReaderPersistence', () => {
       return {};
     };
 
-    persistence.mount();
-    persistence.startReadingTimer();
-    assert.equal(intervalFns.length, 1);
+    const origNow = Date.now;
+    let fakeNow = 500_000;
+    Date.now = () => fakeNow;
+    try {
+      persistence.mount();
+      persistence.startReadingTimer();
+      assert.equal(intervalFns.length, 1);
 
-    // 1. 可见且聚焦 -> 累加 2 秒
-    intervalFns[0]();
-    intervalFns[0]();
-    assert.equal(state.pendingReadingSeconds, 2);
+      // 1. 可见且聚焦 -> 推进 2 秒并结算
+      fakeNow += 2000;
+      intervalFns[0]();
+      assert.equal(state.pendingReadingSeconds, 2);
 
-    // 2. 窗口失焦挂机 -> 不累加
-    focused = false;
-    intervalFns[0]();
-    intervalFns[0]();
-    assert.equal(state.pendingReadingSeconds, 2);
+      // 2. 窗口失焦挂机 -> 不累加
+      focused = false;
+      fakeNow += 5000;
+      intervalFns[0]();
+      assert.equal(state.pendingReadingSeconds, 2);
 
-    // 3. pagehide 与 unmount 刷盘
-    state.currentStableAnchor = 'p:0:5';
-    state.bookEpoch = '';
-    winHandlers.pagehide();
-    await state.lastPositionSave;
-    assert.equal(bundles.length, 1);
-    assert.equal(bundles[0].epoch, undefined, '空 epoch 应规范化为 undefined');
+      // 3. pagehide 与 unmount 刷盘
+      state.currentStableAnchor = 'p:0:5';
+      state.bookEpoch = '';
+      winHandlers.pagehide();
+      await state.lastPositionSave;
+      assert.equal(bundles.length, 1);
+      assert.equal(bundles[0].epoch, undefined, '空 epoch 应规范化为 undefined');
 
-    state.pendingReadingSeconds = 3;
-    persistence.unmount();
-    await state.lastPositionSave;
-    assert.equal(bundles.length, 2);
+      state.pendingReadingSeconds = 3;
+      persistence.unmount();
+      await state.lastPositionSave;
+      assert.equal(bundles.length, 2);
+    } finally {
+      Date.now = origNow;
+    }
   });
 
   test.it('totalUnits === 0 的纯图无字书在 updateReadingStats 显示速度 -- 而非永久估算中', () => {
@@ -592,6 +599,9 @@ test.describe('ReaderPersistence', () => {
   test.it('30s 定期刷盘：图文短页(<40字)结转继续累计，达标后沉淀窗口样本且写失败回滚不丢样本与秒数', async () => {
     const origSetInterval = global.setInterval;
     const origClearInterval = global.clearInterval;
+    const origNow = Date.now;
+    let fakeNow = 1_000_000;
+    Date.now = () => fakeNow;
     let tickFn = null;
     global.setInterval = (fn) => { tickFn = fn; return 1; };
     global.clearInterval = () => {};
@@ -602,7 +612,7 @@ test.describe('ReaderPersistence', () => {
     global.document = document;
     state.renderer.countUnitsInRange = (_s, a, b) => Math.max(0, b - a);
     state.lastProgress = 0.1;
-    state.sessionStart = { spineIndex: 0, offset: 0, progress: 0.1, timestamp: Date.now(), activeSeconds: 0, carriedUnits: 0 };
+    state.sessionStart = { spineIndex: 0, offset: 0, progress: 0.1, timestamp: fakeNow, activeSeconds: 0, carriedUnits: 0 };
     EpubStorage.flushSessionBundle = async (bookId, bundle) => {
       flushedBundles.push({ bookId, bundle });
       if (shouldRejectNext) {
@@ -617,7 +627,8 @@ test.describe('ReaderPersistence', () => {
       assert.equal(typeof tickFn, 'function');
 
       // 前 30s 翻过一页仅 20 字（图文页 < 40 字）：刷盘时长但结转字数与活跃秒
-      for (let i = 0; i < 30; i++) tickFn();
+      fakeNow += 30_000;
+      tickFn();
       persistence.onRelocated({ anchor: 'p:0:20', spineIndex: 0, offset: 20, href: 'ch1.xhtml', percentage: 10.2, turnType: 'sequential' });
       await Promise.resolve();
       assert.equal(flushedBundles.length, 1);
@@ -626,9 +637,10 @@ test.describe('ReaderPersistence', () => {
       assert.equal(state.sessionStart.carriedUnits, 20, '不足 40 字应结转字数');
       assert.equal(state.sessionStart.activeSeconds, 30, '未达标时应保留已累计活跃秒');
 
-      // 再读 30s 翻过 280 字（合计 300 字 / 60s = 300 字/分钟），定期刷盘落盘窗口样本
-      for (let i = 0; i < 29; i++) tickFn();
+      // 再读 29s 翻过 280 字（合计 300 字 / 59s），1s 后满 30s 定期刷盘落盘窗口样本
+      fakeNow += 29_000;
       persistence.onRelocated({ anchor: 'p:0:300', spineIndex: 0, offset: 300, href: 'ch1.xhtml', percentage: 12, turnType: 'sequential' });
+      fakeNow += 1_000;
       tickFn();
       await Promise.resolve();
       assert.equal(flushedBundles.length, 2);
@@ -637,8 +649,9 @@ test.describe('ReaderPersistence', () => {
 
       // 下一轮产生样本并模拟写失败：应将待落盘样本与活跃秒回滚保留
       shouldRejectNext = true;
-      for (let i = 0; i < 29; i++) tickFn();
+      fakeNow += 29_000;
       persistence.onRelocated({ anchor: 'p:0:600', spineIndex: 0, offset: 600, href: 'ch1.xhtml', percentage: 15, turnType: 'sequential' });
+      fakeNow += 1_000;
       tickFn();
       await new Promise((r) => setImmediate(r));
       assert.equal(flushedBundles.length, 3);
@@ -651,6 +664,7 @@ test.describe('ReaderPersistence', () => {
       assert.deepEqual(flushedBundles[3].bundle.speedSample, { samples: [{ units: 300, seconds: 30 }] });
     } finally {
       persistence.unmount();
+      Date.now = origNow;
       global.setInterval = origSetInterval;
       global.clearInterval = origClearInterval;
     }
@@ -704,12 +718,16 @@ test.describe('ReaderPersistence', () => {
         }
       }
     });
+    const origNow = Date.now;
+    let fakeNow = 2_000_000;
+    Date.now = () => fakeNow;
     try {
       const { state, persistence } = createHarness();
       persistence.mount();
       persistence.startReadingTimer();
       await new Promise((r) => setImmediate(r));
       assert.ok(tickFn, 'Leader 标签应启动计时器');
+      fakeNow += 1000;
       tickFn();
       assert.equal(state.activeReadingSeconds, 1);
 
@@ -746,6 +764,7 @@ test.describe('ReaderPersistence', () => {
       persistence.unmount();
       if (releaseLock) releaseLock();
     } finally {
+      Date.now = origNow;
       global.document = origDoc;
       global.window = origWin;
       Object.defineProperty(global, 'navigator', { configurable: true, value: origNav });
@@ -754,33 +773,12 @@ test.describe('ReaderPersistence', () => {
     }
   });
 
-  test.it('anchorDeferred 翻页不跳过进度更新，未满 500ms 立即刷盘时通过 anchorDirty 同步补采精确锚点', async () => {
-    const { state, uiCalls, persistence } = createHarness();
-    state.currentStableAnchor = 'p:1:0';
-    state.renderer.getCurrentLocation = () => ({ anchor: 'p:1:420', href: 'ch1.xhtml', percentage: 22.5, page: 3, total: 10 });
-    const saved = [];
-    EpubStorage.savePosition = async (_id, anchor, percent) => { saved.push({ anchor, percent }); };
-
-    persistence.onRelocated({
-      anchor: null,
-      anchorDeferred: true,
-      spineIndex: 1,
-      offset: 400,
-      href: 'ch1.xhtml',
-      percentage: 22.5,
-      page: 3,
-      total: 10
-    });
-    assert.equal(uiCalls.progress.at(-1), 22.5, '延迟锚点翻页仍须立即更新进度条');
-    assert.equal(saved.length, 0, '防抖期尚未到期不应写盘');
-
-    await persistence.flushPositionSave();
-    assert.deepEqual(saved, [{ anchor: 'p:1:420', percent: 22.5 }], 'anchorDirty 须强制同步补采精确锚点落盘');
-  });
-
   test.it('flushSessionBundle / flushSpeedSession 落盘后立即刷新底部统计文案，前 60 秒每 10 秒刷新', async () => {
     const origSetInterval = global.setInterval;
     const origClearInterval = global.clearInterval;
+    const origNow = Date.now;
+    let fakeNow = 3_000_000;
+    Date.now = () => fakeNow;
     let tickFn = null;
     global.setInterval = (fn) => { tickFn = fn; return 77; };
     global.clearInterval = () => { tickFn = null; };
@@ -792,7 +790,7 @@ test.describe('ReaderPersistence', () => {
       state.cachedSpeed = { sampledSeconds: 0, sampledProgress: 0, contentUnitCount: 6000, contentUnitVersion: 1, samples: [] };
       state.contentUnitStatus = 'ready';
       state.renderer.countUnitsInRange = (_s, a, b) => Math.max(0, b - a);
-      state.sessionStart = { spineIndex: 0, offset: 0, progress: 0.0, timestamp: Date.now(), activeSeconds: 0, carriedUnits: 0 };
+      state.sessionStart = { spineIndex: 0, offset: 0, progress: 0.0, timestamp: fakeNow, activeSeconds: 0, carriedUnits: 0 };
       EpubStorage.flushSessionBundle = async (_id, bundle) => ({
         time: bundle.readingSeconds,
         speed: {
@@ -807,11 +805,13 @@ test.describe('ReaderPersistence', () => {
       persistence.startReadingTimer();
       await new Promise((r) => setImmediate(r));
       assert.equal(typeof tickFn, 'function', '计时器回调应已注册');
-      for (let i = 0; i < 10; i++) tickFn();
+      fakeNow += 10_000;
+      tickFn();
       assert.ok(uiCalls.statsTexts.some((t) => /10秒/.test(t)), '前 60 秒应每 10 秒刷新一次时长展示');
 
-      for (let i = 0; i < 19; i++) tickFn();
+      fakeNow += 19_000;
       persistence.onRelocated({ anchor: 'p:0:290', spineIndex: 0, offset: 290, href: 'ch1.xhtml', percentage: 5, turnType: 'sequential' });
+      fakeNow += 1_000;
       tickFn();
       await new Promise((r) => setImmediate(r));
       assert.ok(uiCalls.statsTexts.at(-1).includes('字/分钟'), '30s 刷盘拿到新速度样本后应立即刷新统计展示');
@@ -824,7 +824,7 @@ test.describe('ReaderPersistence', () => {
         contentUnitVersion: 1,
         samples: [{ units: 300, seconds: 30 }]
       });
-      state.sessionStart = { spineIndex: 0, offset: 290, progress: 0.05, timestamp: Date.now(), activeSeconds: 30, carriedUnits: 0 };
+      state.sessionStart = { spineIndex: 0, offset: 290, progress: 0.05, timestamp: fakeNow, activeSeconds: 30, carriedUnits: 0 };
       persistence.onRelocated({ anchor: 'p:0:590', spineIndex: 0, offset: 590, href: 'ch1.xhtml', percentage: 10, turnType: 'sequential' });
       const beforeCount = uiCalls.statsTexts.length;
       await persistence.flushSpeedSession(0.10);
@@ -832,6 +832,7 @@ test.describe('ReaderPersistence', () => {
       assert.match(uiCalls.statsTexts.at(-1), /600字\/分钟/);
     } finally {
       persistence.unmount();
+      Date.now = origNow;
       global.setInterval = origSetInterval;
       global.clearInterval = origClearInterval;
     }
@@ -927,13 +928,18 @@ test.describe('ReaderPersistence', () => {
       await new Promise((r) => setImmediate(r));
       assert.equal(typeof tickFn, 'function');
 
+      fakeNow += 1000;
       tickFn();
       assert.equal(state.activeReadingSeconds, 1);
 
-      fakeNow += 181_000;
+      // 无交互超过 3 分钟后：仅结算到 180s 上限，之后彻底停算
+      fakeNow += 300_000;
       tickFn();
+      const cappedAt = state.activeReadingSeconds;
+      assert.equal(cappedAt, 180, '无交互长挂机最多结算至 3 分钟空闲上限');
+      fakeNow += 60_000;
       tickFn();
-      assert.equal(state.activeReadingSeconds, 1, '空闲超过 3 分钟应暂停累加阅读时长');
+      assert.equal(state.activeReadingSeconds, cappedAt, '超过 3 分钟空闲期后继续挂机不得再累加');
 
       state.sessionStart = { spineIndex: 1, offset: 200, progress: 0.25, timestamp: fakeNow, activeSeconds: 29, carriedUnits: 0 };
       state.lastProgress = 0.25;

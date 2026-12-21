@@ -13,17 +13,14 @@ async function runLayoutAndHighlightsScenario(ctx) {
   await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(ids.imageLayout)}` });
   await waitReaderSettled(pClient);
 
-  // 6a. structureSnapshot 热开 vs 冷开首屏一致性验证
-  const coldSnapCheck = await pClient.eval(`(async () => {
+  // 6a. 重开书一致性验证（已移除双轨 structureSnapshot，单一实时解析路径冷/重开一致）
+  const coldSnapCheck = await pClient.eval(`(() => {
     const sec = document.querySelector('#epub-viewer iframe')?.contentDocument?.querySelector('.epub-chapter');
-    const bundle = await EpubStorage.getBookOpenBundle(${JSON.stringify(ids.imageLayout)});
     return {
       spine: Number(sec?.dataset?.spineIndex ?? -1),
-      textHead: (sec?.textContent || '').trim().slice(0, 40),
-      hasSnapshot: Boolean(bundle?.structureSnapshot && bundle.structureSnapshot.schemaVersion === 1)
+      textHead: (sec?.textContent || '').trim().slice(0, 40)
     };
   })()`);
-  assert.equal(coldSnapCheck.hasSnapshot, true, '冷开书后应写入 kv structureSnapshot');
 
   await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(ids.imageLayout)}` });
   await waitReaderSettled(pClient);
@@ -34,8 +31,8 @@ async function runLayoutAndHighlightsScenario(ctx) {
       textHead: (sec?.textContent || '').trim().slice(0, 40)
     };
   })()`);
-  assert.equal(warmSnapCheck.spine, coldSnapCheck.spine, '热开书首屏章节应与冷开一致');
-  assert.equal(warmSnapCheck.textHead, coldSnapCheck.textHead, '热开书首屏正文应与冷开一致');
+  assert.equal(warmSnapCheck.spine, coldSnapCheck.spine, '重开书首屏章节应一致');
+  assert.equal(warmSnapCheck.textHead, coldSnapCheck.textHead, '重开书首屏正文应一致');
 
   // 6b. #image-viewer 真点击书内 <img> 打开、单击图片不误关、双击 2x 缩放、滚轮缩放、拖拽平移与 Esc 关闭
   const imgPt = await pClient.eval(`(() => {

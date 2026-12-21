@@ -37,7 +37,7 @@
     return /^(?:(?:https?|ftp|wss?):|\/\/)/i.test(String(raw || '').trim());
   }
 
-  function _sanitizeInlineStyleUrls(el, chapterZipPath, book, pendingTasks) {
+  function _sanitizeInlineStyleUrls(el, chapterZipPath, book, pendingTasks, usedBlobUrls) {
     const rawStyle = el.getAttribute('style');
     if (!rawStyle) return;
     if (/expression\s*\(|javascript:/i.test(rawStyle)) {
@@ -63,19 +63,29 @@
     if (!hasLocalUrl) return;
 
     pendingTasks.push((async () => {
-      let nextStyle = syncSanitized;
       const matches = [...syncSanitized.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))\s*\)/gi)];
+      const parts = [];
+      let cursor = 0;
       for (const m of matches) {
+        parts.push(syncSanitized.slice(cursor, m.index));
+        cursor = m.index + m[0].length;
         const rawRef = (m[1] || m[2] || m[3] || '').trim();
-        if (!rawRef || /^(data:|blob:|#)/i.test(rawRef) || _isRemoteUrl(rawRef)) continue;
+        if (!rawRef || /^(data:|blob:|#)/i.test(rawRef) || _isRemoteUrl(rawRef)) {
+          parts.push(m[0]);
+          continue;
+        }
         const resolved = book.resolveHref(chapterZipPath, rawRef);
         const blobUrl = resolved.zipPath ? await book.getAssetBlobUrl(resolved.zipPath) : '';
         if (blobUrl) {
+          usedBlobUrls?.add(blobUrl.split('#')[0]);
           const outUrl = resolved.fragment ? `${blobUrl}#${resolved.fragment}` : blobUrl;
-          nextStyle = nextStyle.replace(m[0], `url("${outUrl}")`);
+          parts.push(`url("${outUrl}")`);
+        } else {
+          parts.push(m[0]);
         }
       }
-      el.setAttribute('style', nextStyle);
+      parts.push(syncSanitized.slice(cursor));
+      el.setAttribute('style', parts.join(''));
     })());
   }
 
@@ -107,7 +117,7 @@
     return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 < 0.25;
   }
 
-  function _rewriteUrlAttribute(el, attrName, chapterZipPath, book, pendingTasks) {
+  function _rewriteUrlAttribute(el, attrName, chapterZipPath, book, pendingTasks, usedBlobUrls) {
     const raw = el.getAttribute(attrName);
     if (!raw) return;
     if (_isRemoteUrl(raw)) {
@@ -119,11 +129,14 @@
     if (!resPath) return;
     pendingTasks.push((async () => {
       const url = await book.getAssetBlobUrl(resPath);
-      if (url) el.setAttribute(attrName, url);
+      if (url) {
+        usedBlobUrls?.add(url.split('#')[0]);
+        el.setAttribute(attrName, url);
+      }
     })());
   }
 
-  function _rewriteSrcsetAttribute(el, chapterZipPath, book, pendingTasks) {
+  function _rewriteSrcsetAttribute(el, chapterZipPath, book, pendingTasks, usedBlobUrls) {
     const raw = el.getAttribute('srcset');
     if (!raw) return;
     const parts = raw.split(',').map((s) => s.trim()).filter(Boolean);
@@ -161,13 +174,14 @@
         if (!urlPart || /^(data:|blob:|#)/i.test(urlPart)) return part;
         const resPath = book.resolveHref(chapterZipPath, urlPart).zipPath;
         const blobUrl = resPath ? await book.getAssetBlobUrl(resPath) : '';
+        if (blobUrl) usedBlobUrls?.add(blobUrl.split('#')[0]);
         return (blobUrl || urlPart) + descriptor;
       }));
       el.setAttribute('srcset', resolvedParts.join(', '));
     })());
   }
 
-  function _sanitizeAndRewriteChapter(rawHtml, chapterZipPath, book, opts = {}) {
+  function _sanitizeAndRewriteChapter(rawHtml, chapterZipPath, book) {
     const parser = new DOMParser();
     let srcDoc = parser.parseFromString(rawHtml || '', 'application/xhtml+xml');
     if (srcDoc.querySelector('parsererror')) {
@@ -178,16 +192,12 @@
       srcDoc = parser.parseFromString(fallbackHtml, 'text/html');
     }
 
-    // 统一经由 Utils.sanitizeSubtree('chapter') 剥离脚本/逃逸标签与危险属性（保留 MathML 命名空间）
     if (typeof Utils !== 'undefined' && typeof Utils.sanitizeSubtree === 'function') {
       Utils.sanitizeSubtree(srcDoc, 'chapter');
     }
+
     const urlTasks = [];
-    if (!opts.skipMediaUrls) {
-      for (const el of srcDoc.querySelectorAll('[style]')) {
-        _sanitizeInlineStyleUrls(el, chapterZipPath, book, urlTasks);
-      }
-    }
+    const usedBlobUrls = new Set();
 
     const cssUrls = [];
     for (const link of Array.from(srcDoc.querySelectorAll('link'))) {
@@ -209,30 +219,20 @@
       st.remove();
     }
 
-    if (!opts.skipMediaUrls) {
-      _rewriteChapterMediaUrls(srcDoc, chapterZipPath, book, urlTasks, false);
-    }
-
-    return { srcDoc, cssUrls, inlineStyles, urlTasks };
-  }
-
-  function _rewriteChapterMediaUrls(srcDoc, chapterZipPath, book, urlTasks, includeInlineStyle = true) {
-    if (includeInlineStyle) {
-      for (const el of srcDoc.querySelectorAll('[style]')) {
-        _sanitizeInlineStyleUrls(el, chapterZipPath, book, urlTasks);
-      }
+    for (const el of srcDoc.querySelectorAll('[style]')) {
+      _sanitizeInlineStyleUrls(el, chapterZipPath, book, urlTasks, usedBlobUrls);
     }
     for (const img of Array.from(srcDoc.querySelectorAll('img[src]'))) {
-      _rewriteUrlAttribute(img, 'src', chapterZipPath, book, urlTasks);
+      _rewriteUrlAttribute(img, 'src', chapterZipPath, book, urlTasks, usedBlobUrls);
     }
     for (const srcEl of Array.from(srcDoc.querySelectorAll('img[srcset], source[srcset]'))) {
-      _rewriteSrcsetAttribute(srcEl, chapterZipPath, book, urlTasks);
+      _rewriteSrcsetAttribute(srcEl, chapterZipPath, book, urlTasks, usedBlobUrls);
     }
     for (const mediaEl of Array.from(srcDoc.querySelectorAll('audio[src], video[src], source[src], input[src], track[src]'))) {
-      _rewriteUrlAttribute(mediaEl, 'src', chapterZipPath, book, urlTasks);
+      _rewriteUrlAttribute(mediaEl, 'src', chapterZipPath, book, urlTasks, usedBlobUrls);
     }
     for (const videoEl of Array.from(srcDoc.querySelectorAll('video[poster]'))) {
-      _rewriteUrlAttribute(videoEl, 'poster', chapterZipPath, book, urlTasks);
+      _rewriteUrlAttribute(videoEl, 'poster', chapterZipPath, book, urlTasks, usedBlobUrls);
     }
 
     const _stripSvgHref = (el, keepHref = false) => {
@@ -252,6 +252,7 @@
       urlTasks.push((async () => {
         const url = await book.getAssetBlobUrl(resPath);
         if (url) {
+          usedBlobUrls.add(url.split('#')[0]);
           const outUrl = resolved.fragment ? `${url}#${resolved.fragment}` : url;
           el.setAttribute('href', outUrl);
           _stripSvgHref(el, true);
@@ -259,8 +260,9 @@
       })());
     };
     for (const svgImg of Array.from(srcDoc.querySelectorAll('image'))) _rewriteSvgRef(svgImg, false);
-    // SVG 外联引用：<use> / <feImage> 的 href 同样可发起远程请求或泄露本地信息。
     for (const svgRef of Array.from(srcDoc.querySelectorAll('use, feImage'))) _rewriteSvgRef(svgRef, true);
+
+    return { srcDoc, cssUrls, inlineStyles, urlTasks, usedBlobUrls };
   }
 
   function _parseFixedViewportMeta(srcDoc) {
@@ -275,17 +277,12 @@
     create(containerEl) {
       if (!containerEl) throw new Error('EpubRenderer requires containerEl');
 
-      const existingFrame = typeof containerEl.querySelector === 'function'
-        ? containerEl.querySelector('iframe#epub-frame.epub-native-frame')
-        : null;
-      const reusedStaticFrame = Boolean(existingFrame && existingFrame.getAttribute('sandbox') === 'allow-same-origin');
-      const iframe = reusedStaticFrame ? existingFrame : document.createElement('iframe');
-      if (!reusedStaticFrame) {
-        iframe.setAttribute('sandbox', 'allow-same-origin');
-        iframe.className = 'epub-native-frame';
-      }
+      const iframe = document.createElement('iframe');
+      iframe.id = 'epub-frame';
+      iframe.setAttribute('sandbox', 'allow-same-origin');
+      iframe.className = 'epub-native-frame';
       iframe.style.cssText = 'width:100%;height:100%;border:0;display:block;background:transparent;';
-      const iframeAbort = typeof AbortController === 'function' ? new AbortController() : null;
+      const iframeAbort = new AbortController();
 
       const listeners = new Map();
       let doc = null;
@@ -326,70 +323,6 @@
       let activeChapterTarget = null;
       let cancelImageWait = null;
       let imageReflowTimer = null;
-      let prefetchedChapter = null; // single-slot: { bookRef, spineIndex, srcDoc, cssChunks }
-      let prefetchDelayTimer = null;
-      let prefetchIdleId = null;
-
-      function _cancelPrefetch(clearSlot = true) {
-        if (prefetchDelayTimer !== null) {
-          clearTimeout(prefetchDelayTimer);
-          prefetchDelayTimer = null;
-        }
-        if (prefetchIdleId !== null) {
-          if (typeof cancelIdleCallback === 'function') cancelIdleCallback(prefetchIdleId);
-          else clearTimeout(prefetchIdleId);
-          prefetchIdleId = null;
-        }
-        if (clearSlot) prefetchedChapter = null;
-      }
-
-      function _scheduleNextChapterPrefetch(nextIndex, seq) {
-        _cancelPrefetch(false);
-        if (destroyed || !book || layout === 'scrolled' || nextIndex < 0 || nextIndex >= book.spine.length) return;
-        if (prefetchedChapter && prefetchedChapter.bookRef === book && prefetchedChapter.spineIndex === nextIndex) return;
-        const activeBook = book;
-        const runPrefetch = async () => {
-          prefetchIdleId = null;
-          if (destroyed || seq !== renderSeq || book !== activeBook || layout === 'scrolled') return;
-          try {
-            const spineItem = activeBook.spine[nextIndex];
-            if (!spineItem) return;
-            const rawHtml = await activeBook.getSectionRawHtml(nextIndex);
-            if (destroyed || seq !== renderSeq || book !== activeBook || layout === 'scrolled') return;
-            const { srcDoc, cssUrls, inlineStyles } = _sanitizeAndRewriteChapter(rawHtml, spineItem.zipPath, activeBook, { skipMediaUrls: true });
-            const cssChunks = [];
-            for (const cssPath of cssUrls) {
-              let cleanCss = sanitizedCssCache.get(cssPath);
-              if (cleanCss === undefined) {
-                const txt = await activeBook.getRewrittenCss(cssPath);
-                cleanCss = txt ? Utils.sanitizeAuthorCss(txt) : '';
-                sanitizedCssCache.set(cssPath, cleanCss);
-              }
-              if (destroyed || seq !== renderSeq || book !== activeBook) return;
-              if (cleanCss) cssChunks.push(cleanCss);
-            }
-            for (const st of inlineStyles) {
-              const txt = typeof activeBook.rewriteCssText === 'function'
-                ? await activeBook.rewriteCssText(st, spineItem.zipPath)
-                : st;
-              if (destroyed || seq !== renderSeq || book !== activeBook) return;
-              if (txt) cssChunks.push(Utils.sanitizeAuthorCss(txt));
-            }
-            prefetchedChapter = { bookRef: activeBook, spineIndex: nextIndex, srcDoc, cssChunks };
-          } catch (err) {
-            console.warn('[EpubRenderer] idle prefetch next chapter failed:', err);
-          }
-        };
-        prefetchDelayTimer = setTimeout(() => {
-          prefetchDelayTimer = null;
-          if (destroyed || seq !== renderSeq || book !== activeBook || layout === 'scrolled') return;
-          if (typeof requestIdleCallback === 'function') {
-            prefetchIdleId = requestIdleCallback(() => { runPrefetch(); }, { timeout: 500 });
-          } else {
-            prefetchIdleId = setTimeout(() => { runPrefetch(); }, 0);
-          }
-        }, 150);
-      }
 
       function emit(ev, payload) {
         const list = listeners.get(ev);
@@ -760,11 +693,13 @@
                 }
               };
               collectFrags(book.toc);
-              if (frags.length > 1) {
+              if (frags.length > 0) {
                 const resolved = [];
                 for (const frag of frags) {
                   try {
-                    const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(frag) : frag.replace(/["\\]/g, '\\$&');
+                    let decodedFrag = frag;
+                    try { decodedFrag = decodeURIComponent(frag); } catch (_d) { /* keep raw */ }
+                    const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(decodedFrag) : decodedFrag.replace(/["\\]/g, '\\$&');
                     const el = entry.sectionEl.querySelector(`[id="${esc}"], [name="${esc}"]`);
                     if (!el) continue;
                     const rg = doc.createRange();
@@ -847,35 +782,25 @@
 
       async function _buildChapterSection(s) {
         const spineItem = book.spine[s];
-        let srcDoc;
-        let cssChunks;
-        const urlTasks = [];
-        if (prefetchedChapter && prefetchedChapter.bookRef === book && prefetchedChapter.spineIndex === s) {
-          srcDoc = prefetchedChapter.srcDoc;
-          cssChunks = prefetchedChapter.cssChunks;
-          prefetchedChapter = null;
-          _rewriteChapterMediaUrls(srcDoc, spineItem.zipPath, book, urlTasks, true);
-        } else {
-          const rawHtml = await book.getSectionRawHtml(s);
-          const parsed = _sanitizeAndRewriteChapter(rawHtml, spineItem.zipPath, book);
-          srcDoc = parsed.srcDoc;
-          urlTasks.push(...parsed.urlTasks);
-          cssChunks = [];
-          for (const cssPath of parsed.cssUrls) {
-            let cleanCss = sanitizedCssCache.get(cssPath);
-            if (cleanCss === undefined) {
-              const txt = await book.getRewrittenCss(cssPath);
-              cleanCss = txt ? Utils.sanitizeAuthorCss(txt) : '';
-              sanitizedCssCache.set(cssPath, cleanCss);
-            }
-            if (cleanCss) cssChunks.push(cleanCss);
+        const rawHtml = await book.getSectionRawHtml(s);
+        const { srcDoc, cssUrls, inlineStyles, urlTasks, usedBlobUrls } = _sanitizeAndRewriteChapter(rawHtml, spineItem.zipPath, book);
+        const cssChunks = [];
+        for (const cssPath of cssUrls) {
+          let cleanCss = sanitizedCssCache.get(cssPath);
+          if (cleanCss === undefined) {
+            const txt = await book.getRewrittenCss(cssPath);
+            cleanCss = txt
+              ? (book.rewrittenCssSanitized ? txt : Utils.sanitizeAuthorCss(txt))
+              : '';
+            sanitizedCssCache.set(cssPath, cleanCss);
           }
-          for (const st of parsed.inlineStyles) {
-            const txt = typeof book.rewriteCssText === 'function'
-              ? await book.rewriteCssText(st, spineItem.zipPath)
-              : st;
-            if (txt) cssChunks.push(Utils.sanitizeAuthorCss(txt));
-          }
+          if (cleanCss) cssChunks.push(cleanCss);
+        }
+        for (const st of inlineStyles) {
+          const txt = typeof book.rewriteCssText === 'function'
+            ? await book.rewriteCssText(st, spineItem.zipPath)
+            : st;
+          if (txt) cssChunks.push(book.rewrittenCssSanitized ? txt : Utils.sanitizeAuthorCss(txt));
         }
         await Promise.all(urlTasks);
 
@@ -917,7 +842,7 @@
         }
 
         const combinedCss = cssChunks.join('\n');
-        return { sectionEl, combinedCss };
+        return { sectionEl, combinedCss, usedBlobUrls };
       }
 
       function _applyChapterTarget(s, sectionEl, textIndex, targetOffset = 0, targetFragment = '', searchSpec = null, targetRatio = null) {
@@ -1104,7 +1029,6 @@
         }
         const seq = ++renderSeq;
         currentSpineIndex = s;
-        _cancelPrefetch(!(prefetchedChapter && prefetchedChapter.bookRef === book && prefetchedChapter.spineIndex === s));
         chapterIndices.clear();
         activeChapterTarget = null;
         const needsReposition = Boolean(
@@ -1114,7 +1038,7 @@
           searchSpec ||
           (targetRatio !== null && Number.isFinite(targetRatio) && targetRatio > 0)
         );
-        const { sectionEl, combinedCss } = await _buildChapterSection(s);
+        const { sectionEl, combinedCss, usedBlobUrls } = await _buildChapterSection(s);
         if (destroyed || seq !== renderSeq) return;
 
         const hoisted = _extractHoistedCssRules(combinedCss);
@@ -1137,7 +1061,7 @@
           stage.scrollTop = 0;
 
           const textIndex = EpubAnchor.buildTextIndex(sectionEl);
-          chapterIndices.set(s, { sectionEl, textIndex });
+          chapterIndices.set(s, { sectionEl, textIndex, usedBlobUrls });
           _refreshBaseAndUserSheets();
 
           // Chapter-start renders (needsReposition === false) paint text immediately without blocking on image decode
@@ -1180,28 +1104,14 @@
             stage.classList.remove('is-positioning');
           }
         }
-
-        // 单槽空闲预取下一章 HTML/CSS（不预分配图片 Blob URL）
-        if (s + 1 < book.spine.length) _scheduleNextChapterPrefetch(s + 1, seq);
       }
 
       function _pruneChapterAssets() {
         if (typeof book?.releaseChapterAssets !== 'function') return;
         const keepUrls = new Set();
-        const blobUrlRe = /blob:[^\s"'(),]+/g;
         for (const info of chapterIndices.values()) {
-          const sec = info?.sectionEl;
-          if (!sec?.querySelectorAll) continue;
-          for (const media of sec.querySelectorAll('img[src^="blob:"], source[src^="blob:"], audio[src^="blob:"], video[src^="blob:"], video[poster^="blob:"], image[href^="blob:"], use[href^="blob:"], feImage[href^="blob:"], input[src^="blob:"], track[src^="blob:"]')) {
-            for (const attr of ['src', 'poster', 'href']) {
-              const u = media.getAttribute(attr);
-              if (u && u.startsWith('blob:')) keepUrls.add(u.split('#')[0]);
-            }
-          }
-          for (const el of sec.querySelectorAll('img[srcset*="blob:"], source[srcset*="blob:"], [style*="blob:"]')) {
-            const raw = `${el.getAttribute('srcset') || ''} ${el.getAttribute('style') || ''}`;
-            const found = raw.match(blobUrlRe);
-            if (found) found.forEach((u) => keepUrls.add(u.split('#')[0]));
+          if (info?.usedBlobUrls) {
+            for (const u of info.usedBlobUrls) keepUrls.add(u);
           }
         }
         book.releaseChapterAssets(keepUrls);
@@ -1329,11 +1239,11 @@
           if (direction === 'next') {
             const nextS = _findNextLinearSpine(loaded[loaded.length - 1], 1);
             if (nextS < 0) return false;
-            const { sectionEl, combinedCss } = await _buildChapterSection(nextS);
+            const { sectionEl, combinedCss, usedBlobUrls } = await _buildChapterSection(nextS);
             if (destroyed || seq !== renderSeq) return false;
             scrolledCssMap.set(nextS, combinedCss);
             stage.appendChild(sectionEl);
-            chapterIndices.set(nextS, { sectionEl, textIndex: EpubAnchor.buildTextIndex(sectionEl) });
+            chapterIndices.set(nextS, { sectionEl, textIndex: EpubAnchor.buildTextIndex(sectionEl), usedBlobUrls });
             didExtend = true;
             emit('chapter-rendered', { spineIndex: nextS, doc, sectionEl, window: win });
             if (chapterIndices.size > MAX_SCROLLED_CHAPTERS) {
@@ -1362,7 +1272,7 @@
           } else {
             const prevS = _findNextLinearSpine(loaded[0], -1);
             if (prevS < 0) return false;
-            const { sectionEl, combinedCss } = await _buildChapterSection(prevS);
+            const { sectionEl, combinedCss, usedBlobUrls } = await _buildChapterSection(prevS);
             if (destroyed || seq !== renderSeq) return false;
             scrolledCssMap.set(prevS, combinedCss);
             const anchorEl = chapterIndices.get(loaded[0])?.sectionEl || null;
@@ -1371,7 +1281,7 @@
               : null;
             const prevSpan = _isVerticalMode() ? stage.scrollWidth : stage.scrollHeight;
             stage.prepend(sectionEl);
-            chapterIndices.set(prevS, { sectionEl, textIndex: EpubAnchor.buildTextIndex(sectionEl) });
+            chapterIndices.set(prevS, { sectionEl, textIndex: EpubAnchor.buildTextIndex(sectionEl), usedBlobUrls });
             didExtend = true;
             if (chapterIndices.size > MAX_SCROLLED_CHAPTERS) {
               const tailS = loaded[loaded.length - 1];
@@ -1614,33 +1524,18 @@
         }, iframeAbort ? { passive: true, signal: iframeAbort.signal } : { passive: true });
       }
 
-      function _resetHostDocument() {
-        _cancelPrefetch(true);
+      function _clearBookView() {
         if (stage) {
           stage.replaceChildren();
           stage.className = '';
-          if (typeof stage.removeAttribute === 'function') stage.removeAttribute('style');
           stage.scrollLeft = 0;
           stage.scrollTop = 0;
         }
-        if (doc) {
-          if (typeof doc.documentElement?.removeAttribute === 'function') {
-            doc.documentElement.removeAttribute('style');
-            doc.documentElement.removeAttribute('dir');
-          }
-          if (typeof doc.body?.removeAttribute === 'function') {
-            doc.body.removeAttribute('style');
-          }
-        }
-        try {
-          win?.CSS?.highlights?.clear?.();
-        } catch (err) {
-          console.warn('[EpubRenderer] CSS.highlights.clear failed:', err);
-        }
+        try { win?.CSS?.highlights?.clear?.(); } catch (_err) { /* ignore */ }
         lastAuthorCssText = '';
         lastBaseCssText = '';
         lastUserSheetFixed = null;
-        try { authorSheet?.replaceSync?.(''); } catch (err) { console.warn('[EpubRenderer] reset authorSheet failed:', err); }
+        try { authorSheet?.replaceSync?.(''); } catch (_err) { /* ignore */ }
         chapterIndices.clear();
         sanitizedCssCache.clear();
         scrolledCssMap.clear();
@@ -1654,23 +1549,15 @@
         if (doc) return;
         if (pendingMountPromise) return pendingMountPromise;
         pendingMountPromise = (async () => {
-          const alreadyLoaded = reusedStaticFrame &&
-            iframe.contentDocument &&
-            iframe.contentDocument.readyState !== 'loading' &&
-            Boolean(iframe.contentDocument.getElementById('epub-stage'));
-          if (!alreadyLoaded) {
-            if (!reusedStaticFrame) {
-              containerEl.replaceChildren(iframe);
-            }
-            await new Promise((resolve, reject) => {
-              rejectPendingMount = reject;
-              iframe.onload = () => {
-                rejectPendingMount = null;
-                resolve();
-              };
-              iframe.srcdoc = '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><div id="epub-stage"></div></body></html>';
-            });
-          }
+          containerEl.replaceChildren(iframe);
+          await new Promise((resolve, reject) => {
+            rejectPendingMount = reject;
+            iframe.onload = () => {
+              rejectPendingMount = null;
+              resolve();
+            };
+            iframe.srcdoc = '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><div id="epub-stage"></div></body></html>';
+          });
           if (destroyed) {
             throw new DOMException('Renderer destroyed during mount', 'AbortError');
           }
@@ -1681,7 +1568,6 @@
           authorSheet = new win.CSSStyleSheet();
           userSheet = new win.CSSStyleSheet();
           doc.adoptedStyleSheets = [baseSheet, authorSheet, userSheet];
-          if (reusedStaticFrame) _resetHostDocument();
           _bindIframeEvents();
           _bindStageScroll();
         })().finally(() => {
@@ -1693,7 +1579,7 @@
 
       async function loadBook(nextBook, opts = {}) {
         await mount();
-        _resetHostDocument();
+        _clearBookView();
         book = nextBook;
         layout = opts.layout || layout;
         spread = opts.spread || spread;
@@ -1754,27 +1640,6 @@
         return true;
       }
 
-      function _getLightLocation() {
-        if (!book) return null;
-        const spineItem = book.spine[currentSpineIndex];
-        const total = Math.max(1, totalPages);
-        const page = Math.max(1, Math.min(total, currentPage));
-        const ratio = total > 1 ? (page - 1) / total : 0;
-        const chapterLen = chapterIndices.get(currentSpineIndex)?.textIndex?.totalLength || 0;
-        const approxOffset = Math.floor(ratio * chapterLen);
-        const pct = book.progressFromAnchor(currentSpineIndex, approxOffset, chapterLen) * 100;
-        return {
-          anchor: null,
-          anchorDeferred: true,
-          spineIndex: currentSpineIndex,
-          offset: approxOffset,
-          href: spineItem?.zipPath || spineItem?.href || '',
-          percentage: Math.round(pct * 10) / 10,
-          page,
-          total
-        };
-      }
-
       function _applyPageScroll(pageNum) {
         if (_isVerticalMode()) {
           const step = _verticalPageStep();
@@ -1804,7 +1669,7 @@
         if (currentPage < totalPages) {
           currentPage++;
           _applyPageScroll(currentPage);
-          const loc = _getLightLocation();
+          const loc = getCurrentLocation();
           _markManualStableOffset(loc);
           _emitRelocated(loc, { turnType: 'sequential' });
           return true;
@@ -1813,8 +1678,8 @@
         if (nextSpine >= 0) {
           const prevInfo = chapterIndices.get(currentSpineIndex);
           const prevLen = prevInfo?.textIndex?.totalLength || 0;
-          const prevLight = _getLightLocation();
-          const prevOffset = Number.isFinite(prevLight?.offset) ? prevLight.offset : 0;
+          const prevLoc = getCurrentLocation();
+          const prevOffset = Number.isFinite(prevLoc?.offset) ? prevLoc.offset : 0;
           const prevTurnTailUnits = prevLen > prevOffset
             ? countUnitsInRange(currentSpineIndex, prevOffset, prevLen)
             : 0;
@@ -1831,7 +1696,7 @@
       function _markManualStableOffset(loc) {
         if (activeChapterTarget && activeChapterTarget.seq === renderSeq && loc) {
           activeChapterTarget.userNavigated = true;
-          activeChapterTarget.stableOffset = loc.anchorDeferred ? null : (loc.offset || 0);
+          activeChapterTarget.stableOffset = loc.offset || 0;
         }
       }
 
@@ -1853,7 +1718,7 @@
         if (currentPage > 1) {
           currentPage--;
           _applyPageScroll(currentPage);
-          const loc = _getLightLocation();
+          const loc = getCurrentLocation();
           _markManualStableOffset(loc);
           _emitRelocated(loc, { turnType: 'backward' });
           return true;
@@ -1966,18 +1831,13 @@
         if (iframeAbort) {
           try { iframeAbort.abort(); } catch (err) { console.warn('[EpubRenderer] iframeAbort failed:', err); }
         }
-        _resetHostDocument();
-        if (doc) {
-          try { doc.adoptedStyleSheets = []; } catch (err) { console.warn('[EpubRenderer] clear adoptedStyleSheets failed:', err); }
-        }
+        _clearBookView();
         listeners.clear();
         book = null;
         doc = null;
         win = null;
         stage = null;
-        if (!reusedStaticFrame) {
-          iframe.remove();
-        }
+        iframe.remove();
       }
 
       return {

@@ -567,14 +567,14 @@ async function benchExtensionInChrome(book) {
         s: 0, o: i * 4, e: i * 4 + 2,
         color: '#ffeb3b', note: 'n' + i, timestamp: 1000 + i
       }));
-      await EpubStorage.saveHighlights(bookId, seed);
+      await EpubStorage.updateHighlights(bookId, () => seed);
       const t0 = performance.now();
       await EpubStorage.updateHighlights(bookId, (arr) => {
         arr[100].note = 'updated-note';
         return arr;
       });
       const ms = +(performance.now() - t0).toFixed(2);
-      await EpubStorage.saveHighlights(bookId, []);
+      await EpubStorage.updateHighlights(bookId, () => []);
       return ms;
     })()`);
 

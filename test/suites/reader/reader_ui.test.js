@@ -302,32 +302,29 @@ test.describe('ReaderUi 界面与交互模块', () => {
     const ui = ReaderUi.createReaderUi({ state });
     ui.bindRuntime({}, { onRelocated(loc) { relocated.push(loc); } });
 
-    // 1. 字号连续 input 合并为单次排版更新
+    // 1. 字号连续 input 合并为单次排版更新（原生同步重排不再加锁拦截 relocated）
     const fsSlider = document.getElementById('font-size-slider');
     fsSlider.value = '20'; fsSlider.dispatch('input');
     fsSlider.value = '22'; fsSlider.dispatch('input');
     fsSlider.value = '24'; fsSlider.dispatch('input');
-    assert.equal(state.isResizing, true);
     assert.equal(appliedTypo.length, 0);
     await clock.advance(200);
     assert.equal(appliedTypo.length, 1);
     assert.equal(appliedTypo[0].fontSize, 24);
     assert.equal(state.isResizing, false);
-    assert.equal(relocated.length, 1);
 
     // 2. 行距滑块 input 防抖 + change 立即 flush 并持久化
     const lhSlider = document.getElementById('line-height-slider');
     lhSlider.value = '22';
     lhSlider.dispatch('input');
     assert.equal(document.getElementById('line-height-value').textContent, '2.2');
-    assert.equal(state.isResizing, true);
     lhSlider.dispatch('change');
     await flushAsync();
     assert.equal(appliedTypo.at(-1).lineHeight, 2.2);
     assert.equal(savedPrefs.at(-1).lineHeight, 2.2);
     assert.equal(state.isResizing, false);
 
-    // 3. _reflowOwner 保护：滑块防抖期内切字体不发生死锁
+    // 3. 滑块防抖期内切字体立即生效且不发生死锁
     fsSlider.value = '26';
     fsSlider.dispatch('input');
     const fontSelect = document.getElementById('font-family-select');

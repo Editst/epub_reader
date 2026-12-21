@@ -372,59 +372,45 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
     });
   });
 
-  test.it('structureSnapshot 热开跳过 ZIP CD/OPF 解析且 contentHash 不匹配回退冷解析', async () => {
+  test.it('Cycle 2 回归：rewriteCssText 支持合法菱形 @import 且背景图不永久 pinned 参与 LRU', async () => {
     const buf = buildBasicEpub({
-      id: 'snap-test-book',
-      title: '快照测试书',
-      author: '快照作者',
+      id: 'css-diamond-book',
+      title: '菱形样式书',
+      author: '测试作者',
+      extraFiles: [
+        { href: 'styles/common.css', data: '.shared { letter-spacing: 1px; }' },
+        { href: 'styles/a.css', data: '@import "common.css"; .a { color: #111; }' },
+        { href: 'styles/b.css', data: '@import "common.css"; .b { background: url("../images/bg.png"); }' },
+        { href: 'styles/main.css', data: '@import "a.css"; @import "b.css";' },
+        { href: 'images/bg.png', data: new Uint8Array(2048) }
+      ],
       chapters: [
-        { href: 'c1.xhtml', title: '第一章', xhtml: '<html><body><p>第一段测试正文内容。</p></body></html>' },
-        { href: 'c2.xhtml', title: '第二章', xhtml: '<html><body><p>第二段测试正文内容。</p></body></html>' }
+        { href: 'c1.xhtml', title: '第一章', xhtml: '<html><body><p>正文</p></body></html>' }
       ]
     });
-    await withPatchedGlobals({ DOMParser: MiniDOMParser }, async () => {
-      const coldBook = await EpubBook.open(new Uint8Array(buf));
-      assert.equal(coldBook.hydratedFromSnapshot, false);
-      const snap = coldBook.exportStructureSnapshot('hash-abc-123');
-      assert.equal(snap.schemaVersion, 1);
-      assert.equal(snap.contentHash, 'hash-abc-123');
-      assert.ok(Array.isArray(snap.zipEntries) && snap.zipEntries.length > 0);
-      assert.equal(snap.spine.length, 2);
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    let seq = 0;
+    const revoked = [];
+    URL.createObjectURL = () => `blob:css-lru-${++seq}`;
+    URL.revokeObjectURL = (u) => { revoked.push(u); };
+    try {
+      await withPatchedGlobals({ DOMParser: MiniDOMParser }, async () => {
+        const book = await EpubBook.open(new Uint8Array(buf));
+        const css = await book.getRewrittenCss('OEBPS/styles/main.css');
+        const sharedCount = (css.match(/\.shared/g) || []).length;
+        assert.equal(sharedCount, 2, '合法菱形 @import 两支均应展开 common.css，不被全局 seenSet 误杀');
+        assert.equal(book.rewrittenCssSanitized, true);
 
-      // 热开：DOMParser 置空也应零 XML 解析直接水合
-      let parserCalls = 0;
-      class CountingParser extends MiniDOMParser {
-        parseFromString(str, type) {
-          parserCalls++;
-          return super.parseFromString(str, type);
-        }
-      }
-      await withPatchedGlobals({ DOMParser: CountingParser }, async () => {
-        const warmBook = await EpubBook.open(new Uint8Array(buf), {
-          contentHash: 'hash-abc-123',
-          structureSnapshot: snap
-        });
-        assert.equal(warmBook.hydratedFromSnapshot, true);
-        assert.equal(parserCalls, 0, '热开不应调用 DOMParser 解析 OPF/TOC');
-        assert.equal(warmBook.metadata.title, '快照测试书');
-        assert.equal(warmBook.metadata.author, '快照作者');
-        assert.equal(warmBook.spine.length, 2);
-        assert.equal(warmBook.toc.length, coldBook.toc.length);
-        const chHtml = await warmBook.getSectionRawHtml(0);
-        assert.ok(chHtml.includes('第一段测试正文内容'));
-        warmBook.destroy();
-
-        // contentHash 不匹配必须回退冷解析
-        const fallbackBook = await EpubBook.open(new Uint8Array(buf), {
-          contentHash: 'hash-different',
-          structureSnapshot: snap
-        });
-        assert.equal(fallbackBook.hydratedFromSnapshot, false);
-        assert.ok(parserCalls > 0, 'hash 不匹配必须回退冷解析');
-        fallbackBook.destroy();
+        // 背景图不永久 pinned，maxBytes=0 且未在 keepUrls 时应被 LRU 释放
+        const released = book.releaseChapterAssets(new Set(), 0);
+        assert.ok(released >= 1 && revoked.length >= 1, 'CSS 背景图应参与章节 LRU 释放而不永久常驻内存');
+        book.destroy();
       });
-      coldBook.destroy();
-    });
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
   });
 
   test.it('可选实书（九故事）resolveHref 目录与相对路径烟雾校验', async (t) => {

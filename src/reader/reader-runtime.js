@@ -372,10 +372,7 @@
       const identity = {
         title: nativeBook.metadata?.title || '',
         author: nativeBook.metadata?.author || '',
-        ...(nativeBook.metadata?.writingMode ? { writingMode: nativeBook.metadata.writingMode } : {}),
-        ...(!nativeBook.hydratedFromSnapshot && typeof nativeBook.exportStructureSnapshot === 'function'
-          ? { structureSnapshot: nativeBook.exportStructureSnapshot(meta?.contentHash || '') }
-          : {})
+        ...(nativeBook.metadata?.writingMode ? { writingMode: nativeBook.metadata.writingMode } : {})
       };
       const recordOpenedPromise = EpubStorage.recordBookOpened(bookId, identity, state.bookEpoch || undefined);
       recordOpenedPromise.then((storedMeta) => {
@@ -690,10 +687,6 @@
       const rawOpenPromise = openBundlePromise
         ? openBundlePromise.then((b) => {
           const cachedMeta = {};
-          if (b && b.structureSnapshot) {
-            cachedMeta.contentHash = b.meta?.contentHash || '';
-            cachedMeta.structureSnapshot = b.structureSnapshot;
-          }
           if (b?.meta?.writingMode) {
             cachedMeta.writingMode = b.meta.writingMode;
           }

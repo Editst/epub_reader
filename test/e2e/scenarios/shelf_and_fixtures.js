@@ -37,10 +37,10 @@ async function runShelfAndFixturesScenario(ctx) {
 
     // 测试备份导出与恢复往返（保持 hasFile=true 与高亮/偏好恢复）
     await EpubStorage.savePreferences({ theme: 'sepia', fontSize: 20 });
-    await EpubStorage.saveHighlights(ids.pdca2, [{ id: 'r:0:1:6', cfi: 'r:0:1:6', text: '测试高亮', color: '#a5d6a7', timestamp: 12345 }]);
+    await EpubStorage.putHighlight(ids.pdca2, { id: 'r:0:1:6', text: '测试高亮', color: '#a5d6a7', timestamp: 12345 });
     const rawBackup = await EpubStorage.exportBackupJson();
     await EpubStorage.savePreferences({ theme: 'light', fontSize: 14 });
-    await EpubStorage.saveHighlights(ids.pdca2, []);
+    await EpubStorage.updateHighlights(ids.pdca2, () => []);
     const restored = await EpubStorage.importBackupJson(rawBackup);
     const prefsAfter = await EpubStorage.getPreferences();
     const metaAfter = await EpubStorage.getBookMeta(ids.pdca2);
@@ -48,7 +48,7 @@ async function runShelfAndFixturesScenario(ctx) {
     await EpubStorage.savePreferences({ theme: 'light', fontSize: 18 });
 
     // 插入已淘汰示例记录验证 Home/Popup 状态徽章
-    await EpubStorage.saveBookIdentity('evicted-demo-id', {
+    await EpubStorage.recordBookOpened('evicted-demo-id', {
       title: 'LRU已淘汰示例书',
       author: 'Test Author',
       filename: 'evicted.epub'

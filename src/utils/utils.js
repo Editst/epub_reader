@@ -100,7 +100,7 @@ const PREF_SCHEMA = Object.freeze({
 
 function normalizePreferences(prefs) {
   const source = prefs && typeof prefs === 'object' && !Array.isArray(prefs) ? prefs : {};
-  const out = { ...source };
+  const out = {};
   for (const [key, spec] of Object.entries(PREF_SCHEMA)) {
     out[key] = spec.sanitize(source[key]);
   }
@@ -1039,8 +1039,8 @@ const Utils = {
     img.addEventListener('error', () => {
       if (hostEl?.dataset?.coverUrl === objectUrl) {
         this.releaseElementCoverUrl(hostEl);
-      } else {
-        this.releaseCoverObjectUrl(objectUrl);
+      } else if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        try { URL.revokeObjectURL(objectUrl); } catch (_) { /* ignore */ }
       }
     }, { once: true });
     img.src = objectUrl;
@@ -1057,12 +1057,6 @@ const Utils = {
       }
     }, options);
     return observer;
-  },
-
-  releaseCoverObjectUrl(url) {
-    if (typeof url === 'string' && url.startsWith('blob:') && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-      try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ }
-    }
   },
 
   /**
