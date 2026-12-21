@@ -4,6 +4,27 @@
 
 ---
 
+## [3.6.0] - 2026-12-21
+
+### Fixed — P0/P1 安全、状态机、排版与假绿测试根治（PDCA Cycle 1）
+- **安全与清洗纵深加固 (`src/manifest.json`, `src/engine/epub-sanitizer.js`, `src/utils/utils.js`)**：`manifest.json` CSP 补齐 `default-src 'self'` 兜底；`expandSelfClosingNonVoidTags` 重写为 O(N) 线性状态机消除 ReDoS 风险；`sanitizeSubtree` 递归清洗 `<template>.content`、按 `localName` 封禁带前缀命名空间标签（如 `<svg:svg>`）、清洗 `root` 自身、封禁 `<form>`/`action`/`meta[http-equiv]` 与 `data:image/svg+xml`。
+- **引擎与阅读器核心缺陷修复 (`src/reader/reader-runtime.js`, `src/engine/epub-renderer.js`, `src/engine/epub-anchor.js`, `src/reader/reader-persistence.js`, `src/utils/utils.js`)**：修复 `openBook()` 首次 `display()` 抛错仍置 `isBookLoaded = true` 覆写进度的隐患，并将 `layoutSeq++` 后移至 preflight 之后；修复滚动模式末尾为 `linear="no"` 短章时的无限微任务死循环；修复 `EpubAnchor` 跨文档比较缺少 `DISCONNECTED` 检查及连续 >16 空格截断问题；将 `homeTheme`/`homeView` 移出阅读重排分类防止书架切视图触发全阅读页重排；修复 `flushSessionBundle` 失败且已同步兜底时的重复计数与 `Utils.delegate` 越界匹配；修复 `createCoverImg` 提前吊销封面 Blob URL 隐患。
+- **功能模块并发与交互修复 (`src/reader/annotations.js`, `src/reader/highlights.js`, `src/reader/bookmarks.js`, `src/reader/image-viewer.js`, `src/popup/popup.js`, `src/utils/storage.js`)**：移除 `annotations.js` 重复 `link-click` 订阅并为 Method 4 增加章节/耗时预算上限；`highlights.js` 面板关闭后清空挂起选区并将自愈/同步重载纳入串行 `_writeQueue`；`bookmarks.js` 引入 `_writeQueue` 并在切换/查询链路透传 `spineIndex`；`image-viewer.js` 实例字段托管 pointer capture 防泄漏；`popup.js` 点击已淘汰书籍跳转至 `home.html`；`removeAllBooks` 合并为单条 `{ type: 'shelf', cleared: true }` 广播消除重复回调。
+
+### Refactored — 剔除负 ROI 双轨设计、过时锁与 1Hz 轮询（PDCA Cycle 2）
+- **原生引擎去双轨瘦身 (`src/engine/epub-zip.js`, `src/engine/epub-book.js`, `src/engine/epub-renderer.js`, `src/reader/reader.html`, `src/reader/reader-runtime.js`)**：彻底移除 `structureSnapshot` 持久化双轨、单槽下一章空闲预取（及两阶段媒体改写拆分）、同章翻页 `anchorDeferred`/`_getLightLocation()` 与静态 `#epub-frame` 复用（改为每书按需创建隔离 iframe、`destroy()` 直接卸载）；修复菱形 `@import` 误判环与单遍索引 URL 替换；取消 CSS 背景图永久 `pinned` 使其参与 16 MB LRU；以章节级 `usedBlobUrls` Set 替代全 DOM 回收扫描；修正 `tocFragments` 编码解码；`epub-zip.js` 增加 TypedArray 边界裁剪与 256 MB 解压上限；`extractSectionPlainText` 优先走原生 `DOMParser`。
+- **存储内聚与事务一致性 (`src/utils/storage.js`, `src/home/home.html`)**：将 `storage-backup.js` 合并回 `storage.js`（消除对 `_STORES`/`_DEFAULT_PREFERENCES`/`_reqToPromise` 的外部 Monkey-Patch 暴露并删除 `src/utils/storage-backup.js`）；`importBackupJson` 改用事务头单次 `getAll()` 消除 N+1 查询；`savePreferences` 仅校验合并传入补丁键；`importBookFile` 将 `contentHash` 查重移入 `[files, books]` 写事务消除 TOCTOU；关页挂起刷盘升级为按书分键 `epub_pf_<bookId>`（消除跨标签 JSON Map 覆盖，向下兼容迁移旧键）；停止高亮/书签 `.cfi` 双写；新增 `notifyTimerReleased(bookId)` 公开方法并清理 5 个零调用死 API（`touchBookOpened`/`saveBookIdentity`/`saveHighlights`/`saveBookmarks`/`hasFile`）。
+- **过时重排锁与 1Hz 计时轮询清理 (`src/reader/reader-ui.js`, `src/reader/reader-persistence.js`, `src/utils/utils.js`)**：移除 `reader-ui.js` 过时的异步 `_beginReflow`/`_reflowOwner` 锁（同步重排直接透传 `{ turnType: 'reflow' }`）；`reader-persistence.js` 将 1Hz `setInterval` 改为事件驱动 `_settleElapsedActiveTime()` 时间戳差值结算 + 10s 低频检查（保留 `navigator.locks` 单 Leader 锁）；`Utils.normalizePreferences` 严格按白名单键输出并移除死函数 `releaseCoverObjectUrl`。
+
+### Changed — 净化层拆分、模块瘦身、作者排版尊重与双端统一（PDCA Cycle 3）
+- **独立安全净化模块 (`src/engine/epub-sanitizer.js`, `src/utils/utils.js`, `src/reader/reader.html`)**：将 HTML/CSS/SVG 安全净化原语拆出为 `src/engine/epub-sanitizer.js`（仅 `reader.html` 按需加载并挂载至 `window.EpubSanitizer` 与 `window.Utils`），`home.html` / `popup.html` 零加载开销；修复 `balanceCssBraces` 跨换行未闭合字符串状态。
+- **引擎、注释与阅读器精简 (`src/engine/epub-renderer.js`, `src/reader/annotations.js`, `src/reader/bookmarks.js`, `src/reader/highlights.js`, `src/reader/search.js`, `src/reader/toc.js`, `src/reader/reader-runtime.js`, `src/reader/reader-ui.js`)**：`epub-renderer.js` 恢复尊重作者对齐与 `div`/标题层级字号（同时确保正文 `p, li, blockquote, dd, dt` 响应字号设置），并不再就地修改外部传入高亮对象；`annotations.js` 移除渲染期全章 `querySelectorAll('*')` 与 `ol/ul` 预扫描，改为点击态 O(depth) 判定与 `<template>` DOM 级回链清理；`bookmarks.js`/`highlights.js` 收敛为直调 O(1) `put*`/`delete*` 与书级 `AbortSignal`；`search.js` 改用 `Utils.delegate` + `WeakMap`；`toc.js` 归一化 `_zipPathItemMap` 键并复用 `_activeEl`；`reader-runtime.js` 仅凭 `bookAbort.signal` 退订并合流 3 处卸载清理；`reader-ui.js` 修复外层滚轮与进度条方向键的竖排适配。
+- **书架/弹窗交互与样式治理 (`src/home/home.js`, `src/popup/popup.js`, `src/styles/themes.css`, `src/reader/reader.css`, `src/home/home.css`)**：`home.js` 补齐书卡键盘回车/空格打开、标注删除并发锁、O(1) `deleteHighlight` 及按广播消息精准局部刷新（高亮变更不再重建书架 DOM）；统一 `Utils.resolveHomeTheme()`；移除 `popup.js` 残留 `alert()`；将 reader 专用 `<dialog>` 规则迁入 `reader.css`，替换硬编码 `#e94560` 为 `var(--text-accent)`，修复浅色主题书签删除按钮可见性并补齐 Home 窄屏换行响应。
+
+### Testing — 测试金字塔加固与真实 Chrome CDP 盲区补全（PDCA Cycle 4）
+- **单测与三层集成加固 (`test/run_tests.js`, `test/helpers/browser_env.js`, `test/suites/`)**：在 `run_tests.js` 增加全局 `EpubStorage`/`Utils` 防篡改泄漏门禁；在 `browser_env.js` 补齐原生 `<template>.content` DocumentFragment 语义与 `withMutedConsole` 工具，移除 `annotations.test.js` 易碎正则 Mock 与生产测试妥协分支；在 `reader_integration.test.js` 新增真实三层（`ReaderUi` + `ReaderPersistence` + `ReaderRuntime`）联调用例；修复 5 处假绿/污染用例并清理 `sys_integrity.test.js` 脆弱变量名断言（全量单测 **240/240** 全绿）。
+- **真实 Chrome CDP E2E 盲区覆盖 (`test/e2e/`)**：`session.assertCleanRuntime` 覆盖全部额外标签页（`extraClients`）；新增 `Network.requestWillBeSent` 零远程外泄证明、滚动模式多章窗口淘汰与回滚 prepend、真实 `Target.closeTarget` 关页 `pendingFlush` 落盘回放及真实 Chrome IndexedDB v6 → v7 迁移验证。
+
 ## [3.5.3] - 2026-12-21
 
 ### Refactored & Cleaned Up — 彻底清尾、单点安全收口与文档对齐

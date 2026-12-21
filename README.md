@@ -2,7 +2,7 @@
 
 Chrome MV3 EPUB 阅读器扩展。无框架、无构建步骤，直接加载 `src/` 作为 unpacked extension；电子书文件、阅读进度、标注和偏好均保存在浏览器本地。
 
-[![Version](https://img.shields.io/badge/version-3.5.3-blue.svg)]()
+[![Version](https://img.shields.io/badge/version-3.6.0-blue.svg)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ## 核心功能
@@ -47,7 +47,7 @@ node test/bench/run_bench.js          # 静态指标与空 catch 门禁（加 --
 
 ## 架构概览
 
-- 渲染：零第三方依赖自研原生 EPUB 引擎（`EpubZip` + `EpubAnchor` + `EpubBook` + `EpubRenderer`，`sandbox="allow-same-origin"` 持久化 `<iframe>`）
+- 渲染：零第三方依赖自研原生 EPUB 引擎（`EpubSanitizer` + `EpubZip` + `EpubAnchor` + `EpubBook` + `EpubRenderer`，按书隔离的 `sandbox="allow-same-origin"` `<iframe>`）
 - 存储：单一 IndexedDB v7（`kv` / `books` / `highlights` / `bookmarks` / `covers` / `files` 六张冷热分离表，`BroadcastChannel` 跨标签协同）
 - Reader 分层：`reader-runtime`（含纯状态与导航） / `reader-persistence` / `reader-ui`
 - 存储入口：业务代码统一通过 `EpubStorage`，不直接访问 IndexedDB
