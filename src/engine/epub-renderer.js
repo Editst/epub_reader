@@ -433,6 +433,9 @@
             max-width: 100%;
             box-sizing: border-box;
           }
+          body, p, li, blockquote, dd, dt {
+            font-size: var(--r-font-size);
+          }
           body, p, div, li, blockquote, dd, dt {
             line-height: var(--r-line-height);
             font-family: var(--r-font-family);

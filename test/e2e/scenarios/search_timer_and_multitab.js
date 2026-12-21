@@ -110,7 +110,10 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
   assert.equal(reloadCheck.noteRestored, '真实鼠标划词笔记');
 
   // ── 10. 真实翻页测速 + 目录跳转抗污染 + iframe 焦点不杀计时器 ───────────────
-  await pClient.eval(`EpubStorage.savePreferences({ layout: 'paginated', spread: 'none', fontSize: 32, lineHeight: 2.8 })`);
+  await pClient.eval(`(async () => {
+    await EpubStorage.savePreferences({ layout: 'paginated', spread: 'none', fontSize: 32, lineHeight: 2.8 });
+    await EpubStorage.savePosition(${JSON.stringify(nineId)}, ${JSON.stringify(hasLocalNine ? 'p:5:3000' : 'p:1:0')}, 10, Date.now() + 8000);
+  })()`);
   await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(nineId)}` });
   await waitReaderSettled(pClient);
   await delay(400);
@@ -129,13 +132,27 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
   assert.equal(focusCheck.hasFocus, true, '点击 #epub-frame 后 document.hasFocus() 应保持 true');
   assert.equal(focusCheck.activeId, 'epub-frame', '焦点应位于 #epub-frame 内');
 
-  // 2) 真实停留阅读 ~8.5s 后顺序翻下一页，真实产出滑动窗口样本（禁止手工灌速）
-  await delay(8500);
+  // 2) 真实停留阅读 ~9.5s 后顺序翻下一页，真实产出滑动窗口样本（禁止手工灌速）
+  await delay(9500);
   await pClient.eval(`document.getElementById('btn-next')?.click()`);
   await delay(400);
-  const statsAfterTurn = await pClient.eval(`document.getElementById('progress-time')?.textContent || ''`);
+  const turnDiag = await pClient.eval(`(async () => {
+    const meta = await EpubStorage.getBookMeta(${JSON.stringify(nineId)});
+    const iframe = document.querySelector('#epub-viewer iframe');
+    const sec = iframe?.contentDocument?.querySelector('.epub-chapter');
+    return {
+      statsText: document.getElementById('progress-time')?.textContent || '',
+      pct: document.getElementById('progress-slider')?.value,
+      spine: sec?.dataset?.spineIndex,
+      pageLoc: document.getElementById('progress-location')?.textContent || '',
+      metaTime: meta?.time,
+      hasFocus: document.hasFocus(),
+      speed: meta?.speed
+    };
+  })()`);
+  const statsAfterTurn = turnDiag.statsText;
   const speedAfterTurnMatch = statsAfterTurn.match(/阅读速度: (\d+)字\/分钟/);
-  assert.ok(speedAfterTurnMatch, `真实顺序翻页后应立即展示有效字速: ${statsAfterTurn}`);
+  assert.ok(speedAfterTurnMatch, `真实顺序翻页后应立即展示有效字速: ${JSON.stringify(turnDiag)}`);
   const upmBeforeJump = Number(speedAfterTurnMatch[1]);
   assert.ok(upmBeforeJump >= 40 && upmBeforeJump <= 1500, `真实翻页字速须在合理区间 [40, 1500]，实际: ${upmBeforeJump}`);
 
@@ -259,6 +276,34 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
     await popupTab.closeTab();
   }
 
+  // ── 11c. 真实关页 (Target.closeTarget) pendingFlush 落盘与重开回放 ──────────
+  const pfBookId = ids.imageLayout;
+  const closeTabSession = await session.openTab(`${urls.reader}?bookId=${encodeURIComponent(pfBookId)}`);
+  let closeReplayCheck = null;
+  try {
+    await waitReaderSettled(closeTabSession.client);
+    await closeTabSession.client.eval(`(async () => {
+      document.getElementById('btn-next')?.click();
+      await new Promise((r) => setTimeout(r, 200));
+    })()`);
+  } finally {
+    await closeTabSession.closeTab();
+  }
+  await delay(250);
+  const pendingKeyAfterClose = await pClient.eval(`localStorage.getItem(${JSON.stringify('epub_pf_' + pfBookId)})`);
+  await pClient.send('Page.navigate', { url: urls.home });
+  await waitUntil(
+    () => pClient.eval(`typeof EpubStorage !== 'undefined' && document.readyState === 'complete' && !localStorage.getItem(${JSON.stringify('epub_pf_' + pfBookId)})`),
+    8000,
+    50
+  );
+  const metaAfterReplay = await pClient.eval(`EpubStorage.getBookMeta(${JSON.stringify(pfBookId)})`);
+  assert.ok(metaAfterReplay && metaAfterReplay.pos && metaAfterReplay.pos.anchor, '真实关页后重开 Home 应完整回放位置至 IDB');
+  closeReplayCheck = {
+    hadPendingKey: Boolean(pendingKeyAfterClose),
+    replayedAnchor: metaAfterReplay.pos.anchor
+  };
+
   // ── 12. 清空书架 ────────────────────────────────────────────────────────────
   const cleared = await pClient.eval(`(async () => {
     await EpubStorage.removeAllBooks();
@@ -266,7 +311,79 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
   })()`);
   assert.equal(cleared, 0);
 
-  return { seymourHits: seymourRes.count, reloadCheck, timerCheck, multiTabCheck, popupCheck };
+  // ── 13. 真实 Chrome IndexedDB v6 → v7 升级迁移验证 ──────────────────────────
+  const v6UpgradeSeed = await pClient.eval(`(async () => {
+    const curDb = await EpubStorage.connect();
+    curDb.close();
+    EpubStorage._dbPromise = null;
+    await new Promise((resolve, reject) => {
+      const delReq = indexedDB.deleteDatabase('EpubReaderDB');
+      delReq.onsuccess = () => resolve();
+      delReq.onerror = () => reject(delReq.error);
+      delReq.onblocked = () => resolve();
+    });
+    await new Promise((resolve, reject) => {
+      const openReq = indexedDB.open('EpubReaderDB', 6);
+      openReq.onupgradeneeded = (ev) => {
+        const db = ev.target.result;
+        db.createObjectStore('kv', { keyPath: 'key' });
+        const books = db.createObjectStore('books', { keyPath: 'id' });
+        books.createIndex('by_lastOpened', 'lastOpened', { unique: false });
+        books.createIndex('by_fileTs', 'fileTs', { unique: false });
+        const hls = db.createObjectStore('highlights', { keyPath: ['bookId', 'id'] });
+        hls.createIndex('by_bookId', 'bookId', { unique: false });
+        hls.createIndex('by_timestamp', 'timestamp', { unique: false });
+        const bms = db.createObjectStore('bookmarks', { keyPath: ['bookId', 'id'] });
+        bms.createIndex('by_bookId', 'bookId', { unique: false });
+        db.createObjectStore('covers', { keyPath: 'bookId' });
+        db.createObjectStore('files', { keyPath: 'bookId' });
+        db.createObjectStore('locations', { keyPath: 'bookId' });
+      };
+      openReq.onsuccess = () => {
+        const db = openReq.result;
+        const tx = db.transaction(['kv', 'books', 'locations'], 'readwrite');
+        tx.objectStore('kv').put({ key: 'migrated_v5', value: true });
+        tx.objectStore('kv').put({ key: 'backup_v4_snapshot', value: { books: [] } });
+        tx.objectStore('books').put({ id: 'v6-book-1', filename: 'v6.epub', contentHash: 'ch-v6-1', lastOpened: 1000, hasFile: false });
+        tx.objectStore('locations').put({ bookId: 'v6-book-1', locations: '[]' });
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = () => reject(tx.error);
+      };
+      openReq.onerror = () => reject(openReq.error);
+    });
+    return true;
+  })()`);
+  assert.equal(v6UpgradeSeed, true);
+
+  await pClient.send('Page.navigate', { url: urls.home });
+  await waitUntil(() => pClient.eval(`typeof EpubStorage !== 'undefined' && document.readyState === 'complete'`), 8000, 40);
+  const v7Verify = await pClient.eval(`(async () => {
+    const db = await EpubStorage.connect();
+    const storeNames = [...db.objectStoreNames];
+    const tx = db.transaction(['books', 'highlights', 'kv'], 'readonly');
+    const booksIndexes = [...tx.objectStore('books').indexNames];
+    const hlIndexes = [...tx.objectStore('highlights').indexNames];
+    const reqWrap = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const migKey = await reqWrap(tx.objectStore('kv').get('migrated_v5'));
+    const backupKey = await reqWrap(tx.objectStore('kv').get('backup_v4_snapshot'));
+    const bookRec = await reqWrap(tx.objectStore('books').get('v6-book-1'));
+    return {
+      version: db.version,
+      hasLocationsStore: storeNames.includes('locations'),
+      hasContentHashIndex: booksIndexes.includes('by_contentHash'),
+      hasHlTimestampIndex: hlIndexes.includes('by_timestamp'),
+      migKeyRemoved: migKey === undefined && backupKey === undefined,
+      preservedBookHash: bookRec?.contentHash || ''
+    };
+  })()`);
+  assert.equal(v7Verify.version, 7, '真实 Chrome 应升级至 IDB v7');
+  assert.equal(v7Verify.hasLocationsStore, false, 'v7 应清理历史 locations 表');
+  assert.equal(v7Verify.hasContentHashIndex, true, 'v7 应补齐 books.by_contentHash 索引');
+  assert.equal(v7Verify.hasHlTimestampIndex, false, 'v7 应移除冗余 highlights.by_timestamp 索引');
+  assert.equal(v7Verify.migKeyRemoved, true, 'v7 应清理遗留 migrated_v5 / backup_v4_snapshot 键');
+  assert.equal(v7Verify.preservedBookHash, 'ch-v6-1', 'v7 升级应完整保留既有 v6 书籍记录');
+
+  return { seymourHits: seymourRes.count, reloadCheck, timerCheck, multiTabCheck, popupCheck, closeReplayCheck, v7Verify };
 }
 
 module.exports = { runSearchTimerAndMultiTabScenario };

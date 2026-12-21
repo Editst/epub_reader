@@ -252,6 +252,7 @@ function createMockElement(id = '', tagName = 'DIV') {
   if (id) _attrs.set('id', String(id));
   const el = {
     id,
+    nodeType: 1,
     tagName: tagName.toUpperCase(),
     _directText: '',
     get attributes() {
@@ -478,12 +479,29 @@ function createMockElement(id = '', tagName = 'DIV') {
       return matches;
     }
   };
+  if (el.tagName === 'TEMPLATE') {
+    const content = createMockElement('', '#document-fragment');
+    content.nodeType = 11;
+    el.content = content;
+    Object.defineProperty(el, 'innerHTML', {
+      configurable: true,
+      get() { return _innerHTML; },
+      set(val) {
+        _innerHTML = String(val ?? '');
+        content._directText = '';
+        content.children = [];
+        parseHtmlToMockNodes(_innerHTML, content);
+      }
+    });
+  }
+
   return el;
 }
 
 function matchesSelector(el, selector) {
   if (!el || !selector) return false;
   selector = selector.trim();
+  if (selector === '*') return el.nodeType === 1;
   if (selector.includes(',')) {
     return selector.split(',').some((part) => part.trim() && matchesSelector(el, part));
   }
@@ -710,6 +728,34 @@ function withPatchedGlobals(patches, fn) {
   }
 }
 
+function withMutedConsole(fn, methods = ['warn', 'error']) {
+  const captured = {};
+  const originals = {};
+  for (const m of methods) {
+    captured[m] = [];
+    originals[m] = console[m];
+    console[m] = (...args) => {
+      captured[m].push(args.map((a) => (a instanceof Error ? a.message : String(a))).join(' '));
+    };
+  }
+  const restore = () => {
+    for (const m of methods) {
+      console[m] = originals[m];
+    }
+  };
+  try {
+    const res = fn(captured);
+    if (res && typeof res.then === 'function') {
+      return Promise.resolve(res).finally(restore);
+    }
+    restore();
+    return res;
+  } catch (err) {
+    restore();
+    throw err;
+  }
+}
+
 module.exports = {
   loadWindowScript,
   loadIsolatedWindowExport,
@@ -718,5 +764,6 @@ module.exports = {
   createMockDocument,
   createMockElement,
   createClassList,
-  withPatchedGlobals
+  withPatchedGlobals,
+  withMutedConsole
 };

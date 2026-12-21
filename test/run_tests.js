@@ -777,9 +777,25 @@ function findTestFiles(dir) {
 
 resetAll();
 
+const _initialStorageMethods = Object.fromEntries(
+  Object.entries(global.EpubStorage).filter(([, v]) => typeof v === 'function')
+);
+const _initialUtilsKeys = Object.keys(global.Utils).filter((k) => typeof global.Utils[k] === 'function');
+
 findTestFiles('test/suites')
   .sort()
   .forEach((filePath) => {
     const absPath = path.resolve(filePath);
     require(absPath);
   });
+
+const _nodeTest = require('node:test');
+const _assert = require('node:assert/strict');
+_nodeTest.after(() => {
+  for (const [name, fn] of Object.entries(_initialStorageMethods)) {
+    _assert.equal(global.EpubStorage[name], fn, `全局 EpubStorage.${name} 在某测试套件中被篡改且未还原`);
+  }
+  for (const name of _initialUtilsKeys) {
+    _assert.equal(typeof global.Utils[name], 'function', `全局 Utils.${name} 在某测试套件中被丢失或覆盖`);
+  }
+});

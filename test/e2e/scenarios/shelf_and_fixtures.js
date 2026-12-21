@@ -143,9 +143,19 @@ async function runShelfAndFixturesScenario(ctx) {
   // 在加载 XSS 样本前先断言 Home/Popup 阶段零运行时/CSP 异常，避免 resetEvents 掩盖前置错误
   session.assertCleanRuntime('E2E Shelf & Popup');
 
-  // ── 3. XSS 沙箱拦截 & 作者 !important 主题压制 ────────────────────────────
+  // ── 3. XSS 沙箱拦截、CDP 网络零外泄证明 & 作者 !important 主题压制 ─────────
+  await pClient.send('Network.enable');
+  pClient.resetEvents();
   await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(importAndBackup.ids.xss)}` });
   await waitReaderSettled(pClient);
+  await delay(200);
+  const remoteRequests = pClient.events
+    .filter((e) => e.method === 'Network.requestWillBeSent')
+    .map((e) => e.params?.request?.url || '')
+    .filter((u) => /^(?:https?|ftp):/i.test(u));
+  await pClient.send('Network.disable');
+  assert.deepEqual(remoteRequests, [], `恶意 XSS 书籍不得触发任何远程网络请求: ${JSON.stringify(remoteRequests)}`);
+
   const xssCheck = await pClient.eval(`(() => {
     const iframe = document.querySelector('#epub-viewer iframe');
     const win = iframe?.contentWindow;

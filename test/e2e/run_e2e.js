@@ -86,7 +86,9 @@ async function run() {
       seymourHits: syncRes.seymourHits,
       reloadCheck: syncRes.reloadCheck,
       timerCheck: syncRes.timerCheck,
-      multiTabCheck: syncRes.multiTabCheck
+      multiTabCheck: syncRes.multiTabCheck,
+      closeReplayCheck: syncRes.closeReplayCheck,
+      v7Verify: syncRes.v7Verify
     }, null, 2));
   } finally {
     await session.close();

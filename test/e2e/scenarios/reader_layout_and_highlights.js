@@ -212,19 +212,68 @@ async function runLayoutAndHighlightsScenario(ctx) {
   const scrolledCheck = await pClient.eval(`(async () => {
     const doc = document.querySelector('#epub-viewer iframe').contentDocument;
     const stage = doc.getElementById('epub-stage');
+    const readSpines = () => [...doc.querySelectorAll('.epub-chapter')].map((el) => Number(el.dataset.spineIndex));
+    const initialSpines = readSpines();
+    let maxChapterCount = initialSpines.length;
+    // 连续触底滚动推进多章，验证滑动窗口淘汰保持 <= 3 章且不卡死
+    for (let step = 0; step < 4; step++) {
+      const beforeMax = Math.max(...readSpines());
+      if (stage) {
+        stage.scrollTop = Math.max(0, stage.scrollHeight - stage.clientHeight);
+        stage.dispatchEvent(new Event('scroll'));
+      }
+      const deadline = Date.now() + 2500;
+      let advanced = false;
+      while (Date.now() < deadline) {
+        const cur = readSpines();
+        maxChapterCount = Math.max(maxChapterCount, cur.length);
+        if (Math.max(...cur) > beforeMax) {
+          advanced = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      if (!advanced) break;
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    const afterDownSpines = readSpines();
+    // 滚回顶部验证 prepend 前向章节拼接与窗口上限保持 <= 3（尾部章节被淘汰）
     if (stage) {
-      stage.scrollTop = Math.max(0, stage.scrollHeight - stage.clientHeight);
+      stage.scrollTop = 0;
       stage.dispatchEvent(new Event('scroll'));
     }
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline) {
-      if (doc.querySelectorAll('.epub-chapter').length >= 2) break;
+    const upDeadline = Date.now() + 3000;
+    const minBeforeUp = Math.min(...afterDownSpines);
+    while (Date.now() < upDeadline) {
+      const cur = readSpines();
+      maxChapterCount = Math.max(maxChapterCount, cur.length);
+      if (Math.min(...cur) < minBeforeUp) break;
       await new Promise((r) => setTimeout(r, 40));
     }
-    const spines = [...doc.querySelectorAll('.epub-chapter')].map((el) => Number(el.dataset.spineIndex));
-    return { chapterCount: spines.length, spines };
+    const afterUpSpines = readSpines();
+    return {
+      chapterCount: afterDownSpines.length,
+      maxChapterCount,
+      initialSpines,
+      spines: afterDownSpines,
+      afterUpSpines
+    };
   })()`);
   assert.ok(scrolledCheck.chapterCount >= 2, `滚动模式触底应拼接下一章形成多章滑动窗口: ${JSON.stringify(scrolledCheck)}`);
+  assert.ok(scrolledCheck.maxChapterCount <= 3, `滚动模式连续推进后窗口章数应始终 <= 3: ${JSON.stringify(scrolledCheck)}`);
+  assert.ok(
+    Math.max(...scrolledCheck.spines) >= Math.max(...scrolledCheck.initialSpines) + 1,
+    `连续触底滚动应推进新章节: ${JSON.stringify(scrolledCheck)}`
+  );
+  assert.ok(
+    Math.min(...scrolledCheck.afterUpSpines) < Math.min(...scrolledCheck.spines),
+    `滚回顶部应触发前章 prepend 补齐: ${JSON.stringify(scrolledCheck)}`
+  );
+  assert.ok(
+    Math.max(...scrolledCheck.afterUpSpines) < Math.max(...scrolledCheck.spines) ||
+    Math.min(...scrolledCheck.spines) > Math.min(...scrolledCheck.initialSpines),
+    `滑动窗口应真实发生首/尾章节淘汰（而非无限追加）: ${JSON.stringify(scrolledCheck)}`
+  );
 
   await pClient.eval(`document.querySelector('.layout-btn[data-layout="paginated"]').click()`);
   await delay(300);

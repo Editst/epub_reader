@@ -417,7 +417,7 @@ function _sanitizePopupHtml(html) {
     }
   }
   Utils.sanitizeSubtree(root, 'footnote');
-  return root.nodeType === 11 ? root : template.innerHTML;
+  return root;
 }
 
 function _parseSectionHtml(rawHtml) {
@@ -1154,15 +1154,11 @@ const Annotations = {
     } else {
       // EPUB 注释内容来自书籍包内，进入宿主扩展页前必须逐属性清洗，并直接挂载清洗后节点避免二次序列化。
       const sanitizedNode = _sanitizePopupHtml(html);
-      if (sanitizedNode && typeof sanitizedNode === 'object') {
-        if (typeof this.body.replaceChildren === 'function') {
-          this.body.replaceChildren(sanitizedNode);
-        } else {
-          this.body.innerHTML = '';
-          this.body.appendChild?.(sanitizedNode);
-        }
+      if (typeof this.body.replaceChildren === 'function') {
+        this.body.replaceChildren(sanitizedNode);
       } else {
-        this.body.innerHTML = String(sanitizedNode || '');
+        this.body.innerHTML = '';
+        this.body.appendChild?.(sanitizedNode);
       }
     }
 

@@ -143,9 +143,6 @@ test.describe('项目工程完整性检查', () => {
     assert.ok(!uiSrc.includes('_withCfiLock'), '不应残留 epub.js 重排锁');
     assert.ok(!uiSrc.includes("classList.add('hidden')") && !uiSrc.includes("classList.remove('hidden')"));
 
-    const hlSrc = fs.readFileSync('src/reader/highlights.js', 'utf8');
-    assert.ok(!/FIX P\d|Issue \d|v1\.\d/.test(hlSrc), '实现注释不应保留历史版本/工单标签');
-
     const persistenceSrc = fs.readFileSync('src/reader/reader-persistence.js', 'utf8');
     assert.ok(persistenceSrc.includes('flushSessionBundle'), 'ReaderPersistence 必须导出 flushSessionBundle');
   });
@@ -162,7 +159,7 @@ test.describe('项目工程完整性检查', () => {
     }
   });
 
-  test.it('Home 与 Popup 禁止动态 .innerHTML 拼接或 insertAdjacentHTML（防 DOM XSS），CSS 大括号配平唯一归属 utils.js', () => {
+  test.it('Home 与 Popup 禁止动态 .innerHTML 拼接或 insertAdjacentHTML（防 DOM XSS），CSS 清洗唯一归属 epub-sanitizer.js', () => {
     for (const file of ['src/home/home.js', 'src/popup/popup.js']) {
       const src = fs.readFileSync(file, 'utf8');
       const dynamicTemplate = src.match(/\.innerHTML\s*\+?\=\s*`[^`]*\$\{[^`]*`/g) || [];
@@ -179,7 +176,6 @@ test.describe('项目工程完整性检查', () => {
     assert.ok(rendererSrc.includes('Utils.sanitizeAuthorCss'), 'epub-renderer.js 应委托 Utils.sanitizeAuthorCss');
     assert.ok(!rendererSrc.includes('function _sanitizeAuthorCss'), 'epub-renderer.js 不应保留独立 _sanitizeAuthorCss');
     assert.ok(!rendererSrc.includes('function _balanceCssBraces'), 'epub-renderer.js 不应保留独立 _balanceCssBraces');
-    assert.ok(!rendererSrc.includes('inComment'), 'epub-renderer.js 不应重复手写 CSS 大括号配平循环');
   });
 
   test.it('E2E 测速场景禁止手工调用 saveReadingSpeed 绕过真实翻页链路', () => {

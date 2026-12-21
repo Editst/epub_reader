@@ -48,59 +48,36 @@ test.describe('Annotations 注释与脚注模块', () => {
     assert.equal(popup.classList.contains('is-visible'), false);
   });
 
-  test.it('弹窗内容经 <template> 逐属性清洗，剥离主动内容、样式与书内属性', () => {
+  test.it('弹窗内容经 <template> DocumentFragment 逐属性清洗，剥离主动内容、样式、回链与书内属性', () => {
     const { Annotations, document } = createAnnotationsHarness();
-    const originalCreateElement = document.createElement;
-    document.createElement = (tag) => {
-      if (String(tag).toLowerCase() !== 'template') return originalCreateElement(tag);
-      let raw = '';
-      const elements = [];
-      const escapeRegExp = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const attrPattern = /\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*)))?/g;
-      function syncElements() {
-        elements.splice(0);
-        raw.replace(/<([a-z0-9:-]+)([^>]*)>/gi, (_tagMatch, tagName, attrsText) => {
-          const attrs = [];
-          attrsText.replace(attrPattern, (_m, name, dq, sq, bare) => {
-            attrs.push({ name, value: dq ?? sq ?? bare ?? '' });
-            return '';
-          });
-          elements.push({
-            tagName: tagName.toUpperCase(),
-            attributes: attrs,
-            removeAttribute(name) {
-              const attrRe = new RegExp(`\\s+${escapeRegExp(name)}(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s>]*))?`, 'gi');
-              raw = raw.replace(attrRe, '');
-            },
-            remove() {
-              const esc = escapeRegExp(tagName);
-              raw = raw.replace(new RegExp(`<${esc}\\b[^>]*>[\\s\\S]*?<\\/${esc}\\s*>`, 'gi'), '')
-                .replace(new RegExp(`<${esc}\\b[^>]*\\/?>`, 'gi'), '');
-            }
-          });
-          return '';
-        });
-      }
-      return {
-        content: { querySelectorAll() { syncElements(); return elements; } },
-        set innerHTML(value) { raw = value; },
-        get innerHTML() { return raw; }
-      };
-    };
 
     Annotations.init();
     Annotations._displayContent(
       '<style>body{display:none}</style><iframe srcdoc="危险"></iframe>' +
-        '<a href=javascript:alert(1) onclick=alert(2)>危险</a>' +
+        '<a class="footnote-backref" href="#fnref1">↩</a>' +
+        '<a href="javascript:alert(1)" onclick="alert(2)">危险链接文本</a>' +
         '<p class="book-style" style="position:fixed" onmouseover="alert(3)">安全正文</p>' +
-        '<img src="java\nscript:alert(4)" onerror="alert(5)">',
+        '<img src="javascript:alert(4)" onerror="alert(5)">',
       'chapter.xhtml#note'
     );
-    const html = document.getElementById('annotation-body').innerHTML;
-    assert.doesNotMatch(html, /javascript:/i);
-    assert.doesNotMatch(html, /<(?:style|iframe|img)\b/i);
-    assert.doesNotMatch(html, /\s(?:on\w+|style|class|href|src|srcdoc)\s*=/i);
-    assert.match(html, /安全正文/);
+    const body = document.getElementById('annotation-body');
+    const contentNodes = body.children.filter((el) => !el.classList.contains('annotation-jump-link'));
+    const allTags = [];
+    const allAttrs = [];
+    const visit = (node) => {
+      allTags.push(node.tagName);
+      for (const a of node.attributes || []) allAttrs.push(a.name.toLowerCase());
+      for (const c of node.children || []) visit(c);
+    };
+    contentNodes.forEach(visit);
+
+    assert.equal(allTags.includes('STYLE'), false, '<style> 应被移除');
+    assert.equal(allTags.includes('IFRAME'), false, '<iframe> 应被移除');
+    assert.equal(allTags.includes('IMG'), false, '<img> 应被移除');
+    assert.deepEqual(allAttrs, [], 'footnote 模式应剥离全部书内属性（href/onclick/style/class/onmouseover）');
+    const text = contentNodes.map((n) => n.textContent).join('');
+    assert.doesNotMatch(text, /↩/, 'DOM 级回链清理应移除 footnote-backref 链接');
+    assert.match(text, /安全正文/);
   });
 
   test.it('isBackLink 覆盖 4 阶段（语义 / class / 字形词 / 无 <sup> 块首）', () => {

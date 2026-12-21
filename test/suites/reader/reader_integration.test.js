@@ -5,8 +5,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-const { createMockDocument, flushAsync } = require('../../helpers/browser_env');
-const { createWindowMock, READER_UI_IDS } = require('../../helpers/reader_mocks');
+const { createMockDocument, createFakeClock, flushAsync, withMutedConsole } = require('../../helpers/browser_env');
+const { createWindowMock, createMockRenderer, READER_UI_IDS } = require('../../helpers/reader_mocks');
 
 function runReaderEntry(options = {}) {
   const { document } = createMockDocument(READER_UI_IDS);
@@ -285,5 +285,145 @@ test.describe('Reader 入口装配与生命周期集成', () => {
       'hl:close',
       'anno:#fn1'
     ]);
+  });
+
+  test.it('真实三层联调：ReaderUi + ReaderPersistence + ReaderRuntime 协同重排保速与开书失败零覆写', async () => {
+    const { document } = createMockDocument(READER_UI_IDS);
+    const clock = createFakeClock();
+    const win = createWindowMock(clock);
+    win.document = document;
+    win.location = { search: '', href: 'reader.html', pathname: '/reader/reader.html', hash: '' };
+    win.history = { replaceState() {} };
+
+    const savedBundles = [];
+    const storageStub = {
+      getPreferences: async () => ({ theme: 'light', fontSize: 18, lineHeight: 1.8, layout: 'paginated' }),
+      savePreferences: async () => {},
+      getBookOpenBundle: async (bookId) => ({
+        prefs: { theme: 'light', fontSize: 18, lineHeight: 1.8, layout: 'paginated' },
+        meta: bookId === 'book-real'
+          ? {
+            epoch: 'ep-real',
+            pos: { anchor: 'p:0:100', percentage: 10 },
+            time: 120,
+            speed: { sampledSeconds: 60, sampledProgress: 0.05, contentUnitCount: 20000, contentUnitVersion: 1, chapterUnits: [10000, 10000] }
+          }
+          : { epoch: 'ep-fail', pos: { anchor: 'p:1:500', percentage: 60 }, time: 300 },
+        highlights: [],
+        bookmarks: []
+      }),
+      recordBookOpened: async (_id, _ident, epoch) => ({ epoch: epoch || 'ep-real' }),
+      getBookMeta: async () => null,
+      getCover: async () => 'existing',
+      saveCover: async () => {},
+      savePosition: async () => {},
+      saveReadingTime: async () => {},
+      saveReadingSpeed: async () => {},
+      flushSessionBundle: async (bookId, bundle) => { savedBundles.push({ bookId, bundle }); },
+      savePendingFlushSync: () => 'tok-1',
+      clearPendingFlushSync: () => {},
+      subscribeSync: () => () => {}
+    };
+
+    const renderer = createMockRenderer({
+      currentLocation: { anchor: 'p:0:100', spineIndex: 0, offset: 100, href: 'ch1.xhtml', percentage: 10, page: 1, total: 5 }
+    });
+    renderer.setTypography = (patch) => {
+      renderer.typographyCalls.push(patch);
+      // 模拟真实 EpubRenderer 同步重排并携带 turnType: 'reflow'
+      renderer.emit('relocated', {
+        anchor: 'p:0:120',
+        spineIndex: 0,
+        offset: 120,
+        href: 'ch1.xhtml',
+        percentage: 15,
+        page: 2,
+        total: 6,
+        turnType: 'reflow'
+      });
+    };
+
+    const sandbox = {
+      console,
+      document,
+      window: win,
+      navigator: {},
+      chrome: global.chrome,
+      Promise,
+      Blob,
+      URL,
+      URLSearchParams,
+      AbortController,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      setInterval: clock.setInterval,
+      clearInterval: clock.clearInterval,
+      Date: { now: clock.DateNow },
+      Utils: global.Utils,
+      EpubAnchor: global.EpubAnchor,
+      EpubStorage: storageStub,
+      EpubBook: {
+        async open(data) {
+          return {
+            metadata: { title: data === 'fail' ? 'Bad Book' : 'Real Book', author: 'Tester' },
+            spine: [{ index: 0, zipPath: 'ch1.xhtml' }, { index: 1, zipPath: 'ch2.xhtml' }],
+            toc: [{ label: 'Ch 1', href: 'ch1.xhtml' }],
+            hydrateCachedUnits: () => true,
+            getCoverBlob: async () => null,
+            destroy() {}
+          };
+        }
+      },
+      EpubRenderer: { create: () => renderer }
+    };
+    win.window = win;
+    sandbox.globalThis = win;
+    vm.createContext(sandbox);
+    for (const file of ['src/reader/reader-runtime.js', 'src/reader/reader-ui.js', 'src/reader/reader-persistence.js']) {
+      vm.runInContext(fs.readFileSync(file, 'utf8'), sandbox, { filename: file });
+    }
+    sandbox.ReaderRuntime = win.ReaderRuntime;
+    sandbox.ReaderUi = win.ReaderUi;
+    sandbox.ReaderPersistence = win.ReaderPersistence;
+
+    const state = win.ReaderRuntime.createReaderState();
+    const ui = win.ReaderUi.createReaderUi({ state, featureHooks: {} });
+    const persistence = win.ReaderPersistence.createReaderPersistence({ state, ui, featureHooks: {} });
+    const runtime = win.ReaderRuntime.createReaderRuntime({
+      state,
+      ui,
+      persistence,
+      moduleLifecycle: { mount() {}, unmount() {} },
+      featureHooks: {}
+    });
+    ui.bindRuntime(runtime, persistence);
+    ui.mount();
+    persistence.mount();
+    await runtime.mount();
+
+    // 1. 正常开书 -> 拖动字号滑块触发同步 reflow -> 验证重排不污染测速样本
+    await runtime.openBook(new Uint8Array([1, 2]), 'book-real', 'real.epub');
+    assert.equal(state.isBookLoaded, true);
+    const speedBefore = state.cachedSpeed.sampledProgress;
+    const fsSlider = document.getElementById('font-size-slider');
+    fsSlider.value = '24';
+    fsSlider.dispatch('input', { target: fsSlider });
+    fsSlider.dispatch('change', { target: fsSlider });
+    await flushAsync();
+    assert.equal(renderer.typographyCalls.length, 1);
+    assert.equal(state.cachedSpeed.sampledProgress, speedBefore, '字号重排（turnType=reflow）不得污染阅读测速基线');
+
+    // 2. 切书时若 display() 抛错，不得置 isBookLoaded=true 或向新书刷入空进度 p:0:0
+    renderer.display = async () => { throw new Error('corrupt chapter dom'); };
+    savedBundles.length = 0;
+    await withMutedConsole(async () => {
+      await assert.rejects(() => runtime.openBook('fail', 'book-fail', 'fail.epub'), /corrupt chapter dom/);
+    });
+    assert.equal(state.isBookLoaded, false);
+    assert.equal(savedBundles.some((b) => b.bookId === 'book-fail'), false, '开书失败绝不可覆写失败书籍的持久化进度');
+
+    runtime.unmount();
+    persistence.unmount();
+    ui.unmount();
   });
 });

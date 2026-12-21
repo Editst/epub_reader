@@ -376,6 +376,9 @@ async function launchExtensionSession(options = {}) {
       openTab,
       assertCleanRuntime(label, opts) {
         pClient.assertCleanRuntime(label, opts);
+        extraClients.forEach((client, idx) => {
+          client.assertCleanRuntime(`${label} (extraTab#${idx + 1})`, opts);
+        });
       },
       async close() {
         for (const c of extraClients) { try { c.close(); } catch (_) { /* ignore */ } }
