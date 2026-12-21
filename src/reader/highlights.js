@@ -21,6 +21,7 @@
   let _contextSeq = 0;
   let _mountAbort = null;
   const _itemWriteSeq = new Map();
+  let _writeQueue = Promise.resolve();
 
   let toolbar = null;
   let btnAddNote = null;
@@ -100,53 +101,61 @@
     return { list: out, changed };
   }
 
-  async function syncHighlightSafely(bookId, hlId, rollbackCtx = null) {
+  function syncHighlightSafely(bookId, hlId, rollbackCtx = null) {
     const contextSeq = _contextSeq;
     const renderer = _renderer;
     const epoch = _bookEpoch || (_getBookEpoch && bookId === _bookId ? _getBookEpoch() : '') || undefined;
     const desiredRecord = highlights.find((h) => h.id === hlId);
     const desired = desiredRecord ? { ...desiredRecord } : null;
-    let updated;
-    try {
-      if (desired && typeof EpubStorage.putHighlight === 'function') {
-        updated = await EpubStorage.putHighlight(bookId, desired, epoch);
-      } else if (!desired && typeof EpubStorage.deleteHighlight === 'function') {
-        const deleted = await EpubStorage.deleteHighlight(bookId, hlId, epoch);
-        updated = deleted ? true : undefined;
-      } else {
-        updated = await EpubStorage.updateHighlights(bookId, (current) => {
-          if (contextSeq !== _contextSeq || bookId !== _bookId) return false;
-          const index = current.findIndex((h) => h.id === hlId);
-          if (!desired) {
-            if (index >= 0) current.splice(index, 1);
-          } else if (index >= 0) {
-            current[index] = { ...desired };
-          } else {
-            current.push({ ...desired });
-          }
-          return current;
-        }, epoch);
+
+    const run = async () => {
+      if (contextSeq !== _contextSeq || bookId !== _bookId) return undefined;
+      let updated;
+      try {
+        if (desired && typeof EpubStorage.putHighlight === 'function') {
+          updated = await EpubStorage.putHighlight(bookId, desired, epoch);
+        } else if (!desired && typeof EpubStorage.deleteHighlight === 'function') {
+          const deleted = await EpubStorage.deleteHighlight(bookId, hlId, epoch);
+          updated = deleted ? true : undefined;
+        } else {
+          updated = await EpubStorage.updateHighlights(bookId, (current) => {
+            if (contextSeq !== _contextSeq || bookId !== _bookId) return false;
+            const index = current.findIndex((h) => h.id === hlId);
+            if (!desired) {
+              if (index >= 0) current.splice(index, 1);
+            } else if (index >= 0) {
+              current[index] = { ...desired };
+            } else {
+              current.push({ ...desired });
+            }
+            return current;
+          }, epoch);
+        }
+      } catch (e) {
+        console.warn('[Highlights] save highlights failed:', e);
+        _rollbackItemWrite(hlId, rollbackCtx, contextSeq, bookId, renderer);
+        return undefined;
       }
-    } catch (e) {
-      console.warn('[Highlights] save highlights failed:', e);
-      _rollbackItemWrite(hlId, rollbackCtx, contextSeq, bookId, renderer);
-      return undefined;
-    }
-    // epoch 失配时 storage 返回 undefined；必须回滚乐观更新，避免 UI 与 IDB 分叉。
-    if (updated === undefined) {
-      _rollbackItemWrite(hlId, rollbackCtx, contextSeq, bookId, renderer);
-      console.warn('[Highlights] highlight write rejected by epoch guard:', bookId, hlId);
-      return undefined;
-    }
-    if (
-      contextSeq === _contextSeq &&
-      bookId === _bookId &&
-      Array.isArray(updated) &&
-      (!rollbackCtx || _itemWriteSeq.get(hlId) === rollbackCtx.writeSeq)
-    ) {
-      highlights = updated;
-    }
-    return updated;
+      // epoch 失配时 storage 返回 undefined；必须回滚乐观更新，避免 UI 与 IDB 分叉。
+      if (updated === undefined) {
+        _rollbackItemWrite(hlId, rollbackCtx, contextSeq, bookId, renderer);
+        console.warn('[Highlights] highlight write rejected by epoch guard:', bookId, hlId);
+        return undefined;
+      }
+      if (
+        contextSeq === _contextSeq &&
+        bookId === _bookId &&
+        Array.isArray(updated) &&
+        (!rollbackCtx || _itemWriteSeq.get(hlId) === rollbackCtx.writeSeq)
+      ) {
+        highlights = updated;
+      }
+      return updated;
+    };
+
+    const task = _writeQueue.then(run, run);
+    _writeQueue = task.catch(() => {});
+    return task;
   }
 
   function _bindGlobalEvents() {

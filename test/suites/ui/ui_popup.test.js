@@ -19,6 +19,8 @@ function loadPopupInSandbox({
 } = {}) {
   const elementIds = ['open-btn', 'home-btn', 'recent-list', 'empty-state'];
   const { document, elements } = createMockDocument(elementIds);
+  if (!document.documentElement) document.documentElement = { dataset: {} };
+  else if (!document.documentElement.dataset) document.documentElement.dataset = {};
 
   const openBtn = elements.get('open-btn');
   const homeBtn = elements.get('home-btn');
@@ -330,5 +332,31 @@ test.describe('Popup 弹出页安全契约与交互行为', () => {
     } finally {
       console.warn = origWarn;
     }
+  });
+
+  test.it('Popup 自动同步 homeTheme 浅/深色主题，并支持 Enter/Space 键盘打开最近书籍', async () => {
+    const ctx = loadPopupInSandbox({
+      mockStorage: {
+        async getPreferences() { return { homeTheme: 'light' }; },
+        async getShelfSnapshot() {
+          return [{ id: 'kb-book-1', title: '键盘测试书', author: '作者', hasFile: true, lastOpened: 100 }];
+        }
+      }
+    });
+    await ctx.dispatchReady();
+    assert.equal(ctx.document.documentElement.dataset.theme, 'light', '应从偏好同步 light 主题');
+
+    const item = ctx.recentList.querySelector('.recent-item');
+    assert.ok(item);
+    let prevented = false;
+    ctx.recentList.dispatch('keydown', {
+      key: 'Enter',
+      target: item,
+      preventDefault() { prevented = true; }
+    });
+    assert.equal(prevented, true);
+    assert.equal(ctx.createdTabs.length, 1);
+    assert.ok(ctx.createdTabs[0].url.includes('reader/reader.html?bookId=kb-book-1'));
+    assert.equal(ctx.getWindowClosed(), true);
   });
 });

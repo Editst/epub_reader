@@ -201,4 +201,20 @@ test.describe('EpubZip 零依赖 ZIP 解析契约', () => {
     assert.ok((await zip.readText('META-INF/container.xml')).includes('rootfile'));
     zip.close();
   });
+
+  test.it('非 UTF-8 标志位的 GB18030 中文文件名自动正确解码而不乱码', async () => {
+    // "第1章.xhtml" 的 GB18030/GBK 字节: 第(B5 DA) 1(31) 章(D5 C2) .xhtml
+    const gbNameBytes = Buffer.concat([
+      Buffer.from('OEBPS/', 'ascii'),
+      Buffer.from([0xb5, 0xda, 0x31, 0xd5, 0xc2]),
+      Buffer.from('.xhtml', 'ascii')
+    ]);
+    const buf = buildZip([
+      { name: gbNameBytes.toString('latin1'), data: '<p>中文目录</p>', encoding: 'latin1', flags: 0, store: true }
+    ]);
+    const zip = await EpubZip.open(new Uint8Array(buf));
+    assert.equal(zip.has('OEBPS/第1章.xhtml'), true, '应将 GB18030 文件名准确解码为 OEBPS/第1章.xhtml');
+    assert.equal(await zip.readText('OEBPS/第1章.xhtml'), '<p>中文目录</p>');
+    zip.close();
+  });
 });

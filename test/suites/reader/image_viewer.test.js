@@ -138,4 +138,21 @@ test.describe('ImageViewer 图片预览模块', () => {
       assert.deepEqual(released, [42]);
       assert.equal(ImageViewer.isDragging, false);
   });
+
+  test.it('滚轮缩放以光标为锚点修正平移坐标，且 close 取消未触发的 load 监听', () => {
+    const { ImageViewer, document } = createImageViewerHarness();
+    ImageViewer.init();
+    const container = document.getElementById('image-viewer-container');
+    container.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 600 });
+
+    ImageViewer.open('blob:anchor-img');
+    // 在容器中心右侧 200px、下方 100px 处放大
+    container.dispatch('wheel', { deltaY: -100, clientX: 600, clientY: 400, preventDefault() {} });
+    assert.ok(Math.abs(ImageViewer.scale - 1.15) < 1e-6);
+    assert.ok(ImageViewer.translateX < 0, `光标在中心右侧放大时 translateX 应向左补偿: ${ImageViewer.translateX}`);
+    assert.ok(ImageViewer.translateY < 0, `光标在中心下方放大时 translateY 应向上补偿: ${ImageViewer.translateY}`);
+
+    ImageViewer.close();
+    assert.equal(ImageViewer._imgLoadAbort, null, 'close 应清理 _imgLoadAbort 句柄');
+  });
 });

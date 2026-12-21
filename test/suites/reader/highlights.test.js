@@ -322,12 +322,14 @@ test.describe('Highlights 高亮与笔记模块', () => {
       });
       colorButtons[1].click(); // #a5d6a7
       colorButtons[2].click(); // #90caf9
-      assert.equal(pendingWrites.length, 2);
+      await flushAsync();
+      assert.equal(pendingWrites.length, 1, '串行写队列应等待首条落盘后再发第二条写入');
       assert.equal(Highlights.getHighlights()[0].color, '#90caf9');
 
-      // 第一次写盘失败，不得把当前已更新的蓝色回滚成初始黄色
+      // 第一次写盘失败，不得把当前已更新的蓝色回滚成初始黄色，且队列继续执行第二条写入
       pendingWrites[0].reject(new Error('first write failed'));
       await flushAsync();
+      assert.equal(pendingWrites.length, 2, '首条写入结束后串行队列应启动第二条写入');
       assert.equal(Highlights.getHighlights()[0].color, '#90caf9');
       assert.equal(renderer.highlights[0].color, '#90caf9');
 

@@ -51,7 +51,7 @@
 
       this.container?.addEventListener('wheel', (e) => {
         e.preventDefault();
-        this.zoom(e.deltaY > 0 ? -WHEEL_ZOOM_STEP : WHEEL_ZOOM_STEP);
+        this.zoom(e.deltaY > 0 ? -WHEEL_ZOOM_STEP : WHEEL_ZOOM_STEP, e.clientX, e.clientY);
       }, { passive: false });
 
       let dragStartX = 0;
@@ -160,8 +160,16 @@
       }
     },
 
+    _abortImgLoad() {
+      if (this._imgLoadAbort) {
+        this._imgLoadAbort.abort();
+        this._imgLoadAbort = null;
+      }
+    },
+
     open(src) {
       if (!this.img || !this.overlay || !src) return;
+      this._abortImgLoad();
       this.resetTransform();
       if (this.img.style) {
         this.img.style.width = '';
@@ -169,13 +177,20 @@
       }
       if (typeof this.img.addEventListener === 'function') {
         const imgEl = this.img;
+        const loadCtrl = typeof AbortController === 'function' ? new AbortController() : null;
+        this._imgLoadAbort = loadCtrl;
+        const opt = loadCtrl ? { once: true, signal: loadCtrl.signal } : { once: true };
         imgEl.addEventListener('load', () => {
+          if (this._imgLoadAbort === loadCtrl) this._imgLoadAbort = null;
           const rect = typeof imgEl.getBoundingClientRect === 'function' ? imgEl.getBoundingClientRect() : null;
           if ((imgEl.naturalWidth === 0 || (rect && rect.width === 0)) && imgEl.style) {
             imgEl.style.width = 'min(80vw, 80vh)';
             imgEl.style.height = 'auto';
           }
-        }, { once: true });
+        }, opt);
+        imgEl.addEventListener('error', () => {
+          if (this._imgLoadAbort === loadCtrl) this._abortImgLoad();
+        }, opt);
       }
       this.img.src = src;
       this.overlay.classList.remove('is-hidden');
@@ -188,6 +203,7 @@
     },
 
     close() {
+      this._abortImgLoad();
       this._stopDragging();
       this._suppressNextClick = false;
       if (this.overlay) {
@@ -205,8 +221,25 @@
       document.body?.classList.remove('image-viewer-open');
     },
 
-    zoom(delta) {
-      this.scale = Math.max(ZOOM_MIN_SCALE, Math.min(ZOOM_MAX_SCALE, this.scale + delta));
+    zoom(delta, clientX, clientY) {
+      const oldScale = this.scale;
+      const newScale = Math.max(ZOOM_MIN_SCALE, Math.min(ZOOM_MAX_SCALE, oldScale + delta));
+      if (newScale === oldScale) return;
+      if (
+        Number.isFinite(clientX) && Number.isFinite(clientY) &&
+        (clientX !== 0 || clientY !== 0) &&
+        this.container && typeof this.container.getBoundingClientRect === 'function'
+      ) {
+        const rect = this.container.getBoundingClientRect();
+        if (rect && rect.width > 0 && rect.height > 0) {
+          const cx = clientX - (rect.left + rect.width / 2);
+          const cy = clientY - (rect.top + rect.height / 2);
+          const ratio = newScale / oldScale;
+          this.translateX = cx - (cx - this.translateX) * ratio;
+          this.translateY = cy - (cy - this.translateY) * ratio;
+        }
+      }
+      this.scale = newScale;
       this.applyTransform();
     },
 

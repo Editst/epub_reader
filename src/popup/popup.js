@@ -93,6 +93,37 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
   recentList.addEventListener('click', onRecentListClick);
+  recentList.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.target.closest?.('.recent-item-remove')) return;
+    const item = e.target.closest?.('.recent-item');
+    if (item && item.dataset?.bookId) {
+      e.preventDefault();
+      chrome.tabs.create({
+        url: chrome.runtime.getURL('reader/reader.html') + '?bookId=' + encodeURIComponent(item.dataset.bookId)
+      });
+      window.close();
+    }
+  });
+
+  function applyPopupTheme(prefs) {
+    const raw = prefs?.homeTheme || prefs?.theme || '';
+    const isLight = raw === 'light' || raw === 'sepia' || raw === 'green';
+    const isDark = raw === 'dark';
+    let resolved = 'dark';
+    if (isLight) resolved = 'light';
+    else if (isDark) resolved = 'dark';
+    else if (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: light)').matches) {
+      resolved = 'light';
+    }
+    if (document.documentElement) {
+      if (document.documentElement.dataset) document.documentElement.dataset.theme = resolved;
+      else if (typeof document.documentElement.setAttribute === 'function') document.documentElement.setAttribute('data-theme', resolved);
+    }
+  }
+  if (typeof EpubStorage !== 'undefined' && typeof EpubStorage.getPreferences === 'function') {
+    Promise.resolve(EpubStorage.getPreferences()).then(applyPopupTheme).catch(() => {});
+  }
 
   async function loadRecentBooks(renderSeq) {
     const books = (await EpubStorage.getShelfSnapshot()).slice(0, 20);

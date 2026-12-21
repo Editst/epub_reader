@@ -217,6 +217,43 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
     await tab2.closeTab();
   }
 
+  // ── 11b. Popup 真页面主题同步与 Enter 键盘激活验证 ───────────────────────────
+  const popupTab = await session.openTab(urls.popup);
+  let popupCheck = null;
+  try {
+    await popupTab.client.eval(`EpubStorage.savePreferences({ homeTheme: 'light' })`);
+    await popupTab.client.send('Page.navigate', { url: urls.popup });
+    await waitUntil(() => popupTab.client.eval(`document.documentElement.dataset.theme === 'light' && document.querySelectorAll('.recent-item').length >= 1`), 6000, 40);
+    const popupState = await popupTab.client.eval(`(() => {
+      const first = document.querySelector('.recent-item');
+      const captured = [];
+      const origCreate = chrome.tabs.create.bind(chrome.tabs);
+      const origClose = window.close.bind(window);
+      let closed = false;
+      chrome.tabs.create = (opts) => { captured.push(opts); return Promise.resolve({ id: 999 }); };
+      window.close = () => { closed = true; };
+      first.focus();
+      first.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      chrome.tabs.create = origCreate;
+      window.close = origClose;
+      return {
+        theme: document.documentElement.dataset.theme,
+        itemCount: document.querySelectorAll('.recent-item').length,
+        openedUrl: captured[0]?.url || '',
+        closed
+      };
+    })()`);
+    await popupTab.client.eval(`EpubStorage.savePreferences({ homeTheme: 'dark' })`);
+    assert.equal(popupState.theme, 'light', 'Popup 应同步 homeTheme=light');
+    assert.ok(popupState.itemCount >= 1, 'Popup 应渲染最近阅读列表');
+    assert.ok(popupState.openedUrl.includes('reader/reader.html?bookId='), `Enter 键应打开阅读器: ${popupState.openedUrl}`);
+    assert.equal(popupState.closed, true, 'Enter 键打开后应关闭 Popup');
+    popupTab.client.assertCleanRuntime('Unified Chrome E2E (Popup)');
+    popupCheck = popupState;
+  } finally {
+    await popupTab.closeTab();
+  }
+
   // ── 12. 清空书架 ────────────────────────────────────────────────────────────
   const cleared = await pClient.eval(`(async () => {
     await EpubStorage.removeAllBooks();
@@ -224,7 +261,7 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
   })()`);
   assert.equal(cleared, 0);
 
-  return { seymourHits: seymourRes.count, reloadCheck, timerCheck, multiTabCheck };
+  return { seymourHits: seymourRes.count, reloadCheck, timerCheck, multiTabCheck, popupCheck };
 }
 
 module.exports = { runSearchTimerAndMultiTabScenario };

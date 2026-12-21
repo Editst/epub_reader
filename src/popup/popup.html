@@ -285,6 +285,34 @@
     .app-toast--warn    { border-left-color: #d97706; }
     .app-toast--error   { border-left-color: #dc2626; }
     .app-toast.is-leaving { opacity: 0; transform: translateY(4px); }
+
+    .recent-item:focus-visible,
+    .action-btn:focus-visible,
+    .recent-item-remove:focus-visible {
+      outline: 2px solid #e94560;
+      outline-offset: 2px;
+    }
+
+    html[data-theme="light"] body {
+      background: #f5f5f4;
+      color: #1c1917;
+    }
+    html[data-theme="light"] .header h1 { color: #1c1917; }
+    html[data-theme="light"] .header p { color: #57534e; }
+    html[data-theme="light"] .action-btn.secondary {
+      background: #e7e5e4;
+      color: #1c1917;
+    }
+    html[data-theme="light"] .action-btn.secondary:hover { background: #d6d3d1; }
+    html[data-theme="light"] .divider { background: #e7e5e4; }
+    html[data-theme="light"] .recent-section h2 { color: #57534e; }
+    html[data-theme="light"] .recent-item:hover { background: rgba(0, 0, 0, 0.05); }
+    html[data-theme="light"] .recent-item-icon { background: #e7e5e4; box-shadow: 0 2px 6px rgba(0,0,0,0.08); }
+    html[data-theme="light"] .recent-item-title { color: #1c1917; }
+    html[data-theme="light"] .recent-item-date { color: #57534e; }
+    html[data-theme="light"] .recent-item-progress { color: #b91c1c; }
+    html[data-theme="light"] .recent-item-remove { background: rgba(0,0,0,0.08); color: #44403c; }
+    html[data-theme="light"] .empty-state { color: #57534e; }
   </style>
 </head>
 <body>
