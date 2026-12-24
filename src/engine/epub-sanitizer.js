@@ -284,9 +284,14 @@
             continue;
           }
           out += ch;
-          if (ch === '\\' && next !== undefined) {
-            out += next;
-            i++;
+          if (ch === '\\') {
+            if (next === '\r' && s[i + 2] === '\n') {
+              out += '\r\n';
+              i += 2;
+            } else if (next !== undefined) {
+              out += next;
+              i++;
+            }
           } else if (ch === inStr) {
             inStr = '';
           }
@@ -319,14 +324,79 @@
       return out;
     },
 
+    _stripCssImportant(cssText) {
+      const s = String(cssText || '');
+      let out = '';
+      let inStr = '';
+      let inComment = false;
+      for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        const next = s[i + 1];
+        if (inComment) {
+          out += ch;
+          if (ch === '*' && next === '/') {
+            out += next;
+            i++;
+            inComment = false;
+          }
+          continue;
+        }
+        if (inStr) {
+          if (ch === '\n' || ch === '\r') {
+            inStr = '';
+            out += ch;
+            continue;
+          }
+          out += ch;
+          if (ch === '\\') {
+            if (next === '\r' && s[i + 2] === '\n') {
+              out += '\r\n';
+              i += 2;
+            } else if (next !== undefined) {
+              out += next;
+              i++;
+            }
+          } else if (ch === inStr) {
+            inStr = '';
+          }
+          continue;
+        }
+        if (ch === '/' && next === '*') {
+          out += '/*';
+          i++;
+          inComment = true;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          inStr = ch;
+          out += ch;
+          continue;
+        }
+        if (ch === '!') {
+          let j = i + 1;
+          while (j < s.length && (s[j] === ' ' || s[j] === '\t' || s[j] === '\r' || s[j] === '\n' || s[j] === '\f')) {
+            j++;
+          }
+          if (s.slice(j, j + 9).toLowerCase() === 'important') {
+            const after = s[j + 9];
+            if (!after || !/[a-zA-Z0-9_-]/.test(after)) {
+              out = out.replace(/[ \t\r\n\f]+$/, '');
+              i = j + 8;
+              continue;
+            }
+          }
+        }
+        out += ch;
+      }
+      return out;
+    },
+
     sanitizeAuthorCss(cssText) {
       if (!cssText) return '';
-      const cleaned = this.balanceCssBraces(
-        String(cssText)
-          .replace(/@charset\s+[^;]+;/gi, '')
-          .replace(/<!\[CDATA\[|\]\]>/g, '')
-          .replace(/\s*!important\b/gi, '')
-      );
+      const noMeta = String(cssText)
+        .replace(/@charset\s+[^;]+;/gi, '')
+        .replace(/<!\[CDATA\[|\]\]>/g, '');
+      const cleaned = this.balanceCssBraces(this._stripCssImportant(noMeta));
       return this.stripRemoteCssResources(cleaned);
     },
 

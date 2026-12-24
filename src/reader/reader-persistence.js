@@ -113,7 +113,6 @@
 
     function schedulePositionSave(bookId, anchor, percent, observedAt, expectedEpoch = state.bookEpoch || undefined) {
       clearTimeout(state.posTimer);
-      _lastHideFlushAt = 0;
       _pendingPositionSave = { bookId, anchor, percent, observedAt, expectedEpoch };
       state.posTimer = setTimeout(() => {
         state.posTimer = null;
@@ -589,7 +588,7 @@
 
     function _settleElapsedActiveTime(now = Date.now()) {
       if (_activeSince === null) return 0;
-      if (document.hidden || !_hasDocumentFocus() || !state.currentBookId || !state.isBookLoaded) {
+      if (!state.currentBookId || !state.isBookLoaded) {
         _activeSince = null;
         return 0;
       }
@@ -608,7 +607,7 @@
           }
         }
       }
-      _activeSince = now;
+      _activeSince = (document.hidden || !_hasDocumentFocus()) ? null : now;
       return addedSeconds;
     }
 
@@ -647,24 +646,27 @@
       if (state.readingTimer) clearInterval(state.readingTimer);
       _activeSince = Date.now();
       _lastStatsRefreshAt = _activeSince;
-      // 10s 低频检查（替代 1Hz 常驻轮询，CPU 唤醒降 10x）；精确秒数由 _settleElapsedActiveTime 差值结算
+      // 10s 低频检查（替代 1Hz 常驻轮询，CPU 唤醒降 10x）；失焦/隐藏先清 _activeSince 再停表释放锁，不把未知失焦时段算入时长
       state.readingTimer = setInterval(() => {
+        if (document.hidden || !_hasDocumentFocus() || !state.currentBookId || !state.isBookLoaded) {
+          _activeSince = null;
+          _stopReadingTimer(true);
+          return;
+        }
         const now = Date.now();
         _settleElapsedActiveTime(now);
-        if (!document.hidden && _hasDocumentFocus() && state.currentBookId && state.isBookLoaded) {
-          if (_getPendingReadingSeconds() >= READING_TIME_FLUSH_INTERVAL_S) {
-            flushSessionBundle(undefined, {
-              nextStartProgress: state.lastProgress,
-              preserveUnqualifiedSession: true
-            });
-          }
-          const refreshStepMs = (state.activeReadingSeconds < READING_STATS_UPDATE_INTERVAL_S
-            ? READING_STATS_FAST_UPDATE_INTERVAL_S
-            : READING_STATS_UPDATE_INTERVAL_S) * 1000;
-          if (now - _lastStatsRefreshAt >= refreshStepMs) {
-            _lastStatsRefreshAt = now;
-            updateReadingStats();
-          }
+        if (_getPendingReadingSeconds() >= READING_TIME_FLUSH_INTERVAL_S) {
+          flushSessionBundle(undefined, {
+            nextStartProgress: state.lastProgress,
+            preserveUnqualifiedSession: true
+          });
+        }
+        const refreshStepMs = (state.activeReadingSeconds < READING_STATS_UPDATE_INTERVAL_S
+          ? READING_STATS_FAST_UPDATE_INTERVAL_S
+          : READING_STATS_UPDATE_INTERVAL_S) * 1000;
+        if (now - _lastStatsRefreshAt >= refreshStepMs) {
+          _lastStatsRefreshAt = now;
+          updateReadingStats();
         }
       }, READING_TIMER_TICK_MS);
     }
@@ -760,8 +762,13 @@
         ? { pos, readingSeconds, speedSample, flushToken: syncFlushToken }
         : { pos, readingSeconds, speedSample };
 
-      const write = Promise.resolve()
-        .then(() => EpubStorage.flushSessionBundle(bookId, bundlePayload, expectedEpoch))
+      let idbWritePromise;
+      try {
+        idbWritePromise = Promise.resolve(EpubStorage.flushSessionBundle(bookId, bundlePayload, expectedEpoch));
+      } catch (syncErr) {
+        idbWritePromise = Promise.reject(syncErr);
+      }
+      const write = idbWritePromise
         .then((meta) => {
           if (syncFlushToken && typeof EpubStorage.clearPendingFlushSync === 'function') {
             EpubStorage.clearPendingFlushSync(bookId, syncFlushToken);
@@ -814,24 +821,15 @@
       return write;
     }
 
-    // ── Visibility ────────────────────────────────────────────────────────────
-
-    let _lastHideFlushAt = 0;
-
-    function _flushOnHideOrUnload() {
-      if (!state.currentBookId || !state.isBookLoaded) return;
-      const now = Date.now();
-      if (now - _lastHideFlushAt < 1000) return;
-      _lastHideFlushAt = now;
-      flushSessionBundle(undefined, { syncFallback: true });
-    }
+    // ── Visibility & Pagehide ─────────────────────────────────────────────────
 
     function _onVisibilityChange() {
       if (document.hidden) {
         _stopReadingTimer(true);
-        _flushOnHideOrUnload();
+        if (state.currentBookId && state.isBookLoaded) {
+          flushSessionBundle(undefined, { syncFallback: false });
+        }
       } else {
-        _lastHideFlushAt = 0;
         if (
           state.isBookLoaded &&
           Number.isFinite(state.lastProgress) &&
@@ -882,9 +880,11 @@
 
     // ── Lifecycle ─────────────────────────────────────────────────────────────
 
-    function _onBeforeUnload() {
+    function _onPageHide() {
       _stopReadingTimer(true);
-      _flushOnHideOrUnload();
+      if (state.currentBookId && state.isBookLoaded) {
+        flushSessionBundle(undefined, { syncFallback: true });
+      }
     }
 
     function mount() {
@@ -894,8 +894,7 @@
       document.addEventListener('pointerdown', _onUserActivity);
       document.addEventListener('keydown', _onUserActivity);
       if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-        window.addEventListener('beforeunload', _onBeforeUnload);
-        window.addEventListener('pagehide', _onBeforeUnload);
+        window.addEventListener('pagehide', _onPageHide);
         window.addEventListener('blur', _onWindowBlur);
         window.addEventListener('focus', _onWindowFocus);
       }
@@ -953,8 +952,7 @@
       document.removeEventListener('pointerdown', _onUserActivity);
       document.removeEventListener('keydown', _onUserActivity);
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('beforeunload', _onBeforeUnload);
-        window.removeEventListener('pagehide', _onBeforeUnload);
+        window.removeEventListener('pagehide', _onPageHide);
         window.removeEventListener('blur', _onWindowBlur);
         window.removeEventListener('focus', _onWindowFocus);
       }
@@ -978,6 +976,7 @@
       startReadingTimer,
       stopReadingTimer: _stopReadingTimer,
       ensureReadingTimer: _ensureReadingTimer,
+      recordUserActivity: _onUserActivity,
       clearAnchorCache: _resetTocCache
     };
   }

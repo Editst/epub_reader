@@ -310,7 +310,7 @@ test.describe('EpubAnchor DOM 唯一坐标与 W3C 自愈契约', () => {
     const modes = [
       { mode: 'paginated', isVertical: false, rectForChar: (i) => ({ left: -30 + i * 10, top: 50, right: -20 + i * 10, bottom: 70, width: 10, height: 20 }), expected: 3 },
       { mode: 'scrolled', isVertical: false, rectForChar: (i) => ({ left: 20, top: -30 + i * 10, right: 80, bottom: -20 + i * 10, width: 60, height: 10 }), expected: 3 },
-      { mode: 'paginated', isVertical: true, rectForChar: (i) => ({ left: 820 - i * 10, top: 20, right: 830 - i * 10, bottom: 40, width: 10, height: 20 }), expected: 3 },
+      { mode: 'paginated', isVertical: true, rectForChar: (i) => ({ left: 760, top: -30 + i * 10, right: 780, bottom: -20 + i * 10, width: 20, height: 10 }), expected: 3 },
       { mode: 'scrolled', isVertical: true, rectForChar: (i) => ({ left: 820 - i * 10, top: 20, right: 830 - i * 10, bottom: 40, width: 10, height: 20 }), expected: 3 }
     ];
     for (const tc of modes) {

@@ -750,6 +750,7 @@ global.EpubStorage = loadWindowExport('src/utils/storage.js', 'EpubStorage');
 function resetAll() {
   _idbDatabases.clear();
   _bcRegistry.clear();
+  EpubStorage._db = null;
   EpubStorage._dbPromise = null;
   EpubStorage._retryCount = 0;
   EpubStorage._retryEpoch = 0;

@@ -345,7 +345,7 @@ test.describe('ReaderPersistence', () => {
     assert.doesNotMatch(uiCalls.statsTexts[0], /估算中/);
   });
 
-  test.it('visibilitychange 与 beforeunload 原子刷盘并支持失败回滚', async () => {
+  test.it('visibilitychange 与 pagehide 原子刷盘并支持失败回滚（移除 beforeunload）', async () => {
     const { document, state, persistence } = createHarness();
     global.document = document;
     const winHandlers = {};
@@ -355,6 +355,7 @@ test.describe('ReaderPersistence', () => {
     };
 
     persistence.mount();
+    assert.equal(winHandlers.beforeunload, undefined, '不应再注册 beforeunload 监听');
     state.currentStableAnchor = 'p:2:42';
     state.lastPercent = 33.3;
     state.pendingReadingSeconds = 12;
@@ -391,12 +392,12 @@ test.describe('ReaderPersistence', () => {
     assert.equal(state.pendingReadingSeconds, 8);
     assert.ok(state.sessionStart);
 
-    // beforeunload 兜底触发
+    // pagehide 兜底触发
     EpubStorage.flushSessionBundle = async (bookId, bundle, epoch) => {
       bundles.push({ bookId, bundle, epoch });
       return {};
     };
-    winHandlers.beforeunload();
+    winHandlers.pagehide();
     await state.lastPositionSave;
     assert.equal(bundles.length, 2);
 
@@ -456,6 +457,7 @@ test.describe('ReaderPersistence', () => {
       await state.lastPositionSave;
       assert.equal(bundles.length, 2);
     } finally {
+      persistence.unmount();
       Date.now = origNow;
     }
   });
@@ -511,8 +513,11 @@ test.describe('ReaderPersistence', () => {
     assert.match(uiCalls.statsTexts[0], /预计剩余:/);
   });
 
-  test.it('visibilitychange(hidden) 后紧邻 pagehide/beforeunload 触发时短窗去重仅刷盘一次', async () => {
+  test.it('Cycle 1 回归：visibilitychange(hidden) 仅走 IDB 不写 WAL，1s 内 pagehide 不被节流吞掉且停表必结算失焦前 8.5s 时长', async () => {
     const { document } = require('../../helpers/browser_env.js').createMockDocument([]);
+    let focused = true;
+    document.hidden = false;
+    document.hasFocus = () => focused;
     const winListeners = new Map();
     const mockWin = {
       addEventListener(type, fn) {
@@ -529,29 +534,64 @@ test.describe('ReaderPersistence', () => {
     };
     const origDoc = global.document;
     const origWin = global.window;
+    const origNow = Date.now;
+    const origSaveSync = EpubStorage.savePendingFlushSync;
+    const origSetInterval = global.setInterval;
+    const origClearInterval = global.clearInterval;
+    let fakeNow = 4_000_000;
+    Date.now = () => fakeNow;
+    global.setInterval = () => 77;
+    global.clearInterval = () => {};
     global.document = document;
     global.window = mockWin;
     try {
-      const { state, persistence } = createHarness();
+      const { state, persistence } = createHarness({ hidden: false });
       state.currentStableAnchor = 'p:2:15';
       state.lastPercent = 30;
-      state.pendingReadingSeconds = 12;
-      let bundleFlushes = 0;
-      EpubStorage.flushSessionBundle = async () => {
-        bundleFlushes++;
-        return { time: 12 };
+      const syncCalls = [];
+      const bundles = [];
+      EpubStorage.savePendingFlushSync = (id, b) => {
+        syncCalls.push({ id, b });
+        return 'tok-wal';
+      };
+      EpubStorage.flushSessionBundle = async (_id, b) => {
+        bundles.push(b);
+        return { time: state.activeReadingSeconds };
       };
       persistence.mount();
+      persistence.startReadingTimer();
+      await new Promise((r) => setImmediate(r));
+
+      // 阅读 8.5s 后触发 blur（此时 document.hasFocus() 已为 false）：8s 必须入账
+      fakeNow += 8500;
+      focused = false;
+      mockWin.dispatchEvent('blur');
+      assert.equal(state.activeReadingSeconds, 8, 'blur 停表时即使 hasFocus 已为 false 也必须结算 8s 活跃时长');
+      assert.equal(state.pendingReadingSeconds, 8);
+
+      // 切回聚焦再读 3s，随后 1s 内连续触发 visibilitychange(hidden) + pagehide
+      focused = true;
+      mockWin.dispatchEvent('focus');
+      await new Promise((r) => setImmediate(r));
+      fakeNow += 3000;
       document.hidden = true;
       document.dispatchEvent('visibilitychange');
+      assert.equal(syncCalls.length, 0, 'visibilitychange(hidden) 不应写 localStorage WAL');
+      assert.equal(bundles.length, 1);
+      assert.equal(bundles[0].readingSeconds, 11);
+
+      fakeNow += 200;
       mockWin.dispatchEvent('pagehide');
-      mockWin.dispatchEvent('beforeunload');
-      await new Promise((r) => setImmediate(r));
-      assert.equal(bundleFlushes, 1, '隐藏与退页紧邻触发不应重复 flushSessionBundle');
+      assert.equal(syncCalls.length, 1, '1s 内紧跟的 pagehide 不得被节流吞掉，必须写入 WAL');
+      assert.equal(syncCalls[0].b.readingSeconds, 0, 'visibilitychange 已排空秒数，pagehide WAL 不得双倍计秒');
       persistence.unmount();
     } finally {
+      Date.now = origNow;
       global.document = origDoc;
       global.window = origWin;
+      EpubStorage.savePendingFlushSync = origSaveSync;
+      global.setInterval = origSetInterval;
+      global.clearInterval = origClearInterval;
     }
   });
 

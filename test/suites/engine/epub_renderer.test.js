@@ -590,10 +590,15 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       assert.equal(rootStyle.getPropertyValue('--r-accent'), '#ff6b81');
 
       const baseCss = sb.iframeDoc.adoptedStyleSheets[0].text;
-      assert.match(baseCss, /width:\s*900px/);
+      assert.match(baseCss, /@layer reader-defaults,\s*epub-author;/);
+      assert.match(baseCss, /padding:\s*24px 40px/);
+      assert.match(baseCss, /width:\s*820px/);
 
       renderer.setTypography({ fontSize: 24, lineHeight: 2.0, fontFamily: 'sans-serif', paragraphIndent: false });
       assert.equal(rootStyle.getPropertyValue('--r-font-size'), '24px');
+      assert.ok(sb.iframeDoc.adoptedStyleSheets[2].text.includes('p { text-indent: 0; }'), '关缩进时应在高于 epub-author 层强行清零 p 缩进');
+      renderer.setTypography({ fontSize: 24, lineHeight: 2.0, fontFamily: 'sans-serif', paragraphIndent: true });
+      assert.ok(sb.iframeDoc.adoptedStyleSheets[2].text.includes('@layer reader-defaults { p { text-indent: 2em;'), '开缩进时应置于 reader-defaults 层尊重作者居中标题');
       renderer.setThemeVars({ bg: '#f8f0dc', color: '#3e2f1c', accent: '#9e3826' });
       assert.equal(rootStyle.getPropertyValue('--r-accent'), '#9e3826');
       await renderer.setSpread('none');
@@ -733,6 +738,12 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       assert.equal(clickEvents.length, 1);
       assert.equal(clickEvents[0].rect.width, 80);
 
+      // 含换行/多空格但精确坐标 (o, e) 未变的高亮不得触发 highlights-repaired 死循环
+      renderer.setHighlights([
+        { id: 'r:0:0:9', s: 0, o: 0, e: 9, text: 'High\n  light', color: '#ffeb3b' }
+      ]);
+      assert.equal(repairedEvents.length, 1, '坐标未变化的高亮不应触发 highlights-repaired 死循环');
+
       renderer.destroy();
       assert.equal(sb.win.CSS.highlights.size, 0);
     });
@@ -817,16 +828,18 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
       await renderer.display(0);
       const stage = sb.iframeDoc.getElementById('epub-stage');
-      stage.scrollWidth = 1520; // 2 pages at step=720px (800 - 40*2)
+      stage.clientHeight = 552; // 600 - 24*2
+      stage.scrollHeight = 1152; // 2 pages at step=600px (552 + 48)
       renderer.resize();
 
       assert.ok(sb.iframeDoc.adoptedStyleSheets[0].text.includes('writing-mode: vertical-rl;'));
+      assert.ok(sb.iframeDoc.adoptedStyleSheets[0].text.includes('column-width:552px;'));
       assert.equal(await renderer.prev(), false, '首章首页 prev() 应返回 false');
       assert.equal(await renderer.next(), true);
-      assert.ok(stage.scrollLeft < 0, 'vertical-rl 下一页应向负 scrollLeft 推进');
+      assert.ok(stage.scrollTop > 0, 'vertical-rl 分页下一页应沿 scrollTop 正向推进');
       assert.equal(await renderer.next(), true); // ch0 末页跨至 ch1 第 1 页
       assert.equal(renderer.getCurrentLocation().spineIndex, 1);
-      assert.equal(await renderer.next(), true); // ch1 第 1 页 -> 第 2 页（scrollWidth=1520 共 2 页）
+      assert.equal(await renderer.next(), true); // ch1 第 1 页 -> 第 2 页（scrollHeight=1152 共 2 页）
       assert.equal(await renderer.next(), false, '末章末页 next() 应返回 false');
 
       // 切到 fixed layout 验证 pre-paginated resize
@@ -1307,6 +1320,35 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       await new Promise((r) => setTimeout(r, 30));
       const loc = renderer.getCurrentLocation();
       assert.equal(loc.spineIndex, 0, '遇到末尾 linear="no" 章节应优雅终止填充循环');
+      renderer.destroy();
+    });
+  });
+
+  test.it('Cycle 1 回归：滚动首章跟踪 usedBlobUrls 且共享 CSS 背景图在活跃章期间不被 LRU 误驱逐', async () => {
+    const sb = createDomSandbox({ width: 800, height: 600, scrollHeight: 1500 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const keepSets = [];
+      const cssUrl = 'blob:css-bg-1';
+      const ch0ImgUrl = 'blob:ch0-img-1';
+      const book = createFakeBook([
+        { href: 'ch0.xhtml', html: '<html><head><link rel="stylesheet" href="main.css"/></head><body><p>C0</p><img src="c0.png"/></body></html>' },
+        { href: 'ch1.xhtml', html: '<html><body><p>C1</p></body></html>' }
+      ]);
+      book.getRewrittenCssResult = async () => ({ css: 'body { background: url("' + cssUrl + '"); }', assetUrls: new Set([cssUrl]) });
+      book.getAssetBlobUrl = async (p) => (p.includes('c0.png') ? ch0ImgUrl : '');
+      book.releaseChapterAssets = (keepUrls) => {
+        keepSets.push(new Set(keepUrls));
+        return 0;
+      };
+
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, { layout: 'scrolled', spread: 'none' });
+      await renderer.display(0);
+
+      assert.ok(keepSets.length >= 1);
+      const activeKeep = keepSets.at(-1);
+      assert.ok(activeKeep.has(ch0ImgUrl), '_ensureScrolledWindow 首章必须追踪图片 usedBlobUrls');
+      assert.ok(activeKeep.has(cssUrl), '活跃章节引用的 CSS 背景图必须纳入 keepUrls 防被 16MB LRU 误淘汰');
       renderer.destroy();
     });
   });

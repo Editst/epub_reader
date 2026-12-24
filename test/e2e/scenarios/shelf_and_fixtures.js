@@ -276,23 +276,56 @@ async function runShelfAndFixturesScenario(ctx) {
     if (key === 'vertical') {
       assert.ok(fixRes.pct < 50, `竖排首屏进度异常: ${fixRes.pct}%`);
       verticalCheck = await pClient.eval(`(async () => {
-        const stage = document.querySelector('#epub-viewer iframe')?.contentDocument?.getElementById('epub-stage');
+        const doc = document.querySelector('#epub-viewer iframe')?.contentDocument;
+        const stage = doc?.getElementById('epub-stage');
         const wm = stage ? getComputedStyle(stage).writingMode : '';
-        const beforeScroll = stage ? stage.scrollLeft : 0;
+        const stagePad = stage ? getComputedStyle(stage).paddingLeft : '';
+        const checkVisibleCharsInBounds = () => {
+          if (!stage || !doc) return { ok: false, outCount: -1 };
+          const sr = stage.getBoundingClientRect();
+          const tw = doc.createTreeWalker(stage, NodeFilter.SHOW_TEXT);
+          let checked = 0;
+          let outCount = 0;
+          while (tw.nextNode()) {
+            const tn = tw.currentNode;
+            if (!tn.nodeValue || !tn.nodeValue.trim()) continue;
+            const rg = doc.createRange();
+            for (let idx = 0; idx < tn.nodeValue.length; idx += 3) {
+              if (/\\s/.test(tn.nodeValue[idx])) continue;
+              rg.setStart(tn, idx);
+              rg.setEnd(tn, idx + 1);
+              const cr = rg.getBoundingClientRect();
+              if (!cr || cr.width <= 0 || cr.height <= 0) continue;
+              if (cr.bottom > sr.top + 1 && cr.top < sr.bottom - 1) {
+                checked++;
+                if (cr.top < sr.top - 1 || cr.bottom > sr.bottom + 1 || cr.left < sr.left - 1 || cr.right > sr.right + 1) {
+                  outCount++;
+                }
+              }
+            }
+          }
+          return { ok: checked > 0 && outCount === 0, checked, outCount };
+        };
+        const beforeBounds = checkVisibleCharsInBounds();
+        const beforeScroll = stage ? stage.scrollTop : 0;
         const beforePct = parseFloat(document.getElementById('progress-slider')?.value || '0');
         document.getElementById('btn-next').click();
         await new Promise((r) => setTimeout(r, 240));
-        const afterNextScroll = stage ? stage.scrollLeft : 0;
+        const afterNextBounds = checkVisibleCharsInBounds();
+        const afterNextScroll = stage ? stage.scrollTop : 0;
         const afterNextPct = parseFloat(document.getElementById('progress-slider')?.value || '0');
         document.getElementById('btn-prev').click();
         await new Promise((r) => setTimeout(r, 240));
-        const afterPrevScroll = stage ? stage.scrollLeft : 0;
-        return { wm, beforeScroll, afterNextScroll, afterPrevScroll, beforePct, afterNextPct };
+        const afterPrevScroll = stage ? stage.scrollTop : 0;
+        return { wm, stagePad, beforeBounds, afterNextBounds, beforeScroll, afterNextScroll, afterPrevScroll, beforePct, afterNextPct };
       })()`);
       assert.equal(verticalCheck.wm, 'vertical-rl', '竖排夹具 stage 应应用 vertical-rl');
+      assert.equal(verticalCheck.stagePad, '0px', '分页 #epub-stage 应零内边距防 40px 跨页重影');
+      assert.equal(verticalCheck.beforeBounds.ok, true, `竖排首页字符不得越出裁剪框劈字: ${JSON.stringify(verticalCheck.beforeBounds)}`);
+      assert.equal(verticalCheck.afterNextBounds.ok, true, `竖排次页字符不得越出裁剪框劈字: ${JSON.stringify(verticalCheck.afterNextBounds)}`);
       assert.ok(
-        verticalCheck.afterNextScroll < verticalCheck.beforeScroll || verticalCheck.afterNextPct > verticalCheck.beforePct,
-        `竖排翻页应产生真实负向 scrollLeft 或进度前进: ${JSON.stringify(verticalCheck)}`
+        verticalCheck.afterNextScroll > verticalCheck.beforeScroll || verticalCheck.afterNextPct > verticalCheck.beforePct,
+        `竖排分页翻页应沿 scrollTop 正向推进或进度前进: ${JSON.stringify(verticalCheck)}`
       );
       assert.ok(
         Math.abs(verticalCheck.afterPrevScroll - verticalCheck.beforeScroll) <= 2,

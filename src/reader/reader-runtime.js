@@ -352,8 +352,6 @@
         state.cachedSpeed.contentUnitCount > 0
       ) ? 'ready' : 'idle';
 
-      persistence.startReadingTimer();
-
       await _runWithLifecycleAbort(iframeReadyPromise, openLifecycleSeq);
       _assertOpenActive(openLifecycleSeq);
       state.book = nativeBook;
@@ -420,7 +418,8 @@
         navigateTo(href);
       }, bookSigOpt);
       renderer.on('keydown', (e) => {
-        persistence.ensureReadingTimer?.();
+        if (typeof persistence.recordUserActivity === 'function') persistence.recordUserActivity();
+        else persistence.ensureReadingTimer?.();
         if (typeof document.querySelector === 'function' && document.querySelector('dialog[open]')) return;
         const key = String(e?.key || '').toLowerCase();
         if (key === 't' && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -442,7 +441,8 @@
       renderer.on('wheel', (() => {
         let lastWheelNavAt = 0;
         return ({ deltaX = 0, deltaY = 0 } = {}) => {
-          persistence.ensureReadingTimer?.();
+          if (typeof persistence.recordUserActivity === 'function') persistence.recordUserActivity();
+          else persistence.ensureReadingTimer?.();
           if (state.prefs.layout === 'scrolled') return;
           const absX = Math.abs(deltaX);
           const absY = Math.abs(deltaY);
@@ -459,16 +459,19 @@
         };
       })(), bookSigOpt);
       renderer.on('blank-click', () => {
-        persistence.ensureReadingTimer?.();
+        if (typeof persistence.recordUserActivity === 'function') persistence.recordUserActivity();
+        else persistence.ensureReadingTimer?.();
         if (typeof ui.hasAnyPanelOpen === 'function' && ui.hasAnyPanelOpen()) {
           ui.closeAllPanels?.();
         }
       }, bookSigOpt);
       renderer.on('selected', () => {
-        persistence.ensureReadingTimer?.();
+        if (typeof persistence.recordUserActivity === 'function') persistence.recordUserActivity();
+        else persistence.ensureReadingTimer?.();
       }, bookSigOpt);
       renderer.on('scroll-activity', () => {
-        persistence.ensureReadingTimer?.();
+        if (typeof persistence.recordUserActivity === 'function') persistence.recordUserActivity();
+        else persistence.ensureReadingTimer?.();
       }, bookSigOpt);
       renderer.on('external-link-click', ({ href } = {}) => {
         if (typeof href !== 'string') return;

@@ -290,17 +290,17 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
     await closeTabSession.closeTab();
   }
   await delay(250);
-  const pendingKeyAfterClose = await pClient.eval(`localStorage.getItem(${JSON.stringify('epub_pf_' + pfBookId)})`);
+  const pendingKeysAfterClose = await pClient.eval(`Object.keys(localStorage).filter((k) => k.startsWith('epub_pf_'))`);
   await pClient.send('Page.navigate', { url: urls.home });
   await waitUntil(
-    () => pClient.eval(`typeof EpubStorage !== 'undefined' && document.readyState === 'complete' && !localStorage.getItem(${JSON.stringify('epub_pf_' + pfBookId)})`),
+    () => pClient.eval(`typeof EpubStorage !== 'undefined' && document.readyState === 'complete' && !Object.keys(localStorage).some((k) => k.startsWith('epub_pf_'))`),
     8000,
     50
   );
   const metaAfterReplay = await pClient.eval(`EpubStorage.getBookMeta(${JSON.stringify(pfBookId)})`);
   assert.ok(metaAfterReplay && metaAfterReplay.pos && metaAfterReplay.pos.anchor, '真实关页后重开 Home 应完整回放位置至 IDB');
   closeReplayCheck = {
-    hadPendingKey: Boolean(pendingKeyAfterClose),
+    hadPendingKey: pendingKeysAfterClose.length > 0,
     replayedAnchor: metaAfterReplay.pos.anchor
   };
 

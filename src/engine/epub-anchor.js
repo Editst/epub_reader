@@ -373,8 +373,8 @@
 
     // 1. 尝试 caretRangeFromPoint（内容区起始角浅探测，避免跨行命中）
     if (typeof doc.caretRangeFromPoint === 'function' && vw > 0 && vh > 0) {
-      const padX = Math.min(48, vw * 0.1);
-      const padY = Math.min(32, vh * 0.1);
+      const padX = mode === 'scrolled' ? Math.min(48, vw * 0.1) : 8;
+      const padY = mode === 'scrolled' ? Math.min(32, vh * 0.1) : 8;
       const probes = isVertical
         ? [
           [baseRight - padX - 8, baseTop + padY + 8],
@@ -413,7 +413,7 @@
         ? (r) => (r.left >= baseRight - 2 ? -1 : (r.right <= baseLeft + 2 ? 1 : 0))
         : (r) => (r.bottom <= baseTop + 2 ? -1 : (r.top >= baseBottom - 2 ? 1 : 0)))
       : (isVertical
-        ? (r) => (r.left >= baseRight - 2 ? -1 : (r.right <= baseLeft + 2 ? 1 : 0))
+        ? (r) => (r.bottom <= baseTop + 2 ? -1 : (r.top >= baseBottom - 2 ? 1 : 0))
         : (r) => (r.right <= baseLeft + 2 ? -1 : (r.left >= baseRight - 2 ? 1 : 0)));
 
     // 2. O(log N) binary search over non-whitespace text nodes

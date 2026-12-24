@@ -672,7 +672,7 @@
         return task;
       }
 
-      async function rewriteCssText(cssText, basePath, seenSet = new Set()) {
+      async function rewriteCssText(cssText, basePath, seenSet = new Set(), collectedUrls = null) {
         if (destroyed || !cssText) return '';
         const comments = [];
         let result = String(cssText).replace(/\/\*[\s\S]*?\*\//g, (c) => {
@@ -707,8 +707,12 @@
             }
             const targetPath = resolveHref(basePath, rawTarget).zipPath;
             const branchSeen = seenSet ? new Set(seenSet) : new Set();
-            const importedCss = await getRewrittenCss(targetPath, branchSeen);
+            const importedRes = await getRewrittenCssResult(targetPath, branchSeen);
             if (destroyed) return '';
+            if (collectedUrls && importedRes?.assetUrls) {
+              for (const u of importedRes.assetUrls) collectedUrls.add(u);
+            }
+            const importedCss = importedRes?.css || '';
             const media = (m[6] || '').trim();
             parts.push(media && importedCss ? `@media ${media} {\n${importedCss}\n}` : importedCss);
           }
@@ -716,7 +720,7 @@
           result = parts.join('');
         }
 
-        // 改写 url(...)（分段单遍替换防同名相对路径错换；按 PINNED_ASSET_RE 仅 pin 字体/CSS，图片走 16MB LRU）
+        // 改写 url(...)（分段单遍替换防同名相对路径错换；按 PINNED_ASSET_RE 仅 pin 字体/CSS，图片走 16MB LRU；未命中 ZIP 置 none）
         const urlRe = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)'"\s]+))\s*\)/gi;
         const matches = [...result.matchAll(urlRe)];
         if (matches.length > 0) {
@@ -726,18 +730,23 @@
             parts.push(result.slice(cursor, m.index));
             cursor = m.index + m[0].length;
             const rawRef = (m[1] || m[2] || m[3] || '').trim();
-            if (!rawRef || /^(data:|blob:|#)/i.test(rawRef) || isRemoteUrl(rawRef)) {
+            if (!rawRef || /^(data:|blob:|#)/i.test(rawRef)) {
               parts.push(m[0]);
               continue;
             }
+            if (isRemoteUrl(rawRef)) {
+              parts.push('none');
+              continue;
+            }
             const resolvedRef = resolveHref(basePath, rawRef);
-            const blobUrl = await getAssetBlobUrl(resolvedRef.zipPath);
+            const blobUrl = resolvedRef.zipPath ? await getAssetBlobUrl(resolvedRef.zipPath) : '';
             if (destroyed) return '';
             if (blobUrl) {
+              if (collectedUrls) collectedUrls.add(blobUrl.split('#')[0]);
               const outUrl = resolvedRef.fragment ? `${blobUrl}#${resolvedRef.fragment}` : blobUrl;
               parts.push(`url("${outUrl}")`);
             } else {
-              parts.push(m[0]);
+              parts.push('none');
             }
           }
           parts.push(result.slice(cursor));
@@ -745,6 +754,9 @@
         }
 
         const restored = result.replace(/\/\*__CSS_CMT_(\d+)__\*\//g, (_, idxStr) => comments[Number(idxStr)] || '');
+        if (typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.sanitizeAuthorCss === 'function') {
+          return EpubSanitizer.sanitizeAuthorCss(restored);
+        }
         if (typeof Utils !== 'undefined' && typeof Utils.sanitizeAuthorCss === 'function') {
           return Utils.sanitizeAuthorCss(restored);
         }
@@ -754,8 +766,8 @@
         return restored;
       }
 
-      async function getRewrittenCss(cssPath, seenSet = null) {
-        if (destroyed || !cssPath) return '';
+      async function getRewrittenCssResult(cssPath, seenSet = null) {
+        if (destroyed || !cssPath) return { css: '', assetUrls: new Set() };
         const norm = (typeof zip.resolveCanonicalPath === 'function' ? zip.resolveCanonicalPath(cssPath) : '') ||
           EpubZip.normalizePath(cssPath);
         const isTopLevel = !seenSet;
@@ -764,21 +776,28 @@
           if (pendingCssMap.has(norm)) return pendingCssMap.get(norm);
         }
         const activeSeen = seenSet || new Set();
-        if (activeSeen.has(norm)) return '';
+        if (activeSeen.has(norm)) return { css: '', assetUrls: new Set() };
         activeSeen.add(norm);
 
         const run = (async () => {
           const cssText = await zip.readText(norm);
-          if (!cssText || destroyed) return '';
-          const rewritten = await rewriteCssText(cssText, norm, activeSeen);
-          if (isTopLevel && !destroyed) rewrittenCssCache.set(norm, rewritten);
-          return rewritten;
+          if (!cssText || destroyed) return { css: '', assetUrls: new Set() };
+          const assetUrls = new Set();
+          const css = await rewriteCssText(cssText, norm, activeSeen, assetUrls);
+          const entry = { css, assetUrls };
+          if (isTopLevel && !destroyed) rewrittenCssCache.set(norm, entry);
+          return entry;
         })().finally(() => {
           if (isTopLevel && pendingCssMap.get(norm) === run) pendingCssMap.delete(norm);
         });
 
         if (isTopLevel) pendingCssMap.set(norm, run);
         return run;
+      }
+
+      async function getRewrittenCss(cssPath, seenSet = null) {
+        const res = await getRewrittenCssResult(cssPath, seenSet);
+        return res ? res.css : '';
       }
 
       async function getCoverBlob() {
@@ -1012,20 +1031,35 @@
           if (totalBytes <= maxBytes) return 0;
           evictable.sort((a, b) => a.meta.lastUsed - b.meta.lastUsed);
           let revoked = 0;
+          const revokedUrls = new Set();
           for (const item of evictable) {
             if (totalBytes <= maxBytes) break;
             try { URL.revokeObjectURL(item.meta.url); } catch (err) {
               console.warn('[EpubBook] revokeObjectURL LRU failed:', err);
             }
+            revokedUrls.add(item.meta.url);
             blobUrls.delete(item.norm);
             blobUrlMeta.delete(item.norm);
             totalBytes -= item.meta.bytes;
             revoked++;
           }
+          if (revokedUrls.size > 0) {
+            for (const [cssPath, entry] of rewrittenCssCache.entries()) {
+              if (entry?.assetUrls) {
+                for (const u of entry.assetUrls) {
+                  if (revokedUrls.has(u)) {
+                    rewrittenCssCache.delete(cssPath);
+                    break;
+                  }
+                }
+              }
+            }
+          }
           return revoked;
         },
         rewriteCssText,
         getRewrittenCss,
+        getRewrittenCssResult,
         rewrittenCssSanitized: true,
         progressFromAnchor,
         anchorFromProgress,

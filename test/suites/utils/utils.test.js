@@ -649,5 +649,13 @@ test.describe('安全与注入防护 (Utils)', () => {
     Utils.delegate(root, 'click', '.item', () => { calls++; });
     capturedListener({ target: { closest: () => outer } });
     assert.equal(calls, 0, 'delegate 不得响应 root 之外的祖先匹配');
+
+    // 4) 词法 !important 剥离保留字符串正文，balanceCssBraces 正确跳过 \\\r\n 续行
+    const cssIn = 'p::before { content: "Note!important { "; } /* keep !important */ body { color: red !important; }';
+    const cssOut = Utils.sanitizeAuthorCss(cssIn);
+    assert.ok(cssOut.includes('"Note!important { "'), '字符串内 !important 与左括号不得被篡改');
+    assert.ok(!/color:\s*red\s*!important/i.test(cssOut), '声明级 !important 必须被剥离');
+    const crlfCss = 'a { content: "line1\\\r\nline2 { "; color: blue; }';
+    assert.equal(Utils.balanceCssBraces(crlfCss), crlfCss, 'CRLF 转义续行字符串内左括号不应触发多余补右括号');
   });
 });

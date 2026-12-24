@@ -81,10 +81,17 @@
       const curId = rec.id;
       const repair = byOldId.get(curId);
       if (repair) {
-        rec.id = repair.newId;
-        rec.o = repair.o;
-        rec.e = repair.e;
-        changed = true;
+        const nextId = repair.newId || curId;
+        const nextO = Number.isFinite(repair.o) ? repair.o : rec.o;
+        const nextE = Number.isFinite(repair.e) ? repair.e : rec.e;
+        const nextText = typeof repair.text === 'string' ? repair.text : rec.text;
+        if (nextId !== rec.id || nextO !== rec.o || nextE !== rec.e || nextText !== rec.text) {
+          rec.id = nextId;
+          rec.o = nextO;
+          rec.e = nextE;
+          rec.text = nextText;
+          changed = true;
+        }
       }
       const finalId = rec.id;
       if (finalId && seenIds.has(finalId)) {
@@ -105,11 +112,11 @@
     const contextSeq = _contextSeq;
     const renderer = _renderer;
     const epoch = _bookEpoch || (_getBookEpoch && bookId === _bookId ? _getBookEpoch() : '') || undefined;
-    const desiredRecord = highlights.find((h) => h.id === hlId);
-    const desired = desiredRecord ? { ...desiredRecord } : null;
 
     const run = async () => {
       if (contextSeq !== _contextSeq || bookId !== _bookId) return undefined;
+      const desiredRecord = highlights.find((h) => h.id === hlId);
+      const desired = desiredRecord ? { ...desiredRecord } : null;
       let updated;
       try {
         if (desired) {

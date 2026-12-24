@@ -813,11 +813,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   // ── Init & Cross-Tab Sync ────────────────────────────────────────────────
 
   // 交互监听已同步绑定；偏好异步载入仅影响初始主题/视图，不阻塞拖放与导入。
-  if (typeof EpubStorage.replayPendingFlushes === 'function') {
-    await EpubStorage.replayPendingFlushes().catch((err) => {
-      console.warn('[Home] replayPendingFlushes failed:', err);
-    });
-  }
   try {
     currentPrefs = await EpubStorage.getPreferences() || {};
   } catch (err) {

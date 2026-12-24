@@ -20,8 +20,8 @@
   const DEFAULT_FILE_LRU_MIN_COUNT = 10;
   const DEFAULT_FILE_LRU_MAX_COUNT = 200;
   const PENDING_FLUSH_KEY_PREFIX = 'epub_pf_';
-  const LEGACY_PENDING_FLUSH_KEY = 'epub_reader_pending_flush_v1';
-  const PENDING_FLUSH_MAX_TOKENS = 8;
+  const PENDING_FLUSH_MAX_KEYS = 32;
+  const PENDING_FLUSH_MAX_TOKENS = 32;
   const LEGACY_KV_KEYS = Object.freeze([
     'migrated_v5',
     'migrated_anchor_v1',
@@ -72,6 +72,7 @@
   const EpubStorage = {
     DB_NAME,
     DB_VERSION,
+    _db: null,
     _dbPromise: null,
     _retryCount: 0,
     _retryLimit: 3,
@@ -172,6 +173,7 @@
             return;
           }
           const invalidateConnection = () => {
+            if (this._db === db) this._db = null;
             if (this._dbPromise === connectionPromise) this._dbPromise = null;
           };
           db.onversionchange = () => {
@@ -182,6 +184,7 @@
             }
           };
           db.onclose = invalidateConnection;
+          this._db = (db && typeof db.transaction === 'function') ? db : null;
           this._retryCount = 0;
           this._retryEpoch++;
           resolve(db);
@@ -219,23 +222,49 @@
       return rec ? rec.value : undefined;
     },
 
-    async _runReadWriteTx(storeNames, label, fn) {
-      const db = await this.connect();
-      const tx = db.transaction(storeNames, 'readwrite');
-      const done = _txDone(tx, label);
-      done.catch(() => {});
-      try {
-        const result = await fn(tx);
-        await done;
-        return result;
-      } catch (err) {
+    _runReadWriteTx(storeNames, label, fn) {
+      const exec = (db) => {
+        const tx = db.transaction(storeNames, 'readwrite');
+        const done = _txDone(tx, label);
+        done.catch(() => {});
         try {
-          if (typeof tx.abort === 'function') tx.abort();
-        } catch (abortErr) {
-          console.warn('[Storage] tx.abort failed:', label, abortErr);
+          const maybePromise = fn(tx);
+          if (maybePromise && typeof maybePromise.then === 'function') {
+            return maybePromise.then(
+              (result) => done.then(() => result),
+              (err) => {
+                try {
+                  if (typeof tx.abort === 'function') tx.abort();
+                } catch (abortErr) {
+                  console.warn('[Storage] tx.abort failed:', label, abortErr);
+                }
+                throw err;
+              }
+            );
+          }
+          return done.then(() => maybePromise);
+        } catch (err) {
+          try {
+            if (typeof tx.abort === 'function') tx.abort();
+          } catch (abortErr) {
+            console.warn('[Storage] tx.abort failed:', label, abortErr);
+          }
+          throw err;
         }
-        throw err;
+      };
+      if (this._dbPromise && this._db && typeof this._db.transaction === 'function') {
+        try {
+          return exec(this._db);
+        } catch (err) {
+          if (err && err.name === 'InvalidStateError') {
+            this._db = null;
+            this._dbPromise = null;
+            return this.connect().then(exec);
+          }
+          return Promise.reject(err);
+        }
       }
+      return this.connect().then(exec);
     },
 
     // ── BroadcastChannel Sync & Theme Mirror ─────────────────────────────────
@@ -502,8 +531,8 @@
       return Number.isFinite(storedAt) && storedAt > observedAt;
     },
 
-    async savePosition(bookId, anchor, percentage = null, observedAt = undefined, expectedEpoch = undefined) {
-      if (!bookId) return undefined;
+    savePosition(bookId, anchor, percentage = null, observedAt = undefined, expectedEpoch = undefined) {
+      if (!bookId) return Promise.resolve(undefined);
       return this._mutateBookRecord(bookId, expectedEpoch, (current) => {
         if (this._isStalePositionWrite(current, observedAt)) return false;
         current.pos = {
@@ -513,7 +542,7 @@
         };
         if (Number.isFinite(observedAt)) current.pos.observedAt = observedAt;
         return current;
-      });
+      }, false);
     },
 
     // ── Reading Time & Speed ─────────────────────────────────────────────────
@@ -525,7 +554,7 @@
       const updated = await this._mutateBookRecord(bookId, expectedEpoch, (current) => {
         current.time = (Number.isFinite(current.time) ? current.time : 0) + delta;
         return current;
-      });
+      }, false);
       return updated ? updated.time : undefined;
     },
 
@@ -586,7 +615,7 @@
           ...(nextSamples && nextSamples.length > 0 ? { samples: nextSamples } : {})
         };
         return current;
-      });
+      }, false);
     },
 
     async addReadingSpeedSample(bookId, sampledSeconds, sampledProgress, expectedEpoch = undefined) {
@@ -600,7 +629,7 @@
           if (!next) return false;
           current.speed = next;
           return current;
-        });
+        }, false);
         return updated ? updated.speed : undefined;
       }
       if (
@@ -615,12 +644,12 @@
           sampledProgress: s.sampledProgress + sampledProgress
         };
         return current;
-      });
+      }, false);
       return updated ? updated.speed : undefined;
     },
 
-    async flushSessionBundle(bookId, bundle = {}, expectedEpoch = undefined) {
-      if (!bookId || !this._isRecord(bundle)) return undefined;
+    flushSessionBundle(bookId, bundle = {}, expectedEpoch = undefined) {
+      if (!bookId || !this._isRecord(bundle)) return Promise.resolve(undefined);
       const items = Array.isArray(bundle.items) && bundle.items.length > 0
         ? bundle.items
         : [{
@@ -630,9 +659,8 @@
           speedSample: bundle.speedSample,
           speedPatch: bundle.speedPatch
         }];
-      const createIfMissing = !bundle._noCreateIfMissing;
       let didMutate = false;
-      const updated = await this._mutateBookRecord(bookId, expectedEpoch, (current) => {
+      return this._mutateBookRecord(bookId, expectedEpoch, (current) => {
         const appliedTokens = Array.isArray(current._appliedFlushTokens)
           ? current._appliedFlushTokens.slice(-PENDING_FLUSH_MAX_TOKENS)
           : [];
@@ -710,19 +738,16 @@
           current._appliedFlushTokens = appliedTokens.slice(-PENDING_FLUSH_MAX_TOKENS);
         }
         return didMutate ? current : false;
-      }, createIfMissing);
-      if (updated && didMutate) {
-        this._broadcast({ type: 'shelf', bookId });
-      }
-      return updated;
+      }, false).then((updated) => {
+        if (updated && didMutate) {
+          this._broadcast({ type: 'shelf', bookId });
+        }
+        return updated;
+      });
     },
 
     _pendingFlushSeq: 0,
     _pendingReplayPromise: null,
-
-    _pendingFlushKey(bookId) {
-      return PENDING_FLUSH_KEY_PREFIX + bookId;
-    },
 
     _listPendingFlushKeys() {
       if (typeof localStorage === 'undefined') return [];
@@ -746,7 +771,6 @@
     hasPendingFlushes() {
       if (typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function') return false;
       try {
-        if (localStorage.getItem(LEGACY_PENDING_FLUSH_KEY)) return true;
         return this._listPendingFlushKeys().length > 0;
       } catch (_err) {
         return false;
@@ -755,85 +779,60 @@
 
     async _ensurePendingFlushesReplayed() {
       if (!this.hasPendingFlushes()) return;
-      if (!this._pendingReplayPromise) {
-        this._pendingReplayPromise = this.replayPendingFlushes()
-          .catch((err) => {
-            console.warn('[Storage] auto replayPendingFlushes failed:', err);
-          })
-          .finally(() => {
-            this._pendingReplayPromise = null;
-          });
-      }
-      await this._pendingReplayPromise;
+      await this.replayPendingFlushes().catch((err) => {
+        console.warn('[Storage] auto replayPendingFlushes failed:', err);
+      });
     },
 
     /**
-     * 按 bookId 独立键写入关页挂起数据（消除跨书多标签单键 JSON Map Lost Update），
-     * 同书多次挂起单条聚合：累加 readingSeconds、合并 speedSample、保留更新的 pos。
+     * 极简不可变 WAL：每次 pagehide 写入独立键 epub_pf_<token>（零读零解析零竞争），
+     * 超过 32 条上限时按时间戳淘汰最陈旧孤儿键。
      */
     savePendingFlushSync(bookId, bundle = {}, expectedEpoch = undefined) {
       if (!bookId || !this._isRecord(bundle)) return null;
       if (typeof localStorage === 'undefined' || typeof localStorage.setItem !== 'function') return null;
-      const key = this._pendingFlushKey(bookId);
       try {
-        let prev = null;
-        const raw = typeof localStorage.getItem === 'function' ? localStorage.getItem(key) : null;
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (this._isRecord(parsed)) prev = parsed;
-        }
-        const sameEpoch = Boolean(prev && prev.expectedEpoch === expectedEpoch);
-        const token = `${Date.now()}_${++this._pendingFlushSeq}_${Math.random().toString(36).slice(2, 6)}`;
-        const prevItem = sameEpoch && this._isRecord(prev.item) ? prev.item : null;
-
-        let mergedPos = prevItem?.pos || null;
-        if (this._isRecord(bundle.pos) && (bundle.pos.anchor || bundle.pos.cfi)) {
-          const prevObs = Number(mergedPos?.observedAt ?? mergedPos?.timestamp ?? 0);
-          const nextObs = Number(bundle.pos.observedAt ?? bundle.pos.timestamp ?? 0);
-          if (!mergedPos || nextObs >= prevObs) mergedPos = bundle.pos;
-        }
-        const prevSec = Number.isFinite(prevItem?.readingSeconds) ? prevItem.readingSeconds : 0;
-        const addSec = Number.isFinite(bundle.readingSeconds) && bundle.readingSeconds > 0 ? Math.floor(bundle.readingSeconds) : 0;
-
-        let mergedSpeedSample = null;
-        const samples = [];
-        const pushSpeed = (sp) => {
-          if (!this._isRecord(sp)) return;
-          if (Array.isArray(sp.samples)) samples.push(...sp.samples);
-          else if (Number.isFinite(sp.units) && Number.isFinite(sp.seconds)) samples.push({ units: sp.units, seconds: sp.seconds });
-        };
-        pushSpeed(prevItem?.speedSample);
-        pushSpeed(bundle.speedSample);
-        const prevLegacySec = Number.isFinite(prevItem?.speedSample?.sampledSeconds) ? prevItem.speedSample.sampledSeconds : 0;
-        const addLegacySec = Number.isFinite(bundle.speedSample?.sampledSeconds) ? bundle.speedSample.sampledSeconds : 0;
-        const prevLegacyProg = Number.isFinite(prevItem?.speedSample?.sampledProgress) ? prevItem.speedSample.sampledProgress : 0;
-        const addLegacyProg = Number.isFinite(bundle.speedSample?.sampledProgress) ? bundle.speedSample.sampledProgress : 0;
-        const cleanSamples = this._sanitizeSpeedSamples(samples);
-        if (cleanSamples.length > 0 || (prevLegacySec + addLegacySec > 0 && prevLegacyProg + addLegacyProg > 0)) {
-          mergedSpeedSample = {
-            ...(cleanSamples.length > 0 ? { samples: cleanSamples } : {}),
-            ...(prevLegacySec + addLegacySec > 0 ? { sampledSeconds: prevLegacySec + addLegacySec, sampledProgress: prevLegacyProg + addLegacyProg } : {})
-          };
-        }
-
-        const mergedSpeedPatch = this._isRecord(bundle.speedPatch)
-          ? { ...(this._isRecord(prevItem?.speedPatch) ? prevItem.speedPatch : {}), ...bundle.speedPatch }
-          : (prevItem?.speedPatch || null);
+        const now = Date.now();
+        const token = `${now}_${++this._pendingFlushSeq}_${Math.random().toString(36).slice(2, 6)}`;
+        const key = PENDING_FLUSH_KEY_PREFIX + token;
+        const pos = (this._isRecord(bundle.pos) && (bundle.pos.anchor || bundle.pos.cfi)) ? bundle.pos : null;
+        const readingSeconds = Number.isFinite(bundle.readingSeconds) && bundle.readingSeconds > 0
+          ? Math.floor(bundle.readingSeconds)
+          : 0;
+        const speedSample = this._isRecord(bundle.speedSample) ? bundle.speedSample : null;
+        const speedPatch = this._isRecord(bundle.speedPatch) ? bundle.speedPatch : null;
 
         const record = {
           bookId,
           expectedEpoch,
           token,
-          savedAt: Date.now(),
+          savedAt: now,
           item: {
             token,
-            pos: mergedPos,
-            readingSeconds: prevSec + addSec,
-            speedSample: mergedSpeedSample,
-            speedPatch: mergedSpeedPatch
+            pos,
+            readingSeconds,
+            speedSample,
+            speedPatch
           }
         };
         localStorage.setItem(key, JSON.stringify(record));
+
+        const allKeys = this._listPendingFlushKeys();
+        if (allKeys.length > PENDING_FLUSH_MAX_KEYS && typeof localStorage.removeItem === 'function') {
+          const ranked = allKeys.map((k) => {
+            let ts = Number.parseInt(k.slice(PENDING_FLUSH_KEY_PREFIX.length).split('_')[0], 10);
+            if (!Number.isFinite(ts) && typeof localStorage.getItem === 'function') {
+              try {
+                ts = Number(JSON.parse(localStorage.getItem(k) || '{}').savedAt) || 0;
+              } catch (_e) { ts = 0; }
+            }
+            return { k, ts: Number.isFinite(ts) ? ts : 0 };
+          }).sort((a, b) => a.ts - b.ts);
+          const excess = ranked.length - PENDING_FLUSH_MAX_KEYS;
+          for (let i = 0; i < excess; i++) {
+            try { localStorage.removeItem(ranked[i].k); } catch (_r) { /* ignore */ }
+          }
+        }
         return token;
       } catch (_err) {
         return null;
@@ -841,21 +840,28 @@
     },
 
     clearPendingFlushSync(bookId, expectedToken = null) {
-      if (!bookId || typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function') return false;
-      const key = this._pendingFlushKey(bookId);
+      if (typeof localStorage === 'undefined' || typeof localStorage.removeItem !== 'function') return false;
       try {
-        const raw = localStorage.getItem(key);
-        if (!raw) return false;
-        const entry = JSON.parse(raw);
-        if (!this._isRecord(entry)) {
-          localStorage.removeItem?.(key);
-          return false;
+        if (typeof expectedToken === 'string' && expectedToken) {
+          localStorage.removeItem(PENDING_FLUSH_KEY_PREFIX + expectedToken);
+          return true;
         }
-        if (expectedToken !== null && entry.token && entry.token !== expectedToken) {
-          return false;
+        if (!bookId) return false;
+        let removed = false;
+        for (const key of this._listPendingFlushKeys()) {
+          try {
+            const raw = typeof localStorage.getItem === 'function' ? localStorage.getItem(key) : null;
+            if (!raw) continue;
+            const entry = JSON.parse(raw);
+            if (!this._isRecord(entry) || entry.bookId === bookId) {
+              localStorage.removeItem(key);
+              removed = true;
+            }
+          } catch (_parseErr) {
+            localStorage.removeItem(key);
+          }
         }
-        localStorage.removeItem?.(key);
-        return true;
+        return removed;
       } catch (_err) {
         return false;
       }
@@ -864,48 +870,23 @@
     _clearAllPendingFlushesSync() {
       if (typeof localStorage === 'undefined' || typeof localStorage.removeItem !== 'function') return;
       try {
-        localStorage.removeItem(LEGACY_PENDING_FLUSH_KEY);
         for (const k of this._listPendingFlushKeys()) {
           localStorage.removeItem(k);
         }
       } catch (_err) { /* ignore storage cleanup error */ }
     },
 
-    async replayPendingFlushes() {
+    replayPendingFlushes() {
       if (typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function') {
-        return { replayed: 0, failed: 0 };
+        return Promise.resolve({ replayed: 0, failed: 0 });
       }
-      const runReplay = async () => {
+      if (this._pendingReplayPromise) return this._pendingReplayPromise;
+
+      const run = async () => {
         let replayed = 0;
         let failed = 0;
-
-        // 1) 兼容迁移并清理历史单键 epub_reader_pending_flush_v1
-        try {
-          const legacyRaw = localStorage.getItem(LEGACY_PENDING_FLUSH_KEY);
-          if (legacyRaw) {
-            const legacyMap = JSON.parse(legacyRaw);
-            localStorage.removeItem?.(LEGACY_PENDING_FLUSH_KEY);
-            if (this._isRecord(legacyMap)) {
-              for (const [bookId, entry] of Object.entries(legacyMap)) {
-                const items = Array.isArray(entry?.items) ? entry.items : (this._isRecord(entry?.bundle) ? [{ ...entry.bundle, token: entry.token || null }] : []);
-                if (!items.length) continue;
-                try {
-                  await this.flushSessionBundle(bookId, { items, _noCreateIfMissing: true }, entry.expectedEpoch);
-                  replayed++;
-                } catch (err) {
-                  console.warn('[Storage] replay legacy pending flush failed for', bookId, err);
-                  failed++;
-                }
-              }
-            }
-          }
-        } catch (_legacyErr) {
-          try { localStorage.removeItem?.(LEGACY_PENDING_FLUSH_KEY); } catch (_r) { /* ignore */ }
-        }
-
-        // 2) 回放独立键 epub_pf_<bookId>
+        const entries = [];
         for (const key of this._listPendingFlushKeys()) {
-          const bookId = key.slice(PENDING_FLUSH_KEY_PREFIX.length);
           let entry = null;
           try {
             const raw = localStorage.getItem(key);
@@ -915,30 +896,35 @@
             try { localStorage.removeItem?.(key); } catch (_r) { /* ignore */ }
             continue;
           }
-          if (!this._isRecord(entry) || !this._isRecord(entry.item)) {
-            this.clearPendingFlushSync(bookId);
+          if (!this._isRecord(entry) || !entry.bookId || !this._isRecord(entry.item)) {
+            try { localStorage.removeItem?.(key); } catch (_r) { /* ignore */ }
             continue;
           }
+          entries.push({ key, entry });
+        }
+        entries.sort((a, b) => (Number(a.entry.savedAt) || 0) - (Number(b.entry.savedAt) || 0));
+
+        for (const { key, entry } of entries) {
           try {
             await this.flushSessionBundle(
-              bookId,
-              { items: [entry.item], _noCreateIfMissing: true },
+              entry.bookId,
+              { items: [entry.item] },
               entry.expectedEpoch
             );
-            this.clearPendingFlushSync(bookId, entry.token ?? null);
+            try { localStorage.removeItem?.(key); } catch (_r) { /* ignore */ }
             replayed++;
           } catch (err) {
-            console.warn('[Storage] replayPendingFlushes failed for', bookId, err);
+            console.warn('[Storage] replayPendingFlushes failed for', entry.bookId, err);
             failed++;
           }
         }
         return { replayed, failed };
       };
 
-      if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
-        return navigator.locks.request('epub-replay-pending-flushes', runReplay);
-      }
-      return runReplay();
+      this._pendingReplayPromise = run().finally(() => {
+        this._pendingReplayPromise = null;
+      });
+      return this._pendingReplayPromise;
     },
 
     // ── Highlights ───────────────────────────────────────────────────────────
@@ -1454,7 +1440,7 @@
 
     // ── Internal Transaction & Normalization Helpers ─────────────────────────
 
-    async _mutateBookRecord(bookId, expectedEpoch, mutator, createIfMissing = true) {
+    _mutateBookRecord(bookId, expectedEpoch, mutator, createIfMissing = true) {
       return this._runReadWriteTx(STORES.books, `mutateBook:${bookId}`, async (tx) => {
         const store = tx.objectStore(STORES.books);
         const raw = await _reqToPromise(store.get(bookId));

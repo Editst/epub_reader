@@ -376,7 +376,9 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
 
   test.it('bookMeta / addRecentBook / saveBookIdentity / _normalizeBookRecord 数据保护与边界归一化', async () => {
     assert.equal(await EpubStorage.getBookMeta('non_existent_book'), null);
+    assert.equal(await EpubStorage.flushSessionBundle('non_existent_book', { readingSeconds: 10 }), undefined, '未入库书籍迟到写不得复活僵尸卡');
 
+    await EpubStorage.addRecentBook({ id: 'book_meta_modern', title: '未知书名' });
     await EpubStorage.flushSessionBundle('book_meta_modern', {
       pos: { cfi: 'p:0:12', percentage: 12.3, locator: { legacy: 1 }, observedAt: 1 },
       readingSeconds: 180
@@ -466,12 +468,20 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
         meta0.epoch
       );
       assert.ok(typeof token1 === 'string' && typeof token2 === 'string' && token1 !== token2);
-      assert.equal(EpubStorage.clearPendingFlushSync(bookId, token1), false);
-      assert.equal(store.size, 1);
+      assert.equal(store.size, 2, '每次 savePendingFlushSync 应写独立不可变键 epub_pf_<token>');
 
       const res = await EpubStorage.replayPendingFlushes();
-      assert.equal(res.replayed, 1);
+      assert.equal(res.replayed, 2);
       assert.equal(res.failed, 0);
+      assert.equal(store.size, 0);
+
+      // clearPendingFlushSync(bookId, token) 精准移除对应不可变键
+      const tokA = EpubStorage.savePendingFlushSync(bookId, { readingSeconds: 3 }, meta0.epoch);
+      const tokB = EpubStorage.savePendingFlushSync(bookId, { readingSeconds: 4 }, meta0.epoch);
+      assert.equal(EpubStorage.clearPendingFlushSync(bookId, tokA), true);
+      assert.equal(store.has('epub_pf_' + tokA), false);
+      assert.equal(store.has('epub_pf_' + tokB), true);
+      assert.equal(EpubStorage.clearPendingFlushSync(bookId, tokB), true);
       assert.equal(store.size, 0);
 
       const meta1 = await EpubStorage.getBookMeta(bookId);
@@ -483,6 +493,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
 
   test.it('observedAt 与无 observedAt 时回退 pos.timestamp 均阻止陈旧位置写，但仍累加阅读时长', async () => {
     const id = 'book_observed_at';
+    await EpubStorage.addRecentBook({ id, title: 'Observed' });
     await EpubStorage.savePosition(id, 'p:2:50', 40, 2000);
     await EpubStorage.savePosition(id, 'p:1:10', 10, 1500);
     const meta = await EpubStorage.getBookMeta(id);
@@ -863,6 +874,8 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     process.on('unhandledRejection', onUnhandled);
     try {
       const realDb = await origConnect.call(EpubStorage);
+      EpubStorage._db = null;
+      EpubStorage._dbPromise = null;
       EpubStorage.connect = async () => ({
         objectStoreNames: realDb.objectStoreNames,
         transaction(names, mode) {
@@ -898,6 +911,8 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     } finally {
       process.off('unhandledRejection', onUnhandled);
       EpubStorage.connect = origConnect;
+      EpubStorage._db = null;
+      EpubStorage._dbPromise = null;
     }
   });
 
@@ -1146,7 +1161,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     }
   });
 
-  test.it('savePendingFlushSync 合并连续 speedSample，replayPendingFlushes 按 token 精准清理防误删新写入', async () => {
+  test.it('savePendingFlushSync 独立不可变 WAL 写零读、上限 32 条淘汰孤儿键与多笔安全重放', async () => {
     const store = new Map();
     const origLS = global.localStorage;
     global.localStorage = {
@@ -1159,44 +1174,32 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     try {
       const bookId = 'book_pending_merge';
       await EpubStorage.addRecentBook({ id: bookId, title: 'Merge', filename: 'merge.epub' });
-      EpubStorage.savePendingFlushSync(bookId, {
+      const tok1 = EpubStorage.savePendingFlushSync(bookId, {
         readingSeconds: 20,
         speedSample: { sampledSeconds: 20, sampledProgress: 0.01 }
       });
-      EpubStorage.savePendingFlushSync(bookId, {
+      const tok2 = EpubStorage.savePendingFlushSync(bookId, {
         readingSeconds: 30,
         speedSample: { sampledSeconds: 30, sampledProgress: 0.02 }
       });
+      assert.equal(store.size, 2);
+      assert.ok(store.has('epub_pf_' + tok1) && store.has('epub_pf_' + tok2));
       const res = await EpubStorage.replayPendingFlushes();
-      assert.equal(res.replayed, 1);
+      assert.equal(res.replayed, 2);
       const meta = await EpubStorage.getBookMeta(bookId);
       assert.equal(meta.time, 50);
       assert.equal(meta.speed.sampledSeconds, 50);
       assert.ok(Math.abs(meta.speed.sampledProgress - 0.03) < 1e-9);
 
-      // 验证按 bookId 独立键存储、单条聚合不丢失计数（无 8 槽溢出丢秒），且跨书互不覆盖
-      for (let i = 0; i < 12; i++) {
+      // 写入超过 32 条时自动淘汰最陈旧孤儿键，封顶 32 条
+      for (let i = 0; i < 36; i++) {
         EpubStorage.savePendingFlushSync(bookId, { readingSeconds: 1 });
       }
-      const rawPending = JSON.parse(store.get('epub_pf_' + bookId));
-      assert.equal(rawPending.item.readingSeconds, 12, '同书连续挂起应单条聚合累加阅读秒数不丢秒');
+      assert.equal(store.size, 32, 'WAL 键上限应封顶为 32 条防孤儿堆积');
       await EpubStorage.replayPendingFlushes();
       const metaAfterCap = await EpubStorage.getBookMeta(bookId);
-      assert.equal(metaAfterCap.time, 62);
-      assert.ok(metaAfterCap._appliedFlushTokens.length <= 8, '_appliedFlushTokens 上限应收紧为 8');
-
-      // 兼容一次性排空旧版本残留的单键 epub_reader_pending_flush_v1 { bundle } 格式
-      store.set('epub_reader_pending_flush_v1', JSON.stringify({
-        [bookId]: {
-          bookId,
-          token: 'legacy_tok_1',
-          savedAt: Date.now(),
-          bundle: { readingSeconds: 7 }
-        }
-      }));
-      await EpubStorage.replayPendingFlushes();
-      const metaAfterLegacy = await EpubStorage.getBookMeta(bookId);
-      assert.equal(metaAfterLegacy.time, 69);
+      assert.equal(metaAfterCap.time, 82);
+      assert.ok(metaAfterCap._appliedFlushTokens.length <= 32, '_appliedFlushTokens 上限为 32');
       assert.equal(store.size, 0);
     } finally {
       global.localStorage = origLS;
@@ -1287,6 +1290,14 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       assert.equal(meta1.time, 30, '并发直写与回放不得双倍累加阅读秒数');
       assert.equal(meta1.speed.sampledSeconds, 30, '并发直写与回放不得双倍累加采样秒数');
 
+      // 两次连续 pagehide WAL 与首笔在途 IDB 交错完成：clear(tokA) 不误删 tokB，重放后精确累加 10+15=25
+      const tokA = EpubStorage.savePendingFlushSync(bookId, { readingSeconds: 10 }, 'ep-A');
+      const tokB = EpubStorage.savePendingFlushSync(bookId, { readingSeconds: 15 }, 'ep-A');
+      await EpubStorage.flushSessionBundle(bookId, { readingSeconds: 10, flushToken: tokA }, 'ep-A');
+      EpubStorage.clearPendingFlushSync(bookId, tokA);
+      await EpubStorage.replayPendingFlushes();
+      assert.equal((await EpubStorage.getBookMeta(bookId)).time, 55, '交错 WAL + IDB 后应精确累加 30+10+15=55 零翻倍');
+
       // 较旧 observedAt 的 pending 位置不得覆盖较新位置；不同 epoch 不得串账累加
       EpubStorage.savePendingFlushSync(bookId, {
         pos: { anchor: 'p:2:50', percentage: 50, observedAt: 9000 },
@@ -1299,7 +1310,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       // exportBackupJson 应自动先回放挂起数据且剥离内部 _appliedFlushTokens
       const exported = JSON.parse(await EpubStorage.exportBackupJson());
       const exportedBook = exported.books.find((b) => b.id === bookId);
-      assert.equal(exportedBook.time, 45);
+      assert.equal(exportedBook.time, 70);
       assert.equal(exportedBook.pos.anchor, 'p:2:50');
       assert.equal(exportedBook._appliedFlushTokens, undefined);
 
