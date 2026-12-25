@@ -49,24 +49,10 @@
           }
         }
       });
-
-      this._keydownHandler = (e) => {
-        if (document.querySelector?.('dialog[open]')) return;
-        if (!this.book) return;
-        if (e.key && e.key.toLowerCase() === 't' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
-          if (!Utils.isEditableTarget(e.target)) {
-            e.preventDefault();
-            this.toggle();
-          }
-        }
-      };
-      this._bindGlobalEvents();
     },
 
     _bindGlobalEvents() {
-      if (!this._keydownHandler || this._isKeyDownBound) return;
-      document.addEventListener('keydown', this._keydownHandler);
-      this._isKeyDownBound = true;
+      // 't' 快捷键已统一收口至 ReaderUi.handleKeyNav
     },
 
     mount(context) {

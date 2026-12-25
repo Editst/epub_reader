@@ -124,26 +124,7 @@
       if (e?.persisted) {
         attachDeletionSub();
         persistence.ensureReadingTimer?.();
-        if (state.currentBookId && state.isBookLoaded && typeof EpubStorage.getBookMeta === 'function') {
-          const restoredBookId = state.currentBookId;
-          const restoredEpoch = state.bookEpoch || '';
-          Promise.all([
-            EpubStorage.getBookMeta(restoredBookId).catch(() => undefined),
-            typeof EpubStorage.getPreferences === 'function' ? EpubStorage.getPreferences().catch(() => null) : Promise.resolve(null)
-          ]).then(([freshMeta, freshPrefs]) => {
-            if (freshMeta === null || (freshMeta && restoredEpoch && freshMeta.epoch && freshMeta.epoch !== restoredEpoch)) {
-              if (runtime.discardDeletedBook(restoredBookId)) {
-                ui.showLoadError('这本书已从书架删除。若要继续阅读，请重新导入 EPUB 文件。');
-              }
-              return;
-            }
-            if (freshPrefs && typeof ui.applyExternalPreferences === 'function') {
-              ui.applyExternalPreferences(freshPrefs);
-            }
-          }).catch((err) => {
-            console.warn('[Reader] bfcache pageshow reconcile failed:', err);
-          });
-        }
+        ui.reconcileOnPageShow?.();
       }
     });
 

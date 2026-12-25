@@ -24,7 +24,7 @@ function createStreamBook(chapters, extra = {}) {
 }
 
 test.describe('Search 全文搜索模块', () => {
-  test.it('init 重复调用不叠加顶层监听，unmount 后重新 mount 仍可响应 F 键', () => {
+  test.it('init 重复调用不叠加顶层监听，unmount 后重新 mount 仍可正常切换搜索抽屉', () => {
     const { Search, document } = createSearchHarness();
     const count = (el, type) => (el.listeners.get(type) || []).length;
 
@@ -39,7 +39,7 @@ test.describe('Search 全文搜索模块', () => {
     Search.unmount();
     Search.mount({ book: { toc: [], spine: [] }, renderer: createMockRenderer() });
 
-    document.dispatchEvent('keydown', { key: 'f', target: document.body });
+    Search.togglePanel();
     assert.equal(document.getElementById('search-panel').classList.contains('open'), true);
     Search.unmount();
   });
@@ -281,20 +281,6 @@ test.describe('Search 全文搜索模块', () => {
     assert.match(document.getElementById('search-status').textContent, /1/);
   });
 
-  test.it('<dialog open> 打开期间拦截 F 键，关闭后恢复', () => {
-    const { Search, document } = createSearchHarness();
-    let openDialog = { tagName: 'DIALOG' };
-    document.querySelector = (sel) => (String(sel) === 'dialog[open]' ? openDialog : null);
-    Search.init();
-    Search.mount({ book: { spine: [] }, renderer: createMockRenderer() });
-
-    document.dispatchEvent('keydown', { key: 'f', target: document.body });
-    assert.equal(document.getElementById('search-panel').classList.contains('open'), false);
-
-    openDialog = null;
-    document.dispatchEvent('keydown', { key: 'f', target: document.body });
-    assert.equal(document.getElementById('search-panel').classList.contains('open'), true);
-  });
   test.it('帧预算让步在 5ms 阈值触发且优先调用 scheduler.yield()', async () => {
     let yieldCalls = 0;
     let fakeNow = 0;

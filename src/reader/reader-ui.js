@@ -21,18 +21,12 @@
   const DEFAULT_CUSTOM_TEXT = '#333333';
   const PREF_SCHEMA = Utils.PREF_SCHEMA;
 
-
-
-  // isolated 测试沙箱可能没有全局定时器；浏览器环境始终走 window.setTimeout。
-  function _safeSetTimeout(fn, ms) {
-    if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') return window.setTimeout(fn, ms);
-    return Utils.safeSetTimeout(fn, ms);
-  }
-  function _safeClearTimeout(id) {
+  const _setTimer = (fn, ms) => (typeof window !== 'undefined' && typeof window.setTimeout === 'function' ? window.setTimeout(fn, ms) : setTimeout(fn, ms));
+  const _clearTimer = (id) => {
     if (id === null || id === undefined) return;
     if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') window.clearTimeout(id);
-    else Utils.safeClearTimeout(id);
-  }
+    else clearTimeout(id);
+  };
 
   function createReaderUi({ state, featureHooks = {} }) {
     const _hooks = featureHooks || {};
@@ -377,13 +371,34 @@
     function _syncCustomHostThemeVars(theme) {
       const rootStyle = document.documentElement?.style;
       if (!rootStyle) return;
+      const hostKeys = [
+        '--bg-primary', '--bg-secondary', '--bg-toolbar', '--bg-sidebar', '--bg-tooltip',
+        '--text-primary', '--text-secondary', '--text-muted', '--text-accent', '--accent-btn-bg',
+        '--border-color', '--btn-hover-bg', '--progress-bg', '--toc-active-bg', '--toc-hover-bg',
+        '--reader-bg', '--reader-text'
+      ];
       if (theme === 'custom') {
         const t = getActiveThemeColors('custom');
+        const isDark = luminance(t.bg) < 0.25;
         rootStyle.setProperty?.('--reader-bg', t.bg);
         rootStyle.setProperty?.('--reader-text', t.color);
+        rootStyle.setProperty?.('--bg-primary', isDark ? '#141414' : '#fafaf9');
+        rootStyle.setProperty?.('--bg-secondary', isDark ? '#1f1f1f' : '#f4f4f5');
+        rootStyle.setProperty?.('--bg-toolbar', isDark ? 'rgba(26, 26, 26, 0.92)' : 'rgba(255, 255, 255, 0.92)');
+        rootStyle.setProperty?.('--bg-sidebar', isDark ? '#1a1a1a' : '#ffffff');
+        rootStyle.setProperty?.('--bg-tooltip', isDark ? '#262626' : '#ffffff');
+        rootStyle.setProperty?.('--text-primary', isDark ? '#e8e6e3' : '#1c1917');
+        rootStyle.setProperty?.('--text-secondary', isDark ? '#a39e93' : '#57534e');
+        rootStyle.setProperty?.('--text-muted', isDark ? '#9a948e' : '#6e6a66');
+        rootStyle.setProperty?.('--text-accent', t.accent);
+        rootStyle.setProperty?.('--accent-btn-bg', '#c82342');
+        rootStyle.setProperty?.('--border-color', isDark ? 'rgba(232, 230, 227, 0.1)' : 'rgba(28, 25, 23, 0.1)');
+        rootStyle.setProperty?.('--btn-hover-bg', isDark ? 'rgba(232, 230, 227, 0.08)' : 'rgba(28, 25, 23, 0.06)');
+        rootStyle.setProperty?.('--progress-bg', isDark ? 'rgba(232, 230, 227, 0.1)' : 'rgba(28, 25, 23, 0.08)');
+        rootStyle.setProperty?.('--toc-active-bg', isDark ? 'rgba(255, 107, 129, 0.14)' : 'rgba(200, 35, 66, 0.1)');
+        rootStyle.setProperty?.('--toc-hover-bg', isDark ? 'rgba(232, 230, 227, 0.06)' : 'rgba(28, 25, 23, 0.04)');
       } else {
-        rootStyle.removeProperty?.('--reader-bg');
-        rootStyle.removeProperty?.('--reader-text');
+        for (const k of hostKeys) rootStyle.removeProperty?.(k);
       }
     }
 
@@ -427,11 +442,11 @@
     function cancelReflow() {
       state.isResizing = false;
       if (_resizeTimer !== null) {
-        _safeClearTimeout(_resizeTimer);
+        _clearTimer(_resizeTimer);
         _resizeTimer = null;
       }
       if (_typographyDebounceTimer !== null) {
-        _safeClearTimeout(_typographyDebounceTimer);
+        _clearTimer(_typographyDebounceTimer);
         _typographyDebounceTimer = null;
       }
     }
@@ -547,6 +562,18 @@
             else runtime.next();
           }
           break;
+        case 't':
+          if (!e.repeat && !e.ctrlKey && !e.metaKey) {
+            e.preventDefault();
+            _hooks.toggleToc?.();
+          }
+          break;
+        case 'f':
+          if (!e.repeat && !e.ctrlKey && !e.metaKey) {
+            e.preventDefault();
+            _hooks.toggleSearch?.();
+          }
+          break;
         case 'o':
           if (!e.repeat && !e.ctrlKey && !e.metaKey) dom.fileInput && dom.fileInput.click(); break;
         case 's':
@@ -618,32 +645,35 @@
 
     // ── Event Binding ─────────────────────────────────────────────────────────
 
+    let _lastWheelNavAt = 0;
+    function _handleWheelNav(e) {
+      if (!state.isBookLoaded || !state.renderer) return false;
+      if (state.prefs.layout === 'scrolled') return false;
+      e?.preventDefault?.();
+      if (!_runtime) return false;
+      const deltaX = Number(e?.deltaX) || 0;
+      const deltaY = Number(e?.deltaY) || 0;
+      const absX = Math.abs(deltaX);
+      const absY = Math.abs(deltaY);
+      if (Math.max(absX, absY) < 8) return false;
+      const now = Date.now();
+      if (now - _lastWheelNavAt < 180) return false;
+      _lastWheelNavAt = now;
+      const isVert = state.book?.metadata?.writingMode === 'vertical-rl' ||
+        state.book?.writingMode === 'vertical-rl';
+      const forward = absY >= absX
+        ? deltaY > 0
+        : (isVert ? deltaX < 0 : deltaX > 0);
+      if (forward) _runtime.next();
+      else _runtime.prev();
+      return true;
+    }
+
     function bindNavigation() {
       _listen(dom.btnPrev, 'click', () => _runtime && _runtime.prev());
       _listen(dom.btnNext, 'click', () => _runtime && _runtime.next());
 
-      let lastOuterWheelNavAt = 0;
-      _listen(dom.readerMain, 'wheel', (e) => {
-        if (!state.isBookLoaded || !state.renderer) return;
-        if (state.prefs.layout === 'scrolled') return;
-        e.preventDefault();
-        if (!_runtime) return;
-        const deltaX = Number(e.deltaX) || 0;
-        const deltaY = Number(e.deltaY) || 0;
-        const absX = Math.abs(deltaX);
-        const absY = Math.abs(deltaY);
-        if (Math.max(absX, absY) < 8) return;
-        const now = Date.now();
-        if (now - lastOuterWheelNavAt < 180) return;
-        lastOuterWheelNavAt = now;
-        const isVert = state.book?.metadata?.writingMode === 'vertical-rl' ||
-          state.book?.writingMode === 'vertical-rl';
-        const forward = absY >= absX
-          ? deltaY > 0
-          : (isVert ? deltaX < 0 : deltaX > 0);
-        if (forward) _runtime.next();
-        else _runtime.prev();
-      }, { passive: false });
+      _listen(dom.readerMain, 'wheel', (e) => _handleWheelNav(e), { passive: false });
 
       _listen(dom.readerMain, 'click', () => ensureFocus());
 
@@ -739,9 +769,9 @@
     // 无需过时异步重排锁拦截 relocated 事件，直接透传以保障测速抗重排污染。
     function _scheduleTypographyReflow() {
       if (_typographyDebounceTimer !== null) {
-        _safeClearTimeout(_typographyDebounceTimer);
+        _clearTimer(_typographyDebounceTimer);
       }
-      _typographyDebounceTimer = _safeSetTimeout(() => {
+      _typographyDebounceTimer = _setTimer(() => {
         _typographyDebounceTimer = null;
         _applyTypographyToRenderer();
       }, TYPOGRAPHY_REFLOW_DEBOUNCE_MS);
@@ -749,7 +779,7 @@
 
     function _flushTypographyReflow() {
       if (_typographyDebounceTimer !== null) {
-        _safeClearTimeout(_typographyDebounceTimer);
+        _clearTimer(_typographyDebounceTimer);
         _typographyDebounceTimer = null;
         _applyTypographyToRenderer();
       }
@@ -758,7 +788,7 @@
     function _applyImmediateTypography(key, val) {
       state.prefs[key] = val;
       if (_typographyDebounceTimer !== null) {
-        _safeClearTimeout(_typographyDebounceTimer);
+        _clearTimer(_typographyDebounceTimer);
         _typographyDebounceTimer = null;
       }
       _applyTypographyToRenderer();
@@ -867,8 +897,8 @@
       _listen(window, 'resize', () => {
         if (!state.renderer || !state.isBookLoaded) return;
         state.isResizing = true;
-        if (_resizeTimer !== null) _safeClearTimeout(_resizeTimer);
-        const resizeTimer = _safeSetTimeout(() => {
+        if (_resizeTimer !== null) _clearTimer(_resizeTimer);
+        const resizeTimer = _setTimer(() => {
           if (_resizeTimer === resizeTimer) _resizeTimer = null;
           state.isResizing = false;
           try {
@@ -1038,11 +1068,11 @@
 
     function unmount() {
       if (_resizeTimer !== null) {
-        _safeClearTimeout(_resizeTimer);
+        _clearTimer(_resizeTimer);
         _resizeTimer = null;
       }
       if (_typographyDebounceTimer !== null) {
-        _safeClearTimeout(_typographyDebounceTimer);
+        _clearTimer(_typographyDebounceTimer);
         _typographyDebounceTimer = null;
       }
       while (_cleanups.length > 0) {
@@ -1086,6 +1116,26 @@
       getViewerContainer: () => dom.viewerContainer || null,
       ensureFocus,
       handleKeyNav: (e) => _handleKeyNav(e, _runtime),
+      handleWheelNav: (e) => _handleWheelNav(e),
+      reconcileOnPageShow: () => {
+        if (!state.currentBookId || !state.isBookLoaded || typeof EpubStorage?.getBookMeta !== 'function') return;
+        const restoredBookId = state.currentBookId;
+        const restoredEpoch = state.bookEpoch || '';
+        Promise.all([
+          EpubStorage.getBookMeta(restoredBookId).catch(() => undefined),
+          typeof EpubStorage.getPreferences === 'function' ? EpubStorage.getPreferences().catch(() => null) : Promise.resolve(null)
+        ]).then(([freshMeta, freshPrefs]) => {
+          if (freshMeta === null || (freshMeta && restoredEpoch && freshMeta.epoch && freshMeta.epoch !== restoredEpoch)) {
+            if (_runtime?.discardDeletedBook?.(restoredBookId)) {
+              showLoadError('这本书已从书架删除。若要继续阅读，请重新导入 EPUB 文件。');
+            }
+            return;
+          }
+          if (freshPrefs) _applyExternalPreferences(freshPrefs);
+        }).catch((err) => {
+          console.warn('[ReaderUi] bfcache pageshow reconcile failed:', err);
+        });
+      },
       hasAnyPanelOpen,
       closeAllPanels,
       openExclusivePanel,

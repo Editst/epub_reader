@@ -61,6 +61,7 @@
 
       this._onMouseMove = (e) => {
         if (!this.isDragging) return;
+        if (e.pointerId !== undefined && this._pendingPointerId !== null && e.pointerId !== this._pendingPointerId) return;
         const moved = Math.hypot((e.clientX || 0) - dragStartX, (e.clientY || 0) - dragStartY);
         if (moved > 4) {
           this._suppressNextClick = true;
@@ -78,7 +79,8 @@
         this.applyTransform();
       };
 
-      this._onMouseUp = () => {
+      this._onMouseUp = (e) => {
+        if (e && e.pointerId !== undefined && this._pendingPointerId !== null && e.pointerId !== this._pendingPointerId) return;
         this._stopDragging();
       };
 
@@ -86,6 +88,7 @@
 
       const startDrag = (e) => {
         if (e.button !== 0) return;
+        if (this.isDragging && this._pendingPointerId !== null && e.pointerId !== undefined && e.pointerId !== this._pendingPointerId) return;
         this.isDragging = true;
         dragStartX = e.clientX || 0;
         dragStartY = e.clientY || 0;
@@ -223,7 +226,14 @@
 
     zoom(delta, clientX, clientY) {
       const oldScale = this.scale;
-      const newScale = Math.max(ZOOM_MIN_SCALE, Math.min(ZOOM_MAX_SCALE, oldScale + delta));
+      let nextScale;
+      if (Math.abs(delta) > 5) {
+        nextScale = delta > 0 ? ZOOM_MAX_SCALE : ZOOM_MIN_SCALE;
+      } else {
+        const factor = delta >= 0 ? (1 + delta) : (1 / (1 + Math.abs(delta)));
+        nextScale = oldScale * factor;
+      }
+      const newScale = Math.round(Math.max(ZOOM_MIN_SCALE, Math.min(ZOOM_MAX_SCALE, nextScale)) * 1000) / 1000;
       if (newScale === oldScale) return;
       if (
         Number.isFinite(clientX) && Number.isFinite(clientY) &&

@@ -22,7 +22,7 @@ test.describe('Utils 基础工具函数与 DOM 原语', () => {
     assert.equal(Utils.escapeHtml('hello'), 'hello');
   });
 
-  test.it('Utils.formatRemoveBookConfirm 与 formatClearShelfConfirm 文案完整', () => {
+  test.it('Utils.formatRemoveBookConfirm 文案完整', () => {
     const removeMsg = Utils.formatRemoveBookConfirm('测试书籍');
     assert.ok(removeMsg.includes('测试书籍'));
     assert.ok(removeMsg.includes('永久删除'));
@@ -31,11 +31,6 @@ test.describe('Utils 基础工具函数与 DOM 原语', () => {
     assert.ok(removeMsg.includes('本地文件缓存'));
     assert.ok(removeMsg.includes('不可恢复，建议先导出笔记'));
     assert.ok(Utils.formatRemoveBookConfirm().includes('未命名书籍'));
-
-    const clearMsg = Utils.formatClearShelfConfirm();
-    assert.ok(clearMsg.includes('确定要清空书架吗'));
-    assert.ok(clearMsg.includes('本地文件缓存'));
-    assert.ok(clearMsg.includes('不可恢复，建议先导出笔记'));
   });
 
   test.it('Utils.formatDate 与 formatDateTime 覆盖相对分钟/小时/天/兜底与绝对日期', () => {
@@ -64,37 +59,22 @@ test.describe('Utils 基础工具函数与 DOM 原语', () => {
     assert.equal(Utils.formatDateTime(timestamp), expected);
   });
 
-  test.it('Utils.formatDuration 与 formatMinutes 格式化与极端脏输入防御', () => {
+  test.it('Utils.formatDuration 秒/分钟双模式格式化与极端脏输入防御', () => {
     assert.equal(Utils.formatDuration(59), '59秒');
     assert.equal(Utils.formatDuration(60), '1分钟');
     assert.equal(Utils.formatDuration(90), '1分钟');
     assert.equal(Utils.formatDuration(3660), '1小时1分');
     assert.equal(Utils.formatDuration(7200), '2小时');
-    assert.equal(Utils.formatMinutes(45), '45分钟');
-    assert.equal(Utils.formatMinutes(60), '1小时');
-    assert.equal(Utils.formatMinutes(90), '1小时30分钟');
-    assert.equal(Utils.formatMinutes(1.4), '1分钟');
+    assert.equal(Utils.formatDuration(45, true), '45分钟');
+    assert.equal(Utils.formatDuration(60, true), '1小时');
+    assert.equal(Utils.formatDuration(90, true), '1小时30分钟');
+    assert.equal(Utils.formatDuration(1.4, true), '1分钟');
 
     const dirtyInputs = [0, -10, -999, null, undefined, NaN, Infinity, 'not-a-number', {}, [], true, false, Symbol('test')];
     for (const input of dirtyInputs) {
       assert.equal(Utils.formatDuration(input), '0秒');
-      assert.equal(Utils.formatMinutes(input), '0分钟');
+      assert.equal(Utils.formatDuration(input, true), '0分钟');
     }
-  });
-
-  test.it('Utils.safeWrite 统一收口同步异常与异步拒绝', async () => {
-    const originalWarn = console.warn;
-    const warnings = [];
-    console.warn = (...args) => warnings.push(args);
-    try {
-      assert.equal(await Utils.safeWrite(() => 42, '[Test] write failed:'), 42);
-      assert.equal(await Utils.safeWrite(() => { throw new Error('sync'); }, '[Test] write failed:'), undefined);
-      assert.equal(await Utils.safeWrite(() => Promise.reject(new Error('async')), '[Test] write failed:'), undefined);
-    } finally {
-      console.warn = originalWarn;
-    }
-    assert.equal(warnings.length, 2);
-    assert.equal(warnings[0][0], '[Test] write failed:');
   });
 
   test.it('Utils.isEditableTarget 识别表单/富文本并支持回退 document.activeElement', () => {
@@ -312,10 +292,12 @@ test.describe('Utils 基础工具函数与 DOM 原语', () => {
 });
 
 test.describe('Utils 业务逻辑 (速度模型与 ETA)', () => {
-  test.it('countReadingUnits: 按混合语言口径统计正文单位', () => {
+  test.it('countReadingUnits: 按混合语言口径统计正文单位，含拉丁扩展/西里尔快路径与连字符/小数规则', () => {
     assert.equal(Utils.countReadingUnits('中文 ABC 123'), 4);
     assert.equal(Utils.countReadingUnits('日本語かなカナ한글'), 9);
     assert.equal(Utils.countReadingUnits("cafe\u0301 don't"), 2);
+    assert.equal(Utils.countReadingUnits('café naïve résumé Привет мир'), 5);
+    assert.equal(Utils.countReadingUnits('well-known state-of-the-art 3.14 100.5'), 4);
     assert.equal(Utils.countReadingUnits('，。！？ --'), 0);
     assert.equal(Utils.countReadingUnits(null), 0);
     assert.equal(Utils.countReadingUnits('第1章 核心概念与实践 (Chapter 2: Testing)'), 13);

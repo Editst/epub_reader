@@ -370,13 +370,10 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
     assert.ok(fetchCount > beforeDebounce);
   });
 
-  test.it('标注筛选（all/highlight/note）与时间排序（desc/asc）真实过滤并重排列表，支持未淘汰标注定位跳转', async () => {
+  test.it('标注筛选（all/highlight/note）与时间排序（desc/asc）真实过滤并重排列表，支持未淘汰标注定位跳转与单卡同步刷新', async () => {
     const mockStorage = {
       async getShelfSnapshot() {
-        return [{ id: 'b-active', title: '在库之书', filename: 'active.epub', hasFile: true }];
-      },
-      async getBookMetaBatch(ids) {
-        return ids.includes('b-orphan') ? { 'b-orphan': { id: 'b-orphan', title: '批查补齐书名', author: '作者X' } } : {};
+        return [{ id: 'b-active', title: '在库之书', filename: 'active.epub', hasFile: true, lastOpened: 500 }];
       },
       async getAllHighlights() {
         return {
@@ -385,7 +382,7 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
             { id: 'note-mid', cfi: 'r:0:6:9', text: '纯笔记摘录', color: 'transparent', note: '笔记心得', timestamp: 200 }
           ],
           'b-orphan': [
-            { id: 'hl-late', cfi: 'r:0:10:15', text: '新批查高亮', color: '#a5d6a7', note: '', timestamp: 300 }
+            { id: 'hl-late', cfi: 'r:0:10:15', text: '无元数据兜底高亮', color: '#a5d6a7', note: '', timestamp: 300 }
           ]
         };
       }
@@ -398,11 +395,11 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
     tabAnnotations.click();
     await flushAsync();
 
-    // 默认 all + desc: [300, 200, 100] 且 orphan 书名通过 getBookMetaBatch 补齐
+    // 默认 all + desc: [300, 200, 100]，已移除冗余 getBookMetaBatch 后 orphan 回退未知书籍
     let items = annotationsContainer.querySelectorAll('.annotation-item');
     assert.equal(items.length, 3);
     assert.equal(items[0].dataset.hlId, 'hl-late');
-    assert.ok(items[0].textContent.includes('批查补齐书名'));
+    assert.ok(items[0].textContent.includes('未知书籍'));
     assert.equal(items[1].dataset.hlId, 'note-mid');
     assert.equal(items[2].dataset.hlId, 'hl-early');
 
@@ -819,5 +816,38 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
     });
     await flushAsync();
     assert.ok(document.getElementById('app-toast-container').textContent.includes('备份恢复失败'));
+  });
+
+  test.it('Cycle 3 回归：{ type: "shelf", bookId } 广播就地刷新单卡不销毁已有书卡与封面', async () => {
+    let shelfTime = 60;
+    let snapCalls = 0;
+    const mockStorage = {
+      async getShelfSnapshot() {
+        snapCalls++;
+        return [
+          { id: 'b-keep-1', title: 'Keep1', hasFile: true, lastOpened: 200, time: shelfTime, pos: { percentage: 10 } },
+          { id: 'b-keep-2', title: 'Keep2', hasFile: true, lastOpened: 100, time: 30, pos: { percentage: 5 } }
+        ];
+      },
+      async getBookMeta(id) {
+        if (id !== 'b-keep-1') return null;
+        return { id: 'b-keep-1', title: 'Keep1', hasFile: true, lastOpened: 200, time: shelfTime, pos: { percentage: 25 } };
+      },
+      async getCover() { return new Blob(['c']); }
+    };
+    const { clock, booksContainer, triggerSync, dispatchReady, revokedUrls } = loadHomeInSandbox({ mockStorage });
+    await dispatchReady();
+    const firstCardNode = booksContainer.children[0];
+    const snapAfterInit = snapCalls;
+
+    shelfTime = 180;
+    triggerSync({ type: 'shelf', bookId: 'b-keep-1' });
+    await clock.advance(100);
+    await flushAsync();
+
+    assert.equal(booksContainer.children[0], firstCardNode, '单卡刷新应复用原 DOM 节点而非销毁重建');
+    assert.equal(snapCalls, snapAfterInit, '单卡 shelf 更新不应重扫整表 getShelfSnapshot');
+    assert.equal(revokedUrls.length, 0, '单卡更新不得误撤销既有卡片封面 URL');
+    assert.ok(firstCardNode.textContent.includes('3分钟') && firstCardNode.textContent.includes('25.0%'));
   });
 });

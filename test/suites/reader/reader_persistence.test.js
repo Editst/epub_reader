@@ -120,7 +120,7 @@ test.describe('ReaderPersistence', () => {
     });
   });
 
-  test.it('schedulePositionSave 切书/换代后忽略旧防抖，flushPositionSave 取消防抖并立即落盘', async () => {
+  test.it('schedulePositionSave 切书/换代后忽略旧防抖，flushSessionBundle 取消防抖并立即落盘', async () => {
     const { document, state, persistence } = createHarness();
     global.document = document;
 
@@ -131,6 +131,11 @@ test.describe('ReaderPersistence', () => {
     const writes = [];
     EpubStorage.savePosition = async (bookId, anchor, percent, observedAt, epoch) => {
       writes.push({ bookId, anchor, percent, observedAt, epoch });
+    };
+    const bundleWrites = [];
+    EpubStorage.flushSessionBundle = async (bookId, bundle, epoch) => {
+      bundleWrites.push({ bookId, bundle, epoch });
+      return {};
     };
 
     state.currentStableAnchor = 'p:1:50';
@@ -147,22 +152,22 @@ test.describe('ReaderPersistence', () => {
     state.currentStableAnchor = 'p:2:99';
     state.lastPercent = 66.0;
     persistence.schedulePositionSave('book-2', 'p:2:99', 66.0, 6666, 'epoch-2');
-    await persistence.flushPositionSave();
+    await persistence.flushSessionBundle('book-2');
 
-    assert.equal(writes.length, 1);
-    assert.equal(writes[0].bookId, 'book-2');
-    assert.equal(writes[0].anchor, 'p:2:99');
-    assert.equal(writes[0].epoch, 'epoch-2');
+    assert.equal(bundleWrites.length, 1);
+    assert.equal(bundleWrites[0].bookId, 'book-2');
+    assert.equal(bundleWrites[0].bundle.pos.anchor, 'p:2:99');
+    assert.equal(bundleWrites[0].epoch, 'epoch-2');
   });
 
   test.it('schedulePositionSave 保存失败只记录告警，不留下 rejected promise', async () => {
     const { document, state, persistence } = createHarness();
     global.document = document;
-    EpubStorage.savePosition = async () => { throw new Error('disk failure'); };
+    EpubStorage.flushSessionBundle = async () => { throw new Error('disk failure'); };
 
     state.currentStableAnchor = 'p:0:1';
     state.lastPercent = 1.0;
-    await persistence.flushPositionSave();
+    await persistence.flushSessionBundle();
     assert.ok(state.lastPositionSave);
   });
 
@@ -230,10 +235,10 @@ test.describe('ReaderPersistence', () => {
     global.Bookmarks = { async isBookmarked() { return false; } };
     state.renderer.countUnitsInRange = (_s, a, b) => Math.max(0, b - a);
 
-    const speedWrites = [];
-    EpubStorage.addReadingSpeedSample = async (_id, sample, epoch) => {
-      speedWrites.push({ sample, epoch });
-      return { samples: sample.samples || [] };
+    const bundles = [];
+    EpubStorage.flushSessionBundle = async (_id, bundle, epoch) => {
+      bundles.push({ bundle, epoch });
+      return { speed: bundle.speedSample || { samples: [] } };
     };
 
     persistence.onRelocated({ anchor: 'p:0:100', spineIndex: 0, offset: 100, href: 'ch1.xhtml', percentage: 10, turnType: 'init' });
@@ -254,10 +259,10 @@ test.describe('ReaderPersistence', () => {
     assert.equal(state.sessionStart.offset, 500);
     assert.equal(state.sessionStart.activeSeconds, 0);
 
-    await persistence.flushSpeedSession(0.5);
-    assert.equal(speedWrites.length, 1);
-    assert.equal(speedWrites[0].epoch, 'epoch-1');
-    assert.deepEqual(speedWrites[0].sample.samples, [{ units: 250, seconds: 30 }]);
+    await persistence.flushSessionBundle(state.currentBookId, { nextStartProgress: 0.5 });
+    assert.equal(bundles.length, 1);
+    assert.equal(bundles[0].epoch, 'epoch-1');
+    assert.deepEqual(bundles[0].bundle.speedSample.samples, [{ units: 250, seconds: 30 }]);
   });
 
   test.it('挂机 300s 但 activeSeconds 仍为 0 时不产出速度样本', async () => {
@@ -477,12 +482,12 @@ test.describe('ReaderPersistence', () => {
     assert.match(uiCalls.statsTexts[0], /阅读速度:\s*--/);
   });
 
-  test.it('flushPositionSave 在锚点为空时安全跳过不写库', async () => {
+  test.it('flushSessionBundle 在锚点与待刷时长/样本均为空时安全跳过不写库', async () => {
     const { state, persistence } = createHarness();
     state.currentStableAnchor = '';
     let writes = 0;
-    EpubStorage.savePosition = async () => { writes++; };
-    await persistence.flushPositionSave();
+    EpubStorage.flushSessionBundle = async () => { writes++; return {}; };
+    await persistence.flushSessionBundle();
     assert.equal(writes, 0);
   });
 
@@ -605,35 +610,39 @@ test.describe('ReaderPersistence', () => {
     global.TOC = { setActiveCalls: [], setActive(h) { this.setActiveCalls.push(h); } };
     global.Bookmarks = { async isBookmarked() { return true; } };
 
-    const savedArgs = [];
-    EpubStorage.savePosition = async (bookId, anchor, percent) => {
-      savedArgs.push({ bookId, anchor, percent });
+    const origFlushBundle = EpubStorage.flushSessionBundle;
+    const savedBundles = [];
+    EpubStorage.flushSessionBundle = async (bookId, bundle, epoch) => {
+      savedBundles.push({ bookId, bundle, epoch });
     };
 
-    persistence.onRelocated({
-      anchor: 'p:3:10',
-      spineIndex: 3,
-      offset: 10,
-      href: 'chapter3.xhtml',
-      percentage: 42.0
-    });
+    try {
+      persistence.onRelocated({
+        anchor: 'p:3:10',
+        spineIndex: 3,
+        offset: 10,
+        href: 'chapter3.xhtml',
+        percentage: 42.0
+      });
 
-    assert.equal(state.currentStableAnchor, 'p:4:800', '位置恢复期不得覆写已有稳定锚点');
-    assert.equal(state.lastPercent, 42.0);
-    assert.equal(state.lastProgress, 0.42);
-    assert.equal(uiCalls.progress.at(-1), 42.0);
-    await new Promise((r) => setImmediate(r));
-    assert.equal(savedArgs.length, 0);
-    assert.equal(uiCalls.chapterTitles.at(-1), '第三章');
-    assert.equal(uiCalls.bookmarkStates.at(-1), true);
+      assert.equal(state.currentStableAnchor, 'p:4:800', '位置恢复期不得覆写已有稳定锚点');
+      assert.equal(state.lastPercent, 42.0);
+      assert.equal(state.lastProgress, 0.42);
+      assert.equal(uiCalls.progress.at(-1), 42.0);
+      await new Promise((r) => setImmediate(r));
+      assert.equal(savedBundles.length, 0);
+      assert.equal(uiCalls.chapterTitles.at(-1), '第三章');
+      assert.equal(uiCalls.bookmarkStates.at(-1), true);
 
-    state.isRestoringPosition = false;
-    await persistence.flushPositionSave();
-    assert.deepEqual(savedArgs, [{
-      bookId: 'book-restore-flush',
-      anchor: 'p:4:800',
-      percent: 42
-    }]);
+      state.isRestoringPosition = false;
+      await persistence.flushSessionBundle();
+      assert.equal(savedBundles.length, 1);
+      assert.equal(savedBundles[0].bookId, 'book-restore-flush');
+      assert.equal(savedBundles[0].bundle.pos.anchor, 'p:4:800');
+      assert.equal(savedBundles[0].bundle.pos.percentage, 42);
+    } finally {
+      EpubStorage.flushSessionBundle = origFlushBundle;
+    }
   });
 
   test.it('30s 定期刷盘：图文短页(<40字)结转继续累计，达标后沉淀窗口样本且写失败回滚不丢样本与秒数', async () => {
@@ -856,20 +865,23 @@ test.describe('ReaderPersistence', () => {
       await new Promise((r) => setImmediate(r));
       assert.ok(uiCalls.statsTexts.at(-1).includes('字/分钟'), '30s 刷盘拿到新速度样本后应立即刷新统计展示');
 
-      // flushSpeedSession 落盘后也立即刷新统计
-      EpubStorage.addReadingSpeedSample = async () => ({
-        sampledSeconds: 0,
-        sampledProgress: 0,
-        contentUnitCount: 6000,
-        contentUnitVersion: 1,
-        samples: [{ units: 300, seconds: 30 }]
-      });
-      state.sessionStart = { spineIndex: 0, offset: 290, progress: 0.05, timestamp: fakeNow, activeSeconds: 30, carriedUnits: 0 };
-      persistence.onRelocated({ anchor: 'p:0:590', spineIndex: 0, offset: 590, href: 'ch1.xhtml', percentage: 10, turnType: 'sequential' });
-      const beforeCount = uiCalls.statsTexts.length;
-      await persistence.flushSpeedSession(0.10);
-      assert.ok(uiCalls.statsTexts.length > beforeCount, 'flushSpeedSession 完成后应刷新统计');
-      assert.match(uiCalls.statsTexts.at(-1), /600字\/分钟/);
+    assert.equal(persistence.flushPositionSave, undefined, '旧单独 flushPositionSave 应下线');
+    assert.equal(persistence.flushReadingTime, undefined, '旧单独 flushReadingTime 应下线');
+    assert.equal(persistence.flushSpeedSession, undefined, '旧单独 flushSpeedSession 应下线');
+    assert.match(uiCalls.statsTexts.at(-1), /600字\/分钟/);
+
+    // 滚动模式下每 1~2s (<3s) 的分步滚轮累计达到 3s 时正确入窗结算，不丢弃后续片段
+    state.prefs.layout = 'scrolled';
+    state.cachedSpeed = { sampledSeconds: 0, sampledProgress: 0, contentUnitCount: 6000, contentUnitVersion: 1, samples: [] };
+    persistence.onRelocated({ anchor: 'p:0:0', spineIndex: 0, offset: 0, href: 'ch1.xhtml', percentage: 0, turnType: 'init' });
+    state.sessionStart.activeSeconds = 1.5;
+    persistence.onRelocated({ anchor: 'p:0:45', spineIndex: 0, offset: 45, href: 'ch1.xhtml', percentage: 1, turnType: 'sequential' });
+    assert.equal(state.cachedSpeed.samples.length, 0, '不足 3s 先累计进 carriedUnits 不急着清算');
+    assert.equal(state.sessionStart.carriedUnits, 45);
+    state.sessionStart.activeSeconds = 9.0;
+    persistence.onRelocated({ anchor: 'p:0:90', spineIndex: 0, offset: 90, href: 'ch1.xhtml', percentage: 2, turnType: 'sequential' });
+    assert.equal(state.cachedSpeed.samples.length, 1, '累计达 3s 且速率合理时完整合并入窗');
+    assert.deepEqual(state.cachedSpeed.samples[0], { units: 90, seconds: 9 });
     } finally {
       persistence.unmount();
       Date.now = origNow;

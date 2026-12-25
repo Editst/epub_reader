@@ -646,4 +646,52 @@ test.describe('ReaderUi 界面与交互模块', () => {
     assert.deepEqual(setThemeCalls, [], '书架切换深浅主题不得触发阅读器主题重绘');
     ui.unmount();
   });
+
+  test.it('Cycle 3 回归：handleKeyNav 收口 t/f 快捷键含 !e.repeat，custom 深色推导宿主栏变量', () => {
+    let tocToggles = 0;
+    let searchToggles = 0;
+    const { ReaderUi, document } = createReaderUiHarness();
+    const state = {
+      prefs: { theme: 'custom', customBg: '#121318', customText: '#e5e7eb', fontSize: 18, lineHeight: 1.8, fontFamily: '' },
+      isBookLoaded: true,
+      renderer: createMockRenderer(),
+      book: { toc: [] }
+    };
+    const ui = ReaderUi.createReaderUi({
+      state,
+      featureHooks: {
+        toggleToc: () => { tocToggles++; },
+        toggleSearch: () => { searchToggles++; }
+      }
+    });
+    ui.bindRuntime({}, {});
+    ui.applyTheme('custom', false);
+    assert.equal(document.documentElement.style.getPropertyValue('--bg-primary'), '#141414', '深色 customBg 应派生暗色宿主面板变量');
+    assert.equal(document.documentElement.style.getPropertyValue('--text-primary'), '#e8e6e3');
+
+    ui.applyTheme('light', false);
+    assert.equal(document.documentElement.style.getPropertyValue('--bg-primary'), '', '切回内建主题应清除 custom 宿主派生变量');
+
+    const mkKey = (key, repeat = false) => ({ key, repeat, preventDefault() {}, stopImmediatePropagation() {} });
+    ui.handleKeyNav(mkKey('t', false));
+    ui.handleKeyNav(mkKey('t', true));
+    ui.handleKeyNav(mkKey('f', false));
+    ui.handleKeyNav(mkKey('f', true));
+    assert.equal(tocToggles, 1, '长按 t repeat 帧不得抖动重复切换目录');
+    assert.equal(searchToggles, 1, '长按 f repeat 帧不得抖动重复切换搜索抽屉');
+
+    let openDialog = { tagName: 'DIALOG' };
+    document.querySelector = (sel) => (String(sel) === 'dialog[open]' ? openDialog : null);
+    ui.handleKeyNav(mkKey('t', false));
+    ui.handleKeyNav(mkKey('f', false));
+    assert.equal(tocToggles, 1, '<dialog open> 打开期间应拦截 T 键');
+    assert.equal(searchToggles, 1, '<dialog open> 打开期间应拦截 F 键');
+
+    openDialog = null;
+    ui.handleKeyNav(mkKey('t', false));
+    ui.handleKeyNav(mkKey('f', false));
+    assert.equal(tocToggles, 2);
+    assert.equal(searchToggles, 2);
+    ui.unmount();
+  });
 });

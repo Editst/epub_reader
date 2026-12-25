@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { buildZip } = require('../../fixtures/epub_fixtures');
-const { flushAsync, withPatchedGlobals } = require('../../helpers/browser_env');
+const { flushAsync, withPatchedGlobals, seedBookRecord } = require('../../helpers/browser_env');
 
 function makeFileFromBuffer(fileBuf, fileName = 'test.epub', opts = {}) {
   return {
@@ -374,11 +374,11 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     }
   });
 
-  test.it('bookMeta / addRecentBook / saveBookIdentity / _normalizeBookRecord 数据保护与边界归一化', async () => {
+  test.it('bookMeta / recordBookOpened / _normalizeBookRecord 数据保护与边界归一化', async () => {
     assert.equal(await EpubStorage.getBookMeta('non_existent_book'), null);
     assert.equal(await EpubStorage.flushSessionBundle('non_existent_book', { readingSeconds: 10 }), undefined, '未入库书籍迟到写不得复活僵尸卡');
 
-    await EpubStorage.addRecentBook({ id: 'book_meta_modern', title: '未知书名' });
+    await seedBookRecord(EpubStorage, { id: 'book_meta_modern', title: '未知书名' });
     await EpubStorage.flushSessionBundle('book_meta_modern', {
       pos: { cfi: 'p:0:12', percentage: 12.3, locator: { legacy: 1 }, observedAt: 1 },
       readingSeconds: 180
@@ -396,7 +396,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       contentUnitVersion: 0
     });
 
-    // recordBookOpened 不覆盖 pos/time/speed
+    // recordBookOpened 不覆盖 pos/time/speed，且文件名派生标题不覆写已有真实书名
     await EpubStorage.saveReadingSpeed('book_meta_modern', { sampledSeconds: 120, sampledProgress: 0.1 });
     await EpubStorage.recordBookOpened('book_meta_modern', { title: '真实书名', author: '真实作者' });
     const identityMeta = await EpubStorage.getBookMeta('book_meta_modern');
@@ -405,12 +405,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     assert.equal(identityMeta.pos.anchor, 'p:0:12');
     assert.equal(identityMeta.time, 180);
 
-    // addRecentBook 传入文件名派生标题时不得覆写已有真实书名
-    await EpubStorage.addRecentBook({
-      id: 'book_meta_modern',
-      title: 'raw-filename',
-      filename: 'raw-filename.epub'
-    });
+    await EpubStorage.recordBookOpened('book_meta_modern', { title: '' });
     assert.equal((await EpubStorage.getBookMeta('book_meta_modern')).title, '真实书名');
 
     // 直接写入脏记录，验证 _normalizeBookRecord 与 getShelfSnapshot 清洗/过滤能力
@@ -454,7 +449,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       }
     }, async () => {
       const bookId = 'book_pending_replay';
-      await EpubStorage.addRecentBook({ id: bookId, title: 'T', author: 'A', filename: 'a.epub' });
+      await seedBookRecord(EpubStorage, { id: bookId, title: 'T', author: 'A', filename: 'a.epub' });
       const meta0 = await EpubStorage.getBookMeta(bookId);
 
       const token1 = EpubStorage.savePendingFlushSync(
@@ -493,7 +488,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
 
   test.it('observedAt 与无 observedAt 时回退 pos.timestamp 均阻止陈旧位置写，但仍累加阅读时长', async () => {
     const id = 'book_observed_at';
-    await EpubStorage.addRecentBook({ id, title: 'Observed' });
+    await seedBookRecord(EpubStorage, { id, title: 'Observed' });
     await EpubStorage.savePosition(id, 'p:2:50', 40, 2000);
     await EpubStorage.savePosition(id, 'p:1:10', 10, 1500);
     const meta = await EpubStorage.getBookMeta(id);
@@ -516,22 +511,22 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     assert.equal(out.time, 25);
   });
 
-  test.it('addReadingSpeedSample / saveReadingSpeed / touchBookOpened / flushSessionBundle 行为与 epoch 隔离', async () => {
+  test.it('saveReadingSpeed / recordBookOpened / flushSessionBundle 行为与 epoch 隔离', async () => {
     const bookId = 'book_speed_bundle';
-    await EpubStorage.addRecentBook({ id: bookId, title: 'T', epoch: 'ep1', lastOpened: 100 });
+    await seedBookRecord(EpubStorage, { id: bookId, title: 'T', epoch: 'ep1', lastOpened: 100 });
     await EpubStorage.recordBookOpened(bookId, null, 'ep1');
     const touched = await EpubStorage.getBookMeta(bookId);
     assert.ok(touched.lastOpened > 100);
 
     // 非法样本与错误 epoch 拒绝
-    assert.equal(await EpubStorage.addReadingSpeedSample(bookId, 0, 0.1, 'ep1'), undefined);
-    assert.equal(await EpubStorage.addReadingSpeedSample(bookId, 10, -0.1, 'ep1'), undefined);
-    assert.equal(await EpubStorage.addReadingSpeedSample(bookId, 20, 0.05, 'wrong-epoch'), undefined);
+    const unchanged = await EpubStorage.flushSessionBundle(bookId, { speedSample: { sampledSeconds: 0, sampledProgress: 0.1 } }, 'ep1');
+    assert.equal(unchanged.speed.sampledSeconds, 0);
+    assert.equal(await EpubStorage.flushSessionBundle(bookId, { speedSample: { sampledSeconds: 20, sampledProgress: 0.05 } }, 'wrong-epoch'), undefined);
 
-    const s1 = await EpubStorage.addReadingSpeedSample(bookId, 30, 0.05, 'ep1');
-    assert.equal(s1.sampledSeconds, 30);
-    const s2 = await EpubStorage.addReadingSpeedSample(bookId, 15, 0.02, 'ep1');
-    assert.equal(s2.sampledSeconds, 45);
+    const s1 = await EpubStorage.flushSessionBundle(bookId, { speedSample: { sampledSeconds: 30, sampledProgress: 0.05 } }, 'ep1');
+    assert.equal(s1.speed.sampledSeconds, 30);
+    const s2 = await EpubStorage.flushSessionBundle(bookId, { speedSample: { sampledSeconds: 15, sampledProgress: 0.02 } }, 'ep1');
+    assert.equal(s2.speed.sampledSeconds, 45);
 
     // saveReadingSpeed 显式保留 0 值与正文计数 patch
     await EpubStorage.saveReadingSpeed(bookId, { sampledSeconds: 0, sampledProgress: 0 }, 'ep1');
@@ -593,7 +588,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       assert.notEqual(newBook.epoch, oldEpoch);
 
       await EpubStorage.savePosition(bookId, 'stale:0:1', 88, Date.now(), oldEpoch);
-      await EpubStorage.addReadingTime(bookId, 999, oldEpoch);
+      await EpubStorage.flushSessionBundle(bookId, { readingSeconds: 999 }, oldEpoch);
       await EpubStorage.putHighlight(bookId, { id: 'h1', text: 'stale', color: '#ff0' }, oldEpoch);
 
       const latest = await EpubStorage.getBookMeta(bookId);
@@ -702,12 +697,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     const before = await EpubStorage.getBookMeta(ids[0]);
     assert.ok((await EpubStorage.getFile(ids[0]))?.blob);
     assert.equal((await EpubStorage.getBookMeta(ids[0])).fileTs, before.fileTs);
-
-    // getBookMetaBatch 精确批查
-    const batch = await EpubStorage.getBookMetaBatch([ids[0], ids[2], 'missing-id', '  ']);
-    assert.equal(batch[ids[0]].hasFile, true);
-    assert.equal(batch[ids[2]].hasFile, false);
-    assert.equal(batch['missing-id'], null);
+    assert.equal(EpubStorage.getBookMetaBatch, undefined, '历史冗余批查接口应已移除');
   });
 
   test.it('importBookFile 校验 ZIP 签名/加密/ZIP64/大小写 container.xml/注释 EOCD 及淘汰重导保留 epoch', async () => {
@@ -744,7 +734,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       zipOptions: { comment: 'epub-comment-tail' }
     });
     const { bookId } = await EpubStorage.importBookFile(weirdValid, { skipLRU: true });
-    await EpubStorage.addRecentBook({ id: bookId, title: '百年孤独', author: '马尔克斯', filename: 'weird.epub' });
+    await EpubStorage.recordBookOpened(bookId, { title: '百年孤独', author: '马尔克斯' });
     const origEpoch = (await EpubStorage.getBookMeta(bookId)).epoch;
 
     // 淘汰后再重导，保留原书名、作者与 epoch
@@ -787,9 +777,9 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     }
   });
 
-  test.it('子表读写、并发合并、排序、async mutator false、epoch 拦截、异常不卡队列与事务 abort 回滚', async () => {
+  test.it('子表读写、并发合并、排序、mutator false、epoch 拦截、异常不卡队列与事务 abort 回滚', async () => {
     const bookId = 'book_child_ops';
-    await EpubStorage.addRecentBook({ id: bookId, title: 'ChildOps', epoch: 'ep-ok' });
+    await seedBookRecord(EpubStorage, { id: bookId, title: 'ChildOps', epoch: 'ep-ok' });
 
     // 高亮按 timestamp 升序，书签按 progress 升序
     await EpubStorage.updateHighlights(bookId, () => [
@@ -798,31 +788,23 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     ]);
     assert.deepEqual((await EpubStorage.getHighlights(bookId)).map((h) => h.id), ['h-early', 'h-late']);
 
-    await EpubStorage.updateBookmarks(bookId, () => [
-      { id: 'bm-2', cfi: 'p:2:0', progress: 65, timestamp: 1 },
-      { id: 'bm-1', cfi: 'p:1:0', progress: 15, timestamp: 2 }
-    ]);
+    await EpubStorage.putBookmark(bookId, { id: 'bm-2', cfi: 'p:2:0', progress: 65, timestamp: 1 }, 'ep-ok');
+    await EpubStorage.putBookmark(bookId, { id: 'bm-1', cfi: 'p:1:0', progress: 15, timestamp: 2 }, 'ep-ok');
     assert.deepEqual((await EpubStorage.getBookmarks(bookId)).map((b) => b.id), ['bm-1', 'bm-2']);
 
-    // 并发 updateHighlights / updateBookmarks 串行无 Lost Update + sync/async mutator false 取消
+    // 并发 updateHighlights 串行无 Lost Update + mutator false 取消
     await Promise.all([
       EpubStorage.updateHighlights(bookId, (cur) => [...cur, { id: 'h-3', text: 'C', timestamp: 300 }]),
-      EpubStorage.updateHighlights(bookId, async (cur) => {
-        await flushAsync(1);
-        return [...cur, { id: 'h-4', text: 'D', timestamp: 400 }];
-      })
+      EpubStorage.updateHighlights(bookId, (cur) => [...cur, { id: 'h-4', text: 'D', timestamp: 400 }])
     ]);
     assert.equal((await EpubStorage.getHighlights(bookId)).length, 4);
-    assert.equal((await EpubStorage.updateHighlights(bookId, async () => false)).length, 4);
+    assert.equal((await EpubStorage.updateHighlights(bookId, () => false)).length, 4);
     assert.equal(await EpubStorage.updateHighlights(bookId, (cur) => [...cur, { id: 'bad', text: 'x' }], 'ep-stale'), undefined);
 
-    await Promise.all([
-      EpubStorage.updateBookmarks(bookId, (cur) => [...cur, { id: 'bm-3', cfi: 'p:3:0', progress: 80, timestamp: 3 }]),
-      EpubStorage.updateBookmarks(bookId, () => false)
-    ]);
+    await EpubStorage.putBookmark(bookId, { id: 'bm-3', cfi: 'p:3:0', progress: 80, timestamp: 3 }, 'ep-ok');
     assert.equal((await EpubStorage.getBookmarks(bookId)).length, 3);
 
-    // mutator 抛错不会卡死 _childWriteQueues 后续写入
+    // mutator 抛错不会卡死后续写入
     await assert.rejects(() => EpubStorage.updateHighlights(bookId, () => { throw new Error('mutator boom'); }), /mutator boom/);
     await EpubStorage.updateHighlights(bookId, (cur) => [...cur, { id: 'h-after-boom', text: 'OK', timestamp: 500 }]);
     assert.ok((await EpubStorage.getHighlights(bookId)).some((h) => h.id === 'h-after-boom'));
@@ -837,7 +819,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
 
   test.it('saveCover 校验 expectedEpoch 拦截过期写入并广播 cover 事件', async () => {
     const bookId = 'book_cover_epoch';
-    await EpubStorage.addRecentBook({ id: bookId, title: 'CoverBook', epoch: 'ep-cur' });
+    await seedBookRecord(EpubStorage, { id: bookId, title: 'CoverBook', epoch: 'ep-cur' });
     const events = [];
     const peerChannel = new BroadcastChannel('epub-reader-sync');
     peerChannel.onmessage = (ev) => events.push(ev.data);
@@ -964,8 +946,8 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     const f = makeMinimalEpubZip(88, 'cached.epub');
     const { bookId: cachedId } = await EpubStorage.importBookFile(f, { skipLRU: true });
     await EpubStorage.saveCover(cachedId, { type: 'cover-blob' });
-    await EpubStorage.addRecentBook({ id: cachedId, title: '本地已存书', author: '作者A', filename: 'cached.epub' });
-    await EpubStorage.addRecentBook({ id: 'remote-only-book', title: '仅记录书', author: '作者B', filename: 'r.epub', hasFile: false });
+    await EpubStorage.recordBookOpened(cachedId, { title: '本地已存书', author: '作者A' });
+    await seedBookRecord(EpubStorage, { id: 'remote-only-book', title: '仅记录书', author: '作者B', filename: 'r.epub', hasFile: false });
     await EpubStorage.putHighlight(cachedId, { id: 'hl-bak', text: 'Backup HL', color: '#a5d6a7', timestamp: 500 });
     await EpubStorage.putBookmark('remote-only-book', { id: 'p:2:1', cfi: 'p:2:1', chapter: '第二章', progress: 22.5, timestamp: 600 });
     await EpubStorage.savePreferences({ theme: 'sepia', fontSize: 22 });
@@ -1015,7 +997,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
   });
 
   test.it('O(1) 单条高亮/书签写入 (put/delete/replaceHighlightId) 与开书聚合事务 (getBookOpenBundle/recordBookOpened)', async () => {
-    await EpubStorage.addRecentBook({ id: 'b-o1', title: '单条测试书', author: '作者', filename: 'o1.epub' });
+    await seedBookRecord(EpubStorage, { id: 'b-o1', title: '单条测试书', author: '作者', filename: 'o1.epub' });
     const meta = await EpubStorage.getBookMeta('b-o1');
     const ep = meta.epoch;
 
@@ -1173,7 +1155,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     };
     try {
       const bookId = 'book_pending_merge';
-      await EpubStorage.addRecentBook({ id: bookId, title: 'Merge', filename: 'merge.epub' });
+      await seedBookRecord(EpubStorage, { id: bookId, title: 'Merge', filename: 'merge.epub' });
       const tok1 = EpubStorage.savePendingFlushSync(bookId, {
         readingSeconds: 20,
         speedSample: { sampledSeconds: 20, sampledProgress: 0.01 }
@@ -1235,7 +1217,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     };
     try {
       const bookId = 'book_gate_replay';
-      await EpubStorage.addRecentBook({ id: bookId, title: 'Gate', filename: 'gate.epub' });
+      await seedBookRecord(EpubStorage, { id: bookId, title: 'Gate', filename: 'gate.epub' });
       EpubStorage.savePendingFlushSync(bookId, {
         pos: { cfi: 'p:2:42', progress: 0.42 },
         readingSeconds: 18
@@ -1269,7 +1251,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       }
     }, async () => {
       const bookId = 'book_idempotent_flush';
-      await EpubStorage.addRecentBook({ id: bookId, title: 'Idempotent', filename: 'idemp.epub', epoch: 'ep-A' });
+      await seedBookRecord(EpubStorage, { id: bookId, title: 'Idempotent', filename: 'idemp.epub', epoch: 'ep-A' });
 
       // 模拟 visibilitychange(hidden) 同步写 pending 后，并发发起直写 tx #1 与跨页 replayPendingFlushes tx #2
       const tok = EpubStorage.savePendingFlushSync(bookId, {
@@ -1325,20 +1307,24 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     });
   });
 
-  test.it('P1-1/P1-4: importBackupJson(merge) 保护编辑态笔记/元数据/字速且拦截孤儿标注；enforceFileLRU 严守单调性', async () => {
+  test.it('P1-1/P1-4: importBackupJson(merge) 保护编辑态笔记/元数据/字速、按 contentHash 归并重命名书并合并速度窗口', async () => {
     const id = 'book_merge_guard';
-    await EpubStorage.addRecentBook({
+    await seedBookRecord(EpubStorage, {
       id,
       title: '真实书名',
       author: '真实作者',
       filename: 'real.epub',
+      contentHash: 'ch-same-file-1',
+      lastOpened: 1000,
+      hasFile: false,
       writingMode: 'vertical-rl'
     });
     await EpubStorage.saveReadingSpeed(id, {
       sampledSeconds: 120,
       sampledProgress: 0.2,
       contentUnitCount: 50000,
-      contentUnitVersion: 1
+      contentUnitVersion: 1,
+      samples: Array.from({ length: 20 }, () => ({ units: 200, seconds: 30 }))
     });
     await EpubStorage.putHighlight(id, {
       id: 'r:0:1:5',
@@ -1349,34 +1335,47 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       updatedAt: 2000
     });
 
-    // 导入包含旧元数据、0 字数、同 timestamp 空笔记和孤儿标注的备份
+    // 导入包含旧元数据、0 字数、同 timestamp 空笔记和孤儿标注的备份，并包含同 contentHash 但重命名跨设备 bookId 的新版速度窗口
     const res = await EpubStorage.importBackupJson({
       schema: 'epub-reader-backup-v5',
       books: [{
-        id,
+        id: 'book_renamed_device2',
         title: '未知书名',
         author: '',
-        filename: 'real.epub',
-        speed: { sampledSeconds: 10, sampledProgress: 0.01, contentUnitCount: 0, contentUnitVersion: 0 }
+        filename: 'real-renamed.epub',
+        contentHash: 'ch-same-file-1',
+        lastOpened: 2000,
+        speed: {
+          sampledSeconds: 10,
+          sampledProgress: 0.01,
+          contentUnitCount: 0,
+          contentUnitVersion: 0,
+          samples: Array.from({ length: 10 }, () => ({ units: 300, seconds: 30 }))
+        }
       }],
       highlights: [
-        { bookId: id, id: 'r:0:1:5', text: '句', color: '#ffeb3b', note: '', timestamp: 1000 },
+        { bookId: 'book_renamed_device2', id: 'r:0:1:5', text: '句', color: '#ffeb3b', note: '', timestamp: 1000 },
+        { bookId: 'book_renamed_device2', id: 'r:0:9:12', text: '跨设备新增句', color: '#90caf9', note: '', timestamp: 3000 },
         { bookId: 'orphan_book_xyz', id: 'r:0:1:2', text: 'orphan', color: '#ffeb3b', timestamp: 1000 }
       ],
       bookmarks: [
         { bookId: 'orphan_book_xyz', id: 'p:0:1', chapter: 'c', progress: 1, timestamp: 1000 }
       ]
     }, { mode: 'merge' });
-    assert.equal(res.highlightsRestored, 0, '旧笔记不得覆盖本地编辑，孤儿高亮应被拦截');
+    assert.equal(res.highlightsRestored, 1, '同 contentHash 应重映射合并跨设备高亮并拦截孤儿与旧笔记');
     assert.equal(res.bookmarksRestored, 0, '孤儿书签应被拦截');
 
+    assert.equal(await EpubStorage.getBookMeta('book_renamed_device2'), null, '同 contentHash 不应分裂生成双卡');
     const meta = await EpubStorage.getBookMeta(id);
     assert.equal(meta.title, '真实书名');
     assert.equal(meta.author, '真实作者');
     assert.equal(meta.writingMode, 'vertical-rl');
     assert.equal(meta.speed.contentUnitCount, 50000);
     assert.equal(meta.speed.contentUnitVersion, 1);
+    assert.equal(meta.speed.samples.length, 25, '合并速度样本应按时间新旧拼接保留最新 25 条窗口');
+    assert.equal(meta.speed.samples.at(-1).units, 300, '最新备份速度窗口样本应保留在尾部');
     const hls = await EpubStorage.getHighlights(id);
+    assert.equal(hls.length, 2);
     assert.equal(hls[0].note, '本地刚写好的笔记');
 
     // LRU 单调性：最新 10MB 书(t=300) + 次新 8MB 书(t=200) + 更老 1MB 书(t=100)，预算 12MB + minCount=1 -> 淘汰 t=200 与 t=100（不能留下更老的 t=100）

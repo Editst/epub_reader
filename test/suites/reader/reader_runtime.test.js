@@ -439,15 +439,13 @@ test.describe('ReaderRuntime', () => {
     };
     global.EpubRenderer = { create() { return renderer; } };
 
-    let tocToggled = 0;
-    let searchToggled = 0;
-    const origToc = global.TOC;
-    const origSearch = global.Search;
-    global.TOC = { toggle() { tocToggled++; } };
-    global.Search = { togglePanel() { searchToggled++; } };
+    const forwardedKeys = [];
 
     try {
       const { state, runtime } = createHarness({
+        ui: {
+          handleKeyNav(e) { forwardedKeys.push(e.key); }
+        },
         persistence: {
           onRelocated() {
             if (state.isBookLoaded) sawLoadedAtInitialRelocate = true;
@@ -459,8 +457,7 @@ test.describe('ReaderRuntime', () => {
 
       renderer.emit('keydown', { key: 't', preventDefault() {} });
       renderer.emit('keydown', { key: 'f', preventDefault() {} });
-      assert.equal(tocToggled, 1);
-      assert.equal(searchToggled, 1);
+      assert.deepEqual(forwardedKeys, ['t', 'f']);
 
       await runtime.setSpread('none', { skipSave: true });
       assert.equal(spreadCount, 1);
@@ -470,8 +467,6 @@ test.describe('ReaderRuntime', () => {
       EpubStorage.getBookMeta = origGetBookMeta;
       EpubStorage.getPreferences = origGetPrefs;
       EpubStorage.touchBookOpened = origTouch;
-      global.TOC = origToc;
-      global.Search = origSearch;
     }
   });
 

@@ -756,7 +756,6 @@ function resetAll() {
   EpubStorage._retryEpoch = 0;
   EpubStorage._syncChannel = null;
   EpubStorage._syncListeners = new Set();
-  EpubStorage._childWriteQueues = new Map();
   EpubStorage._pendingReplayPromise = null;
   EpubStorage._pendingFlushSeq = 0;
 }

@@ -79,7 +79,6 @@
     _retryEpoch: 0,
     _syncChannel: null,
     _syncListeners: new Set(),
-    _childWriteQueues: new Map(),
 
     // ── Connection & Lifecycle ───────────────────────────────────────────────
 
@@ -388,41 +387,6 @@
 
     // ── Books / Shelf ────────────────────────────────────────────────────────
 
-    async addRecentBook(book) {
-      if (!this._isRecord(book) || typeof book.id !== 'string' || !book.id.trim()) return;
-      const bookId = book.id.trim();
-      const updated = await this._runReadWriteTx(STORES.books, `addRecentBook:${bookId}`, async (tx) => {
-        const store = tx.objectStore(STORES.books);
-        const existing = await _reqToPromise(store.get(bookId));
-        const base = this._normalizeBookRecord(existing, bookId) || this._createDefaultBookRecord(bookId);
-
-        const defaultTitle = book.filename ? book.filename.replace(/\.epub$/i, '') : '';
-        let nextTitle = book.title || base.title || '未知书名';
-        if (existing?.title && existing.title !== '未知书名' && defaultTitle && book.title === defaultTitle && existing.title !== book.title) {
-          nextTitle = existing.title;
-        }
-
-        const nextAuthor = (book.author !== undefined && book.author !== '') ? book.author : (base.author || '');
-        const nextRec = {
-          ...base,
-          ...book,
-          id: bookId,
-          title: nextTitle,
-          author: nextAuthor,
-          filename: book.filename || base.filename || '',
-          lastOpened: Date.now(),
-          hasFile: book.hasFile !== undefined ? Boolean(book.hasFile) : base.hasFile,
-          fileTs: Number.isFinite(book.fileTs) ? book.fileTs : base.fileTs,
-          epoch: existing?.epoch || book.epoch || base.epoch
-        };
-
-        store.put(nextRec);
-        return nextRec;
-      });
-      this._broadcast({ type: 'shelf', bookId });
-      return updated;
-    },
-
     async getShelfSnapshot() {
       await this._ensurePendingFlushesReplayed();
       const db = await this.connect();
@@ -445,24 +409,6 @@
       const tx = db.transaction(STORES.books, 'readonly');
       const raw = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
       return this._normalizeBookRecord(raw, bookId);
-    },
-
-    async getBookMetaBatch(bookIds) {
-      if (!Array.isArray(bookIds) || bookIds.length === 0) return {};
-      const validIds = Array.from(new Set(
-        bookIds.filter((id) => typeof id === 'string' && id.trim().length > 0).map((id) => id.trim())
-      ));
-      if (validIds.length === 0) return {};
-
-      const db = await this.connect();
-      const tx = db.transaction(STORES.books, 'readonly');
-      const store = tx.objectStore(STORES.books);
-      const recs = await Promise.all(validIds.map((id) => _reqToPromise(store.get(id))));
-      const map = {};
-      validIds.forEach((id, i) => {
-        map[id] = this._normalizeBookRecord(recs[i], id);
-      });
-      return map;
     },
 
     async getBookOpenBundle(bookId) {
@@ -545,18 +491,7 @@
       }, false);
     },
 
-    // ── Reading Time & Speed ─────────────────────────────────────────────────
-
-    async addReadingTime(bookId, seconds, expectedEpoch = undefined) {
-      if (!bookId || !Number.isFinite(seconds) || seconds <= 0) return undefined;
-      const delta = Math.floor(seconds);
-      if (delta <= 0) return undefined;
-      const updated = await this._mutateBookRecord(bookId, expectedEpoch, (current) => {
-        current.time = (Number.isFinite(current.time) ? current.time : 0) + delta;
-        return current;
-      }, false);
-      return updated ? updated.time : undefined;
-    },
+    // ── Reading Speed ────────────────────────────────────────────────────────
 
     _sanitizeSpeedSamples(rawSamples) {
       return typeof Utils !== 'undefined' && typeof Utils.sanitizeSpeedSamples === 'function'
@@ -616,36 +551,6 @@
         };
         return current;
       }, false);
-    },
-
-    async addReadingSpeedSample(bookId, sampledSeconds, sampledProgress, expectedEpoch = undefined) {
-      if (!bookId) return undefined;
-      if (this._isRecord(sampledSeconds)) {
-        const sampleObj = sampledSeconds;
-        const epochArg = sampledProgress;
-        const updated = await this._mutateBookRecord(bookId, epochArg, (current) => {
-          const s = current.speed || this._createDefaultSpeed();
-          const next = this._applySpeedSampleToRecord(s, sampleObj);
-          if (!next) return false;
-          current.speed = next;
-          return current;
-        }, false);
-        return updated ? updated.speed : undefined;
-      }
-      if (
-        !Number.isFinite(sampledSeconds) || sampledSeconds <= 0 ||
-        !Number.isFinite(sampledProgress) || sampledProgress <= 0
-      ) return undefined;
-      const updated = await this._mutateBookRecord(bookId, expectedEpoch, (current) => {
-        const s = current.speed || this._createDefaultSpeed();
-        current.speed = {
-          ...s,
-          sampledSeconds: s.sampledSeconds + sampledSeconds,
-          sampledProgress: s.sampledProgress + sampledProgress
-        };
-        return current;
-      }, false);
-      return updated ? updated.speed : undefined;
     },
 
     flushSessionBundle(bookId, bundle = {}, expectedEpoch = undefined) {
@@ -931,12 +836,14 @@
 
     _normalizeRecordWithKey(item, bookId) {
       if (!this._isRecord(item)) return null;
+      const hasLegacyCfi = Object.prototype.hasOwnProperty.call(item, 'cfi');
       const key = typeof item.id === 'string' && item.id.trim()
         ? item.id.trim()
-        : (typeof item.cfi === 'string' && item.cfi.trim() ? item.cfi.trim() : '');
+        : (hasLegacyCfi && typeof item.cfi === 'string' && item.cfi.trim() ? item.cfi.trim() : '');
       if (!key) return null;
+      if (!hasLegacyCfi && item.bookId === bookId && item.id === key) return item;
       const clean = { ...item, bookId, id: key };
-      delete clean.cfi;
+      if (hasLegacyCfi) delete clean.cfi;
       return clean;
     },
 
@@ -952,8 +859,58 @@
         .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
     },
 
-    async updateHighlights(bookId, mutator, expectedEpoch = undefined) {
-      return this._updateBookChildRecords(STORES.highlights, bookId, mutator, expectedEpoch, 'highlights');
+    updateHighlights(bookId, mutator, expectedEpoch = undefined) {
+      if (!bookId || typeof mutator !== 'function') return Promise.resolve(undefined);
+      const stores = expectedEpoch !== undefined ? [STORES.books, STORES.highlights] : [STORES.highlights];
+      let cancelledExisting = null;
+      return this._runReadWriteTx(stores, `updateHighlights:${bookId}`, async (tx) => {
+        if (expectedEpoch !== undefined) {
+          const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
+          if (!book || book.epoch !== expectedEpoch) return undefined;
+        }
+        const store = tx.objectStore(STORES.highlights);
+        const existingRaw = await _reqToPromise(store.index('by_bookId').getAll(bookId));
+        const existing = (Array.isArray(existingRaw) ? existingRaw : [])
+          .map((r) => this._normalizeRecordWithKey(r, bookId))
+          .filter(Boolean);
+
+        const prevJsonMap = new Map();
+        for (const prev of existing) prevJsonMap.set(prev.id, JSON.stringify(prev));
+        const mutable = existing.map((r) => ({ ...r }));
+        const mutated = mutator(mutable);
+        if (mutated === false) {
+          cancelledExisting = existing;
+          return existing;
+        }
+
+        const targetList = Array.isArray(mutated) ? mutated : mutable;
+        const nextMap = new Map();
+        const nextOut = [];
+        try {
+          for (const r of targetList) {
+            const norm = this._normalizeRecordWithKey(r, bookId);
+            if (!norm) continue;
+            nextMap.set(norm.id, norm);
+            nextOut.push(norm);
+            const prevJson = prevJsonMap.get(norm.id);
+            if (prevJson === undefined || prevJson !== JSON.stringify(norm)) {
+              store.put(norm);
+            }
+          }
+          for (const oldId of prevJsonMap.keys()) {
+            if (!nextMap.has(oldId)) store.delete([bookId, oldId]);
+          }
+        } catch (err) {
+          if (typeof tx.abort === 'function') tx.abort();
+          throw err;
+        }
+        return nextOut;
+      }).then((res) => {
+        if (res !== undefined && cancelledExisting === null) {
+          this._broadcast({ type: 'highlights', bookId });
+        }
+        return res;
+      });
     },
 
     async putHighlight(bookId, item, expectedEpoch = undefined) {
@@ -968,22 +925,20 @@
       if (!bookId || !oldId || !this._isRecord(nextItem)) return undefined;
       const norm = this._normalizeRecordWithKey(nextItem, bookId);
       if (!norm) return undefined;
-      return this._enqueueChildWrite(STORES.highlights, bookId, async () => {
-        const stores = expectedEpoch !== undefined ? [STORES.books, STORES.highlights] : [STORES.highlights];
-        const ok = await this._runReadWriteTx(stores, `replaceChild:${STORES.highlights}:${bookId}`, async (tx) => {
-          if (expectedEpoch !== undefined) {
-            const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
-            if (!book || book.epoch !== expectedEpoch) return false;
-          }
-          const store = tx.objectStore(STORES.highlights);
-          if (oldId !== norm.id) store.delete([bookId, oldId]);
-          store.put(norm);
-          return true;
-        });
-        if (!ok) return undefined;
-        this._broadcast({ type: 'highlights', bookId });
-        return norm;
+      const stores = expectedEpoch !== undefined ? [STORES.books, STORES.highlights] : [STORES.highlights];
+      const ok = await this._runReadWriteTx(stores, `replaceChild:${STORES.highlights}:${bookId}`, async (tx) => {
+        if (expectedEpoch !== undefined) {
+          const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
+          if (!book || book.epoch !== expectedEpoch) return false;
+        }
+        const store = tx.objectStore(STORES.highlights);
+        if (oldId !== norm.id) store.delete([bookId, oldId]);
+        store.put(norm);
+        return true;
       });
+      if (!ok) return undefined;
+      this._broadcast({ type: 'highlights', bookId });
+      return norm;
     },
 
     async getAllHighlights() {
@@ -1014,10 +969,6 @@
         .map((r) => this._normalizeRecordWithKey(r, bookId))
         .filter(Boolean)
         .sort((a, b) => (Number(a.progress) || 0) - (Number(b.progress) || 0));
-    },
-
-    async updateBookmarks(bookId, mutator, expectedEpoch = undefined) {
-      return this._updateBookChildRecords(STORES.bookmarks, bookId, mutator, expectedEpoch, 'bookmarks');
     },
 
     async putBookmark(bookId, item, expectedEpoch = undefined) {
@@ -1094,10 +1045,11 @@
 
       const storedBlob = this._normalizeFileToBlob(file);
 
-      const headerBytes = await this._readPrefixBytes(storedBlob, 4);
-      if (!headerBytes || headerBytes.length < 4 ||
-          headerBytes[0] !== 0x50 || headerBytes[1] !== 0x4b ||
-          headerBytes[2] !== 0x03 || headerBytes[3] !== 0x04) {
+      // 单次读取首 64KB 共享于 ZIP 魔数校验、contentHash 与 bookId 生成
+      const headBytes = await this._readPrefixBytes(storedBlob, 65536);
+      if (!headBytes || headBytes.length < 4 ||
+          headBytes[0] !== 0x50 || headBytes[1] !== 0x4b ||
+          headBytes[2] !== 0x03 || headBytes[3] !== 0x04) {
         throw new Error('Invalid EPUB archive');
       }
 
@@ -1106,8 +1058,8 @@
         throw new Error('Invalid EPUB archive: missing META-INF/container.xml');
       }
 
-      const contentHash = await this.computeContentHash(storedBlob);
-      const fallbackBookId = await this.generateBookId(file.name || '', storedBlob);
+      const contentHash = await this.computeContentHash(storedBlob, headBytes);
+      const fallbackBookId = await this.generateBookId(file.name || '', storedBlob, headBytes);
       const filename = file.name || '';
       const fileSize = Number.isFinite(storedBlob?.size) && storedBlob.size >= 0
         ? Math.floor(storedBlob.size)
@@ -1167,7 +1119,9 @@
       if (!options?.skipLRU) {
         await this.enforceFileLRU(options?.lruOptions ?? null);
       }
-      this._broadcast({ type: 'shelf', bookId });
+      if (!options?.skipBroadcast) {
+        this._broadcast({ type: 'shelf', bookId });
+      }
       return { bookId, filename, fileData: storedBlob, restoredEvicted };
     },
 
@@ -1183,7 +1137,7 @@
       const failed = [];
       for (const file of epubFiles) {
         try {
-          const res = await this.importBookFile(file, { skipLRU: true });
+          const res = await this.importBookFile(file, { skipLRU: true, skipBroadcast: true });
           if (res) imported.push(res);
           else failed.push({ file, error: new Error('Empty import result') });
         } catch (err) {
@@ -1208,6 +1162,13 @@
         } catch (err) {
           console.warn('[Storage] enforceFileLRU after batch import failed:', err);
         }
+      }
+      if (imported.length > 0) {
+        this._broadcast(
+          imported.length === 1
+            ? { type: 'shelf', bookId: imported[0].bookId }
+            : { type: 'shelf' }
+        );
       }
 
       return { imported, failed, invalidCount };
@@ -1316,13 +1277,12 @@
     async removeBook(bookId) {
       if (!bookId) return;
       this.clearPendingFlushSync(bookId, null);
-      const stores = [STORES.books, STORES.highlights, STORES.bookmarks, STORES.covers, STORES.files, STORES.kv];
+      const stores = [STORES.books, STORES.highlights, STORES.bookmarks, STORES.covers, STORES.files];
 
       await this._runReadWriteTx(stores, `removeBook:${bookId}`, async (tx) => {
         tx.objectStore(STORES.books).delete(bookId);
         tx.objectStore(STORES.covers).delete(bookId);
         tx.objectStore(STORES.files).delete(bookId);
-        tx.objectStore(STORES.kv).delete(`struct:${bookId}`);
 
         await this._deleteByBookIdIndex(tx.objectStore(STORES.highlights), bookId);
         await this._deleteByBookIdIndex(tx.objectStore(STORES.bookmarks), bookId);
@@ -1336,26 +1296,19 @@
       this._clearAllPendingFlushesSync();
       const stores = [STORES.books, STORES.highlights, STORES.bookmarks, STORES.covers, STORES.files];
 
-      await this._runReadWriteTx([...stores, STORES.kv], 'removeAllBooks', async (tx) => {
+      await this._runReadWriteTx(stores, 'removeAllBooks', async (tx) => {
         for (const s of stores) {
           tx.objectStore(s).clear();
-        }
-        const kvStore = tx.objectStore(STORES.kv);
-        if (typeof kvStore.getAllKeys === 'function') {
-          const keys = await _reqToPromise(kvStore.getAllKeys());
-          if (Array.isArray(keys)) {
-            for (const k of keys) {
-              if (typeof k === 'string' && k.startsWith('struct:')) kvStore.delete(k);
-            }
-          }
         }
       });
       this._broadcast({ type: 'shelf', cleared: true });
     },
 
-    async generateBookId(filename, data) {
+    async generateBookId(filename, data, prefetchedHead = null) {
       if (!data) throw new Error('No data provided for bookId generation');
-      const chunkBytes = await this._readPrefixBytes(data, 65536);
+      const chunkBytes = prefetchedHead && prefetchedHead.byteLength > 0
+        ? prefetchedHead.subarray(0, Math.min(65536, prefetchedHead.byteLength))
+        : await this._readPrefixBytes(data, 65536);
       if (!chunkBytes) throw new Error('Unsupported data format for generateBookId');
 
       const enc = new TextEncoder();
@@ -1371,7 +1324,7 @@
       return 'book_' + hex;
     },
 
-    async computeContentHash(data) {
+    async computeContentHash(data, prefetchedHead = null) {
       if (!data) return null;
       const WINDOW = 65536;
       let totalSize = 0;
@@ -1380,8 +1333,13 @@
 
       if (typeof data.slice === 'function' && Number.isFinite(data.size)) {
         totalSize = Math.max(0, Math.floor(data.size));
-        const headSlice = data.slice(0, Math.min(WINDOW, totalSize));
-        headBytes = new Uint8Array(await headSlice.arrayBuffer());
+        const expectedHeadLen = Math.min(WINDOW, totalSize);
+        if (prefetchedHead && prefetchedHead.byteLength >= expectedHeadLen) {
+          headBytes = prefetchedHead.subarray(0, expectedHeadLen);
+        } else {
+          const headSlice = data.slice(0, expectedHeadLen);
+          headBytes = new Uint8Array(await headSlice.arrayBuffer());
+        }
         if (totalSize > WINDOW) {
           const tailSlice = data.slice(Math.max(0, totalSize - WINDOW), totalSize);
           tailBytes = new Uint8Array(await tailSlice.arrayBuffer());
@@ -1418,26 +1376,6 @@
         .join('');
     },
 
-    async findBookByContentHash(contentHash) {
-      if (typeof contentHash !== 'string' || !contentHash) return null;
-      const db = await this.connect();
-      const tx = db.transaction(STORES.books, 'readonly');
-      const store = tx.objectStore(STORES.books);
-      let matches = [];
-      if (store.indexNames && store.indexNames.contains('by_contentHash')) {
-        matches = await _reqToPromise(store.index('by_contentHash').getAll(contentHash));
-      } else {
-        const all = await _reqToPromise(store.getAll());
-        matches = (Array.isArray(all) ? all : []).filter((b) => b && b.contentHash === contentHash);
-      }
-      const list = (Array.isArray(matches) ? matches : [])
-        .map((r) => this._normalizeBookRecord(r, r?.id))
-        .filter(Boolean);
-      if (list.length === 0) return null;
-      list.sort((a, b) => (b.lastOpened || 0) - (a.lastOpened || 0));
-      return list[0];
-    },
-
     // ── Internal Transaction & Normalization Helpers ─────────────────────────
 
     _mutateBookRecord(bookId, expectedEpoch, mutator, createIfMissing = true) {
@@ -1465,170 +1403,39 @@
       });
     },
 
-    _enqueueChildWrite(storeName, bookId, taskFn) {
-      const queueKey = `${storeName}:${bookId}`;
-      const prev = this._childWriteQueues.get(queueKey) || Promise.resolve();
-      const next = prev
-        .catch((err) => {
-          console.warn('[Storage] previous child write failed:', queueKey, err);
-        })
-        .then(taskFn);
-      const tail = next.then(
-        () => undefined,
-        (err) => {
-          console.warn('[Storage] child write failed:', queueKey, err);
-        }
-      ).finally(() => {
-        if (this._childWriteQueues.get(queueKey) === tail) {
-          this._childWriteQueues.delete(queueKey);
-        }
-      });
-      this._childWriteQueues.set(queueKey, tail);
-      return next;
-    },
-
-    _replaceBookChildRecords(storeName, bookId, records, expectedEpoch, eventType) {
-      if (!bookId || !Array.isArray(records)) return Promise.resolve(undefined);
-      return this._enqueueChildWrite(storeName, bookId, () =>
-        this._replaceBookChildRecordsTx(storeName, bookId, records, expectedEpoch, eventType)
-      );
-    },
-
-    async _replaceBookChildRecordsTx(storeName, bookId, records, expectedEpoch, eventType) {
+    async _putBookChildRecord(storeName, bookId, item, expectedEpoch, eventType) {
+      if (!bookId || !this._isRecord(item)) return undefined;
+      const norm = this._normalizeRecordWithKey(item, bookId);
+      if (!norm) return undefined;
       const stores = expectedEpoch !== undefined ? [STORES.books, storeName] : [storeName];
-      const normalized = await this._runReadWriteTx(stores, `replaceChild:${storeName}:${bookId}`, async (tx) => {
+      const ok = await this._runReadWriteTx(stores, `putChild:${storeName}:${bookId}`, async (tx) => {
         if (expectedEpoch !== undefined) {
           const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
-          if (!book || book.epoch !== expectedEpoch) return undefined;
+          if (!book || book.epoch !== expectedEpoch) return false;
         }
-        const store = tx.objectStore(storeName);
-        return await this._deleteByBookIdIndex(store, bookId, () => {
-          try {
-            const out = [];
-            for (const r of records) {
-              const norm = this._normalizeRecordWithKey(r, bookId);
-              if (norm) {
-                store.put(norm);
-                out.push(norm);
-              }
-            }
-            return out;
-          } catch (err) {
-            if (typeof tx.abort === 'function') tx.abort();
-            throw err;
-          }
-        });
-      });
-      if (normalized !== undefined) this._broadcast({ type: eventType, bookId });
-      return normalized;
-    },
-
-    _updateBookChildRecords(storeName, bookId, mutator, expectedEpoch, eventType) {
-      if (!bookId || typeof mutator !== 'function') return Promise.resolve(undefined);
-      return this._enqueueChildWrite(storeName, bookId, async () => {
-        const stores = expectedEpoch !== undefined ? [STORES.books, storeName] : [storeName];
-        const txRes = await this._runReadWriteTx(stores, `updateChild:${storeName}:${bookId}`, async (tx) => {
-          if (expectedEpoch !== undefined) {
-            const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
-            if (!book || book.epoch !== expectedEpoch) return { skipped: true };
-          }
-
-          const store = tx.objectStore(storeName);
-          const existingRaw = await _reqToPromise(store.index('by_bookId').getAll(bookId));
-          const existing = (Array.isArray(existingRaw) ? existingRaw : [])
-            .map((r) => this._normalizeRecordWithKey(r, bookId))
-            .filter(Boolean);
-
-          const prevJsonMap = new Map();
-          for (const prev of existing) prevJsonMap.set(prev.id, JSON.stringify(prev));
-          const mutable = existing.map((r) => ({ ...r }));
-          const mutated = mutator(mutable);
-
-          // 异步 mutator：先释放当前只读快照，等待 async 结果后再用新事务原子替换
-          if (mutated && typeof mutated.then === 'function') {
-            return { asyncMutated: mutated, existing, mutable };
-          }
-
-          if (mutated === false) {
-            return { cancelled: true, existing };
-          }
-
-          const targetList = Array.isArray(mutated) ? mutated : mutable;
-          const nextMap = new Map();
-          const nextOut = [];
-          try {
-            for (const r of targetList) {
-              const norm = this._normalizeRecordWithKey(r, bookId);
-              if (!norm) continue;
-              nextMap.set(norm.id, norm);
-              nextOut.push(norm);
-              const prevJson = prevJsonMap.get(norm.id);
-              if (prevJson === undefined || prevJson !== JSON.stringify(norm)) {
-                store.put(norm);
-              }
-            }
-            for (const oldId of prevJsonMap.keys()) {
-              if (!nextMap.has(oldId)) {
-                store.delete([bookId, oldId]);
-              }
-            }
-          } catch (err) {
-            if (typeof tx.abort === 'function') tx.abort();
-            throw err;
-          }
-          return { normalized: nextOut };
-        });
-
-        if (txRes.skipped) return undefined;
-        if (txRes.cancelled) return txRes.existing;
-        if (txRes.asyncMutated) {
-          const resolved = await txRes.asyncMutated;
-          if (resolved === false) return txRes.existing;
-          const targetList = Array.isArray(resolved) ? resolved : txRes.mutable;
-          return this._replaceBookChildRecordsTx(storeName, bookId, targetList, expectedEpoch, eventType);
-        }
-        this._broadcast({ type: eventType, bookId });
-        return txRes.normalized;
-      });
-    },
-
-    _putBookChildRecord(storeName, bookId, item, expectedEpoch, eventType) {
-      if (!bookId || !this._isRecord(item)) return Promise.resolve(undefined);
-      const norm = this._normalizeRecordWithKey(item, bookId);
-      if (!norm) return Promise.resolve(undefined);
-      return this._enqueueChildWrite(storeName, bookId, async () => {
-        const stores = expectedEpoch !== undefined ? [STORES.books, storeName] : [storeName];
-        const ok = await this._runReadWriteTx(stores, `putChild:${storeName}:${bookId}`, async (tx) => {
-          if (expectedEpoch !== undefined) {
-            const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
-            if (!book || book.epoch !== expectedEpoch) return false;
-          }
-          tx.objectStore(storeName).put(norm);
-          return true;
-        });
-        if (!ok) return undefined;
-        this._broadcast({ type: eventType, bookId });
-        return norm;
-      });
-    },
-
-    _deleteBookChildRecord(storeName, bookId, id, expectedEpoch, eventType) {
-      if (!bookId || typeof id !== 'string' || !id.trim()) return Promise.resolve(false);
-      const keyId = id.trim();
-      return this._enqueueChildWrite(storeName, bookId, async () => {
-        const stores = expectedEpoch !== undefined ? [STORES.books, storeName] : [storeName];
-        const ok = await this._runReadWriteTx(stores, `delChild:${storeName}:${bookId}`, async (tx) => {
-          if (expectedEpoch !== undefined) {
-            const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
-            if (!book || book.epoch !== expectedEpoch) return false;
-          }
-          tx.objectStore(storeName).delete([bookId, keyId]);
-          return true;
-        });
-        if (!ok) return false;
-        this._broadcast({ type: eventType, bookId });
+        tx.objectStore(storeName).put(norm);
         return true;
       });
+      if (!ok) return undefined;
+      this._broadcast({ type: eventType, bookId });
+      return norm;
+    },
+
+    async _deleteBookChildRecord(storeName, bookId, id, expectedEpoch, eventType) {
+      if (!bookId || typeof id !== 'string' || !id.trim()) return false;
+      const keyId = id.trim();
+      const stores = expectedEpoch !== undefined ? [STORES.books, storeName] : [storeName];
+      const ok = await this._runReadWriteTx(stores, `delChild:${storeName}:${bookId}`, async (tx) => {
+        if (expectedEpoch !== undefined) {
+          const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
+          if (!book || book.epoch !== expectedEpoch) return false;
+        }
+        tx.objectStore(storeName).delete([bookId, keyId]);
+        return true;
+      });
+      if (!ok) return false;
+      this._broadcast({ type: eventType, bookId });
+      return true;
     },
 
     _deleteByBookIdIndex(store, bookId, onDone = null) {
@@ -1751,15 +1558,21 @@
           const existingCoverKeys = mode === 'replace' && typeof coversStore.getAllKeys === 'function'
             ? await _reqToPromise(coversStore.getAllKeys())
             : [];
-          const existingKvKeys = mode === 'replace' && typeof kvStore.getAllKeys === 'function'
-            ? await _reqToPromise(kvStore.getAllKeys())
-            : [];
 
           const fileKeySet = new Set(Array.isArray(existingFileKeys) ? existingFileKeys : []);
           const existingBookMap = new Map();
+          const existingByContentHash = new Map();
           for (const b of (Array.isArray(existingBooksArr) ? existingBooksArr : [])) {
             const norm = this._normalizeBookRecord(b, b?.id);
-            if (norm?.id) existingBookMap.set(norm.id, norm);
+            if (norm?.id) {
+              existingBookMap.set(norm.id, norm);
+              if (norm.contentHash) {
+                const prev = existingByContentHash.get(norm.contentHash);
+                if (!prev || (norm.lastOpened || 0) >= (prev.lastOpened || 0)) {
+                  existingByContentHash.set(norm.contentHash, norm);
+                }
+              }
+            }
           }
           const existingHlMap = new Map();
           for (const h of (Array.isArray(existingHlsArr) ? existingHlsArr : [])) {
@@ -1783,15 +1596,22 @@
 
           let booksRestored = 0;
           const restoredBookIds = new Set();
+          const remappedBookIds = new Map();
           if (mode === 'replace') booksStore.clear();
           for (const rawBook of data.books) {
             if (!this._isRecord(rawBook) || typeof rawBook.id !== 'string' || !rawBook.id.trim()) continue;
-            const bookId = rawBook.id.trim();
-            restoredBookIds.add(bookId);
-            const normBook = this._normalizeBookRecord(rawBook, bookId, { ensureEpoch: true });
+            const rawBookId = rawBook.id.trim();
+            let normBook = this._normalizeBookRecord(rawBook, rawBookId, { ensureEpoch: true });
+            let targetBookId = rawBookId;
             if (mode === 'merge') {
-              const existing = existingBookMap.get(bookId);
+              const existing = existingBookMap.get(rawBookId) ||
+                (normBook.contentHash ? existingByContentHash.get(normBook.contentHash) : null);
               if (existing) {
+                if (existing.id !== rawBookId) {
+                  targetBookId = existing.id;
+                  remappedBookIds.set(rawBookId, targetBookId);
+                  normBook = { ...normBook, id: targetBookId };
+                }
                 const exObs = Number(existing.pos?.observedAt ?? existing.pos?.timestamp ?? 0);
                 const inObs = Number(normBook.pos?.observedAt ?? normBook.pos?.timestamp ?? 0);
                 const existingTs = Number.isFinite(exObs) ? exObs : 0;
@@ -1822,21 +1642,29 @@
                   const chosenUnits = useExUnits ? exSp : inSp;
                   const exWindow = this._sanitizeSpeedSamples(exSp.samples);
                   const inWindow = this._sanitizeSpeedSamples(inSp.samples);
-                  const mergedWindow = exWindow.length >= inWindow.length ? exWindow : inWindow;
+                  const combinedSamples = (Number(existing.lastOpened) || 0) <= (Number(normBook.lastOpened) || 0)
+                    ? exWindow.concat(inWindow)
+                    : inWindow.concat(exWindow);
+                  const mergedWindow = this._sanitizeSpeedSamples(combinedSamples);
+                  const rawChapterUnits = Array.isArray(chosenUnits.chapterUnits)
+                    ? chosenUnits.chapterUnits
+                    : (Array.isArray(exSp.chapterUnits) ? exSp.chapterUnits : null);
+                  const safeChapterUnits = rawChapterUnits
+                    ? rawChapterUnits.map((n) => (Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0))
+                    : undefined;
                   normBook.speed = {
-                    sampledSeconds: keepExSamples ? exSp.sampledSeconds : inSp.sampledSeconds,
-                    sampledProgress: keepExSamples ? exSp.sampledProgress : inSp.sampledProgress,
+                    sampledSeconds: Math.max(0, Number(keepExSamples ? exSp.sampledSeconds : inSp.sampledSeconds) || 0),
+                    sampledProgress: Math.max(0, Number(keepExSamples ? exSp.sampledProgress : inSp.sampledProgress) || 0),
                     contentUnitCount: chosenUnits.contentUnitCount ?? (useExUnits ? inCount : exCount) ?? null,
                     contentUnitVersion: useExUnits ? exVer : inVer,
-                    ...(Array.isArray(chosenUnits.chapterUnits)
-                      ? { chapterUnits: chosenUnits.chapterUnits }
-                      : (Array.isArray(exSp.chapterUnits) ? { chapterUnits: exSp.chapterUnits } : {})),
+                    ...(safeChapterUnits ? { chapterUnits: safeChapterUnits } : {}),
                     ...(mergedWindow.length > 0 ? { samples: mergedWindow } : {})
                   };
                 }
               }
             }
-            normBook.hasFile = fileKeySet.has(bookId);
+            restoredBookIds.add(targetBookId);
+            normBook.hasFile = fileKeySet.has(targetBookId);
             booksStore.put(normBook);
             booksRestored++;
           }
@@ -1851,19 +1679,15 @@
             for (const key of (Array.isArray(existingCoverKeys) ? existingCoverKeys : [])) {
               if (!restoredBookIds.has(key)) coversStore.delete(key);
             }
-            for (const key of (Array.isArray(existingKvKeys) ? existingKvKeys : [])) {
-              if (typeof key === 'string' && key.startsWith('struct:') && !restoredBookIds.has(key.slice(7))) {
-                kvStore.delete(key);
-              }
-            }
           }
 
           let highlightsRestored = 0;
           if (mode === 'replace') hlStore.clear();
           for (const rawHl of rawHighlights) {
             if (!this._isRecord(rawHl) || typeof rawHl.bookId !== 'string' || !rawHl.bookId) continue;
-            if (!validBookIds.has(rawHl.bookId)) continue;
-            const normHl = this._normalizeRecordWithKey(rawHl, rawHl.bookId);
+            const targetHlBookId = remappedBookIds.get(rawHl.bookId) || rawHl.bookId;
+            if (!validBookIds.has(targetHlBookId)) continue;
+            const normHl = this._normalizeRecordWithKey(rawHl, targetHlBookId);
             if (!normHl) continue;
             normHl.color = typeof Utils !== 'undefined' && typeof Utils.sanitizeColor === 'function'
               ? Utils.sanitizeColor(normHl.color)
@@ -1886,8 +1710,9 @@
           if (mode === 'replace') bmStore.clear();
           for (const rawBm of rawBookmarks) {
             if (!this._isRecord(rawBm) || typeof rawBm.bookId !== 'string' || !rawBm.bookId) continue;
-            if (!validBookIds.has(rawBm.bookId)) continue;
-            const normBm = this._normalizeRecordWithKey(rawBm, rawBm.bookId);
+            const targetBmBookId = remappedBookIds.get(rawBm.bookId) || rawBm.bookId;
+            if (!validBookIds.has(targetBmBookId)) continue;
+            const normBm = this._normalizeRecordWithKey(rawBm, targetBmBookId);
             if (!normBm) continue;
             if (mode === 'merge') {
               const existingBm = existingBmMap.get(`${normBm.bookId}\0${normBm.id}`);
@@ -1931,17 +1756,29 @@
       if (!this._isRecord(raw)) return null;
       const speed = this._isRecord(raw.speed) ? raw.speed : {};
       let pos = null;
-      const rawPosAnchor = this._isRecord(raw.pos) ? (raw.pos.anchor || raw.pos.cfi) : '';
-      if (this._isRecord(raw.pos) && typeof rawPosAnchor === 'string' && rawPosAnchor) {
-        pos = {
-          ...raw.pos,
-          anchor: rawPosAnchor,
-          percentage: Number.isFinite(raw.pos.percentage)
-            ? Math.min(100, Math.max(0, raw.pos.percentage))
-            : null
-        };
-        delete pos.cfi;
-        delete pos.locator;
+      const rawPosIsRec = this._isRecord(raw.pos);
+      const hasLegacyCfi = rawPosIsRec && (
+        Object.prototype.hasOwnProperty.call(raw.pos, 'cfi') ||
+        Object.prototype.hasOwnProperty.call(raw.pos, 'locator')
+      );
+      const rawPosAnchor = rawPosIsRec ? (raw.pos.anchor || raw.pos.cfi) : '';
+      if (rawPosIsRec && typeof rawPosAnchor === 'string' && rawPosAnchor) {
+        const clampedPct = Number.isFinite(raw.pos.percentage)
+          ? Math.min(100, Math.max(0, raw.pos.percentage))
+          : null;
+        if (!hasLegacyCfi && raw.pos.anchor === rawPosAnchor && raw.pos.percentage === clampedPct) {
+          pos = raw.pos;
+        } else {
+          pos = {
+            ...raw.pos,
+            anchor: rawPosAnchor,
+            percentage: clampedPct
+          };
+          if (hasLegacyCfi) {
+            delete pos.cfi;
+            delete pos.locator;
+          }
+        }
       }
       return {
         ...raw,

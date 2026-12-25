@@ -7,7 +7,7 @@ const { createMockDocument } = require('../../helpers/browser_env');
 const { createTocHarness, createMockRenderer } = require('../../helpers/reader_mocks');
 
 test.describe('TOC 目录模块', () => {
-  test.it('init 重复调用不叠加顶层监听，unmount 后重新 mount 仍可响应 T 键与 #btn-toc', () => {
+  test.it('init 重复调用不叠加顶层监听，unmount 后重新 mount 仍可响应 #btn-toc 切换', () => {
     const { TOC, document } = createTocHarness();
     const count = (el, type) => (el.listeners.get(type) || []).length;
 
@@ -29,10 +29,10 @@ test.describe('TOC 目录模块', () => {
     btnToc.dispatch('click', {});
     assert.equal(sidebar.classList.contains('open'), false);
 
-    document.dispatchEvent('keydown', { key: 't', target: document.body });
-    assert.equal(sidebar.classList.contains('open'), true, 'unmount 后重挂载应响应小写 t 快捷键');
-    document.dispatchEvent('keydown', { key: 'T', target: document.body });
-    assert.equal(sidebar.classList.contains('open'), false, '应对大写 T 同样支持切换');
+    TOC.toggle();
+    assert.equal(sidebar.classList.contains('open'), true);
+    TOC.close();
+    assert.equal(sidebar.classList.contains('open'), false);
   });
 
   test.it('build 支持 4 级以上嵌套目录封顶至 level-3，mount({ book: null }) 安全归零', () => {
@@ -181,21 +181,5 @@ test.describe('TOC 目录模块', () => {
     assert.deepEqual(navigated, ['toc.xhtml']);
     assert.deepEqual(directDisplays, []);
     assert.equal(panelController.isOpen(document.getElementById('sidebar')), false);
-  });
-
-  test.it('<dialog open> 打开期间拦截 T 键，关闭后恢复', () => {
-    const { TOC, document } = createTocHarness();
-    let openDialog = { tagName: 'DIALOG' };
-    document.querySelector = (sel) => (String(sel) === 'dialog[open]' ? openDialog : null);
-
-    TOC.init();
-    TOC.mount({ book: { toc: [] }, renderer: createMockRenderer() });
-
-    document.dispatchEvent('keydown', { key: 't', target: document.body });
-    assert.equal(document.getElementById('sidebar').classList.contains('open'), false);
-
-    openDialog = null;
-    document.dispatchEvent('keydown', { key: 't', target: document.body });
-    assert.equal(document.getElementById('sidebar').classList.contains('open'), true);
   });
 });

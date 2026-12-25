@@ -152,7 +152,30 @@ test.describe('ImageViewer 图片预览模块', () => {
     assert.ok(ImageViewer.translateX < 0, `光标在中心右侧放大时 translateX 应向左补偿: ${ImageViewer.translateX}`);
     assert.ok(ImageViewer.translateY < 0, `光标在中心下方放大时 translateY 应向上补偿: ${ImageViewer.translateY}`);
 
+    // 验证乘法缩放：连续放大后按等比倍率递增而非线性加减
+    const beforeMult = ImageViewer.scale;
+    container.dispatch('wheel', { deltaY: -100, clientX: 400, clientY: 300, preventDefault() {} });
+    assert.ok(Math.abs(ImageViewer.scale - Math.round(beforeMult * 1.15 * 1000) / 1000) < 1e-6);
+
     ImageViewer.close();
     assert.equal(ImageViewer._imgLoadAbort, null, 'close 应清理 _imgLoadAbort 句柄');
+  });
+
+  test.it('Cycle 3 回归：PointerEvent 多指触控忽略非主指 pointerId，防止图像瞬移', () => {
+    const { ImageViewer, document } = createImageViewerHarness({ PointerEvent: function () {} });
+    const container = document.getElementById('image-viewer-container');
+    ImageViewer.init();
+    ImageViewer.open('multi-touch.png');
+
+    container.dispatch('pointerdown', { button: 0, pointerId: 10, clientX: 50, clientY: 50 });
+    document.dispatchEvent('pointermove', { pointerId: 10, clientX: 70, clientY: 70 });
+    assert.equal(ImageViewer.translateX, 20);
+    // 第二指 pointerId=99 触发 move/up 不得篡改位移或误结束拖拽
+    document.dispatchEvent('pointermove', { pointerId: 99, clientX: 500, clientY: 500 });
+    assert.equal(ImageViewer.translateX, 20);
+    document.dispatchEvent('pointerup', { pointerId: 99 });
+    assert.equal(ImageViewer.isDragging, true);
+    document.dispatchEvent('pointerup', { pointerId: 10 });
+    assert.equal(ImageViewer.isDragging, false);
   });
 });

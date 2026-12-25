@@ -222,8 +222,9 @@
     const TOOLBAR_WIDTH = 220;
     const TOOLBAR_HEIGHT = 45;
     const HEADER_HEIGHT = 52;
+    const BOTTOM_BAR_HEIGHT = 40;
     const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 900;
+    const vh = (window.innerHeight || 900) - BOTTOM_BAR_HEIGHT;
 
     let shouldFlip = Boolean(preferBelow);
     let top = shouldFlip ? rect.bottom : rect.top;
@@ -289,8 +290,9 @@
     if (!notePopup || !noteTextarea) return;
     const NOTE_POPUP_HALF_WIDTH = 150;
     const HEADER_HEIGHT = 52;
+    const BOTTOM_BAR_HEIGHT = 40;
     const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 900;
+    const vh = (window.innerHeight || 900) - BOTTOM_BAR_HEIGHT;
 
     noteTextarea.value = hl.note || '';
     const flipThreshold = Math.max(NOTE_POPUP_FLIP_THRESHOLD_PX, HEADER_HEIGHT + 175);
@@ -392,6 +394,12 @@
   async function handleClearHighlight(e) {
     e?.stopPropagation?.();
     if (_activeHighlightId) {
+      const targetHl = highlights.find((h) => h.id === _activeHighlightId);
+      if (targetHl?.note && String(targetHl.note).trim() && typeof confirm === 'function') {
+        if (!confirm('该高亮包含笔记内容，确定要删除高亮及笔记吗？')) {
+          return;
+        }
+      }
       const contextSeq = _contextSeq;
       const bookId = _bookId;
       const renderer = _renderer;

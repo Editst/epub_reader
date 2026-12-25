@@ -231,15 +231,6 @@
         try {
           if (typeof persistence.flushSessionBundle === 'function') {
             await persistence.flushSessionBundle(oldBookId);
-          } else {
-            const flushTasks = [
-              () => typeof persistence.flushPositionSave === 'function' ? persistence.flushPositionSave() : undefined,
-              () => typeof persistence.flushReadingTime === 'function' ? persistence.flushReadingTime(oldBookId) : undefined,
-              () => typeof persistence.flushSpeedSession === 'function' ? persistence.flushSpeedSession(null) : undefined
-            ].map((task) => {
-              try { return Promise.resolve(task()); } catch (e) { return Promise.reject(e); }
-            });
-            await Promise.allSettled(flushTasks);
           }
         } catch (e) {
           console.warn('[Runtime] teardown flush failed:', e);
@@ -373,44 +364,23 @@
       renderer.on('keydown', (e) => {
         if (typeof persistence.recordUserActivity === 'function') persistence.recordUserActivity();
         else persistence.ensureReadingTimer?.();
-        if (typeof document.querySelector === 'function' && document.querySelector('dialog[open]')) return;
-        const key = String(e?.key || '').toLowerCase();
-        if (key === 't' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-          if (typeof Utils === 'undefined' || !Utils.isEditableTarget?.(e.target)) {
-            e.preventDefault?.();
-            _hooks.toggleToc?.();
-            return;
-          }
-        }
-        if (key === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-          if (typeof Utils === 'undefined' || !Utils.isEditableTarget?.(e.target)) {
-            e.preventDefault?.();
-            _hooks.toggleSearch?.();
-            return;
-          }
-        }
         if (typeof ui.handleKeyNav === 'function') ui.handleKeyNav(e);
       }, bookSigOpt);
-      renderer.on('wheel', (() => {
-        let lastWheelNavAt = 0;
-        return ({ deltaX = 0, deltaY = 0 } = {}) => {
-          if (typeof persistence.recordUserActivity === 'function') persistence.recordUserActivity();
-          else persistence.ensureReadingTimer?.();
-          if (state.prefs.layout === 'scrolled') return;
-          const absX = Math.abs(deltaX);
-          const absY = Math.abs(deltaY);
-          if (Math.max(absX, absY) < 8) return;
-          const now = Date.now();
-          if (now - lastWheelNavAt < 180) return;
-          lastWheelNavAt = now;
-          const isVert = state.book?.metadata?.writingMode === 'vertical-rl';
-          const forward = absY >= absX
-            ? deltaY > 0
-            : (isVert ? deltaX < 0 : deltaX > 0);
-          if (forward) next();
-          else prev();
-        };
-      })(), bookSigOpt);
+      renderer.on('wheel', (payload = {}) => {
+        if (typeof persistence.recordUserActivity === 'function') persistence.recordUserActivity();
+        else persistence.ensureReadingTimer?.();
+        if (typeof ui.handleWheelNav === 'function') {
+          ui.handleWheelNav(payload);
+        } else if (state.prefs.layout !== 'scrolled') {
+          const absX = Math.abs(payload.deltaX || 0);
+          const absY = Math.abs(payload.deltaY || 0);
+          if (Math.max(absX, absY) >= 8) {
+            const isVert = state.book?.metadata?.writingMode === 'vertical-rl';
+            const forward = absY >= absX ? (payload.deltaY || 0) > 0 : (isVert ? (payload.deltaX || 0) < 0 : (payload.deltaX || 0) > 0);
+            if (forward) next(); else prev();
+          }
+        }
+      }, bookSigOpt);
       renderer.on('blank-click', () => {
         if (typeof persistence.recordUserActivity === 'function') persistence.recordUserActivity();
         else persistence.ensureReadingTimer?.();

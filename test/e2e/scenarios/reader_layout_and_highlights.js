@@ -71,7 +71,7 @@ async function runLayoutAndHighlightsScenario(ctx) {
   })()`);
   assert.equal(imageViewerCheck.openAfterSingleClick, true, '单击预览图片不得误关闭 #image-viewer');
   assert.ok(imageViewerCheck.transformAfterDbl.includes('scale(2)'), `双击应缩放到 2x: ${imageViewerCheck.transformAfterDbl}`);
-  assert.ok(imageViewerCheck.transformAfterWheel.includes('scale(2.15)'), `滚轮应进一步放大: ${imageViewerCheck.transformAfterWheel}`);
+  assert.ok(imageViewerCheck.transformAfterWheel.includes('scale(2.3)'), `滚轮乘法放大应达到 2.3x: ${imageViewerCheck.transformAfterWheel}`);
   assert.equal(imageViewerCheck.closedAfterEsc, true, 'Escape 应关闭 #image-viewer');
   const spreadAndBackCheck = await pClient.eval(`(async () => {
     const fsSlider = document.getElementById('font-size-slider');

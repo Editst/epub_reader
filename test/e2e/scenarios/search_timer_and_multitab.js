@@ -243,6 +243,7 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
   const popupTab = await session.openTab(urls.popup);
   let popupCheck = null;
   try {
+    await waitUntil(() => popupTab.client.eval(`typeof EpubStorage !== 'undefined' && document.readyState === 'complete'`), 5000, 30);
     await popupTab.client.eval(`EpubStorage.savePreferences({ homeTheme: 'light' })`);
     await popupTab.client.send('Page.navigate', { url: urls.popup });
     await waitUntil(() => popupTab.client.eval(`document.documentElement.dataset.theme === 'light' && document.querySelectorAll('.recent-item').length >= 1`), 6000, 40);
@@ -303,6 +304,49 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
     hadPendingKey: pendingKeysAfterClose.length > 0,
     replayedAnchor: metaAfterReplay.pos.anchor
   };
+
+  // ── 11d. Cycle 3: 后台刷盘时 Home 书卡 DOM 与封面 img.src 零销毁重建 (MutationObserver) ─
+  await waitUntil(() => pClient.eval(`document.querySelectorAll('#books-container .book-card').length >= 1`), 5000, 50);
+  await pClient.eval(`(() => {
+    const c = document.getElementById('books-container');
+    window.__firstCardRef = c.querySelector('.book-card');
+    window.__removedNodes = 0;
+    window.__addedNodes = 0;
+    window.__mo = new MutationObserver((muts) => {
+      for (const m of muts) {
+        if (m.target === c && m.type === 'childList') {
+          window.__removedNodes += m.removedNodes.length;
+          window.__addedNodes += m.addedNodes.length;
+        }
+      }
+    });
+    window.__mo.observe(c, { childList: true });
+  })()`);
+  const senderTab = await session.openTab(urls.popup);
+  try {
+    await waitUntil(() => senderTab.client.eval(`typeof EpubStorage !== 'undefined' && document.readyState === 'complete'`), 5000, 30);
+    await senderTab.client.eval(`(async () => {
+      await EpubStorage.flushSessionBundle(${JSON.stringify(pfBookId)}, { readingSeconds: 120 });
+      new BroadcastChannel('epub-reader-sync').postMessage({ type: 'shelf', bookId: ${JSON.stringify(pfBookId)} });
+    })()`);
+    await delay(300);
+  } finally {
+    await senderTab.closeTab();
+  }
+  const singleCardDomCheck = await pClient.eval(`(() => {
+    window.__mo?.disconnect();
+    const curFirst = document.querySelector('#books-container .book-card');
+    const card = Array.from(document.querySelectorAll('#books-container .book-card')).find((el) => el.dataset.bookId === ${JSON.stringify(pfBookId)});
+    return {
+      removedNodes: window.__removedNodes,
+      addedNodes: window.__addedNodes,
+      sameFirstNode: curFirst === window.__firstCardRef,
+      timeText: card?.querySelector('.book-time')?.textContent || ''
+    };
+  })()`);
+  assert.equal(singleCardDomCheck.removedNodes, 0, '后台单卡同步不得销毁重建既有书卡 DOM');
+  assert.equal(singleCardDomCheck.addedNodes, 0, '已有书卡更新不得触发整表重插');
+  assert.equal(singleCardDomCheck.sameFirstNode, true);
 
   // ── 12. 清空书架 ────────────────────────────────────────────────────────────
   const cleared = await pClient.eval(`(async () => {

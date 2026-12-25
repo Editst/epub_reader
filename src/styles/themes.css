@@ -25,6 +25,10 @@
   --text-muted: #6e6a66;
   --text-accent: #c82342;
   --accent-btn-bg: #c82342;
+  --accent-gradient: linear-gradient(135deg, #c82342, #9e1b35);
+  --card-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -2px rgba(0, 0, 0, 0.05);
+  --badge-danger-bg: #fee2e2;
+  --badge-danger-text: #7f1d1d;
 
   --border-color: color-mix(in srgb, var(--text-primary) 8%, transparent);
   --btn-hover-bg: color-mix(in srgb, var(--text-primary) 5%, transparent);
@@ -56,6 +60,10 @@
   --text-muted: #9a948e;
   --text-accent: #ff6b81;
   --accent-btn-bg: #c82342;
+  --accent-gradient: linear-gradient(135deg, #e11d48, #be123c);
+  --card-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.3), 0 4px 6px -4px rgba(0, 0, 0, 0.3);
+  --badge-danger-bg: #450a0a;
+  --badge-danger-text: #fca5a5;
 
   --border-color: color-mix(in srgb, var(--text-primary) 8%, transparent);
   --btn-hover-bg: color-mix(in srgb, var(--text-primary) 7%, transparent);
@@ -146,7 +154,7 @@
 
   --text-primary: #2d2d2d;
   --text-secondary: #666666;
-  --text-muted: #757575;
+  --text-muted: #666666;
   --text-accent: #c82342;
   --accent-btn-bg: #c82342;
 

@@ -510,4 +510,43 @@ test.describe('Highlights 高亮与笔记模块', () => {
     assert.equal(replaced.length, 1, '单条无冲突自愈应走 O(1) replaceHighlightId');
     assert.deepEqual(replaced[0], { bookId: 'book-hyd', oldId: 'r:0:10:20', newId: 'r:0:12:22', epoch: 'ep-2' });
   });
+
+  test.it('Cycle 3 回归：删除含笔记高亮弹出确认拦截误删，底部定位扣除 40px 底栏高度', async () => {
+    const origConfirm = global.confirm;
+    let confirmChoice = false;
+    let deleteCalls = 0;
+    const { Highlights, EpubStorage, document } = createHighlightsHarness();
+    EpubStorage.deleteHighlight = async () => { deleteCalls++; return true; };
+    Highlights.init();
+    const renderer = createMockRenderer();
+    await Highlights.mount({
+      bookId: 'book-del-guard',
+      renderer,
+      bookEpoch: 'ep-1',
+      initialHighlights: [
+        { id: 'r:0:1:5', s: 0, o: 1, e: 5, text: '重点句子', color: '#ffeb3b', note: '重要心得', timestamp: 1 }
+      ]
+    });
+
+    global.confirm = () => confirmChoice;
+    try {
+      renderer.emit('highlight-click', {
+        highlight: { id: 'r:0:1:5', color: '#ffeb3b', note: '重要心得' },
+        rect: { top: 820, bottom: 850, left: 400, width: 80, height: 24 }
+      });
+      // bottom 850 > vh(900) - bottomBar(40) = 860 边界以内保持安全上移不压底栏
+      assert.ok(parseFloat(document.getElementById('selection-toolbar').style.top) <= 855);
+
+      await document.getElementById('btn-clear-hl').dispatch('click');
+      await flushAsync();
+      assert.equal(deleteCalls, 0, '取消确认后不得删除带笔记高亮');
+
+      confirmChoice = true;
+      await document.getElementById('btn-clear-hl').dispatch('click');
+      await flushAsync();
+      assert.equal(deleteCalls, 1, '确认后执行删除');
+    } finally {
+      global.confirm = origConfirm;
+    }
+  });
 });

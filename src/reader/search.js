@@ -112,19 +112,7 @@
         if (!searchInput.value.trim()) clearSearchHighlight();
       });
     }
-
-    _keydownHandler = (e) => {
-      if (document.querySelector?.('dialog[open]')) return;
-      if (e.key && e.key.toLowerCase() === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (!book) return;
-        if (!Utils.isEditableTarget(e.target)) {
-          e.preventDefault();
-          togglePanel();
-          if (panel?.classList.contains('open')) searchInput?.focus();
-        }
-      }
-    };
-    _bindGlobalEvents();
+    // 'f' 快捷键已统一收口至 ReaderUi.handleKeyNav
   }
 
   function clearSearchHighlight() {

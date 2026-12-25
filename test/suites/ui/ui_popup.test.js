@@ -127,10 +127,12 @@ function loadPopupInSandbox({
 }
 
 test.describe('Popup 弹出页安全契约与交互行为', () => {
-  test.it('P-1/P-3 与 DOM ID 契约：内联 <style>、无外部预连接且关键 ID 齐全', () => {
+  test.it('P-1/P-3 与 DOM ID 契约：复用共享 themes.css + 精简 popup.css、无外部预连接且关键 ID 齐全', () => {
     const html = fs.readFileSync('src/popup/popup.html', 'utf8');
-    assert.ok(html.includes('<style>'), 'popup.html 应包含内联 <style> 标签');
-    assert.ok(!html.includes('<link rel="stylesheet" href="popup.css">'), 'popup.html 不应引用外部 popup.css');
+    assert.ok(html.includes('<link rel="stylesheet" href="../styles/themes.css">'), 'popup.html 应复用 ../styles/themes.css');
+    assert.ok(html.includes('<link rel="stylesheet" href="popup.css">'), 'popup.html 应外链精简 layout popup.css');
+    assert.equal(fs.existsSync('src/popup/popup.css'), true);
+    assert.ok(!html.includes('<style>'), 'popup.html 不应保留 300+ 行内联 <style>');
     assert.ok(!html.includes('rel="preconnect"'), 'popup.html 不应有 preconnect');
     assert.ok(!html.includes('rel="prefetch"'), 'popup.html 不应有 prefetch');
 

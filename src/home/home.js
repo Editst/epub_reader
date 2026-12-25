@@ -423,7 +423,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     const timeEl = document.createElement('div');
     timeEl.className = 'book-time';
     timeEl.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>';
-    timeEl.appendChild(document.createTextNode(` ${timeText}`));
+    const timeValEl = document.createElement('span');
+    timeValEl.className = 'book-time-value';
+    timeValEl.textContent = timeText;
+    timeEl.appendChild(timeValEl);
 
     const speedEl = document.createElement('div');
     speedEl.className = 'book-speed';
@@ -444,6 +447,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const progLabel = document.createElement('span');
     progLabel.textContent = '阅读进度';
     const progVal = document.createElement('span');
+    progVal.className = 'progress-value';
     progVal.textContent = `${percentText}%`;
     progHeader.append(progLabel, progVal);
 
@@ -472,8 +476,124 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     card.dataset.bookId = book.id;
     card.dataset.bookLabel = bookLabel;
+    card.dataset.lastOpened = String(Number(book.lastOpened) || 0);
     card.dataset.renderSeq = String(renderSeq);
     return card;
+  }
+
+  function _findCardByBookId(bookId) {
+    if (!bookId || !booksContainer?.children) return null;
+    for (const child of Array.from(booksContainer.children)) {
+      if (child?.dataset?.bookId === bookId) return child;
+    }
+    return null;
+  }
+
+  function _updateBookCardInPlace(card, book) {
+    if (!card || !book) return;
+    const isFileCached = book.hasFile !== undefined ? Boolean(book.hasFile) : true;
+    const bookLabel = book.title || book.filename || '未知书名';
+    const bookAuthor = book.author || '未知作者';
+    const percent = Utils.normalizePercent(book.pos ? book.pos.percentage : 0);
+    const percentText = percent.toFixed(1);
+    const timeText = Utils.formatDuration(book.time || 0);
+    const speedEstimate = Utils.estimateReadingSpeed(book.speed || null);
+    const speedText = speedEstimate.unitsPerMinute !== null
+      ? `${speedEstimate.unitsPerMinute} 字/分`
+      : (speedEstimate.isEstimating ? '速度估算中' : '-- 字/分');
+
+    card.classList.toggle('is-evicted', !isFileCached);
+    if (!isFileCached) card.dataset.evicted = 'true';
+    else delete card.dataset.evicted;
+    card.dataset.bookLabel = bookLabel;
+    card.dataset.lastOpened = String(Number(book.lastOpened) || 0);
+
+    const coverEl = card.querySelector('.book-cover');
+    const existingBadge = coverEl?.querySelector('.evicted-badge');
+    if (!isFileCached && coverEl && !existingBadge) {
+      const badge = document.createElement('div');
+      badge.className = 'book-badge evicted-badge';
+      badge.textContent = '需重新导入';
+      coverEl.appendChild(badge);
+    } else if (isFileCached && existingBadge) {
+      existingBadge.remove();
+    }
+
+    const titleEl = card.querySelector('.book-title');
+    if (titleEl) { titleEl.textContent = bookLabel; titleEl.title = bookLabel; }
+    const authorEl = card.querySelector('.book-author');
+    if (authorEl) authorEl.textContent = bookAuthor;
+    const timeValEl = card.querySelector('.book-time-value');
+    if (timeValEl) {
+      timeValEl.textContent = timeText;
+    } else {
+      const timeEl = card.querySelector('.book-time');
+      if (timeEl?.lastChild && timeEl.lastChild.nodeType === 3) {
+        timeEl.lastChild.nodeValue = ` ${timeText}`;
+      }
+    }
+    const speedValEl = card.querySelector('.book-speed-value');
+    if (speedValEl) speedValEl.textContent = speedText;
+    const dateEl = card.querySelector('.book-date');
+    if (dateEl) dateEl.textContent = Utils.formatDate(book.lastOpened);
+    const progVal = card.querySelector('.progress-value') || card.querySelector('.progress-header')?.lastElementChild;
+    if (progVal) progVal.textContent = `${percentText}%`;
+    const progFill = card.querySelector('.progress-fill');
+    if (progFill) progFill.style.setProperty('--progress-width', `${percent}%`);
+  }
+
+  function _placeCardSortedByLastOpened(card, lastOpened) {
+    if (!booksContainer || !card) return;
+    const children = Array.from(booksContainer.children || []).filter((c) => c !== card);
+    const targetBefore = children.find((c) => (Number(c?.dataset?.lastOpened) || 0) < (Number(lastOpened) || 0)) || null;
+    if (targetBefore) {
+      if (card.nextElementSibling !== targetBefore) {
+        booksContainer.insertBefore(card, targetBefore);
+      }
+    } else if (booksContainer.lastElementChild !== card) {
+      booksContainer.appendChild(card);
+    }
+  }
+
+  function _syncShelfEmptyAndCountState() {
+    const count = booksContainer?.children?.length || 0;
+    bookCount.textContent = `(${count})`;
+    shelfEmpty.classList.toggle('show', count === 0);
+    btnClearAll.classList.toggle('is-hidden', count === 0);
+  }
+
+  async function refreshSingleBookCard(bookId) {
+    if (!bookId) return;
+    const seq = bookshelfRenderSeq;
+    const meta = typeof EpubStorage.getBookMeta === 'function'
+      ? await EpubStorage.getBookMeta(bookId).catch(() => undefined)
+      : undefined;
+    if (seq !== bookshelfRenderSeq) return;
+    if (meta === undefined) {
+      await loadBookshelfSafely();
+      return;
+    }
+    const existingCard = _findCardByBookId(bookId);
+    if (!meta) {
+      if (existingCard) {
+        releaseCoverObjectUrl(existingCard);
+        existingCard.remove();
+        _syncShelfEmptyAndCountState();
+      }
+      return;
+    }
+    if (existingCard) {
+      _updateBookCardInPlace(existingCard, meta);
+      _placeCardSortedByLastOpened(existingCard, meta.lastOpened);
+    } else {
+      shelfEmpty.classList.remove('show');
+      btnClearAll.classList.remove('is-hidden');
+      const card = createBookCard(meta, seq);
+      _placeCardSortedByLastOpened(card, meta.lastOpened);
+      if (_coverObserver) _coverObserver.observe(card);
+      else loadCardCoverInto(card, bookId, seq);
+      _syncShelfEmptyAndCountState();
+    }
   }
 
   async function loadBookshelf() {
@@ -512,7 +632,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   btnClearAll.addEventListener('click', async () => {
     if (_isClearingShelf) return;
-    if (typeof confirm === 'function' && !confirm(Utils.formatClearShelfConfirm())) {
+    const clearMsg = '确定要清空书架吗？所有书籍的阅读进度、时长、笔记标注、书签、封面与本地文件缓存将被永久删除（不可恢复，建议先导出笔记）。';
+    if (typeof confirm === 'function' && !confirm(clearMsg)) {
       return;
     }
     _isClearingShelf = true;
@@ -536,22 +657,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       await loadAnnotations(filterType, forceReload, minRenderCount);
     } catch (err) {
       console.warn('[Home] load annotations failed:', err);
-    }
-  }
-
-  async function enrichBookMetaMap(bookMetaMap, bookIds) {
-    const missingIds = bookIds.filter((id) => !bookMetaMap[id]);
-    if (missingIds.length === 0 || typeof EpubStorage.getBookMetaBatch !== 'function') return;
-    try {
-      const metaMap = await EpubStorage.getBookMetaBatch(missingIds);
-      for (const id of missingIds) {
-        const meta = metaMap[id];
-        if (meta && (meta.title || meta.author)) {
-          bookMetaMap[id] = { id, title: meta.title || '', author: meta.author || '' };
-        }
-      }
-    } catch (err) {
-      console.warn('[Home] load annotation book identities failed:', err);
     }
   }
 
@@ -672,8 +777,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     const bookKeys = Object.keys(allHighlights);
     const bookMetaMap = {};
     for (const b of (_cachedShelfBooks || [])) bookMetaMap[b.id] = b;
-    await enrichBookMetaMap(bookMetaMap, bookKeys);
-    if (renderSeq !== annotationsRenderSeq) return;
 
     const flatAnnotations = [];
     for (const bookId of bookKeys) {
@@ -731,15 +834,17 @@ document.addEventListener('DOMContentLoaded', async () => {
         const shelfBooks = await EpubStorage.getShelfSnapshot();
         const bookMetaMap = {};
         for (const b of shelfBooks) bookMetaMap[b.id] = b;
-        await enrichBookMetaMap(bookMetaMap, Object.keys(allHighlights));
+
+        const orderedEntries = Object.entries(allHighlights)
+          .filter(([, hls]) => Array.isArray(hls) && hls.length > 0)
+          .sort(([idA], [idB]) => (Number(bookMetaMap[idB]?.lastOpened) || 0) - (Number(bookMetaMap[idA]?.lastOpened) || 0));
 
         let md = '# 📖 阅读笔记与标注\n\n导出时间：' + new Date().toLocaleString() + '\n\n';
         let hasData = false;
 
-        for (const [bookId, hls] of Object.entries(allHighlights)) {
-          if (hls && hls.length > 0) {
-            hasData = true;
-            const bookContext = bookMetaMap[bookId] || { title: '未知书籍', author: '未知' };
+        for (const [bookId, hls] of orderedEntries) {
+          hasData = true;
+          const bookContext = bookMetaMap[bookId] || { title: '未知书籍', author: '未知' };
             const safeTitle = String(bookContext.title || bookContext.filename || '未知书籍').replace(/[\r\n]+/g, ' ').trim();
             const safeAuthor = String(bookContext.author || '未知').replace(/[\r\n]+/g, ' ').trim();
             md += `## 《${safeTitle || '未知书籍'}》\n\n`;
@@ -749,10 +854,9 @@ document.addEventListener('DOMContentLoaded', async () => {
               md += `> ${quote}\n\n`;
               const trimmedNote = hl.note ? String(hl.note).trim() : '';
               if (trimmedNote) md += `**✏️ 笔记**：${trimmedNote}\n\n`;
-              md += '---\n\n';
-            });
-            md += '\n\n';
-          }
+            md += '---\n\n';
+          });
+          md += '\n\n';
         }
         if (!hasData) { showToast('此时还没有可以导出的笔记！', 'info'); return; }
         const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
@@ -828,6 +932,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     currentView = currentPrefs.homeView === 'list' ? 'list' : 'grid';
     setView(currentView);
   }
+  const releasePreload = () => document.documentElement?.classList?.remove('home-preload');
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(releasePreload);
+  else releasePreload();
+
+  let _needsFullShelf = false;
+  const _pendingShelfCardIds = new Set();
+  const _pendingCoverCardIds = new Set();
+  let _needsRefreshAnnotations = false;
+  let _syncRefreshTimer = null;
+  let _unsubscribeSync = null;
 
   async function invalidateAndRefresh({ shelf = true, annotations = true } = {}) {
     if (annotations) _cachedRawHighlights = null;
@@ -843,29 +957,54 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  async function _flushScheduledSyncUpdates() {
+    const doFullShelf = _needsFullShelf;
+    const shelfCardIds = Array.from(_pendingShelfCardIds);
+    const coverCardIds = Array.from(_pendingCoverCardIds);
+    const doAnno = _needsRefreshAnnotations;
+    _needsFullShelf = false;
+    _pendingShelfCardIds.clear();
+    _pendingCoverCardIds.clear();
+    _needsRefreshAnnotations = false;
+
+    if (doFullShelf) {
+      _cachedShelfBooks = null;
+      await loadBookshelfSafely();
+    } else if (shelfCardIds.length > 0 || coverCardIds.length > 0) {
+      _cachedShelfBooks = null;
+      for (const bid of shelfCardIds) {
+        await refreshSingleBookCard(bid);
+      }
+      for (const bid of coverCardIds) {
+        if (shelfCardIds.includes(bid)) continue;
+        const card = _findCardByBookId(bid);
+        if (card) {
+          delete card.dataset.coverLoaded;
+          loadCardCoverInto(card, bid, bookshelfRenderSeq);
+        }
+      }
+    }
+    if (doAnno) {
+      await invalidateAndRefresh({ shelf: false, annotations: true });
+    }
+  }
+
   await loadBookshelfSafely();
   if (document.getElementById('pane-annotations')?.classList.contains('active')) {
     await loadAnnotationsSafely('all');
   }
 
-  let _needsRefreshShelf = false;
-  let _needsRefreshAnnotations = false;
-  let _syncRefreshTimer = null;
-  let _unsubscribeSync = null;
-
-  function _scheduleSyncRefresh(opts = { shelf: true, annotations: true }) {
-    if (opts.shelf) _needsRefreshShelf = true;
+  function _scheduleSyncRefresh(opts = {}) {
+    if (opts.fullShelf) _needsFullShelf = true;
+    if (opts.shelfBookId) _pendingShelfCardIds.add(opts.shelfBookId);
+    if (opts.coverBookId) _pendingCoverCardIds.add(opts.coverBookId);
     if (opts.annotations) _needsRefreshAnnotations = true;
     if (_syncRefreshTimer !== null) {
       clearTimeout(_syncRefreshTimer);
     }
     _syncRefreshTimer = setTimeout(() => {
       _syncRefreshTimer = null;
-      const doShelf = _needsRefreshShelf;
-      const doAnno = _needsRefreshAnnotations;
-      _needsRefreshShelf = false;
-      _needsRefreshAnnotations = false;
-      invalidateAndRefresh({ shelf: doShelf, annotations: doAnno });
+      _flushScheduledSyncUpdates();
     }, 100);
   }
 
@@ -887,19 +1026,41 @@ document.addEventListener('DOMContentLoaded', async () => {
           setView(currentView);
         }
       }
-      // 按广播消息类型精准局部刷新：高亮变更不再销毁重建整个书架 DOM
+      // 按广播消息精准单卡就地更新，后台 30s 刷盘不再销毁重绘书架 DOM 或清空标注缓存
       if (msg.type === 'highlights') {
         if (document.visibilityState === 'visible') {
-          _scheduleSyncRefresh({ shelf: false, annotations: true });
+          _scheduleSyncRefresh({ annotations: true });
         } else {
           _needsRefreshAnnotations = true;
         }
-      } else if (msg.type === 'shelf' || msg.type === 'book-deleted' || msg.type === 'cover') {
-        const opts = { shelf: true, annotations: msg.type !== 'cover' };
+      } else if (msg.type === 'cover' && msg.bookId) {
+        if (document.visibilityState === 'visible') {
+          _scheduleSyncRefresh({ coverBookId: msg.bookId });
+        } else {
+          _pendingCoverCardIds.add(msg.bookId);
+        }
+      } else if (msg.type === 'book-deleted') {
+        const isSingle = Boolean(msg.bookId && msg.bookId !== '*');
+        const opts = isSingle
+          ? { shelfBookId: msg.bookId, annotations: true }
+          : { fullShelf: true, annotations: true };
         if (document.visibilityState === 'visible') {
           _scheduleSyncRefresh(opts);
         } else {
-          _needsRefreshShelf = true;
+          if (isSingle) _pendingShelfCardIds.add(msg.bookId);
+          else _needsFullShelf = true;
+          _needsRefreshAnnotations = true;
+        }
+      } else if (msg.type === 'shelf') {
+        const isSingle = Boolean(msg.bookId && !msg.cleared && (!Array.isArray(msg.evicted) || msg.evicted.length === 0));
+        const opts = isSingle
+          ? { shelfBookId: msg.bookId }
+          : { fullShelf: true, annotations: Boolean(msg.cleared) };
+        if (document.visibilityState === 'visible') {
+          _scheduleSyncRefresh(opts);
+        } else {
+          if (isSingle) _pendingShelfCardIds.add(msg.bookId);
+          else _needsFullShelf = true;
           if (opts.annotations) _needsRefreshAnnotations = true;
         }
       }
@@ -927,12 +1088,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   document.addEventListener('visibilitychange', () => {
     const hasPending = typeof EpubStorage.hasPendingFlushes === 'function' && EpubStorage.hasPendingFlushes();
-    if (document.visibilityState === 'visible' && (_needsRefreshShelf || _needsRefreshAnnotations || hasPending)) {
-      const doShelf = _needsRefreshShelf || hasPending;
-      const doAnno = _needsRefreshAnnotations || hasPending;
-      _needsRefreshShelf = false;
-      _needsRefreshAnnotations = false;
-      invalidateAndRefresh({ shelf: doShelf, annotations: doAnno });
+    if (hasPending) _needsFullShelf = true;
+    if (document.visibilityState === 'visible' && (_needsFullShelf || _pendingShelfCardIds.size > 0 || _pendingCoverCardIds.size > 0 || _needsRefreshAnnotations)) {
+      _flushScheduledSyncUpdates();
     }
   });
 });

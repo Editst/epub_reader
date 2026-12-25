@@ -112,18 +112,10 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   function applyPopupTheme(prefs) {
-    let resolved = 'dark';
-    if (prefs?.homeTheme === 'light' || prefs?.homeTheme === 'dark') {
-      resolved = prefs.homeTheme;
-    } else if (prefs?.theme === 'light' || prefs?.theme === 'sepia' || prefs?.theme === 'green') {
-      resolved = 'light';
-    } else if (prefs?.theme === 'dark') {
-      resolved = 'dark';
-    } else if (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: light)').matches) {
-      resolved = 'light';
-    } else if (typeof Utils !== 'undefined' && typeof Utils.resolveHomeTheme === 'function' && prefs?.theme) {
-      resolved = Utils.resolveHomeTheme(prefs);
-    }
+    const hasExplicitPref = prefs && (prefs.homeTheme || prefs.theme);
+    const resolved = hasExplicitPref
+      ? Utils.resolveHomeTheme(prefs)
+      : (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
     if (document.documentElement) {
       if (document.documentElement.dataset) document.documentElement.dataset.theme = resolved;
       else if (typeof document.documentElement.setAttribute === 'function') document.documentElement.setAttribute('data-theme', resolved);

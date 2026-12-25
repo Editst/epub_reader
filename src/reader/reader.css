@@ -214,21 +214,23 @@ html, body {
 .sidebar {
   position: fixed;
   top: 0;
-  left: -320px;
+  left: 0;
   width: 320px;
   height: 100%;
   background: var(--bg-sidebar);
   border-right: 1px solid var(--border-color);
   z-index: 200;
-  transition: left 0.35s cubic-bezier(0.4, 0, 0.2, 1), background 0.3s ease, visibility 0.35s;
+  transform: translateX(-100%);
+  transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), background 0.3s ease, visibility 0.3s;
   display: flex;
   flex-direction: column;
   box-shadow: var(--shadow-lg);
   visibility: hidden;
+  will-change: transform;
 }
 
 .sidebar.open {
-  left: 0;
+  transform: translateX(0);
   visibility: visible;
 }
 
@@ -332,7 +334,7 @@ html, body {
 .settings-panel {
   position: fixed;
   top: 52px;
-  right: -360px;
+  right: 0;
   width: 340px;
   max-height: calc(100vh - 52px);
   background: var(--bg-sidebar);
@@ -341,15 +343,17 @@ html, body {
   border-radius: 0 0 0 16px;
   box-shadow: var(--shadow-lg);
   z-index: 200;
-  transition: right 0.35s cubic-bezier(0.4, 0, 0.2, 1), background 0.3s ease, visibility 0.35s;
+  transform: translateX(100%);
+  transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), background 0.3s ease, visibility 0.3s;
   display: flex;
   flex-direction: column;
   overflow-y: auto;
   visibility: hidden;
+  will-change: transform;
 }
 
 .settings-panel.open {
-  right: 0;
+  transform: translateX(0);
   visibility: visible;
 }
 
@@ -1075,7 +1079,7 @@ dialog.annotation-popup::backdrop {
 .bookmarks-panel {
   position: fixed;
   top: 52px;
-  right: -360px;
+  right: 0;
   width: 340px;
   max-height: calc(100vh - 52px);
   background: var(--bg-sidebar);
@@ -1086,15 +1090,17 @@ dialog.annotation-popup::backdrop {
   /* z-index must exceed overlay (190) so panels are not covered when overlay is visible.
      sidebar is 200; panels use the same value so clicks reach panel elements. */
   z-index: 200;
-  transition: right 0.35s cubic-bezier(0.4, 0, 0.2, 1), background 0.3s ease, visibility 0.35s;
+  transform: translateX(100%);
+  transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), background 0.3s ease, visibility 0.3s;
   display: flex;
   flex-direction: column;
   overflow-y: auto;
   visibility: hidden;
+  will-change: transform;
 }
 
 .bookmarks-panel.open {
-  right: 0;
+  transform: translateX(0);
   visibility: visible;
 }
 
@@ -1202,7 +1208,7 @@ dialog.annotation-popup::backdrop {
 
 /* --- Selection Toolbar (Highlights) --- */
 .selection-toolbar {
-  position: absolute;
+  position: fixed;
   z-index: 1000;
   display: flex;
   align-items: center;
@@ -1296,7 +1302,7 @@ dialog.annotation-popup::backdrop {
 
 /* --- Note Popup --- */
 .note-popup {
-  position: absolute;
+  position: fixed;
   z-index: 1001;
   background: var(--bg-sidebar);
   border: 1px solid var(--border-color);

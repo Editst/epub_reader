@@ -1407,8 +1407,24 @@
           : [];
         if (rects.length === 0) return range.getBoundingClientRect();
         if (rects.length === 1) return rects[0];
-        // 优先取首行有效非碎片矩形，避免选区含上标/单字时工具条锚到极小碎片遮挡正文
-        return rects.find((r) => r.width >= 4 && r.height >= 4) || rects[0];
+        let minLeft = Infinity;
+        let maxRight = -Infinity;
+        let minTop = Infinity;
+        let maxBottom = -Infinity;
+        for (const r of rects) {
+          if (r.left < minLeft) minLeft = r.left;
+          if (r.right > maxRight) maxRight = r.right;
+          if (r.top < minTop) minTop = r.top;
+          if (r.bottom > maxBottom) maxBottom = r.bottom;
+        }
+        return {
+          top: minTop,
+          bottom: maxBottom,
+          left: minLeft,
+          right: maxRight,
+          width: Math.max(1, maxRight - minLeft),
+          height: Math.max(1, maxBottom - minTop)
+        };
       }
 
       function _bindIframeEvents() {

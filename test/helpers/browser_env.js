@@ -298,6 +298,14 @@ function createMockElement(id = '', tagName = 'DIV') {
       String(val || '').trim().split(/\s+/).filter(Boolean).forEach((c) => this.classList.add(c));
     },
     children: [],
+    get lastElementChild() {
+      return this.children && this.children.length > 0 ? this.children[this.children.length - 1] : null;
+    },
+    get nextElementSibling() {
+      if (!this.parentNode || !Array.isArray(this.parentNode.children)) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      return idx >= 0 && idx + 1 < this.parentNode.children.length ? this.parentNode.children[idx + 1] : null;
+    },
     listeners: new Map(),
     focus() {},
     blur() {},
@@ -305,9 +313,30 @@ function createMockElement(id = '', tagName = 'DIV') {
     click() {
       this.dispatch('click');
     },
+    insertBefore(newNode, refNode) {
+      const list = _expandFragmentOrNodes([newNode]);
+      list.forEach((c) => {
+        if (c.parentNode && Array.isArray(c.parentNode.children)) {
+          c.parentNode.children = c.parentNode.children.filter((x) => x !== c);
+        }
+        c.parentNode = this;
+        if (refNode) {
+          const idx = this.children.indexOf(refNode);
+          if (idx >= 0) {
+            this.children.splice(idx, 0, c);
+            return;
+          }
+        }
+        this.children.push(c);
+      });
+      return newNode;
+    },
     appendChild(child) {
       const list = _expandFragmentOrNodes([child]);
       list.forEach((c) => {
+        if (c.parentNode && Array.isArray(c.parentNode.children)) {
+          c.parentNode.children = c.parentNode.children.filter((x) => x !== c);
+        }
         c.parentNode = this;
         this.children.push(c);
       });
@@ -1050,10 +1079,39 @@ function createFidelityDOMParser() {
   };
 }
 
+async function seedBookRecord(storage, book = {}) {
+  const id = String(book.id || '').trim();
+  if (!id) throw new Error('seedBookRecord requires book.id');
+  const db = await storage.connect();
+  const rec = {
+    title: '未知书名',
+    author: '',
+    filename: '',
+    lastOpened: Date.now(),
+    hasFile: true,
+    fileTs: Date.now(),
+    epoch: 'ep-' + Math.random().toString(36).slice(2, 10),
+    pos: null,
+    time: 0,
+    speed: { sampledSeconds: 0, sampledProgress: 0, contentUnitCount: null, contentUnitVersion: 0 },
+    ...book,
+    id
+  };
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction('books', 'readwrite');
+    tx.objectStore('books').put(rec);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
+  });
+  return rec;
+}
+
 module.exports = {
   loadWindowScript,
   loadIsolatedWindowExport,
   flushAsync,
+  seedBookRecord,
   createFakeClock,
   createMockDocument,
   createMockElement,

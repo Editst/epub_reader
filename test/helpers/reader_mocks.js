@@ -541,6 +541,7 @@ function createHighlightsHarness(overrides = {}) {
     document,
     window: win,
     alert: overrides.alert || ((m) => alerts.push(String(m))),
+    confirm: overrides.confirm || ((...args) => (typeof global.confirm === 'function' ? global.confirm(...args) : true)),
     EpubStorage: storage,
     EpubAnchor: overrides.EpubAnchor || global.EpubAnchor,
     Utils: overrides.Utils || global.Utils

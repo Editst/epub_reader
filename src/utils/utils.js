@@ -118,6 +118,13 @@ function _classifyReadingCodePoint(cp) {
     return 0;
   }
   if (
+    (cp >= 0x00C0 && cp <= 0x024F && cp !== 0x00D7 && cp !== 0x00F7) ||
+    (cp >= 0x0400 && cp <= 0x04FF && cp !== 0x0482 && (cp < 0x0483 || cp > 0x0489)) ||
+    (cp >= 0x1E00 && cp <= 0x1EFF)
+  ) {
+    return 2;
+  }
+  if (
     (cp >= 0x4E00 && cp <= 0x9FFF) ||
     (cp >= 0x3400 && cp <= 0x4DBF) ||
     (cp >= 0x3041 && cp <= 0x3096) ||
@@ -200,13 +207,19 @@ const Utils = {
   },
 
   /**
-   * 将秒数格式化为可读时长字符串（中文）。
-   * 不足 1 分钟显示秒，不足 1 小时显示分钟，否则显示小时+分钟。
-   *
-   * @param {number} seconds
+   * 格式化 ETA 分钟数（>=60 展示 X小时Y分钟）。
+   * @param {number} minutes
    * @returns {string}
    */
-  formatDuration(seconds) {
+  formatDuration(seconds, asMinutes = false) {
+    if (asMinutes) {
+      if (!Number.isFinite(seconds) || seconds <= 0) return '0分钟';
+      const m = Math.round(seconds);
+      if (m < 60) return `${m}分钟`;
+      const h = Math.floor(m / 60);
+      const rem = m % 60;
+      return rem > 0 ? `${h}小时${rem}分钟` : `${h}小时`;
+    }
     if (!Number.isFinite(seconds) || seconds <= 0) return '0秒';
     const s = Math.max(0, Math.floor(seconds));
     if (s < 60)   return `${s}秒`;
@@ -215,40 +228,6 @@ const Utils = {
     const hrs = Math.floor(mins / 60);
     const m   = mins % 60;
     return m > 0 ? `${hrs}小时${m}分` : `${hrs}小时`;
-  },
-
-  /**
-   * 将分钟数格式化为可读时长字符串（中文）。
-   * 供 ETA 估算使用。
-   *
-   * @param {number} minutes
-   * @returns {string}
-   */
-  formatMinutes(minutes) {
-    if (!Number.isFinite(minutes) || minutes <= 0) return '0分钟';
-    const m = Math.round(minutes);
-    if (m < 60) return `${m}分钟`;
-    const h = Math.floor(m / 60);
-    const rem = m % 60;
-    return rem > 0 ? `${h}小时${rem}分钟` : `${h}小时`;
-  },
-
-  /**
-   * 执行持久化写入并统一收口同步异常与 Promise 拒绝。
-   *
-   * @param {Function} writer
-   * @param {string} warningLabel
-   * @returns {Promise<*>}
-   */
-  safeWrite(writer, warningLabel) {
-    try {
-      return Promise.resolve(writer()).catch((error) => {
-        console.warn(warningLabel, error);
-      });
-    } catch (error) {
-      console.warn(warningLabel, error);
-      return Promise.resolve();
-    }
   },
 
   /**
@@ -318,10 +297,15 @@ const Utils = {
           count++;
           inWord = true;
         }
-      } else if (cls === 3) {
+      } else if (cls === 3 || cp === 0x2D || cp === 0x2E) {
         if (inWord && i + step < len) {
           const nextCp = value.codePointAt(i + step);
-          inWord = _classifyReadingCodePoint(nextCp) === 2;
+          if (cp === 0x2E) {
+            const prevCp = i > 0 ? value.codePointAt(i - 1) : 0;
+            inWord = (prevCp >= 0x30 && prevCp <= 0x39) && (nextCp >= 0x30 && nextCp <= 0x39);
+          } else {
+            inWord = _classifyReadingCodePoint(nextCp) === 2;
+          }
         } else {
           inWord = false;
         }
@@ -392,6 +376,12 @@ const Utils = {
     return Math.min(READING_SPEED_MAX_UPM, Math.max(READING_SPEED_MIN_UPM, Math.round(avg)));
   },
 
+  _getWindowUpmIfValid(cachedSpeed) {
+    return cachedSpeed && Array.isArray(cachedSpeed.samples)
+      ? Utils.computeWindowSpeed(cachedSpeed.samples)
+      : null;
+  },
+
   /**
    * 将局部翻页滑动窗口（优先）或历史进度速度换算为混合语言阅读单位/分钟。
    * 返回 { unitsPerMinute, isEstimating, source }。
@@ -400,9 +390,7 @@ const Utils = {
    * @param {string} [contentStatus]
    */
   estimateReadingSpeed(cachedSpeed, contentStatus = '') {
-    const windowUpm = cachedSpeed && Array.isArray(cachedSpeed.samples)
-      ? Utils.computeWindowSpeed(cachedSpeed.samples)
-      : null;
+    const windowUpm = Utils._getWindowUpmIfValid(cachedSpeed);
     if (windowUpm !== null) {
       return {
         unitsPerMinute: windowUpm,
@@ -452,9 +440,7 @@ const Utils = {
       return { minutes: 0, isEstimating: false, source: 'done' };
     }
 
-    const windowUpm = cachedSpeed && Array.isArray(cachedSpeed.samples)
-      ? Utils.computeWindowSpeed(cachedSpeed.samples)
-      : null;
+    const windowUpm = Utils._getWindowUpmIfValid(cachedSpeed);
     if (
       windowUpm !== null &&
       cachedSpeed.contentUnitVersion === READING_CONTENT_UNIT_VERSION &&
@@ -519,14 +505,6 @@ const Utils = {
    */
   formatRemoveBookConfirm(label) {
     return `确定要移除《${label || '未命名书籍'}》吗？将永久删除该书的阅读进度、时长、笔记标注、书签、封面与本地文件缓存（不可恢复，建议先导出笔记）。`;
-  },
-
-  /**
-   * 格式化清空书架的确认提示文案。
-   * @returns {string}
-   */
-  formatClearShelfConfirm() {
-    return '确定要清空书架吗？所有书籍的阅读进度、时长、笔记标注、书签、封面与本地文件缓存将被永久删除（不可恢复，建议先导出笔记）。';
   },
 
   /**
@@ -672,25 +650,8 @@ const Utils = {
     }
   },
 
-  safeSetTimeout(fn, ms) {
-    if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
-      return window.setTimeout(fn, ms);
-    }
-    if (typeof setTimeout === 'function') return setTimeout(fn, ms);
-    return null;
-  },
-
-  safeClearTimeout(id) {
-    if (id === null || id === undefined) return;
-    if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
-      window.clearTimeout(id);
-    } else if (typeof clearTimeout === 'function') {
-      clearTimeout(id);
-    }
-  },
-
   /**
-   * 为书架卡片/弹窗条目创建封面 <img> 并托管临时 Blob URL，在加载完成或出错后自动释放。
+   * 为书架卡片/弹窗条目创建封面 <img> 并托管临时 Blob URL，在加载失败或卡片销毁清理时释放。
    * @param {HTMLElement} hostEl  承载 data-cover-url 的宿主元素
    * @param {Blob} coverBlob
    * @returns {HTMLImageElement}
@@ -754,17 +715,22 @@ const Utils = {
     container.appendChild(toast);
 
     const ttl = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 2600;
-    this.safeSetTimeout(() => {
-      if (toast.classList && typeof toast.classList.add === 'function') {
-        toast.classList.add('is-leaving');
-      }
-      this.safeSetTimeout(() => {
-        if (typeof toast.remove === 'function') toast.remove();
-        else if (toast.parentNode && typeof toast.parentNode.removeChild === 'function') {
-          toast.parentNode.removeChild(toast);
+    const sched = (typeof window !== 'undefined' && typeof window.setTimeout === 'function')
+      ? window.setTimeout.bind(window)
+      : (typeof setTimeout === 'function' ? setTimeout : null);
+    if (sched) {
+      sched(() => {
+        if (toast.classList && typeof toast.classList.add === 'function') {
+          toast.classList.add('is-leaving');
         }
-      }, 220);
-    }, ttl);
+        sched(() => {
+          if (typeof toast.remove === 'function') toast.remove();
+          else if (toast.parentNode && typeof toast.parentNode.removeChild === 'function') {
+            toast.parentNode.removeChild(toast);
+          }
+        }, 220);
+      }, ttl);
+    }
     return toast;
   }
 };

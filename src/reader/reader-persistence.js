@@ -38,6 +38,8 @@
     let _activeSince = null;
     let _activeCarryMs = 0;
     let _lastStatsRefreshAt = 0;
+    let _lastPersistedAnchor = '';
+    let _lastPersistedPercent = null;
 
     function _resetTocCache() {
       _lastTocBookId = '';
@@ -46,16 +48,32 @@
       _pendingPositionSave = null;
       _activeSince = null;
       _activeCarryMs = 0;
+      _lastPersistedAnchor = '';
+      _lastPersistedPercent = null;
     }
 
     // ── Position ─────────────────────────────────────────────────────────────
 
     function _savePositionSafely(bookId, anchor, percent, observedAt, expectedEpoch = state.bookEpoch || undefined) {
-      state.lastPositionSave = Utils.safeWrite(
-        () => EpubStorage.savePosition(bookId, anchor, percent, observedAt, expectedEpoch || undefined),
-        '[Persistence] save position failed:'
-      );
-      return state.lastPositionSave;
+      let writePromise;
+      try {
+        writePromise = Promise.resolve(EpubStorage.savePosition(bookId, anchor, percent, observedAt, expectedEpoch || undefined))
+          .then((res) => {
+            if (bookId === state.currentBookId) {
+              _lastPersistedAnchor = anchor || '';
+              _lastPersistedPercent = percent;
+            }
+            return res;
+          })
+          .catch((error) => {
+            console.warn('[Persistence] save position failed:', error);
+          });
+      } catch (error) {
+        console.warn('[Persistence] save position failed:', error);
+        writePromise = Promise.resolve();
+      }
+      state.lastPositionSave = writePromise;
+      return writePromise;
     }
 
     function _getPendingReadingSeconds() {
@@ -71,35 +89,6 @@
         return pendingSeconds;
       }
       return 0;
-    }
-
-    function flushReadingTime(bookId = state.currentBookId) {
-      const pendingSeconds = _extractFlushReadingTimePayload();
-      if (!bookId || pendingSeconds <= 0) {
-        return state.lastReadingTimeSave || Promise.resolve();
-      }
-      const expectedEpoch = state.bookEpoch || undefined;
-
-      // 在 await 前转移本批次所有权；写入期间新产生的秒数留给下一批。
-      const write = Promise.resolve()
-        .then(() => EpubStorage.addReadingTime(bookId, pendingSeconds, expectedEpoch))
-        .then((storedSeconds) => {
-          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && Number.isFinite(storedSeconds)) {
-            state.activeReadingSeconds = Math.max(
-              Number.isFinite(state.activeReadingSeconds) ? state.activeReadingSeconds : 0,
-              storedSeconds + _getPendingReadingSeconds()
-            );
-          }
-          return storedSeconds;
-        })
-        .catch((e) => {
-          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined)) {
-            state.pendingReadingSeconds = _getPendingReadingSeconds() + pendingSeconds;
-          }
-          console.warn('[Persistence] save reading time failed:', e);
-        });
-      state.lastReadingTimeSave = write;
-      return write;
     }
 
     function _isPositionChanged(newAnchor, oldAnchor) {
@@ -159,7 +148,7 @@
       if (percent !== null && percent !== undefined) state.lastPercent = percent;
     }
 
-    function _extractFlushPositionPayload() {
+    function _extractFlushPositionPayload(onlyIfChanged = false) {
       const hasPendingPositionSave = !!state.posTimer;
       clearTimeout(state.posTimer);
       state.posTimer = null;
@@ -167,28 +156,20 @@
       if (!hasPendingPositionSave || !state.currentStableAnchor) {
         _refreshStablePositionFromRenderer();
       }
-      if (state.currentStableAnchor) {
-        return {
-          anchor: state.currentStableAnchor,
-          percentage: state.lastPercent,
-          observedAt: state.currentStableObservedAt
-        };
+      if (!state.currentStableAnchor) return null;
+      if (
+        onlyIfChanged &&
+        !hasPendingPositionSave &&
+        !_isPositionChanged(state.currentStableAnchor, _lastPersistedAnchor) &&
+        !_isPercentChanged(state.lastPercent, _lastPersistedPercent)
+      ) {
+        return null;
       }
-      return null;
-    }
-
-    function flushPositionSave() {
-      const pos = _extractFlushPositionPayload();
-      if (state.currentBookId && pos) {
-        return _savePositionSafely(
-          state.currentBookId,
-          pos.anchor,
-          pos.percentage,
-          pos.observedAt,
-          state.bookEpoch || undefined
-        );
-      }
-      return state.lastPositionSave || Promise.resolve();
+      return {
+        anchor: state.currentStableAnchor,
+        percentage: state.lastPercent,
+        observedAt: state.currentStableObservedAt
+      };
     }
 
     // ── Speed Session ─────────────────────────────────────────────────────────
@@ -320,6 +301,14 @@
       }
 
       const deltaSeconds = _getSessionActiveSeconds(state.sessionStart, now);
+      if (state.prefs?.layout === 'scrolled' && deltaSeconds < SPEED_MIN_SAMPLE_SECONDS && totalUnits <= 1000) {
+        // 滚动模式分步滚轮常在 3 秒内触发，继续累进同一时间窗直到满 3s 再按窗口 UPM 结算
+        state.sessionStart.carriedUnits = totalUnits;
+        state.sessionStart.spineIndex = spineIndex;
+        state.sessionStart.offset = offset;
+        if (progress !== null) state.sessionStart.progress = progress;
+        return;
+      }
       const upm = deltaSeconds > 0 ? (totalUnits * 60) / deltaSeconds : Infinity;
       if (deltaSeconds >= SPEED_MIN_SAMPLE_SECONDS && upm >= SPEED_MIN_UPM && upm <= SPEED_MAX_UPM) {
         _recordWindowSample(totalUnits, deltaSeconds);
@@ -363,45 +352,6 @@
         prevSession,
         nextSession
       };
-    }
-
-    /**
-     * 将已沉淀的局部翻页测速样本持久化写入 storage。
-     *
-     * @param {number|null} newStartProgress  null=session 结束；数字=重设起点
-     */
-    async function flushSpeedSession(newStartProgress = null) {
-      const bookId = state.currentBookId;
-      const expectedEpoch = state.bookEpoch || undefined;
-      if (!bookId || !state.isBookLoaded) return;
-      const speedPayload = _extractFlushSpeedPayload(newStartProgress);
-      const sample = speedPayload?.sample;
-      if (sample) {
-        try {
-          if (!state.cachedSpeed) {
-            state.cachedSpeed = { sampledSeconds: 0, sampledProgress: 0, samples: [] };
-          }
-          const storedSpeed = await EpubStorage.addReadingSpeedSample(
-            bookId,
-            sample,
-            expectedEpoch
-          );
-          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && storedSpeed) {
-            state.cachedSpeed = { ...state.cachedSpeed, ...storedSpeed };
-            updateReadingStats();
-          }
-        } catch (e) {
-          if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined)) {
-            if (Array.isArray(speedPayload?.drainedSamples) && speedPayload.drainedSamples.length > 0) {
-              _pendingSpeedSamples = speedPayload.drainedSamples.concat(_pendingSpeedSamples);
-            }
-            if (speedPayload?.prevSession && !state.sessionStart) {
-              state.sessionStart = speedPayload.prevSession;
-            }
-          }
-          console.warn('[Persistence] Failed to save speed sample:', e);
-        }
-      }
     }
 
     // ── Location / Progress ───────────────────────────────────────────────────
@@ -556,7 +506,7 @@
         if (eta.minutes === null || eta.isEstimating) {
           remainingStr = '估算中';
         } else {
-          remainingStr = Utils.formatMinutes(Math.max(0, eta.minutes));
+          remainingStr = Utils.formatDuration(Math.max(0, eta.minutes), true);
         }
       }
 
@@ -659,7 +609,8 @@
         if (_getPendingReadingSeconds() >= READING_TIME_FLUSH_INTERVAL_S) {
           flushSessionBundle(undefined, {
             nextStartProgress: state.lastProgress,
-            preserveUnqualifiedSession: true
+            preserveUnqualifiedSession: true,
+            includeUnchangedPos: false
           });
         }
         const refreshStepMs = (state.activeReadingSeconds < READING_STATS_UPDATE_INTERVAL_S
@@ -744,7 +695,8 @@
       const nextStartProgress = Number.isFinite(options?.nextStartProgress)
         ? options.nextStartProgress
         : null;
-      const pos = _extractFlushPositionPayload();
+      const onlyIfChanged = options?.includeUnchangedPos === false;
+      const pos = _extractFlushPositionPayload(onlyIfChanged);
       const readingSeconds = _extractFlushReadingTimePayload();
       const speedPayload = _extractFlushSpeedPayload(nextStartProgress, {
         preserveUnqualified: Boolean(options?.preserveUnqualifiedSession)
@@ -754,6 +706,8 @@
       if (!pos && readingSeconds <= 0 && !speedSample) {
         return state.lastPositionSave || Promise.resolve();
       }
+      const posAnchorAttempted = pos?.anchor || '';
+      const posPercentAttempted = pos?.percentage;
 
       const syncFlushToken = (Boolean(options?.syncFallback) && typeof EpubStorage.savePendingFlushSync === 'function')
         ? EpubStorage.savePendingFlushSync(bookId, { pos, readingSeconds, speedSample }, expectedEpoch)
@@ -775,6 +729,10 @@
             EpubStorage.clearPendingFlushSync(bookId, syncFlushToken);
           }
           if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && meta) {
+            if (posAnchorAttempted) {
+              _lastPersistedAnchor = posAnchorAttempted;
+              _lastPersistedPercent = posPercentAttempted;
+            }
             if (Number.isFinite(meta.time)) {
               state.activeReadingSeconds = Math.max(
                 Number.isFinite(state.activeReadingSeconds) ? state.activeReadingSeconds : 0,
@@ -844,6 +802,39 @@
         }
         if (state.currentBookId && state.isBookLoaded) {
           startReadingTimer();
+          if (typeof EpubStorage !== 'undefined' && typeof EpubStorage.getBookMeta === 'function') {
+            const syncBookId = state.currentBookId;
+            const expectedEpoch = state.bookEpoch || undefined;
+            Promise.resolve(EpubStorage.getBookMeta(syncBookId)).then((meta) => {
+              if (!meta || syncBookId !== state.currentBookId || expectedEpoch !== (state.bookEpoch || undefined)) return;
+              const remoteObs = Number(meta.pos?.observedAt ?? meta.pos?.timestamp ?? 0);
+              const localObs = Number(state.currentStableObservedAt || 0);
+              const remoteAnchor = meta.pos?.anchor || '';
+              if (
+                remoteAnchor &&
+                Number.isFinite(remoteObs) &&
+                remoteObs > localObs &&
+                remoteAnchor !== state.currentStableAnchor &&
+                state.isLayoutStable &&
+                !state.isResizing &&
+                typeof state.renderer?.display === 'function'
+              ) {
+                state.currentStableAnchor = remoteAnchor;
+                state.currentStableObservedAt = remoteObs;
+                _lastPersistedAnchor = remoteAnchor;
+                if (Number.isFinite(meta.pos.percentage)) {
+                  state.lastPercent = meta.pos.percentage;
+                  _lastPersistedPercent = meta.pos.percentage;
+                  state.lastProgress = Math.min(1, Math.max(0, meta.pos.percentage / 100));
+                }
+                Promise.resolve(state.renderer.display(remoteAnchor)).catch((err) => {
+                  console.warn('[Persistence] sync remote pos on visible failed:', err);
+                });
+              }
+            }).catch((err) => {
+              console.warn('[Persistence] visibility meta check failed:', err);
+            });
+          }
         }
       }
     }
@@ -960,7 +951,10 @@
       if (state.currentBookId && state.isBookLoaded) {
         flushSessionBundle();
       } else {
-        flushPositionSave();
+        const pos = _extractFlushPositionPayload();
+        if (state.currentBookId && pos) {
+          _savePositionSafely(state.currentBookId, pos.anchor, pos.percentage, pos.observedAt, state.bookEpoch || undefined);
+        }
       }
     }
 
@@ -969,9 +963,6 @@
       unmount,
       onRelocated,
       schedulePositionSave,
-      flushPositionSave,
-      flushReadingTime,
-      flushSpeedSession,
       flushSessionBundle,
       updateReadingStats,
       startReadingTimer,
