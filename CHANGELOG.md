@@ -4,6 +4,29 @@
 
 ---
 
+## [3.7.0] - 2026-12-25
+
+### Fixed — P0 计时/WAL/CSS 级联层/竖排分页/LRU/高亮自愈闭环（PDCA Cycle 1）
+- **阅读时长与关页 WAL 可靠性 (`src/reader/reader-persistence.js`, `src/utils/storage.js`)**：补全定期刷盘与切书退出时的 `_settleElapsedActiveTime()` 前置结算；修正 `pagehide` 仅在真实发送关页兜底时触发写入并将同步挂起键改造为按 `flushToken` 不可变存储 `epub_pf_<flushToken>`，配合 `_appliedFlushTokens` 幂等防止双倍累加与覆盖；清理已淘汰或空书卡片的冗余覆盖释放问题。
+- **沙箱样式级联层与竖排分页排版 (`src/engine/epub-renderer.js`, `src/utils/storage.js`, `src/reader/highlights.js`)**：渲染沙箱引入 `@layer reader-defaults, epub-author` 显式层级隔离保证阅读器基准字号/行距不被作者 `*`/`div` 通配规则反盖；`vertical-rl` 竖排阶段清除 `#epub-stage` 右侧横向 `padding`/`margin` 消除末尾截断与坐标偏移；修正在连续 16 MB 窗口内重排后的活跃章节 Blob URL 计数追踪；`highlights.js` 避免同一自愈事件重复入队引起循环回写。
+
+### Refactored — 引擎/阅读器同源管线收敛与存储历史 API 下线（PDCA Cycle 2 & Cycle 3）
+- **同源文本、搜索与单遍 CSS 状态机 (`src/engine/epub-sanitizer.js`, `src/engine/epub-book.js`, `src/engine/epub-renderer.js`, `src/engine/epub-zip.js`, `src/reader/search.js`, `src/reader/annotations.js`, `src/reader/bookmarks.js`, `src/reader/reader-runtime.js`)**：
+  - 将 `extractSectionPlainText` 与 DOM 渲染文本索引收敛至同一 `EpubSanitizer.sanitizeSubtree(..., 'chapter')` 过滤边界；`search.js` 改用空白折叠 Unicode `/giu` 正则直扫章节文本解决换行断词与 `İ` 大小写变长错位。
+  - 将分散正则合并为 `EpubSanitizer.processAuthorCss` 单遍扫描（一次生成 namespaces/fontFaces/body/assetPaths 并精确映射 `html/body/:root` 至 `@scope` `:scope` 或分页 `.epub-chapter`），移除独立 `sanitizedCssCache` 与对 `window.Utils` 的动态挂载污染；排除 `linear="no"` 章节出总进度权重分母；`EpubZip` 增加流式解压累计上限与 XML `encoding` 嗅探。
+  - `ReaderRuntime` 引入每次开书单一 `AbortController` 并在重排期保留 `coalesce: true` 排队跳转，全面复用 `Utils.*` 目录/路径/导航纯函数；书签切换为当前 visible page `[pageStart, pageEnd]`（回退 `±60` 字符）邻近匹配；`Annotations` 增加 `_lookupSeq` 竞态防覆写、委托 `book.resolveHref` 并同步在弹窗清洗中剥离跨文件回链文本。
+- **存储接口精简与备份/跨端融合 (`src/utils/storage.js`, `src/reader/reader-persistence.js`, `src/utils/utils.js`)**：
+  - 下线 11 个遗留冗余 API（`addRecentBook`、`getBookMetaBatch`、`addReadingTime`、`addReadingSpeedSample`、`updateBookmarks`、`findBookByContentHash`、`flushPositionSave`、`flushReadingTime`、`flushSpeedSession`、`_replaceBookChildRecords`、`struct:` KV 键与 `_childWriteQueues`），`updateHighlights` 收敛为单事务同步执行；`importBookFile` 单次读取首 64KB 共享于魔数、`bookId` 与 `contentHash` 计算。
+  - `importBackupJson(merge)` 支持跨文件名重导书按 `contentHash` 自动归并并重构合并最新 25 条速度样本窗口；`reader-persistence.js` 对未变位置在 30s 定时刷盘时跳过冗余重写、在滚动模式聚合短于 3s 的分步滚动，并在 `visibilitychange(visible)` 自动校对跨端较新 `pos`；`utils.js` 扩展拉丁/西里尔快路径与连字符/小数分词，并收敛 `formatDuration(seconds, asMinutes)`。
+
+### Changed — 统一 `themes.css` 设计系统、书架单卡就地刷新与交互精简（PDCA Cycle 3）
+- **三端设计系统与 zero-FOUC 治理 (`src/styles/themes.css`, `src/home/home.html`, `src/home/home.css`, `src/popup/popup.html`, `src/popup/popup.css`, `src/popup/popup.js`, `src/reader/reader.css`)**：全端共用 `themes.css` Token 与 `color-mix` 徽章样式；`home.html` 引入 `.home-preload` 消除首帧主题闪烁；将 `popup.html` 内联 `<style>` 外链为极简 `popup.css`，`popup.js` 直调 `Utils.resolveHomeTheme`；阅读器侧栏/设置/书签抽屉切换为 GPU `transform: translateX`，浮动工具栏/笔记弹窗升级为 `position: fixed` 扣除底栏高度安全定位。
+- **书架单卡更新与交互收敛 (`src/home/home.js`, `src/reader/reader.js`, `src/reader/reader-ui.js`, `src/reader/highlights.js`, `src/reader/image-viewer.js`)**：`home.js` 收到单书 `shelf`/`cover`/`book-deleted` 广播后直查单卡并在 DOM 原位更新进度/时长/封面/排序（零重建全量书架、零清除标注缓存），Markdown 导出按 `lastOpened` 降序；`reader.js` 保持 125 行并将 bfcache `pageshow` 校对与全部快捷键/滚轮收口至 `ReaderUi`（含 `!e.repeat` 与 `custom` 深浅宿主变量派生）；带笔记高亮删除前弹出确认拦截误删；`ImageViewer` 按 `pointerId` 锁定拖拽并改用乘法缩放。
+
+### Testing & Benchmarking — 严格 IDB 事务基座合一与微基准扩充（PDCA Cycle 4）
+- **高保真隔离测试底座 (`test/run_tests.js`, `test/helpers/mock_indexeddb.js`, `test/helpers/renderer_dom_sandbox.js`, `test/helpers/reader_mocks.js`, `test/suites/`)**：将 510 行内存 IndexedDB 与 `BroadcastChannel` Mock 抽离至 `test/helpers/mock_indexeddb.js` 并将 `test/run_tests.js` 精简至 68 行；收紧微任务回调代次控制以真实捕获跨非 IDB `await` 的 `TransactionInactiveError`；统一 DOM 沙箱到 `renderer_dom_sandbox.js` 并以 `createMockStorage` 对齐真实接口，随之移除 `src/` 中历史遗留的多余 `typeof EpubStorage.xxx` / `typeof Utils.xxx` 防御回退分支与 `sys_integrity.test.js` 脆性断言；全量 **242/242** 单元测试与真实 Chrome CDP E2E 全绿通过。
+- **全引擎 Node + Chrome CDP 性能基准 (`test/bench/run_bench.js`)**：新增 `EpubZip` 解压、`EpubSanitizer.processAuthorCss` & `sanitizeSubtree`、`EpubAnchor.buildTextIndex` 与全书流式正则搜索微基准，真实 Chrome CDP 基准验证千条高亮 1.7–2.4ms 渲染、`blobUrlLeak10Rounds: 0`。
+
 ## [3.6.0] - 2026-12-21
 
 ### Fixed — P0/P1 安全、状态机、排版与假绿测试根治（PDCA Cycle 1）
