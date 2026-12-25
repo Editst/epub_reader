@@ -8,15 +8,20 @@
   const QUOTE_CONTEXT_LEN = 32;
   const SKIP_TEXT_ANCESTOR_TAGS = new Set(['head', 'script', 'style', 'noscript', 'template', 'rt', 'rp']);
 
+  function shouldSkipElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const rawTag = String(el.localName || el.tagName || '').toLowerCase();
+    const tag = rawTag.includes(':') ? rawTag.split(':').pop() : rawTag;
+    if (SKIP_TEXT_ANCESTOR_TAGS.has(tag)) return true;
+    if (typeof el.hasAttribute === 'function' && el.hasAttribute('hidden')) return true;
+    if (typeof el.getAttribute === 'function' && String(el.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return true;
+    return false;
+  }
+
   function _isSkippedTextNode(node, root) {
     let cur = node?.parentNode || null;
     while (cur && cur !== root) {
-      if (cur.nodeType === 1) {
-        const tag = String(cur.localName || cur.tagName || '').toLowerCase();
-        if (SKIP_TEXT_ANCESTOR_TAGS.has(tag)) return true;
-        if (typeof cur.hasAttribute === 'function' && cur.hasAttribute('hidden')) return true;
-        if (typeof cur.getAttribute === 'function' && cur.getAttribute('aria-hidden') === 'true') return true;
-      }
+      if (shouldSkipElement(cur)) return true;
       cur = cur.parentNode || null;
     }
     return false;
@@ -270,19 +275,27 @@
     return normBest;
   }
 
+  function buildSearchRegex(query, flags = 'giu') {
+    const tokens = String(query || '').replace(/\u00a0/g, ' ').trim().split(/\s+/).filter(Boolean);
+    if (!tokens.length) return null;
+    const pattern = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+');
+    return new RegExp(pattern, flags);
+  }
+
   function findNthOccurrence(index, query, n = 0) {
     if (!index || !query) return null;
-    const lowerText = (index.text || '').replace(/\u00a0/g, ' ').toLowerCase();
-    const lowerQuery = String(query).replace(/\u00a0/g, ' ').toLowerCase();
-    if (!lowerQuery) return null;
+    const text = index.text || '';
+    const re = buildSearchRegex(query, 'giu');
+    if (!re) return null;
 
-    let pos = -1;
+    let match;
     let count = 0;
-    while ((pos = lowerText.indexOf(lowerQuery, pos + 1)) !== -1) {
+    while ((match = re.exec(text)) !== null) {
       if (count === n) {
-        return { o: pos, e: pos + lowerQuery.length };
+        return { o: match.index, e: match.index + match[0].length };
       }
       count++;
+      if (match[0].length === 0) re.lastIndex++;
     }
     return null;
   }
@@ -362,6 +375,7 @@
 
   function capturePageStart(doc, containerEl, index, mode = 'paginated', options = {}) {
     if (!doc || !containerEl || !index || !index.nodes.length) return 0;
+    if (options?.atChapterStart) return 0;
     const rect = containerEl.getBoundingClientRect ? containerEl.getBoundingClientRect() : null;
     const vw = rect ? rect.width : (doc.defaultView?.innerWidth || 0);
     const vh = rect ? rect.height : (doc.defaultView?.innerHeight || 0);
@@ -371,21 +385,24 @@
     const baseTop = rect ? rect.top : 0;
     const baseBottom = rect ? rect.bottom : vh;
 
-    // 1. 尝试 caretRangeFromPoint（内容区起始角浅探测，避免跨行命中）
+    // 1. 尝试 caretRangeFromPoint（覆盖左上/右上角与页顶中线，避免居中 <h1> 被跳过）
     if (typeof doc.caretRangeFromPoint === 'function' && vw > 0 && vh > 0) {
       const padX = mode === 'scrolled' ? Math.min(48, vw * 0.1) : 8;
       const padY = mode === 'scrolled' ? Math.min(32, vh * 0.1) : 8;
       const probes = isVertical
         ? [
           [baseRight - padX - 8, baseTop + padY + 8],
+          [baseRight - padX - 8, baseTop + vh * 0.5],
           [baseRight - padX - 24, baseTop + padY + 24],
           [baseLeft + vw * 0.75, baseTop + vh * 0.2]
         ]
         : [
           [baseLeft + padX + 8, baseTop + padY + 8],
+          [baseLeft + vw * 0.5, baseTop + padY + 8],
           [baseLeft + padX + 24, baseTop + padY + 24],
           [baseLeft + vw * 0.2, baseTop + vh * 0.15]
         ];
+      let bestOffset = null;
       for (const [px, py] of probes) {
         try {
           const r = doc.caretRangeFromPoint(px, py);
@@ -399,12 +416,15 @@
               continue;
             }
             const off = rangeToOffset(index, r);
-            if (off && Number.isFinite(off.o)) return off.o;
+            if (off && Number.isFinite(off.o)) {
+              if (bestOffset === null || off.o < bestOffset) bestOffset = off.o;
+            }
           }
         } catch (err) {
           console.warn('[EpubAnchor] caretRangeFromPoint probe failed:', err);
         }
       }
+      if (bestOffset !== null) return bestOffset;
     }
 
     // 2. 回退：遍历文本节点矩形 + 字符单调三分查找（CJK 长节点精准落位）
@@ -477,7 +497,9 @@
   }
 
   window.EpubAnchor = {
+    shouldSkipElement,
     buildTextIndex,
+    buildSearchRegex,
     offsetToRange,
     rangeToOffset,
     findFirstVisibleOffset,

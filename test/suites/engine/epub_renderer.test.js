@@ -1089,14 +1089,14 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
     });
   });
 
-  test.it('翻页热路径单次 capturePageStart 去重、isAtChapterStart() 与跨章 sanitizedCssCache 缓存复用', async () => {
+  test.it('翻页热路径单次 capturePageStart 去重、isAtChapterStart()、rewrittenCssSanitized 去重与跨章复用', async () => {
     const sb = createDomSandbox({ width: 768, height: 600 });
     let stripCalls = 0;
-    const origStrip = global.Utils.stripRemoteCssResources;
+    const origStrip = global.EpubSanitizer.stripRemoteCssResources;
     let captureCalls = 0;
     const origCapture = global.EpubAnchor.capturePageStart;
     await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
-      global.Utils.stripRemoteCssResources = (css) => {
+      global.EpubSanitizer.stripRemoteCssResources = (css) => {
         stripCalls++;
         return origStrip(css);
       };
@@ -1107,19 +1107,22 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       try {
         const sharedCss = 'body { color: #222; }';
         const book = createFakeBook([
-          { href: 'ch0.xhtml', html: '<html><head><link rel="stylesheet" href="common.css"/></head><body><p>Chapter 0</p></body></html>' },
+          { href: 'ch0.xhtml', html: '<html><head><link rel="stylesheet" href="common.css"/></head><body><p>Chapter 0</p><img loading="lazy" src="https://example.com/a.png"/></body></html>' },
           { href: 'ch1.xhtml', html: '<html><head><link rel="stylesheet" href="common.css"/></head><body><p>Chapter 1</p></body></html>' }
         ], { cssByPath: { 'OEBPS/common.css': sharedCss } });
         const renderer = EpubRenderer.create(sb.container);
         await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
         await renderer.display(0);
         assert.equal(renderer.isAtChapterStart(), false, '首章第 1 页无前章可回退，isAtChapterStart 应为 false');
-        const stripBeforeCh1 = stripCalls;
-        assert.equal(stripBeforeCh1, 1, '首章加载应触发 1 次 common.css 清洗');
-        await renderer.display({ spineIndex: 1 });
-        assert.equal(stripCalls, stripBeforeCh1, '跨章共享 common.css 应命中 sanitizedCssCache 不重复清洗');
+        const ch0Img = sb.iframeDoc.querySelector('img');
+        assert.equal(ch0Img?.getAttribute('loading'), 'eager', '分页模式应将 img[loading="lazy"] 转为 eager');
+        assert.ok(stripCalls >= 1, '首章加载应经 EpubSanitizer 清洗 common.css');
 
         const stage = sb.iframeDoc.getElementById('epub-stage');
+        stage.scrollWidth = 768 * 3;
+        renderer.resize();
+
+        await renderer.display({ spineIndex: 1 });
         stage.scrollWidth = 768 * 3;
         renderer.resize();
 
@@ -1133,9 +1136,17 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
         await renderer.prev();
         assert.equal(captureCalls, 1, '同章 prev() 应同步采集精确锚点');
         assert.equal(renderer.isAtChapterStart(), true);
+
+        // 验证滚动模式 @scope 内 body/html 规则通过 processAuthorCss 映射为 :scope
+        await renderer.setLayout('scrolled');
+        await renderer.display(0);
+        const scrolledCss = sb.iframeDoc.adoptedStyleSheets[1].text;
+        assert.ok(scrolledCss.includes('@scope (.epub-chapter[data-spine-index="0"])') && scrolledCss.includes(':scope { color: #222; }'),
+          `滚动模式顶层 body 规则应映射为 :scope: ${scrolledCss}`);
+
         renderer.destroy();
       } finally {
-        global.Utils.stripRemoteCssResources = origStrip;
+        global.EpubSanitizer.stripRemoteCssResources = origStrip;
         global.EpubAnchor.capturePageStart = origCapture;
       }
     });

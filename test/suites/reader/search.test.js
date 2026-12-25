@@ -3,8 +3,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { createFakeClock, flushAsync } = require('../../helpers/browser_env');
+const { createFakeClock, flushAsync, loadWindowScript } = require('../../helpers/browser_env');
 const { createSearchHarness, createMockRenderer } = require('../../helpers/reader_mocks');
+
+loadWindowScript('src/engine/epub-anchor.js');
 
 function createStreamBook(chapters, extra = {}) {
   return {
@@ -195,10 +197,10 @@ test.describe('Search 全文搜索模块', () => {
     }
   });
 
-  test.it('点击搜索结果传结构化 occurrenceIndex，NBSP 归一化、关闭保留高亮、清空输入移除高亮', async () => {
+  test.it('点击搜索结果传结构化 occurrenceIndex 并关闭抽屉保留高亮，closePanel 清除高亮，支持 72 列折行与 İ', async () => {
     const navigatedTargets = [];
     const searchSlotCalls = [];
-    const { Search, document } = createSearchHarness({
+    const { Search, document, panelController } = createSearchHarness({
       ReaderRuntime: {
         findTocItem: () => ({ label: '第一章 起源' }),
         getTocItemLabel: (it) => it?.label || '',
@@ -212,12 +214,21 @@ test.describe('Search 全文搜索模块', () => {
     const longPrefix = 'A'.repeat(200);
     Search.mount({
       book: createStreamBook([
-        { spineIndex: 0, href: 'ch1.xhtml', text: 'hello\u00a0world ' + longPrefix },
+        { spineIndex: 0, href: 'ch1.xhtml', text: 'hello\u00a0world İstanbul the\n  worst ' + longPrefix },
         { spineIndex: 1, href: 'ch2.xhtml', text: '第二章 hello world 和第二个 hello world' }
       ], { toc: [{ href: 'ch1.xhtml', label: '第一章 起源' }] }),
       renderer,
-      navigate: async (t) => navigatedTargets.push(t)
+      navigate: async (t) => navigatedTargets.push(t),
+      panelController
     });
+
+    await Search.doSearch('the worst');
+    const wrapItems = document.getElementById('search-results-list').querySelectorAll('.search-result-item');
+    assert.equal(wrapItems.length, 1, '72 列折行 "the\\n  worst" 必须匹配 "the worst"');
+
+    await Search.doSearch('İ');
+    const turkItems = document.getElementById('search-results-list').querySelectorAll('.search-result-item');
+    assert.equal(turkItems.length, 1, 'Unicode /giu 应正确匹配土耳其语 İ');
 
     await Search.doSearch('hello world');
     const items = document.getElementById('search-results-list').querySelectorAll('.search-result-item');
@@ -226,15 +237,18 @@ test.describe('Search 全文搜索模块', () => {
     assert.equal(items[0].querySelector('.search-result-text')?.textContent.startsWith('...'), false);
     assert.ok(items[0].querySelector('mark.search-highlight'));
 
+    Search.togglePanel();
+    assert.equal(panelController.isOpen(document.getElementById('search-panel')), true);
     items[2].dispatch('click');
     await flushAsync();
+    assert.equal(panelController.isOpen(document.getElementById('search-panel')), false, '点击搜索结果应关闭抽屉');
     assert.equal(navigatedTargets.length, 1);
     assert.equal(navigatedTargets[0].spineIndex, 1);
     assert.equal(navigatedTargets[0].searchQuery, 'hello world');
     assert.equal(navigatedTargets[0].occurrenceIndex, 1);
 
     Search.closePanel();
-    assert.equal(searchSlotCalls.includes(null), false, '关闭面板时应保留正文 search-hit 高亮');
+    assert.equal(searchSlotCalls.at(-1), null, '手动 closePanel() 应清除正文 search-hit 高亮');
 
     document.getElementById('search-input').value = '';
     document.getElementById('search-input').dispatch('input');

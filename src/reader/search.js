@@ -86,6 +86,8 @@
       resultsList?.querySelector('.search-result-item.active')?.classList.remove('active');
       itemEl.classList.add('active');
       navigateTo(payload.target);
+      if (panelController) panelController.closePanelWithOverlayCheck(panel);
+      else if (panel) panel.classList.remove('open');
     };
     Utils.delegate(resultsList, 'click', '.search-result-item', (_e, itemEl) => activateDelegated(itemEl));
     Utils.delegate(resultsList, 'keydown', '.search-result-item', (e, itemEl) => {
@@ -180,6 +182,7 @@
     isSearching = false;
     currentSearchId++;
     if (searchBtn) searchBtn.disabled = false;
+    clearSearchHighlight();
   }
 
   function reset() {
@@ -213,8 +216,14 @@
       if (typeof activeBook.getSectionPlainText !== 'function' || !Array.isArray(activeBook.spine)) return;
 
       const totalChapters = activeBook.spine.length;
-      const normQuery = query.replace(/\u00a0/g, ' ');
-      const lowerQuery = normQuery.toLowerCase();
+      const buildSearchRe = typeof EpubAnchor !== 'undefined' && typeof EpubAnchor.buildSearchRegex === 'function'
+        ? EpubAnchor.buildSearchRegex
+        : (q, flags = 'giu') => {
+          const tokens = String(q || '').replace(/\u00a0/g, ' ').trim().split(/\s+/).filter(Boolean);
+          return tokens.length ? new RegExp(tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+'), flags) : null;
+        };
+      const searchRe = buildSearchRe(query, 'giu');
+      if (!searchRe) return;
       let results = [];
       let lastYield = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
@@ -235,34 +244,36 @@
         const href = sp?.zipPath || sp?.href || '';
         const chText = String(await activeBook.getSectionPlainText(c) || '');
         if (searchId !== currentSearchId || !isSearching || activeBook !== book) break;
-        const chLower = chText.replace(/\u00a0/g, ' ').toLowerCase();
 
         const hits = [];
         let chapterLabel = null;
-        let pos = -1;
+        searchRe.lastIndex = 0;
+        let match;
         let occ = 0;
-        while ((pos = chLower.indexOf(lowerQuery, pos + 1)) !== -1) {
+        while ((match = searchRe.exec(chText)) !== null) {
           if (chapterLabel === null) {
             const tocMap = activeBook?.tocByZipPath;
             const tocItem = (tocMap && typeof tocMap.get === 'function' ? tocMap.get(href) : null) ||
               (typeof Utils !== 'undefined' && Utils.findTocItem ? Utils.findTocItem(activeBook?.toc || [], href) : null);
             chapterLabel = tocItem && typeof Utils !== 'undefined' && Utils.getTocItemLabel ? Utils.getTocItemLabel(tocItem) : '';
           }
-          const endPos = pos + normQuery.length;
-          const ex = _buildExcerptParts(chText, pos, normQuery.length);
+          const pos = match.index;
+          const endPos = pos + match[0].length;
+          const ex = _buildExcerptParts(chText, pos, match[0].length);
           hits.push({
             spineIndex,
             href,
             chapterLabel,
             occurrenceIndex: occ++,
             query,
-            text: chText.slice(pos, endPos),
+            text: match[0],
             prefix: chText.slice(Math.max(0, pos - 32), pos),
             suffix: chText.slice(endPos, Math.min(chText.length, endPos + 32)),
             excerpt: ex.body,
             leadingEllipsis: ex.leadingEllipsis,
             trailingEllipsis: ex.trailingEllipsis
           });
+          if (match[0].length === 0) searchRe.lastIndex++;
           if (results.length + hits.length >= _SEARCH_MAX_RESULTS) break;
         }
         if (hits.length > 0) {
@@ -297,9 +308,10 @@
   function renderPartialResults(newResults, query, searchId, activeBook = book) {
     if (searchId !== currentSearchId || !resultsList || !Array.isArray(newResults)) return;
 
-    const safeQuery = query.replace(/\u00a0/g, ' ').replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '[ \\u00a0]');
-    const splitRegex = new RegExp(`(${safeQuery})`, 'gi');
-    const testRegex = new RegExp(`^${safeQuery}$`, 'i');
+    const tokens = String(query || '').replace(/\u00a0/g, ' ').trim().split(/\s+/).filter(Boolean);
+    const pattern = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+');
+    const splitRegex = pattern ? new RegExp(`(${pattern})`, 'giu') : null;
+    const testRegex = pattern ? new RegExp(`^(?:${pattern})$`, 'iu') : null;
 
     const fragment = typeof document.createDocumentFragment === 'function'
       ? document.createDocumentFragment()
@@ -324,9 +336,11 @@
       if (res.leadingEllipsis) {
         textEl.appendChild(document.createTextNode('...'));
       }
-      const parts = String(res.excerpt || '').replace(/^\s+|\s+$/g, '').split(splitRegex);
+      const parts = splitRegex
+        ? String(res.excerpt || '').replace(/^\s+|\s+$/g, '').split(splitRegex)
+        : [String(res.excerpt || '').replace(/^\s+|\s+$/g, '')];
       for (const part of parts) {
-        if (testRegex.test(part)) {
+        if (testRegex && testRegex.test(part)) {
           const mark = document.createElement('mark');
           mark.className = 'search-highlight';
           mark.textContent = part;

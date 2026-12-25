@@ -217,4 +217,25 @@ test.describe('EpubZip 零依赖 ZIP 解析契约', () => {
     assert.equal(await zip.readText('OEBPS/第1章.xhtml'), '<p>中文目录</p>');
     zip.close();
   });
+
+  test.it('Cycle 2 回归：readText 嗅探 XML encoding="GB18030" 并对伪造 uncompSize 解压流熔断', async () => {
+    const gbXml = Buffer.concat([
+      Buffer.from('<?xml version="1.0" encoding="GB18030"?><p>', 'ascii'),
+      Buffer.from([0xb5, 0xda, 0xd2, 0xbb, 0xd5, 0xc2]), // "第一章" in GB18030
+      Buffer.from('</p>', 'ascii')
+    ]);
+    const encZip = await EpubZip.open(new Uint8Array(buildZip([
+      { name: 'ch.xhtml', data: gbXml, store: true }
+    ])));
+    const decoded = await encZip.readText('ch.xhtml');
+    assert.ok(decoded.includes('第一章'), `XML encoding="GB18030" 应正确解码，实际: ${decoded}`);
+    encZip.close();
+
+    // 伪造极小 uncompSize (10) 与超大实际 deflated 数据触发流式解压熔断
+    const bigPayload = Buffer.alloc(64 * 1024, 0x41);
+    const bombBuf = buildZip([{ name: 'bomb.txt', data: bigPayload, uncompSizeOverride: 10 }]);
+    const bombZip = await EpubZip.open(new Uint8Array(bombBuf));
+    await assert.rejects(() => bombZip.readBytes('bomb.txt', 1024), /exceeds safe uncompressed size limit/i);
+    bombZip.close();
+  });
 });

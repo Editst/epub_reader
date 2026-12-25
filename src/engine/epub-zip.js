@@ -10,8 +10,9 @@
   const SIG_ZIP64_LOCATOR = 0x07064b50;
   const SIG_CD = 0x02014b50;
   const SIG_LFH = 0x04034b50;
-  const TAIL_MAX_BYTES = 65557;
+  const TAIL_MAX_BYTES = 65577;
   const LFH_PREFETCH_EXTRA = 256;
+  const MAX_UNCOMP_BYTES = 256 * 1024 * 1024;
   const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
   const latin1Decoder = new TextDecoder('latin1');
   let gb18030Decoder = null;
@@ -98,22 +99,42 @@
     return 0;
   }
 
-  async function inflateRaw(bytes) {
+  async function inflateRaw(bytes, maxOutBytes = MAX_UNCOMP_BYTES) {
     if (!bytes || bytes.length === 0) return new Uint8Array(0);
     if (typeof DecompressionStream !== 'function') {
       throw new Error('DecompressionStream is not supported in this environment');
     }
     const ds = new DecompressionStream('deflate-raw');
     const writer = ds.writable.getWriter();
-    const writePromise = writer.write(bytes).catch((err) => {
-      throw err;
-    });
-    const closePromise = writer.close().catch((err) => {
-      throw err;
-    });
-    const readPromise = new Response(ds.readable).arrayBuffer();
-    const [, , buf] = await Promise.all([writePromise, closePromise, readPromise]);
-    return new Uint8Array(buf);
+    const writePromise = Promise.all([writer.write(bytes), writer.close()]).catch((err) => err);
+    const reader = ds.readable.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          total += value.byteLength;
+          if (total > maxOutBytes) {
+            await reader.cancel('ZIP entry exceeds safe uncompressed size limit').catch(() => {});
+            throw new Error('ZIP entry exceeds safe uncompressed size limit');
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const writeErr = await writePromise;
+    if (writeErr instanceof Error) throw writeErr;
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
   }
 
   const EpubZip = {
@@ -295,10 +316,11 @@
           if (closed) return '';
           return resolveEntry(path)?.name || '';
         },
-        async readBytes(path) {
+        async readBytes(path, maxOutBytes = MAX_UNCOMP_BYTES) {
           if (closed || !activeSource) return null;
           const entry = resolveEntry(path);
           if (!entry) return null;
+          const limit = Number.isFinite(maxOutBytes) && maxOutBytes > 0 ? maxOutBytes : MAX_UNCOMP_BYTES;
 
           if (entry.lfhOffset + 30 > totalSize) {
             throw new Error('Corrupt ZIP local file header out of bounds: ' + entry.name);
@@ -323,11 +345,11 @@
             ? chunk.subarray(relDataStart, relDataStart + entry.compSize)
             : await sliceBytes(activeSource, dataStart, dataStart + entry.compSize);
 
-          if (entry.uncompSize > 256 * 1024 * 1024) {
+          if (entry.uncompSize > limit) {
             throw new Error('ZIP entry exceeds safe uncompressed size limit: ' + entry.name);
           }
           if (entry.method === 0) return compBytes;
-          if (entry.method === 8) return inflateRaw(compBytes);
+          if (entry.method === 8) return inflateRaw(compBytes, limit);
           throw new Error(`Unsupported ZIP compression method ${entry.method} for ${entry.name}`);
         },
         async readText(path) {
@@ -339,6 +361,17 @@
             }
             if (bytes[0] === 0xfe && bytes[1] === 0xff) {
               return new TextDecoder('utf-16be').decode(bytes);
+            }
+          }
+          const headProbe = latin1Decoder.decode(bytes.subarray(0, Math.min(512, bytes.length)));
+          const encMatch = /<\?xml[^>]*\bencoding\s*=\s*["']([^"']+)["']/i.exec(headProbe) ||
+            /<meta[^>]*\bcharset\s*=\s*["']?([^"'\s/>;]+)/i.exec(headProbe);
+          if (encMatch) {
+            const declared = encMatch[1].trim().toLowerCase();
+            if (declared && declared !== 'utf-8' && declared !== 'utf8') {
+              try {
+                return new TextDecoder(declared, { fatal: false }).decode(bytes);
+              } catch (_encErr) { /* unsupported label, fallback to UTF-8 */ }
             }
           }
           return utf8Decoder.decode(bytes);

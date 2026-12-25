@@ -147,14 +147,15 @@ test.describe('ReaderRuntime', () => {
     EpubStorage.touchBookOpened = origTouchBookOpened;
   });
 
-  test.it('纯辅助函数 isTocHrefMatch / findTocItem / resolveTargetToNative 准确', () => {
-    assert.equal(ReaderRuntime.isTocHrefMatch('text/ch1.xhtml', 'OEBPS/text/ch1.xhtml#p1'), true);
-    assert.equal(ReaderRuntime.isTocHrefMatch('text/ch1.xhtml', 'OEBPS/text/ch10.xhtml'), false);
+  test.it('纯辅助函数 Utils.isTocHrefMatch / findTocItem / ReaderRuntime.resolveTargetToNative 准确', () => {
+    assert.equal(Utils.isTocHrefMatch('text/ch1.xhtml', 'OEBPS/text/ch1.xhtml#p1'), true);
+    assert.equal(Utils.isTocHrefMatch('text/ch1.xhtml', 'OEBPS/text/ch10.xhtml'), false);
+    assert.equal(ReaderRuntime.isTocHrefMatch, undefined, 'ReaderRuntime 不再保留重复 TOC 辅助函数');
 
     const toc = [
       { label: '  Part 1  ', href: 'p1.xhtml', subitems: [{ label: 'Sec 1.1', href: 's1.xhtml' }] }
     ];
-    assert.equal(ReaderRuntime.getTocItemLabel(ReaderRuntime.findTocItem(toc, 'OEBPS/s1.xhtml#a')), 'Sec 1.1');
+    assert.equal(Utils.getTocItemLabel(Utils.findTocItem(toc, 'OEBPS/s1.xhtml#a')), 'Sec 1.1');
 
     const mockBook = { spine: [{}, {}, {}] };
     assert.equal(ReaderRuntime.resolveTargetToNative(mockBook, 'p:1:42'), 'p:1:42');
@@ -474,7 +475,7 @@ test.describe('ReaderRuntime', () => {
     }
   });
 
-  test.it('loadFileByBookId 对 hasFile=false 秒级短路不空转 1s 重试，isTocHrefMatch 不误跨目录同名匹配', async () => {
+  test.it('loadFileByBookId 对 hasFile=false 秒级短路不空转 1s 重试，Utils.isTocHrefMatch 不误跨目录同名匹配', async () => {
     let getFileCalls = 0;
     const origGetMeta = EpubStorage.getBookMeta;
     const origGetFile = EpubStorage.getFile;
@@ -485,15 +486,15 @@ test.describe('ReaderRuntime', () => {
       await runtime.loadFileByBookId('evicted-id');
       assert.equal(getFileCalls, 1, '已淘汰书只查 1 次 getFile 后立即按 hasFile=false 短路，不再执行 5 次 200ms 退避重试');
       assert.match(ui.error, /本地缓存已被自动清理/);
-      assert.equal(ReaderRuntime.isTocHrefMatch('part1/intro.xhtml', 'part2/intro.xhtml'), false);
-      assert.equal(ReaderRuntime.isTocHrefMatch('part1/intro.xhtml#s1', 'part1/intro.xhtml#s1'), true);
+      assert.equal(Utils.isTocHrefMatch('part1/intro.xhtml', 'part2/intro.xhtml'), false);
+      assert.equal(Utils.isTocHrefMatch('part1/intro.xhtml#s1', 'part1/intro.xhtml#s1'), true);
     } finally {
       EpubStorage.getBookMeta = origGetMeta;
       EpubStorage.getFile = origGetFile;
     }
   });
 
-  test.it('findTocItem / getTocItemLabel 支持嵌套子目录精准查找与默认标签回退', () => {
+  test.it('Utils.findTocItem / getTocItemLabel 支持嵌套子目录精准查找与默认标签回退', () => {
     const toc = [
       {
         label: 'Part 1',
@@ -501,10 +502,10 @@ test.describe('ReaderRuntime', () => {
         subitems: [{ label: '  Chapter 1.1  ', href: 'ch1_1.xhtml#top', zipPath: 'OEBPS/ch1_1.xhtml' }]
       }
     ];
-    const hit = ReaderRuntime.findTocItem(toc, 'OEBPS/ch1_1.xhtml#sec');
+    const hit = Utils.findTocItem(toc, 'OEBPS/ch1_1.xhtml#sec');
     assert.ok(hit);
-    assert.equal(ReaderRuntime.getTocItemLabel(hit), 'Chapter 1.1');
-    assert.equal(ReaderRuntime.getTocItemLabel(null), '');
+    assert.equal(Utils.getTocItemLabel(hit), 'Chapter 1.1');
+    assert.equal(Utils.getTocItemLabel(null), '');
   });
 
   test.it('openBook 在 renderer.display 异常时仍通过 finally 重置 isRestoringPosition 并解除 navLock', async () => {
@@ -800,5 +801,33 @@ test.describe('ReaderRuntime', () => {
     assert.equal(state.isLayoutStable, true, 'preflight 失败后旧书 isLayoutStable 必须正常复位');
     assert.equal(state.isRestoringPosition, false, 'preflight 失败后旧书 isRestoringPosition 必须正常复位');
     assert.equal(state.navLock, false);
+  });
+
+  test.it('Cycle 2 回归：重排期 navigateTo (coalesce=true) 尾随排队执行而不被丢弃', async () => {
+    let releaseLayout;
+    const renderer = createFakeRenderer({
+      onSetLayout() { return new Promise((r) => { releaseLayout = r; }); }
+    });
+    global.EpubBook = {
+      async open() {
+        return {
+          metadata: { title: 'CoalesceBook' },
+          spine: [{ index: 0, zipPath: 'c0.xhtml' }, { index: 1, zipPath: 'c1.xhtml' }],
+          async getCoverBlob() { return null; },
+          destroy() {}
+        };
+      }
+    };
+    global.EpubRenderer = { create() { return renderer; } };
+    const { runtime } = createHarness();
+    await runtime.openBook(new Uint8Array([1]), 'b-coal', 'c.epub');
+
+    const layoutP = runtime.setLayout('scrolled');
+    await flushAsync();
+    const navP = runtime.navigateTo('c1.xhtml');
+    releaseLayout();
+    assert.equal(await layoutP, true);
+    assert.equal(await navP, true, '重排期 coalesce=true 跳转应排队在 setLayout 完成后执行');
+    assert.ok(renderer.displays.includes('c1.xhtml'));
   });
 });

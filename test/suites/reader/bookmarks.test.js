@@ -25,26 +25,27 @@ test.describe('Bookmarks 书签模块', () => {
     assert.equal(panelController.isOpen(document.getElementById('bookmarks-panel')), false);
   });
 
-  test.it('toggle 按进度排序并支持精确锚点与同章 ±0.5% 进度容差识别与移除', async () => {
+  test.it('toggle 按进度排序并支持精确锚点、±60 字容差及无坐标旧书签 ±0.5% 回退识别', async () => {
     const { Bookmarks, EpubStorage } = createBookmarksHarness();
     EpubStorage._items = [
-      { id: 'p:1:10', s: 1, cfi: 'p:1:10', chapter: '第二章', progress: 50, timestamp: 1 }
+      { id: 'p:1:10', s: 1, o: 10, cfi: 'p:1:10', chapter: '第二章', progress: 50, timestamp: 1 }
     ];
     Bookmarks.init();
     Bookmarks.mount({ bookId: 'book-1', renderer: createMockRenderer(), navigate: () => {} });
     await flushAsync();
 
-    assert.equal(await Bookmarks.isBookmarked('p:1:99', '第二章', 0.502), true, '锚点漂移时应命中同章 ±0.5% 书签');
+    assert.equal(await Bookmarks.isBookmarked('p:1:55', '第二章', 0.502), true, '±60 字以内偏移应命中书签');
+    assert.equal(await Bookmarks.isBookmarked('p:1:99', '第二章', 0.502), false, '超出 ±60 字偏移即使进度差 <=0.5% 也不得误合并');
     assert.equal(await Bookmarks.isBookmarked('', '第二章', 0.502, 1), true, '同章 anchorDeferred 空锚点应命中书签');
-    assert.equal(await Bookmarks.isBookmarked('p:2:99', '第二章', 0.502, 2), false, '不同 spineIndex 不得被容差跨章误判');
-    assert.equal(await Bookmarks.isBookmarked('p:1:99', '第一章', 0.502), false, '不同章节不得被容差误判');
+    assert.equal(await Bookmarks.isBookmarked('p:2:55', '第二章', 0.502, 2), false, '不同 spineIndex 不得被容差跨章误判');
+    assert.equal(await Bookmarks.isBookmarked('p:1:55', '第一章', 0.502), false, '不同章节不得被容差误判');
 
     await Bookmarks.toggle('p:0:5', '第一章', 0.12);
     assert.equal(EpubStorage._items.length, 2);
     assert.equal(EpubStorage._items[0].progress, 12, '新增书签应按 progress 升序排列');
     assert.equal(EpubStorage._items[1].progress, 50);
 
-    await Bookmarks.toggle('p:1:99', '第二章', 0.502);
+    await Bookmarks.toggle('p:1:55', '第二章', 0.502);
     assert.equal(EpubStorage._items.length, 1, '容差命中的旧书签应被移除而不是新增重复项');
   });
 
@@ -209,7 +210,7 @@ test.describe('Bookmarks 书签模块', () => {
       { id: 'p:0:20', chapter: '第一章', progress: 10.2, timestamp: 2 }
     ];
     const renderer = createMockRenderer({
-      currentLocation: { anchor: 'p:0:99', href: 'ch1.xhtml', percentage: 10.1 }
+      currentLocation: { anchor: 'p:0:50', href: 'ch1.xhtml', percentage: 10.1 }
     });
 
     Bookmarks.init();
@@ -265,7 +266,7 @@ test.describe('Bookmarks 书签模块', () => {
     assert.equal(putEpochs.at(-1).epoch, 'ep-b');
   });
 
-  test.it('同章按 (spineIndex, offset) ±200 字符精确匹配，不再被大书 ±0.5% 误吞邻页书签', async () => {
+  test.it('同章按 (spineIndex, offset) ±60 字符精确匹配，不再被大字号邻页误删，支持 visible pageRange', async () => {
     const { Bookmarks, EpubStorage } = createBookmarksHarness();
     EpubStorage._items = [
       { id: 'p:1:100', s: 1, o: 100, chapter: '第二章', progress: 50.0, timestamp: 1 }
@@ -274,12 +275,12 @@ test.describe('Bookmarks 书签模块', () => {
     Bookmarks.mount({ bookId: 'book-big', renderer: createMockRenderer(), navigate: () => {} });
     await flushAsync();
 
-    // 大书里进度仅差 0.2%（<=0.5%），但偏移相差 2400 字（>200）→ 不得误判为同一书签
-    assert.equal(await Bookmarks.isBookmarked('p:1:2500', '第二章', 0.502), false);
-    // 短书里进度差 3%（>0.5%），但同 spine 偏移仅差 80 字（<=200）→ 应命中书签
-    assert.equal(await Bookmarks.isBookmarked('p:1:180', '第二章', 0.53), true);
-    // 边界 200 字以内命中，201 字不命中
-    assert.equal(await Bookmarks.isBookmarked('p:1:300', '第二章', 0.55), true);
-    assert.equal(await Bookmarks.isBookmarked('p:1:301', '第二章', 0.55), false);
+    // 大书里进度仅差 0.2%（<=0.5%），且偏移差 90 字（>60）→ 不得误判为同一书签
+    assert.equal(await Bookmarks.isBookmarked('p:1:190', '第二章', 0.502), false);
+    // 边界 60 字以内命中，61 字不命中
+    assert.equal(await Bookmarks.isBookmarked('p:1:160', '第二章', 0.55), true);
+    assert.equal(await Bookmarks.isBookmarked('p:1:161', '第二章', 0.55), false);
+    // 传入精确 pageRange 时按可见页起止范围匹配
+    assert.equal(Bookmarks._findBookmarkIndex(EpubStorage._items, 'p:1:190', '第二章', 50, 1, { start: 80, end: 220 }), 0);
   });
 });

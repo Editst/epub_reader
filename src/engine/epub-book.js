@@ -8,24 +8,6 @@
   const SECTION_CACHE_LIMIT = 16;
   const SCAN_FRAME_BUDGET_MS = 16;
   const SKIP_TAGS = new Set(['head', 'script', 'style', 'noscript', 'template', 'rt', 'rp']);
-  const VOID_TAGS = new Set([
-    'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
-    'link', 'meta', 'param', 'source', 'track', 'wbr'
-  ]);
-  const NAMED_ENTITIES = Object.freeze({
-    nbsp: ' ', ensp: ' ', emsp: ' ', thinsp: ' ',
-    lt: '<', gt: '>', quot: '"', apos: "'", amp: '&',
-    mdash: '\u2014', ndash: '\u2013', hellip: '\u2026',
-    lsquo: '\u2018', rsquo: '\u2019', ldquo: '\u201C', rdquo: '\u201D',
-    copy: '\u00A9', reg: '\u00AE', trade: '\u2122',
-    times: '\u00D7', divide: '\u00F7', middot: '\u00B7', bull: '\u2022',
-    laquo: '\u00AB', raquo: '\u00BB',
-    eacute: '\u00E9', egrave: '\u00E8', ecirc: '\u00EA', agrave: '\u00E0',
-    uuml: '\u00FC', ouml: '\u00F6', ccedil: '\u00E7', ntilde: '\u00F1',
-    euro: '\u20AC', pound: '\u00A3', yen: '\u00A5', cent: '\u00A2',
-    deg: '\u00B0', plusmn: '\u00B1', sect: '\u00A7', para: '\u00B6',
-    iexcl: '\u00A1', iquest: '\u00BF'
-  });
 
   function _guessMime(path) {
     const ext = String(path || '').split('.').pop().toLowerCase();
@@ -67,8 +49,8 @@
 
   function _expandHtmlFallback(rawText) {
     const str = String(rawText || '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
-    return typeof Utils !== 'undefined' && typeof Utils.expandSelfClosingNonVoidTags === 'function'
-      ? Utils.expandSelfClosingNonVoidTags(str)
+    return typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.expandSelfClosingNonVoidTags === 'function'
+      ? EpubSanitizer.expandSelfClosingNonVoidTags(str)
       : str;
   }
 
@@ -99,104 +81,44 @@
     return list.length > 0 ? String(list[0].textContent || '').trim() : '';
   }
 
-  const NAMED_ENTITY_RE = new RegExp(`&(?:(${Object.keys(NAMED_ENTITIES).join('|')})|#(\\d+)|#x([0-9a-fA-F]+));`, 'g');
-
-  function _decodeEntities(str) {
-    return str.replace(NAMED_ENTITY_RE, (full, named, dec, hex) => {
-      if (named) return NAMED_ENTITIES[named];
-      const cp = dec ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16);
-      return (Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff) ? String.fromCodePoint(cp) : full;
-    });
-  }
-
   /**
-   * 无 DOM 单遍流式扫描原始 XHTML 提取正文（与 EpubAnchor.buildTextIndex 同源：跳过 head/script/style/noscript/template/rt/rp 及 hidden/aria-hidden="true"）。
+   * 唯一同源正文提取：DOMParser + EpubSanitizer('chapter') + EpubAnchor.shouldSkipElement，
+   * 保证搜索/字数文本与渲染后 EpubAnchor.buildTextIndex(sectionEl).text 数学级恒等。
    */
   function extractSectionPlainText(xhtml) {
-    if (!xhtml || typeof xhtml !== 'string') return '';
-    // 浏览器环境优先使用原生 DOMParser 与 EpubAnchor 同源节点规则（无实体/属性截断盲区）
-    if (typeof DOMParser === 'function' && typeof document !== 'undefined' && typeof document.createTreeWalker === 'function') {
-      try {
-        const parser = new DOMParser();
-        let parsed = parser.parseFromString(xhtml, 'application/xhtml+xml');
-        if (parsed.querySelector && parsed.querySelector('parsererror')) {
-          parsed = parser.parseFromString(_expandHtmlFallback(xhtml), 'text/html');
-        }
-        const root = parsed.body || parsed.documentElement;
-        if (root) {
-          const out = [];
-          const walk = (node) => {
-            if (!node) return;
-            if (node.nodeType === 3) {
-              if (node.data) out.push(node.data);
-              return;
-            }
-            if (node.nodeType === 1) {
-              const rawTag = String(node.localName || node.tagName || '').toLowerCase();
-              const tag = rawTag.includes(':') ? rawTag.split(':').pop() : rawTag;
-              if (SKIP_TAGS.has(tag)) return;
-              if (typeof node.hasAttribute === 'function' && node.hasAttribute('hidden')) return;
-              if (typeof node.getAttribute === 'function' && String(node.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return;
-            }
-            const children = node.childNodes || [];
-            for (let i = 0; i < children.length; i++) walk(children[i]);
-          };
-          walk(root);
-          return out.join('');
-        }
-      } catch (_domErr) { /* fallback to stream scanner */ }
+    if (!xhtml || typeof xhtml !== 'string' || typeof DOMParser !== 'function') return '';
+    const parser = new DOMParser();
+    let parsed = parser.parseFromString(xhtml, 'application/xhtml+xml');
+    if (parsed.querySelector && parsed.querySelector('parsererror')) {
+      parsed = parser.parseFromString(_expandHtmlFallback(xhtml), 'text/html');
     }
-    const cleaned = xhtml
-      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
-      .replace(/<!--[\s\S]*?-->/g, '')
-      .replace(/<\?[\s\S]*?\?>/g, '')
-      .replace(/<!DOCTYPE[\s\S]*?>/gi, '')
-      .replace(/<![a-zA-Z][\s\S]*?>/g, '');
-    const skipStack = [];
+    if (typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.sanitizeSubtree === 'function') {
+      EpubSanitizer.sanitizeSubtree(parsed, 'chapter');
+    }
+    const root = parsed.body || parsed.documentElement;
+    if (!root) return '';
+    const shouldSkip = typeof EpubAnchor !== 'undefined' && typeof EpubAnchor.shouldSkipElement === 'function'
+      ? EpubAnchor.shouldSkipElement
+      : (el) => {
+        const rawTag = String(el.localName || el.tagName || '').toLowerCase();
+        const tag = rawTag.includes(':') ? rawTag.split(':').pop() : rawTag;
+        return SKIP_TAGS.has(tag) ||
+          (typeof el.hasAttribute === 'function' && el.hasAttribute('hidden')) ||
+          (typeof el.getAttribute === 'function' && String(el.getAttribute('aria-hidden') || '').toLowerCase() === 'true');
+      };
     const out = [];
-    let pos = 0;
-    const tagRe = /<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>/g;
-    let m;
-
-    while ((m = tagRe.exec(cleaned)) !== null) {
-      if (m.index > pos && skipStack.length === 0) {
-        out.push(_decodeEntities(cleaned.slice(pos, m.index)));
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        const val = node.data ?? node.nodeValue ?? '';
+        if (val) out.push(val);
+        return;
       }
-      pos = tagRe.lastIndex;
-
-      const isClose = m[1] === '/';
-      const rawTag = m[2].toLowerCase();
-      const tag = rawTag.includes(':') ? rawTag.split(':').pop() : rawTag;
-      const attrs = m[3] || '';
-      const selfClose = m[4] === '/' || VOID_TAGS.has(tag);
-
-      if (isClose) {
-        if (skipStack.length > 0) {
-          const matchIdx = skipStack.lastIndexOf(tag);
-          if (matchIdx >= 0) skipStack.length = matchIdx;
-        }
-        continue;
-      }
-
-      if (skipStack.length > 0) {
-        if (!selfClose) skipStack.push(tag);
-        continue;
-      }
-
-      const attrsWithoutQuotes = attrs.replace(/"[^"]*"|'[^']*'/g, '');
-      const isHidden = !selfClose && (
-        SKIP_TAGS.has(tag) ||
-        /(?:^|\s)hidden(?:\s*=|\s|$)/i.test(attrsWithoutQuotes) ||
-        /\baria-hidden\s*=\s*(?:["']true["']|true(?:\s|$))/i.test(attrs)
-      );
-      if (isHidden) {
-        skipStack.push(tag);
-      }
-    }
-
-    if (pos < cleaned.length && skipStack.length === 0) {
-      out.push(_decodeEntities(cleaned.slice(pos)));
-    }
+      if (node.nodeType === 1 && shouldSkip(node)) return;
+      const children = node.childNodes || [];
+      for (let i = 0; i < children.length; i++) walk(children[i]);
+    };
+    walk(root);
     return out.join('');
   }
 
@@ -450,6 +372,7 @@
         if (!mItem || !mItem.zipPath) continue;
         const zipEntry = zip.entries.get(mItem.zipPath);
         const uncompSize = Math.max(128, zipEntry ? zipEntry.uncompSize : 1024);
+        const chapterWeight = linear ? uncompSize : 0;
         const index = spine.length;
         spine.push({
           index,
@@ -461,11 +384,11 @@
           linear,
           uncompSize,
           byteStart: totalWeight,
-          weight: uncompSize,
+          weight: chapterWeight,
           unitStart: 0,
           unitCount: 0
         });
-        totalWeight += uncompSize;
+        totalWeight += chapterWeight;
         if (!spineIndexByZipPath.has(mItem.zipPath)) {
           spineIndexByZipPath.set(mItem.zipPath, index);
           spineIndexByLower.set(mItem.zipPath.toLowerCase(), index);
@@ -681,8 +604,8 @@
           return `/*__CSS_CMT_${idx}__*/`;
         });
         const isRemoteUrl = (ref) => (
-          typeof Utils !== 'undefined' && typeof Utils.isRemoteResourceUrl === 'function'
-            ? Utils.isRemoteResourceUrl(ref)
+          typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.isRemoteResourceUrl === 'function'
+            ? EpubSanitizer.isRemoteResourceUrl(ref)
             : /^(?:(?:https?|ftp|wss?):|\/\/)/i.test(String(ref || '').trim())
         );
 
@@ -757,12 +680,6 @@
         if (typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.sanitizeAuthorCss === 'function') {
           return EpubSanitizer.sanitizeAuthorCss(restored);
         }
-        if (typeof Utils !== 'undefined' && typeof Utils.sanitizeAuthorCss === 'function') {
-          return Utils.sanitizeAuthorCss(restored);
-        }
-        if (typeof Utils !== 'undefined' && typeof Utils.stripRemoteCssResources === 'function') {
-          return Utils.stripRemoteCssResources(restored);
-        }
         return restored;
       }
 
@@ -802,6 +719,11 @@
 
       async function getCoverBlob() {
         if (destroyed) return null;
+        const isRemoteCoverUrl = (u) => (
+          typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.isRemoteResourceUrl === 'function'
+            ? EpubSanitizer.isRemoteResourceUrl(u)
+            : /^(?:(?:https?|ftp|wss?):|\/\/)/i.test(String(u || '').trim())
+        );
         // 1. manifest properties="cover-image"
         if (coverPropItem) {
           const b = await zip.readBlob(coverPropItem.zipPath, coverPropItem.mediaType || _guessMime(coverPropItem.zipPath));
@@ -837,7 +759,7 @@
                 const coverDoc = _parseXml(coverHtml);
                 const img = coverDoc.querySelector('img[src], image[href], image');
                 const rawSrc = img ? (img.getAttribute('src') || img.getAttribute('href') || img.getAttribute('xlink:href') || '') : '';
-                if (rawSrc && !(Utils.isRemoteResourceUrl(rawSrc) || /^(data:|blob:)/i.test(rawSrc))) {
+                if (rawSrc && !(isRemoteCoverUrl(rawSrc) || /^(data:|blob:)/i.test(rawSrc))) {
                   const resPath = resolveHref(guideRes.zipPath, rawSrc).zipPath;
                   const b = await zip.readBlob(resPath, _guessMime(resPath));
                   if (b) return b;
@@ -852,7 +774,7 @@
           const firstDoc = _parseXml(firstHtml);
           const img = firstDoc.querySelector('img[src], image[href], image');
           const rawSrc = img ? (img.getAttribute('src') || img.getAttribute('href') || img.getAttribute('xlink:href') || '') : '';
-          if (rawSrc && !(Utils.isRemoteResourceUrl(rawSrc) || /^(data:|blob:)/i.test(rawSrc))) {
+          if (rawSrc && !(isRemoteCoverUrl(rawSrc) || /^(data:|blob:)/i.test(rawSrc))) {
             const resPath = resolveHref(spine[0].zipPath, rawSrc).zipPath;
             const b = await zip.readBlob(resPath, _guessMime(resPath));
             if (b) return b;
@@ -868,7 +790,9 @@
         let totalUnits = 0;
         const normalized = new Array(spine.length);
         for (let i = 0; i < spine.length; i++) {
-          const u = Number.isFinite(chapterUnits[i]) && chapterUnits[i] >= 0 ? Math.floor(chapterUnits[i]) : 0;
+          const u = spine[i].linear === false
+            ? 0
+            : (Number.isFinite(chapterUnits[i]) && chapterUnits[i] >= 0 ? Math.floor(chapterUnits[i]) : 0);
           spine[i].unitStart = totalUnits;
           spine[i].unitCount = u;
           totalUnits += u;
@@ -902,16 +826,22 @@
         const denom = useUnits ? unitsResult.totalUnits : totalWeight;
         if (denom <= 0) return { s: 0, ratio: 0 };
         const target = clamped * denom;
+        let lastLinearIdx = -1;
+        for (let i = 0; i < spine.length; i++) {
+          if (spine[i].linear !== false) lastLinearIdx = i;
+        }
+        if (lastLinearIdx < 0) lastLinearIdx = spine.length - 1;
         for (let i = 0; i < spine.length; i++) {
           const item = spine[i];
+          if (item.linear === false && i < lastLinearIdx) continue;
           const start = useUnits ? item.unitStart : item.byteStart;
           const span = useUnits ? item.unitCount : item.weight;
-          if (target <= start + span || i === spine.length - 1) {
+          if (target <= start + span || i === lastLinearIdx) {
             const ratio = span > 0 ? Math.max(0, Math.min(1, (target - start) / span)) : 0;
             return { s: i, ratio };
           }
         }
-        return { s: spine.length - 1, ratio: 1 };
+        return { s: lastLinearIdx, ratio: 1 };
       }
 
       async function computeReadingUnitsOnly() {
@@ -923,6 +853,7 @@
             spine.length,
             DECOMPRESS_CONCURRENCY,
             async (i) => {
+              if (spine[i].linear === false) return 0;
               const rawHtml = sectionHtmlCache.has(i)
                 ? sectionHtmlCache.get(i)
                 : await zip.readText(spine[i].zipPath);

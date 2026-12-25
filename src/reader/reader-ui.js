@@ -567,8 +567,12 @@
         if (!state.renderer || !state.isBookLoaded) return;
         const loc = state.renderer.getCurrentLocation?.();
         if (!loc || !loc.anchor) return;
-        const tocItem = ReaderRuntime.findTocItem(state.book?.toc || [], loc.href || '');
-        const chapterName = ReaderRuntime.getTocItemLabel(tocItem);
+        const tocItem = typeof Utils !== 'undefined' && typeof Utils.findTocItem === 'function'
+          ? Utils.findTocItem(state.book?.toc || [], loc.href || '')
+          : null;
+        const chapterName = tocItem && typeof Utils !== 'undefined' && typeof Utils.getTocItemLabel === 'function'
+          ? Utils.getTocItemLabel(tocItem)
+          : '';
         const progress = Number.isFinite(loc.percentage) ? Math.min(1, Math.max(0, loc.percentage / 100)) : 0;
         await _hooks.toggleBookmark?.(loc.anchor, chapterName, progress, loc.spineIndex);
         const isBookmarked = await _hooks.isBookmarked?.(loc.anchor, chapterName, progress, loc.spineIndex);

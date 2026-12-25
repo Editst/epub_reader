@@ -341,5 +341,6 @@ test.describe('EpubAnchor DOM 唯一坐标与 W3C 自愈契约', () => {
     });
     const idx3 = EpubAnchor.buildTextIndex(r3);
     assert.equal(EpubAnchor.capturePageStart(d3, container, idx3, 'scrolled'), 0, '异章 caret 命中不得被当作本章末尾');
+    assert.equal(EpubAnchor.capturePageStart(d3, container, index, 'paginated', { atChapterStart: true }), 0, '章节首页 atChapterStart 短路返回 0');
   });
 });

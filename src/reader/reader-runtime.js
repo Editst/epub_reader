@@ -89,51 +89,6 @@
     state.contentUnitStatus = 'idle';
   }
 
-  function _normalizePath(href) {
-    let raw = String(href || '').split('#')[0].split('?')[0].trim();
-    if (!raw) return '';
-    try { raw = decodeURIComponent(raw); } catch (e) { console.warn('[Runtime] decodeURIComponent failed:', e); }
-    return raw.replace(/\\/g, '/').replace(/^\/+/, '').replace(/^(\.\/)+/, '');
-  }
-
-  function isTocHrefMatch(itemHref, currentHref) {
-    const a = _normalizePath(itemHref);
-    const b = _normalizePath(currentHref);
-    if (!a || !b) return false;
-    if (a === b) return true;
-    return b.endsWith('/' + a) || a.endsWith('/' + b);
-  }
-
-  function findTocItem(toc, currentHref) {
-    if (!Array.isArray(toc) || !currentHref) return null;
-    for (let i = 0; i < toc.length; i++) {
-      const item = toc[i];
-      if (!item) continue;
-      if (isTocHrefMatch(item.zipPath || item.href, currentHref)) return item;
-      if (Array.isArray(item.subitems) && item.subitems.length > 0) {
-        const nested = findTocItem(item.subitems, currentHref);
-        if (nested) return nested;
-      }
-    }
-    return null;
-  }
-
-  function getTocItemLabel(tocItem) {
-    return typeof tocItem?.label === 'string' ? tocItem.label.trim() : '';
-  }
-
-  async function safeNavigate(navigateFn, renderer, target, tag = 'Nav') {
-    if (!target) return null;
-    try {
-      if (typeof navigateFn === 'function') return await navigateFn(target);
-      if (renderer && typeof renderer.display === 'function') return await renderer.display(target);
-      return null;
-    } catch (err) {
-      console.warn(`[${tag}] navigation failed:`, err);
-      return null;
-    }
-  }
-
   function resolveTargetToNative(_book, target) {
     if (!target) return null;
     const hasAnchorParser = typeof EpubAnchor !== 'undefined' && typeof EpubAnchor.parse === 'function';
@@ -150,14 +105,13 @@
     let navigationSeq = 0;
     let navQueue = Promise.resolve();
     let layoutSeq = 0;
-    let lifecycleSeq = 0;
     let openSessionSeq = 0;
     let isMounted = true;
     let openBookQueue = Promise.resolve();
     let openPendingCount = 0;
     let appliedLayout = null;
     let bookAbort = null;
-    const lifecycleAbortWaiters = new Set();
+    let lifecycleAbort = new AbortController();
 
     function _createAbortError(message) {
       const error = new Error(message);
@@ -165,39 +119,38 @@
       return error;
     }
 
-    function _assertOpenActive(openLifecycleSeq) {
-      if (!isMounted || openLifecycleSeq !== lifecycleSeq) {
+    function _assertOpenActive(openSignal) {
+      if (!isMounted || openSignal?.aborted) {
         throw _createAbortError('Reader runtime lifecycle ended while opening a book');
       }
     }
 
     function _bumpLifecycle() {
-      lifecycleSeq++;
-      for (const abortFn of lifecycleAbortWaiters) {
+      if (lifecycleAbort && !lifecycleAbort.signal.aborted) {
         try {
-          abortFn();
+          lifecycleAbort.abort(_createAbortError('Reader runtime lifecycle ended while opening a book'));
         } catch (err) {
-          console.warn('[Runtime] lifecycle abort waiter failed:', err);
+          console.warn('[Runtime] lifecycle abort failed:', err);
         }
       }
-      lifecycleAbortWaiters.clear();
+      lifecycleAbort = new AbortController();
     }
 
-    function _runWithLifecycleAbort(promise, openLifecycleSeq) {
+    function _runWithLifecycleAbort(promise, openSignal) {
       if (!promise || typeof promise.then !== 'function') {
-        _assertOpenActive(openLifecycleSeq);
+        _assertOpenActive(openSignal);
         return Promise.resolve(promise);
       }
-      if (!isMounted || openLifecycleSeq !== lifecycleSeq) {
+      if (!isMounted || openSignal?.aborted) {
         return Promise.reject(_createAbortError('Reader runtime lifecycle ended while opening a book'));
       }
       let onAbort = null;
       const abortPromise = new Promise((_resolve, reject) => {
         onAbort = () => reject(_createAbortError('Reader runtime lifecycle ended while opening a book'));
-        lifecycleAbortWaiters.add(onAbort);
+        openSignal.addEventListener('abort', onAbort, { once: true });
       });
       return Promise.race([promise, abortPromise]).finally(() => {
-        if (onAbort) lifecycleAbortWaiters.delete(onAbort);
+        if (onAbort && openSignal) openSignal.removeEventListener('abort', onAbort);
       });
     }
 
@@ -302,8 +255,8 @@
       return resolveTargetToNative(book, rawTarget);
     }
 
-    async function _initializeBook(fileData, bookId, fileName, targetCfi, openStartedAt, openLifecycleSeq, preflightData) {
-      _assertOpenActive(openLifecycleSeq);
+    async function _initializeBook(fileData, bookId, fileName, targetCfi, openStartedAt, openSignal, preflightData) {
+      _assertOpenActive(openSignal);
       if (typeof ui.setReaderVisible === 'function') ui.setReaderVisible(true);
       if (typeof ui.setReaderDimmed === 'function') ui.setReaderDimmed(true);
       if (typeof ui.clearReaderError === 'function') ui.clearReaderError();
@@ -352,8 +305,8 @@
         state.cachedSpeed.contentUnitCount > 0
       ) ? 'ready' : 'idle';
 
-      await _runWithLifecycleAbort(iframeReadyPromise, openLifecycleSeq);
-      _assertOpenActive(openLifecycleSeq);
+      await _runWithLifecycleAbort(iframeReadyPromise, openSignal);
+      _assertOpenActive(openSignal);
       state.book = nativeBook;
 
       ui.setBookTitle(nativeBook.metadata?.title || state.currentFileName);
@@ -393,7 +346,7 @@
         },
         themeVars: themeColors
       });
-      _assertOpenActive(openLifecycleSeq);
+      _assertOpenActive(openSignal);
 
       bookAbort = typeof AbortController === 'function' ? new AbortController() : null;
       const bookSigOpt = bookAbort ? { signal: bookAbort.signal } : undefined;
@@ -500,7 +453,7 @@
       }
 
       const initialTarget = _resolveInitialTarget(nativeBook, targetCfi, savedPos);
-      _assertOpenActive(openLifecycleSeq);
+      _assertOpenActive(openSignal);
 
       let openAborted = false;
       let openFailed = false;
@@ -520,7 +473,7 @@
           console.warn('[Runtime] initial display target returned false, fallback to start:', initialTarget);
           await renderer.display(null);
         }
-        _assertOpenActive(openLifecycleSeq);
+        _assertOpenActive(openSignal);
         if (targetCfi && typeof window !== 'undefined' && window.history && typeof window.history.replaceState === 'function' && window.location) {
           try {
             const url = new URL(window.location.search || '', 'http://localhost');
@@ -539,7 +492,7 @@
         else openFailed = true;
         throw openErr;
       } finally {
-        if (!openAborted && !openFailed && isMounted && openLifecycleSeq === lifecycleSeq) {
+        if (!openAborted && !openFailed && isMounted && !openSignal?.aborted) {
           state.isBookLoaded = true;
           const settledLoc = typeof renderer.getCurrentLocation === 'function'
             ? renderer.getCurrentLocation()
@@ -640,9 +593,9 @@
       }
     }
 
-    async function _openBook(fileData, bookId, fileName, targetCfi, openLifecycleSeq) {
+    async function _openBook(fileData, bookId, fileName, targetCfi, openSignal) {
       const openStartedAt = Date.now();
-      _assertOpenActive(openLifecycleSeq);
+      _assertOpenActive(openSignal);
 
       const hasActiveBook = Boolean(state.book || state.renderer);
       let preflightRenderer = null;
@@ -687,7 +640,7 @@
         })
         : EpubBook.open(normalizedData);
       const bookOpenPromise = Promise.resolve(rawOpenPromise).then((bk) => {
-        if (bk && (!isMounted || openLifecycleSeq !== lifecycleSeq)) {
+        if (bk && (!isMounted || openSignal?.aborted)) {
           try { bk.destroy?.(); } catch (err) { console.warn('[Runtime] destroy orphaned book failed:', err); }
         }
         return bk;
@@ -703,9 +656,9 @@
       try {
         [prefs, meta, nativeBook, , openBundle] = await _runWithLifecycleAbort(
           Promise.all([prefsPromise, metaPromise, bookOpenPromise, preflightMountPromise, openBundlePromise || Promise.resolve(null)]),
-          openLifecycleSeq
+          openSignal
         );
-        _assertOpenActive(openLifecycleSeq);
+        _assertOpenActive(openSignal);
       } catch (preflightErr) {
         if (preflightRenderer) {
           try { preflightRenderer.destroy?.(); } catch (destroyErr) { console.warn('[Runtime] destroy preflight renderer failed:', destroyErr); }
@@ -716,14 +669,14 @@
       layoutSeq++;
       await _teardownActiveBookForReplacement();
       try {
-        _assertOpenActive(openLifecycleSeq);
+        _assertOpenActive(openSignal);
         return await _initializeBook(
           fileData,
           bookId,
           fileName,
           targetCfi,
           openStartedAt,
-          openLifecycleSeq,
+          openSignal,
           { nativeBook, prefs, meta, renderer: preflightRenderer, initialHighlights: openBundle?.highlights || null, initialBookmarks: openBundle?.bookmarks || null }
         );
       } catch (error) {
@@ -740,11 +693,11 @@
     }
 
     function openBook(fileData, bookId, fileName, targetCfi = null) {
-      const openLifecycleSeq = lifecycleSeq;
+      const openSignal = lifecycleAbort.signal;
       openPendingCount++;
       const task = openBookQueue.then(() => {
-        _assertOpenActive(openLifecycleSeq);
-        return _openBook(fileData, bookId, fileName, targetCfi, openLifecycleSeq);
+        _assertOpenActive(openSignal);
+        return _openBook(fileData, bookId, fileName, targetCfi, openSignal);
       });
       openBookQueue = task.catch((e) => {
         console.warn('[Runtime] previous open task failed:', e);
@@ -766,7 +719,7 @@
     async function loadFileByBookId(bookId, options = {}) {
       const { targetCfi = null } = options;
       const sessionSeq = ++openSessionSeq;
-      const loadLifecycleSeq = lifecycleSeq;
+      const loadSignal = lifecycleAbort.signal;
       try {
         ui.showLoading(true);
         let record = await EpubStorage.getFile(bookId);
@@ -789,13 +742,13 @@
           for (let attempt = 0; attempt < FILE_LOAD_RETRY_ATTEMPTS; attempt++) {
             await _delay(FILE_LOAD_RETRY_INTERVAL_MS);
             if (sessionSeq !== openSessionSeq) return;
-            _assertOpenActive(loadLifecycleSeq);
+            _assertOpenActive(loadSignal);
             record = await EpubStorage.getFile(bookId);
             if (record) break;
           }
         }
         if (sessionSeq !== openSessionSeq) return;
-        _assertOpenActive(loadLifecycleSeq);
+        _assertOpenActive(loadSignal);
         if (record && record.data) {
           const fileName = record.filename || '';
           try {
@@ -820,10 +773,10 @@
 
     function _runSerializedNav(label, options, taskFn) {
       const coalesce = !!options?.coalesce;
-      if (!state.renderer || !state.isLayoutStable || state.isResizing) {
+      if (!state.renderer) {
         return Promise.resolve(false);
       }
-      if (!coalesce && state.navLock) {
+      if (!coalesce && (!state.isLayoutStable || state.isResizing || state.navLock)) {
         return Promise.resolve(false);
       }
 
@@ -1007,7 +960,7 @@
     // ── Lifecycle ─────────────────────────────────────────────────────────────
 
     async function mount() {
-      if (!isMounted) lifecycleSeq++;
+      if (!isMounted) lifecycleAbort = new AbortController();
       isMounted = true;
     }
 
@@ -1049,10 +1002,6 @@
   window.ReaderRuntime = {
     createReaderState,
     resetReadingSession,
-    isTocHrefMatch,
-    getTocItemLabel,
-    findTocItem,
-    safeNavigate,
     resolveTargetToNative,
     createReaderRuntime
   };

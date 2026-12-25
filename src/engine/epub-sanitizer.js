@@ -198,12 +198,12 @@
         return `@font-face { ${keptDecls.join('; ')}; }`;
       });
 
+      result = EpubSanitizer._stripRemoteImageSetCalls(result);
+
       result = result.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))\s*\)/gi, (full, u1, u2, u3) => {
         const ref = (u1 || u2 || u3 || '').trim();
         return EpubSanitizer.isRemoteResourceUrl(ref) ? 'none' : full;
       });
-
-      result = EpubSanitizer._stripRemoteImageSetCalls(result);
 
       return result.replace(/\/\*__REMOTE_CSS_CMT_(\d+)__\*\//g, (_, idxStr) => comments[Number(idxStr)] || '');
     },
@@ -223,8 +223,10 @@
         while (i < s.length && depth > 0) {
           const ch = s[i];
           if (inStr) {
-            if (ch === '\\' && i + 1 < s.length) {
-              i += 2;
+            if (ch === '\\') {
+              if (s[i + 1] === '\r' && s[i + 2] === '\n') i += 3;
+              else if (i + 1 < s.length) i += 2;
+              else i++;
               continue;
             }
             if (ch === inStr) inStr = '';
@@ -239,16 +241,29 @@
         }
         const innerEnd = depth === 0 ? i - 1 : s.length;
         const inner = s.slice(innerStart, innerEnd);
+        const candidates = _splitCssTopLevel(inner, ',');
+        const kept = [];
         let changed = false;
-        const cleanedInner = inner.replace(/(?:"([^"]*)"|'([^']*)')/g, (quoted, q1, q2) => {
-          const ref = (q1 !== undefined ? q1 : q2).trim();
-          if (EpubSanitizer.isRemoteResourceUrl(ref)) {
-            changed = true;
-            return 'url("data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")';
+        for (const rawCand of candidates) {
+          const cand = rawCand.trim();
+          if (!cand) continue;
+          let hasRemote = false;
+          cand.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))\s*\)/gi, (_, u1, u2, u3) => {
+            if (EpubSanitizer.isRemoteResourceUrl(u1 || u2 || u3 || '')) hasRemote = true;
+          });
+          if (!hasRemote) {
+            cand.replace(/(?:"([^"]*)"|'([^']*)')/g, (_, q1, q2) => {
+              if (EpubSanitizer.isRemoteResourceUrl(q1 !== undefined ? q1 : q2)) hasRemote = true;
+            });
           }
-          return quoted;
-        });
-        out += s.slice(cursor, innerStart) + (changed ? cleanedInner : inner) + (depth === 0 ? ')' : '');
+          if (hasRemote) changed = true;
+          else kept.push(cand);
+        }
+        if (changed) {
+          out += s.slice(cursor, callStart) + (kept.length > 0 ? `${match[0]}${kept.join(', ')})` : 'none');
+        } else {
+          out += s.slice(cursor, i);
+        }
         cursor = i;
         re.lastIndex = i;
       }
@@ -400,6 +415,231 @@
       return this.stripRemoteCssResources(cleaned);
     },
 
+    _mapTopLevelRootSelectors(selectorText, rootSelector = '.epub-chapter') {
+      const target = rootSelector || '.epub-chapter';
+      const s = String(selectorText || '');
+      let out = '';
+      let inStr = '';
+      let bracketDepth = 0;
+      let parenDepth = 0;
+      for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        if (inStr) {
+          out += ch;
+          if (ch === '\\' && i + 1 < s.length) {
+            out += s[i + 1];
+            i++;
+          } else if (ch === inStr) {
+            inStr = '';
+          }
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          inStr = ch;
+          out += ch;
+          continue;
+        }
+        if (ch === '[') { bracketDepth++; out += ch; continue; }
+        if (ch === ']' && bracketDepth > 0) { bracketDepth--; out += ch; continue; }
+        if (ch === '(') { parenDepth++; out += ch; continue; }
+        if (ch === ')' && parenDepth > 0) { parenDepth--; out += ch; continue; }
+
+        if (bracketDepth === 0 && parenDepth === 0) {
+          const prev = i > 0 ? s[i - 1] : '';
+          if (ch === ':' && s.slice(i, i + 5).toLowerCase() === ':root') {
+            const next = s[i + 5] || '';
+            if (!/[a-zA-Z0-9_-]/.test(next) && !/[a-zA-Z0-9_.-]/.test(prev)) {
+              out += target;
+              i += 4;
+              continue;
+            }
+          }
+          if ((ch === 'h' || ch === 'H') && s.slice(i, i + 4).toLowerCase() === 'html') {
+            const next = s[i + 4] || '';
+            if (!/[a-zA-Z0-9_-]/.test(next) && !/[.#a-zA-Z0-9_-]/.test(prev)) {
+              out += target;
+              i += 3;
+              continue;
+            }
+          }
+          if ((ch === 'b' || ch === 'B') && s.slice(i, i + 4).toLowerCase() === 'body') {
+            const next = s[i + 4] || '';
+            if (!/[a-zA-Z0-9_-]/.test(next) && !/[.#a-zA-Z0-9_-]/.test(prev)) {
+              out += target;
+              i += 3;
+              continue;
+            }
+          }
+        }
+        out += ch;
+      }
+      return out;
+    },
+
+    /**
+     * 单遍词法 CSS 处理：跳过字符串/注释完成净化、括号配平、@namespace/@font-face 提层及顶层 html/body/:root 映射。
+     */
+    processAuthorCss(cssText, options = {}) {
+      const sanitized = this.sanitizeAuthorCss(cssText);
+      if (!sanitized) return { namespaces: [], fontFaces: [], body: '' };
+
+      const mapRootSelectors = options?.mapRootSelectors !== false;
+      const rootSelector = options?.rootSelector || '.epub-chapter';
+      const namespaces = [];
+      const fontFaces = [];
+      const bodyParts = [];
+      const s = sanitized;
+      const len = s.length;
+      const blockStack = []; // 'at-rule-group' | 'decl'
+      let i = 0;
+      let segStart = 0;
+      let inStr = '';
+      let inComment = false;
+
+      const emitSelectorSegment = (rawSeg) => {
+        const trimmed = rawSeg.trim();
+        if (!trimmed) {
+          bodyParts.push(rawSeg);
+          return;
+        }
+        if (trimmed.startsWith('@')) {
+          bodyParts.push(rawSeg);
+          return;
+        }
+        const parentKind = blockStack.length > 0 ? blockStack[blockStack.length - 1] : 'at-rule-group';
+        if (mapRootSelectors && parentKind === 'at-rule-group') {
+          bodyParts.push(this._mapTopLevelRootSelectors(rawSeg, rootSelector));
+        } else {
+          bodyParts.push(rawSeg);
+        }
+      };
+
+      while (i < len) {
+        const ch = s[i];
+        const next = s[i + 1];
+        if (inComment) {
+          if (ch === '*' && next === '/') {
+            i += 2;
+            inComment = false;
+            continue;
+          }
+          i++;
+          continue;
+        }
+        if (inStr) {
+          if (ch === '\n' || ch === '\r') {
+            inStr = '';
+          } else if (ch === '\\') {
+            if (next === '\r' && s[i + 2] === '\n') i += 2;
+            else if (next !== undefined) i++;
+          } else if (ch === inStr) {
+            inStr = '';
+          }
+          i++;
+          continue;
+        }
+        if (ch === '/' && next === '*') {
+          inComment = true;
+          i += 2;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          inStr = ch;
+          i++;
+          continue;
+        }
+
+        if (blockStack.length === 0 && ch === '@') {
+          const rest = s.slice(i);
+          if (/^@namespace\b/i.test(rest)) {
+            bodyParts.push(s.slice(segStart, i));
+            let j = i;
+            let q = '';
+            while (j < len) {
+              const c = s[j];
+              if (q) {
+                if (c === '\\' && j + 1 < len) { j += 2; continue; }
+                if (c === q) q = '';
+              } else if (c === '"' || c === "'") {
+                q = c;
+              } else if (c === ';') {
+                j++;
+                break;
+              }
+              j++;
+            }
+            namespaces.push(s.slice(i, j).trim());
+            i = j;
+            segStart = i;
+            continue;
+          }
+          if (/^@font-face\b/i.test(rest)) {
+            bodyParts.push(s.slice(segStart, i));
+            let j = i;
+            let q = '';
+            let cmt = false;
+            let d = 0;
+            let sawBrace = false;
+            while (j < len) {
+              const c = s[j];
+              const nc = s[j + 1];
+              if (cmt) {
+                if (c === '*' && nc === '/') { cmt = false; j += 2; continue; }
+                j++;
+                continue;
+              }
+              if (q) {
+                if (c === '\\' && j + 1 < len) { j += 2; continue; }
+                if (c === q) q = '';
+                j++;
+                continue;
+              }
+              if (c === '/' && nc === '*') { cmt = true; j += 2; continue; }
+              if (c === '"' || c === "'") { q = c; j++; continue; }
+              if (c === '{') { d++; sawBrace = true; }
+              else if (c === '}') {
+                d--;
+                if (sawBrace && d === 0) { j++; break; }
+              }
+              j++;
+            }
+            fontFaces.push(s.slice(i, j).trim());
+            i = j;
+            segStart = i;
+            continue;
+          }
+        }
+
+        if (ch === '{') {
+          const prelude = s.slice(segStart, i);
+          const trimmedPrelude = prelude.trim().toLowerCase();
+          const isGroupAtRule = /^@(?:media|supports|layer|document|container|starting-style)\b/.test(trimmedPrelude);
+          if (isGroupAtRule) {
+            bodyParts.push(prelude, '{');
+            blockStack.push('at-rule-group');
+          } else {
+            emitSelectorSegment(prelude);
+            bodyParts.push('{');
+            blockStack.push(trimmedPrelude.startsWith('@') ? 'at-leaf' : 'decl');
+          }
+          segStart = i + 1;
+        } else if (ch === '}') {
+          bodyParts.push(s.slice(segStart, i), '}');
+          if (blockStack.length > 0) blockStack.pop();
+          segStart = i + 1;
+        }
+        i++;
+      }
+      if (segStart < len) {
+        bodyParts.push(s.slice(segStart));
+      }
+      return {
+        namespaces,
+        fontFaces,
+        body: bodyParts.join('').trim()
+      };
+    },
+
     /**
      * 统一 DOM 子树安全清洗入口（单一安全边界）。
      * - profile='chapter'：用于沙箱 iframe 内正文（保留 MathML/SVG 排版，剥离脚本/逃逸标签、on*、ping、formaction、action、srcdoc、javascript:/svg+xml）
@@ -430,11 +670,13 @@
           if (typeof el.hasAttribute === 'function' && el.hasAttribute('target')) el.removeAttribute('target');
           for (const attr of Array.from(el.attributes || [])) {
             const name = String(attr.name || '').toLowerCase();
-            if (name.startsWith('on') || name === 'ping' || name === 'formaction' || name === 'action' || name === 'srcdoc') {
+            const localAttr = String(attr.localName || (name.includes(':') ? name.split(':').pop() : name)).toLowerCase();
+            if (name.startsWith('on') || localAttr === 'ping' || localAttr === 'formaction' || localAttr === 'action' || localAttr === 'srcdoc') {
               el.removeAttribute(attr.name);
-            } else if (name === 'href' || name === 'src' || name === 'xlink:href' || name === 'poster') {
+            } else if (localAttr === 'href' || localAttr === 'src' || localAttr === 'poster') {
               const compactVal = String(attr.value || '').replace(/[\u0000-\u0020]+/g, '');
-              if (/^(?:javascript|vbscript):|^data:(?:text\/html|image\/svg\+xml|application\/xhtml\+xml)/i.test(compactVal)) {
+              const isImgSvgData = local === 'img' && localAttr === 'src' && /^data:image\/svg\+xml/i.test(compactVal);
+              if (!isImgSvgData && /^(?:javascript|vbscript):|^data:(?:text\/html|image\/svg\+xml|application\/xhtml\+xml)/i.test(compactVal)) {
                 el.removeAttribute(attr.name);
               }
             }
@@ -500,7 +742,4 @@
   };
 
   window.EpubSanitizer = EpubSanitizer;
-  if (typeof window.Utils === 'object' && window.Utils) {
-    Object.assign(window.Utils, EpubSanitizer);
-  }
 })();

@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { loadWindowScript, withPatchedGlobals } = require('../../helpers/browser_env');
+const { loadWindowScript, withPatchedGlobals, createFidelityDOMParser } = require('../../helpers/browser_env');
 const {
   TINY_PNG_BUF,
   buildZip,
@@ -20,108 +20,32 @@ const {
 
 loadWindowScript(path.resolve('src/utils/utils.js'));
 loadWindowScript(path.resolve('src/engine/epub-sanitizer.js'));
+loadWindowScript(path.resolve('src/engine/epub-anchor.js'));
 loadWindowScript(path.resolve('src/engine/epub-zip.js'));
 loadWindowScript(path.resolve('src/engine/epub-book.js'));
 
 const EpubBook = global.EpubBook;
-
-class NodeMiniElement {
-  constructor(tag, attrs = {}) {
-    this.tagName = tag;
-    this.localName = tag.includes(':') ? tag.split(':').pop() : tag;
-    this._attrs = attrs;
-    this.children = [];
-    this._text = '';
-  }
-  get textContent() {
-    if (this.children.length === 0) return this._text;
-    return this.children.map((c) => c.textContent).join('');
-  }
-  set textContent(v) { this._text = String(v ?? ''); }
-  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }
-  getAttributeNS(_ns, k) {
-    for (const [key, val] of Object.entries(this._attrs)) {
-      if (key === k || key.endsWith(':' + k)) return val;
-    }
-    return null;
-  }
-  getElementsByTagName(name) {
-    const res = [];
-    const walk = (el) => {
-      for (const ch of el.children) {
-        if (name === '*' || ch.tagName === name || ch.localName === name) res.push(ch);
-        walk(ch);
-      }
-    };
-    walk(this);
-    return res;
-  }
-  querySelector(sel) {
-    if (sel === 'parsererror') return this.getElementsByTagName('parsererror')[0] || null;
-    if (sel.startsWith('img')) {
-      return this.getElementsByTagName('img')[0] || this.getElementsByTagName('image')[0] || null;
-    }
-    return this.getElementsByTagName(sel)[0] || null;
-  }
-}
-
-class MiniDOMParser {
-  parseFromString(str, type = 'application/xml') {
-    const raw = String(str || '');
-    const root = new NodeMiniElement('#document');
-    if (type === 'application/xhtml+xml' || type === 'text/xml') {
-      // 模拟真实 XML 解析器对未转义 & 报 parsererror
-      if (/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/.test(raw.replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, ''))) {
-        root.children.push(new NodeMiniElement('parsererror'));
-        return root;
-      }
-    }
-    const stack = [root];
-    const tokenRe = /<(\/?)([a-zA-Z0-9:_-]+)([^>]*?)(\/?)>|([^<]+)/g;
-    let m;
-    const clean = raw.replace(/<\?[\s\S]*?\?>|<!DOCTYPE[\s\S]*?>|<!--[\s\S]*?-->/gi, '');
-    while ((m = tokenRe.exec(clean)) !== null) {
-      if (m[5] !== undefined) {
-        const top = stack[stack.length - 1];
-        if (top && m[5]) top._text += m[5];
-        continue;
-      }
-      const isClose = m[1] === '/';
-      const tag = m[2];
-      const attrStr = m[3] || '';
-      const selfClose = m[4] === '/';
-      if (isClose) {
-        if (stack.length > 1) stack.pop();
-        continue;
-      }
-      const attrs = {};
-      for (const am of attrStr.matchAll(/([a-zA-Z0-9:_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
-        attrs[am[1]] = am[2] !== undefined ? am[2] : am[3];
-      }
-      const el = new NodeMiniElement(tag, attrs);
-      stack[stack.length - 1].children.push(el);
-      if (!selfClose) stack.push(el);
-    }
-    return root;
-  }
-}
+const MiniDOMParser = createFidelityDOMParser();
 
 test.describe('EpubBook 解析与资源生命周期契约', () => {
-  test.it('extractSectionPlainText 过滤不可见节点、解码数字实体与 CDATA 并保留 aria-hidden="false"', () => {
-    const xhtml = `<?xml version="1.0" encoding="utf-8"?>
-      <!DOCTYPE html>
-      <!-- XML comment -->
-      <html><head><title>Ignored</title><style>p{color:red}</style></head>
-      <body><div><p>正文 <span>嵌套<div>深层</div></span></p><ruby>漢字<rt>かんじ</rt><rp>(</rp></ruby><div hidden="hidden">隐藏文字</div><div aria-hidden="false"><p>可见A</p></div><div data-hidden="false"><p>可见B</p></div><div title="the hidden city"><p>可见C</p></div><div aria-hidden="true"><span>真隐藏</span></div><script>alert(1)</script><p>第二段&nbsp;内容&amp;&#65;&#x4E2D;<![CDATA[cdata-ok]]></p></div></body></html>`;
-    const plain = EpubBook.extractSectionPlainText(xhtml).trim();
-    assert.ok(plain.includes('正文 嵌套深层漢字'));
-    assert.ok(plain.includes('可见A') && plain.includes('可见B') && plain.includes('可见C'));
-    assert.ok(plain.includes('第二段 内容&A中cdata-ok'));
-    assert.ok(!plain.includes('かんじ'));
-    assert.ok(!plain.includes('隐藏文字'));
-    assert.ok(!plain.includes('真隐藏'));
-    assert.ok(!plain.includes('alert(1)'));
-    assert.ok(!plain.includes('Ignored'));
+  test.it('extractSectionPlainText 同源保真提取、解码 &nbsp;(\\u00A0)、剔除 <foreignObject> 并保留 aria-hidden="false"', () => {
+    withPatchedGlobals({ DOMParser: MiniDOMParser }, () => {
+      const xhtml = `<?xml version="1.0" encoding="utf-8"?>
+        <!DOCTYPE html>
+        <!-- XML comment -->
+        <html><head><title>Ignored</title><style>p{color:red}</style></head>
+        <body><div><p>正文 <span>嵌套<div>深层</div></span></p><ruby>漢字<rt>かんじ</rt><rp>(</rp></ruby><div hidden="hidden">隐藏文字</div><div aria-hidden="false"><p>可见A</p></div><div data-hidden="false"><p>可见B</p></div><div title="the hidden city"><p>可见C</p></div><div aria-hidden="true"><span>真隐藏</span></div><svg><foreignObject><p>干扰SVG文字</p></foreignObject></svg><script>alert(1)</script><p>第二段&nbsp;内容&amp;&#65;&#x4E2D;<![CDATA[cdata-ok]]></p></div></body></html>`;
+      const plain = EpubBook.extractSectionPlainText(xhtml).trim();
+      assert.ok(plain.includes('正文 嵌套深层漢字'));
+      assert.ok(plain.includes('可见A') && plain.includes('可见B') && plain.includes('可见C'));
+      assert.ok(plain.includes('第二段\u00A0内容&A中cdata-ok'));
+      assert.ok(!plain.includes('かんじ'));
+      assert.ok(!plain.includes('隐藏文字'));
+      assert.ok(!plain.includes('真隐藏'));
+      assert.ok(!plain.includes('干扰SVG文字'), '<foreignObject> 内文本必须随 sanitizeSubtree 剔除');
+      assert.ok(!plain.includes('alert(1)'));
+      assert.ok(!plain.includes('Ignored'));
+    });
   });
 
   test.it('解析竖排、固定版式、多级 TOC / span 分组 / NCX 回退与 XML->HTML 回退', async () => {
@@ -368,6 +292,23 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
       // releaseChapterAssets 精准回收指定章资源
       const released = book2.releaseChapterAssets(0);
       assert.equal(typeof released, 'number');
+
+      // linear="no" 尾注章不计入进度分母，正文章末即可达 1.0
+      const linearZip = buildZip([
+        { name: 'META-INF/container.xml', data: buildContainerXml('OEBPS/content.opf') },
+        {
+          name: 'OEBPS/content.opf',
+          data: `<?xml version="1.0"?><package version="3.0" xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Linear Test</dc:title></metadata><manifest><item id="c0" href="c0.xhtml" media-type="application/xhtml+xml"/><item id="n1" href="notes.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c0"/><itemref idref="n1" linear="no"/></spine></package>`
+        },
+        { name: 'OEBPS/c0.xhtml', data: '<html><body><p>正文只有这一章。</p></body></html>' },
+        { name: 'OEBPS/notes.xhtml', data: '<html><body><p>冗长尾注不应该拉低正文章末进度。</p></body></html>' }
+      ]);
+      const linearBook = await EpubBook.open(new Uint8Array(linearZip));
+      assert.equal(linearBook.spine[1].linear, false);
+      assert.equal(linearBook.progressFromAnchor(0, 8, 8), 1, 'linear="no" 章节不得拉低末章进度');
+      const posEnd = linearBook.anchorFromProgress(1.0);
+      assert.equal(posEnd.s, 0, 'anchorFromProgress(1.0) 不得落入 linear="no" 尾注章');
+      linearBook.destroy();
       book1.destroy();
       book2.destroy();
     });

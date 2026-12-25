@@ -67,7 +67,7 @@ const _TOC_LINK_TEXT_MIN_LENGTH = 10;
 const _TOC_LONG_LINK_RATIO = 0.6;
 const _ISOLATED_LINK_MIN_LENGTH = 6;
 const _ISOLATED_LINK_PARENT_RATIO = 0.8;
-const _SUPLIKE_VERTICAL_ALIGN_VALUES = new Set(['super', 'sub', 'top', 'bottom']);
+const _SUPLIKE_VERTICAL_ALIGN_VALUES = new Set(['super']);
 const _MAX_FOOTNOTE_TEXT = 2000;
 const _FOOTNOTE_TRUNCATION_HINT = '… [内容过长，请点击原文]';
 const _EMPTY_ANCHOR_BOUNDARY_TAGS = new Set(['hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
@@ -75,7 +75,6 @@ const _FOOTNOTE_SECTION_CACHE_LIMIT = 5;
 const _DOCUMENT_POSITION_DISCONNECTED = 1;
 const _DOCUMENT_POSITION_PRECEDING = 2;
 
-const _hookedSections = new WeakSet();
 const _docContextCache = new WeakMap();
 
 function _hasSup(link) {
@@ -123,102 +122,43 @@ function _asSpineIndex(value) {
   return Number.isFinite(index) && index >= 0 ? index : -1;
 }
 
-function _normalizeSectionHref(href) {
-  return _parseHref(href).sectionHref
-    .replace(/\\/g, '/')
-    .replace(/^\/+/, '')
-    .replace(/^(\.\/)+/, '');
-}
-
-function _sectionFilename(href) {
-  const sectionHref = _normalizeSectionHref(href);
-  const slashIndex = sectionHref.lastIndexOf('/');
-  return slashIndex >= 0 ? sectionHref.slice(slashIndex + 1) : sectionHref;
-}
-
-function _resolveRelativeSectionHref(baseHref, href) {
-  const raw = _parseHref(href).sectionHref.replace(/\\/g, '/');
+function _normalizeZipPath(href) {
+  let raw = _parseHref(href).sectionHref.replace(/\\/g, '/').trim();
   if (!raw) return '';
-  if (/^[a-z][a-z0-9+.-]*:/i.test(raw) || raw.startsWith('/')) return _normalizeSectionHref(raw);
-  const base = _normalizeSectionHref(baseHref);
-  if (!base) return _normalizeSectionHref(raw);
-  const parts = base.split('/');
-  parts.pop();
-  for (const part of raw.split('/')) {
-    if (!part || part === '.') continue;
-    if (part === '..') parts.pop();
-    else parts.push(part);
-  }
-  return parts.join('/');
+  try { raw = decodeURIComponent(raw); } catch (_err) { /* keep raw */ }
+  return raw.replace(/^\/+/, '').replace(/^(\.\/)+/, '');
 }
 
-function _lookupSpineIndex(ctx, sectionHref) {
-  if (!ctx || !sectionHref) return -1;
-
-  const directHref = _normalizeSectionHref(sectionHref);
-  let index = _asSpineIndex(ctx.spineIndexesByHref?.get(directHref));
-  if (index >= 0) return index;
-
-  const relativeHref = _resolveRelativeSectionHref(ctx.currentSpineHref, sectionHref);
-  index = _asSpineIndex(ctx.spineIndexesByHref?.get(relativeHref));
-  if (index >= 0) return index;
-
-  return _asSpineIndex(ctx.spineIndexesByFilename?.get(_sectionFilename(sectionHref)));
+function _resolveTargetSpine(book, baseZip, href) {
+  if (!book || !href) return null;
+  if (typeof book.resolveHref === 'function') {
+    try {
+      const resolved = book.resolveHref(baseZip || book.opfPath || '', href);
+      if (resolved && resolved.spineIndex >= 0 && book.spine?.[resolved.spineIndex]) {
+        return {
+          item: book.spine[resolved.spineIndex],
+          index: resolved.spineIndex,
+          fragment: resolved.fragment || ''
+        };
+      }
+    } catch (err) {
+      console.warn('[Annotations] book.resolveHref failed:', href, err);
+    }
+  }
+  const targetNorm = _normalizeZipPath(href);
+  if (!targetNorm || !Array.isArray(book.spine)) return null;
+  const idx = book.spine.findIndex((it) => {
+    if (!it) return false;
+    return _normalizeZipPath(it.zipPath || it.href) === targetNorm;
+  });
+  return idx >= 0 ? { item: book.spine[idx], index: idx, fragment: _parseHref(href).fragmentId } : null;
 }
 
 function _isCrossDocumentTargetBeforeSource(ctx, sectionHref) {
   const currentIndex = _asSpineIndex(ctx?.currentSpineIndex);
   if (!sectionHref || currentIndex < 0) return false;
-  const targetIndex = _lookupSpineIndex(ctx, sectionHref);
-  return targetIndex >= 0 && targetIndex < currentIndex;
-}
-
-const _bookSpineCache = new WeakMap();
-
-function _indexSpineContext(ctx, book, contents) {
-  ctx.currentSpineIndex = _asSpineIndex(contents?.spineIndex ?? contents?.sectionIndex);
-  ctx.currentSpineHref = _normalizeSectionHref(contents?.zipPath ?? contents?.href ?? '');
-
-  if (!book) return;
-  let cached = _bookSpineCache.get(book);
-  if (!cached) {
-    const spine = book.spine;
-    const byHref = new Map();
-    const byFilename = new Map();
-    const hrefByIndex = new Map();
-    const length = Array.isArray(spine) ? spine.length : Number(spine?.length);
-    if (spine && Number.isFinite(length) && length > 0) {
-      for (let i = 0; i < length; i++) {
-        const section = typeof spine.get === 'function' ? spine.get(i) : spine[i];
-        const href = _normalizeSectionHref(section?.zipPath || section?.href);
-        if (!href) continue;
-
-        const index = _asSpineIndex(section?.index);
-        const sectionIndex = index >= 0 ? index : i;
-        byHref.set(href, sectionIndex);
-        if (!hrefByIndex.has(sectionIndex)) hrefByIndex.set(sectionIndex, href);
-
-        const filename = _sectionFilename(href);
-        if (filename) {
-          const previous = byFilename.get(filename);
-          byFilename.set(filename, previous === undefined || previous === sectionIndex ? sectionIndex : -1);
-        }
-      }
-    }
-    cached = { byHref, byFilename, hrefByIndex };
-    _bookSpineCache.set(book, cached);
-  }
-
-  ctx.spineIndexesByHref = cached.byHref;
-  ctx.spineIndexesByFilename = cached.byFilename;
-
-  if (ctx.currentSpineIndex >= 0 && !ctx.currentSpineHref) {
-    ctx.currentSpineHref = cached.hrefByIndex.get(ctx.currentSpineIndex) || '';
-  }
-
-  if (ctx.currentSpineIndex < 0 && ctx.currentSpineHref) {
-    ctx.currentSpineIndex = _lookupSpineIndex(ctx, ctx.currentSpineHref);
-  }
+  const resolved = _resolveTargetSpine(ctx?.book, ctx?.currentSpineHref, sectionHref);
+  return resolved ? resolved.index >= 0 && resolved.index < currentIndex : false;
 }
 
 function _stripHtmlToText(html) {
@@ -360,8 +300,8 @@ function _checkFootnoteStructuralSignals(link, ctx, signals) {
   // Skip closest() entirely when the document context found no nav blocks.
   if (ctx.hasNavBlocks && link.closest('nav')) return false;
 
-  // computed style 读取只在便宜 gate 与文本规则之后执行。
-  if (_hasSupLikeStyle(link)) return true;
+  // computed style 读取只在便宜 gate、非回跳与文本规则之后执行。
+  if (!signals.isTargetBeforeSource && _hasSupLikeStyle(link)) return true;
 
   // Same-document target analysis reuses the single lookup performed by the
   // caller; headings are navigation anchors, while note containers are strong.
@@ -398,7 +338,10 @@ function _sanitizePopupHtml(html) {
     return p;
   }
 
-  if (typeof Utils === 'undefined' || typeof Utils.sanitizeSubtree !== 'function') {
+  const sanitizer = typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.sanitizeSubtree === 'function'
+    ? EpubSanitizer
+    : null;
+  if (!sanitizer) {
     const p = document.createElement('p');
     p.textContent = _stripHtmlToText(raw);
     return p;
@@ -406,17 +349,17 @@ function _sanitizePopupHtml(html) {
 
   template.innerHTML = raw;
   const root = template.content;
-  // 直接基于解析后的 DOM 移除脚注内回链，替代易碎正则 cleanBackref/cleanFnref
+  // 直接基于解析后的 DOM 复用 isBackLink 语义与属性识别剥除跨文件/同文件回链
   if (typeof root.querySelectorAll === 'function') {
     for (const a of Array.from(root.querySelectorAll('a'))) {
       const cls = a.getAttribute?.('class') || a.className || '';
       const href = a.getAttribute?.('href') || '';
-      if (/\bfootnote-backref\b/i.test(cls) || /^#(fnref|noteref|backref)/i.test(href)) {
+      if (/\bfootnote-backref\b/i.test(cls) || /^#(fnref|noteref|backref)/i.test(href) || Annotations.isBackLink(a, {})) {
         a.remove?.();
       }
     }
   }
-  Utils.sanitizeSubtree(root, 'footnote');
+  sanitizer.sanitizeSubtree(root, 'footnote');
   return root;
 }
 
@@ -432,42 +375,14 @@ function _parseSectionHtml(rawHtml) {
       return xhtmlDoc;
     }
     const stripped = source.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
-    const fallbackHtml = typeof Utils !== 'undefined' && typeof Utils.expandSelfClosingNonVoidTags === 'function'
-      ? Utils.expandSelfClosingNonVoidTags(stripped)
+    const fallbackHtml = typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.expandSelfClosingNonVoidTags === 'function'
+      ? EpubSanitizer.expandSelfClosingNonVoidTags(stripped)
       : stripped;
     return parser.parseFromString(fallbackHtml, 'text/html');
   } catch (err) {
     console.warn('[Annotations] _parseSectionHtml failed:', err);
     return null;
   }
-}
-
-function _getSpineItemCount(book) {
-  const spine = book?.spine;
-  if (!spine) return 0;
-  return Array.isArray(spine) ? spine.length : (Number(spine.length) || 0);
-}
-
-function _getSpineItemAt(book, index) {
-  const spine = book?.spine;
-  if (!spine || index < 0) return null;
-  return typeof spine.get === 'function' ? spine.get(index) : (spine[index] || null);
-}
-
-function _findSpineItemByPath(book, targetPath) {
-  const norm = _normalizeSectionHref(targetPath);
-  if (!norm) return null;
-  const count = _getSpineItemCount(book);
-  for (let i = 0; i < count; i++) {
-    const item = _getSpineItemAt(book, i);
-    if (!item) continue;
-    const itemZip = _normalizeSectionHref(item.zipPath);
-    const itemHref = _normalizeSectionHref(item.href);
-    if ((itemZip && itemZip === norm) || (itemHref && itemHref === norm)) {
-      return { item, index: _asSpineIndex(item.index) >= 0 ? item.index : i };
-    }
-  }
-  return null;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -480,11 +395,9 @@ const Annotations = {
   renderer : null,
   _boundDocument: null,
   _contextSeq: 0,
+  _lookupSeq: 0,
   _sectionDocCache: new Map(),
   _targetIdIndex: new Map(),
-  _mountAbort: null,
-  _chapterCancelTokens: new WeakMap(),
-  _activeSectionTokens: new Map(),
 
   // ── Initialisation ──────────────────────────────────────────────────────────
 
@@ -517,26 +430,16 @@ const Annotations = {
 
   mount(context) {
     if (!context) return;
-    if (this._mountAbort) { this._mountAbort.abort(); this._mountAbort = null; }
+    this._lookupSeq++;
     this.navigate = typeof context.navigate === 'function' ? context.navigate : null;
     this._bindGlobalEvents();
     this.setBook(context.book);
     this.renderer = context.renderer || null;
-
-    if (this.renderer && typeof this.renderer.on === 'function') {
-      const mountCtx = this._currentContext();
-      const activeSignal = context.signal || (typeof AbortController === 'function' ? (this._mountAbort = new AbortController()).signal : null);
-      const sigOpt = activeSignal ? { signal: activeSignal } : undefined;
-      this.renderer.on('chapter-rendered', (payload) => {
-        this._hookChapter(payload, mountCtx);
-      }, sigOpt);
-    }
   },
 
   unmount() {
     this._contextSeq++;
-    this._cancelAllSectionTokens();
-    if (this._mountAbort) { this._mountAbort.abort(); this._mountAbort = null; }
+    this._lookupSeq++;
     this.book = null;
     this.renderer = null;
     this.navigate = null;
@@ -552,19 +455,12 @@ const Annotations = {
   setBook(book) {
     if (this.book !== book) {
       this._contextSeq++;
-      this._cancelAllSectionTokens();
+      this._lookupSeq++;
       this.close();
       this._clearSectionCache();
       this._targetIdIndex.clear();
     }
     this.book = book;
-  },
-
-  _cancelAllSectionTokens() {
-    for (const token of this._activeSectionTokens.values()) {
-      token.cancelled = true;
-    }
-    this._activeSectionTokens.clear();
   },
 
   _currentContext() {
@@ -637,17 +533,16 @@ const Annotations = {
   _buildDocContext(doc, contents, book = this.book) {
     const root = doc?.body || doc;
     const queryRoot = typeof doc?.querySelectorAll === 'function' ? doc : root;
+    const curIdx = _asSpineIndex(contents?.spineIndex ?? contents?.sectionIndex);
+    const spineItem = (curIdx >= 0 && Array.isArray(book?.spine)) ? book.spine[curIdx] : null;
     const ctx = {
       doc,
+      book,
       isGlobalTocDoc       : false,
       hasNavBlocks         : false,
-      currentSpineIndex    : -1,
-      currentSpineHref     : '',
-      spineIndexesByHref   : new Map(),
-      spineIndexesByFilename: new Map(),
+      currentSpineIndex    : curIdx,
+      currentSpineHref     : _normalizeZipPath(contents?.zipPath ?? contents?.href ?? spineItem?.zipPath ?? spineItem?.href ?? '')
     };
-
-    _indexSpineContext(ctx, book, contents);
     if (!queryRoot || typeof queryRoot.querySelectorAll !== 'function') return ctx;
 
     const allNavs = queryRoot.querySelectorAll('nav');
@@ -796,9 +691,13 @@ const Annotations = {
     const role     = link.getAttribute('role') || '';
     if (_RE.noteSemanticPos.test(epubType) || _RE.noteSemanticPos.test(role)) return true;
 
-    if (href.indexOf('#') === -1) return false;
     const text = link.textContent.trim();
     if (text.length > 40) return false;
+
+    const hasHash = href.indexOf('#') !== -1;
+    if (!hasHash && !(_hasSup(link) && _RE.noteTextMarker.test(text))) {
+      return false;
+    }
 
     // Stage 2: Text / class / fragment heuristics ─────────────────────────────
     const cls        = link.className || '';
@@ -835,8 +734,8 @@ const Annotations = {
       let sectionHref = '';
       let displayHref = href;
       const parsedHref = _parseHref(href);
-      const curZip = _normalizeSectionHref(contents?.zipPath ?? contents?.href ?? '') ||
-        _normalizeSectionHref(context.renderer?.getCurrentLocation?.()?.href || '');
+      const curZip = _normalizeZipPath(contents?.zipPath ?? contents?.href ?? '') ||
+        _normalizeZipPath(context.renderer?.getCurrentLocation?.()?.href || '');
 
       if (!parsedHref.sectionHref && parsedHref.fragmentId) {
         // Same-document fragment
@@ -1046,33 +945,10 @@ const Annotations = {
   async _loadFromBook(sectionHref, targetId, cancelToken, context = this._currentContext(), curZipPath = '') {
     if (!this._isCurrentContext(context) || !context.book) return null;
     const activeBook = context.book;
-    const baseZip = curZipPath || _normalizeSectionHref(context.renderer?.getCurrentLocation?.()?.href || '');
+    const baseZip = curZipPath || _normalizeZipPath(context.renderer?.getCurrentLocation?.()?.href || '');
+    const spineArr = Array.isArray(activeBook.spine) ? activeBook.spine : [];
     try {
-      let match = null;
-      if (sectionHref) {
-        if (baseZip && typeof activeBook.resolveHref === 'function') {
-          try {
-            const resolved = activeBook.resolveHref(baseZip, sectionHref);
-            if (resolved?.zipPath) match = _findSpineItemByPath(activeBook, resolved.zipPath);
-          } catch (err) {
-            console.warn('[Annotations] book.resolveHref failed:', err);
-          }
-        }
-        match = match ||
-          _findSpineItemByPath(activeBook, sectionHref) ||
-          (baseZip ? _findSpineItemByPath(activeBook, _resolveRelativeSectionHref(baseZip, sectionHref)) : null);
-        if (!match) {
-          const filename = _sectionFilename(sectionHref);
-          const count = _getSpineItemCount(activeBook);
-          for (let i = 0; i < count; i++) {
-            const item = _getSpineItemAt(activeBook, i);
-            if (filename && _sectionFilename(item?.zipPath || item?.href) === filename) {
-              match = { item, index: _asSpineIndex(item?.index) >= 0 ? item.index : i };
-              break;
-            }
-          }
-        }
-      }
+      const match = sectionHref ? _resolveTargetSpine(activeBook, baseZip, sectionHref) : null;
 
       if (match?.item) {
         const direct = await this._extractFromMatch(activeBook, match, targetId, cancelToken, context);
@@ -1080,7 +956,7 @@ const Annotations = {
       }
 
       if (targetId && this._targetIdIndex.has(targetId)) {
-        const indexedMatch = _findSpineItemByPath(activeBook, this._targetIdIndex.get(targetId));
+        const indexedMatch = _resolveTargetSpine(activeBook, baseZip, this._targetIdIndex.get(targetId));
         if (indexedMatch?.item) {
           const indexedRes = await this._extractFromMatch(activeBook, indexedMatch, targetId, cancelToken, context);
           if (indexedRes) return indexedRes;
@@ -1099,7 +975,7 @@ const Annotations = {
         }
         const escapedPattern = idCandidates.map((s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
         const attrPreFilterRe = new RegExp(`(?:id|name)\\s*=\\s*(?:"(?:${escapedPattern})"|'(?:${escapedPattern})')`);
-        const count = _getSpineItemCount(activeBook);
+        const count = spineArr.length;
         const MAX_SCAN_SECTIONS = 24;
         const SCAN_BUDGET_MS = 180;
         const scanStart = Date.now();
@@ -1107,7 +983,7 @@ const Annotations = {
         for (let i = count - 1; i >= 0 && scanned < MAX_SCAN_SECTIONS; i--) {
           if (cancelToken?.cancelled || !this._isCurrentContext(context)) return null;
           if (scanned > 0 && (Date.now() - scanStart) >= SCAN_BUDGET_MS) break;
-          const item = _getSpineItemAt(activeBook, i);
+          const item = spineArr[i];
           if (!item) continue;
           scanned++;
           const idx = _asSpineIndex(item.index) >= 0 ? item.index : i;
@@ -1217,7 +1093,7 @@ const Annotations = {
 
   _getOrBuildDocContext(root, spineIndex, book) {
     if (root && _docContextCache.has(root)) return _docContextCache.get(root);
-    const spineItem = _getSpineItemAt(book, spineIndex);
+    const spineItem = (spineIndex >= 0 && Array.isArray(book?.spine)) ? book.spine[spineIndex] : null;
     const contents = {
       doc: root,
       sectionEl: root?.classList?.contains?.('epub-chapter') ? root : null,
@@ -1244,20 +1120,26 @@ const Annotations = {
     const spineIndex = Number.isInteger(payload?.sourceSpineIndex)
       ? payload.sourceSpineIndex
       : _asSpineIndex(chapterEl?.dataset?.spineIndex);
-    const spineItem = _getSpineItemAt(mountCtx.book || this.book, spineIndex);
+    const activeBook = mountCtx.book || this.book;
+    const spineItem = (spineIndex >= 0 && Array.isArray(activeBook?.spine)) ? activeBook.spine[spineIndex] : null;
     const doc = element.ownerDocument;
     const root = chapterEl || doc;
 
     if (!root) return false;
-    const ctx = this._getOrBuildDocContext(root, spineIndex, mountCtx.book || this.book);
+    const ctx = this._getOrBuildDocContext(root, spineIndex, activeBook);
     if (ctx.isGlobalTocDoc) return false;
     if (this.isBackLink(element, ctx)) return false;
     if (!this.isFootnoteLink(element, ctx)) return false;
 
     if (payload && typeof payload === 'object') payload._handledByAnnotations = true;
 
-    const sectionKey = chapterEl || doc;
-    const cancelToken = (sectionKey && this._chapterCancelTokens.get(sectionKey)) || { cancelled: false };
+    const seq = ++this._lookupSeq;
+    const self = this;
+    const cancelToken = {
+      get cancelled() {
+        return seq !== self._lookupSeq;
+      }
+    };
     Promise.resolve(this.showFootnote(
       rawHref,
       {
@@ -1270,7 +1152,7 @@ const Annotations = {
       cancelToken,
       mountCtx
     )).then((shown) => {
-      if (shown || cancelToken?.cancelled || !this._isCurrentContext(mountCtx)) return;
+      if (shown || cancelToken.cancelled || !this._isCurrentContext(mountCtx)) return;
       const nav = this.navigate || ((t) => mountCtx.renderer?.display?.(t));
       if (typeof nav !== 'function') return;
       const parsed = _parseHref(rawHref);
@@ -1290,28 +1172,6 @@ const Annotations = {
       console.warn('[Annotations] showFootnote click failed:', rawHref, err);
     });
     return true;
-  },
-
-  _hookChapter({ spineIndex, doc, sectionEl }, context = this._currentContext()) {
-    if (!this._isCurrentContext(context)) return;
-    const root = sectionEl || doc;
-    if (!root || _hookedSections.has(root)) return;
-    _hookedSections.add(root);
-
-    const sectionKey = sectionEl || doc;
-    for (const [trackedKey, trackedToken] of this._activeSectionTokens.entries()) {
-      if (trackedKey !== sectionKey && (trackedKey?.isConnected === false || trackedKey?.defaultView === null)) {
-        trackedToken.cancelled = true;
-        this._activeSectionTokens.delete(trackedKey);
-      }
-    }
-    const token = { cancelled: false };
-    if (sectionKey) {
-      const prevToken = this._activeSectionTokens.get(sectionKey);
-      if (prevToken) prevToken.cancelled = true;
-      this._chapterCancelTokens.set(sectionKey, token);
-      this._activeSectionTokens.set(sectionKey, token);
-    }
   },
   };
 

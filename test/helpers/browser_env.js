@@ -756,6 +756,300 @@ function withMutedConsole(fn, methods = ['warn', 'error']) {
   }
 }
 
+const FIDELITY_VOID_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+  'link', 'meta', 'param', 'source', 'track', 'wbr'
+]);
+const FIDELITY_ENTITIES = Object.freeze({
+  nbsp: '\u00A0', ensp: '\u2002', emsp: '\u2003', thinsp: '\u2009',
+  lt: '<', gt: '>', quot: '"', apos: "'", amp: '&',
+  mdash: '\u2014', ndash: '\u2013', hellip: '\u2026',
+  lsquo: '\u2018', rsquo: '\u2019', ldquo: '\u201C', rdquo: '\u201D',
+  copy: '\u00A9', reg: '\u00AE', trade: '\u2122',
+  times: '\u00D7', divide: '\u00F7', middot: '\u00B7', bull: '\u2022',
+  laquo: '\u00AB', raquo: '\u00BB'
+});
+const FIDELITY_ENTITY_RE = new RegExp(`&(?:(${Object.keys(FIDELITY_ENTITIES).join('|')})|#(\\d+)|#x([0-9a-fA-F]+));`, 'g');
+
+function _decodeDomEntities(str) {
+  if (!str || !String(str).includes('&')) return String(str || '');
+  return String(str).replace(FIDELITY_ENTITY_RE, (full, named, dec, hex) => {
+    if (named) return FIDELITY_ENTITIES[named];
+    const cp = dec ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16);
+    return (Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff) ? String.fromCodePoint(cp) : full;
+  });
+}
+
+function createFidelityDOMParser() {
+  class FidelityNode {
+    constructor(nodeType, tagName = '') {
+      this.nodeType = nodeType;
+      this.tagName = tagName ? String(tagName).toUpperCase() : '';
+      this.localName = tagName ? (String(tagName).toLowerCase().includes(':') ? String(tagName).toLowerCase().split(':').pop() : String(tagName).toLowerCase()) : '';
+      this.childNodes = [];
+      this.parentNode = null;
+      this.ownerDocument = null;
+      this._attrs = new Map();
+      this.dataset = {};
+      this.style = _createStyleBag();
+      this._text = '';
+      this.classList = nodeType === 1 ? createClassList() : null;
+    }
+    get id() { return this._attrs.get('id') || ''; }
+    set id(v) { this._attrs.set('id', String(v ?? '')); }
+    get className() { return this.classList ? this.classList.toString() : ''; }
+    set className(v) {
+      if (!this.classList) return;
+      this.classList._set.clear();
+      String(v || '').trim().split(/\s+/).filter(Boolean).forEach((c) => this.classList.add(c));
+      this._attrs.set('class', this.classList.toString());
+    }
+    get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null; }
+    get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] || null; }
+    get firstElementChild() { return this.children[0] || null; }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const list = this.parentNode.childNodes;
+      const idx = list.indexOf(this);
+      return idx >= 0 ? (list[idx + 1] || null) : null;
+    }
+    get nextElementSibling() {
+      let cur = this.nextSibling;
+      while (cur && cur.nodeType !== 1) cur = cur.nextSibling;
+      return cur;
+    }
+    get data() { return this._text; }
+    set data(v) { this._text = String(v ?? ''); }
+    get nodeValue() { return this.nodeType === 3 ? this._text : null; }
+    set nodeValue(v) { if (this.nodeType === 3) this._text = String(v ?? ''); }
+    get textContent() {
+      if (this.nodeType === 3) return this._text;
+      return this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      if (this.nodeType === 3) { this._text = String(v ?? ''); return; }
+      this.childNodes = [];
+      if (v) this.appendChild(this.ownerDocument ? this.ownerDocument.createTextNode(v) : new FidelityNode(3));
+    }
+    get attributes() {
+      return Array.from(this._attrs.entries(), ([name, value]) => ({
+        name,
+        localName: name.includes(':') ? name.split(':').pop().toLowerCase() : name.toLowerCase(),
+        value
+      }));
+    }
+    appendChild(child) {
+      if (!child) return child;
+      if (child.parentNode && child.parentNode.childNodes) {
+        child.parentNode.childNodes = child.parentNode.childNodes.filter((c) => c !== child);
+      }
+      child.parentNode = this;
+      if (this.ownerDocument) child.ownerDocument = this.ownerDocument;
+      this.childNodes.push(child);
+      return child;
+    }
+    remove() {
+      if (this.parentNode && this.parentNode.childNodes) {
+        this.parentNode.childNodes = this.parentNode.childNodes.filter((c) => c !== this);
+      }
+      this.parentNode = null;
+    }
+    replaceWith(node) {
+      if (!this.parentNode || !this.parentNode.childNodes) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) {
+        this.parentNode.childNodes[idx] = node;
+        node.parentNode = this.parentNode;
+        this.parentNode = null;
+      }
+    }
+    replaceChild(newNode, oldNode) {
+      const idx = this.childNodes.indexOf(oldNode);
+      if (idx >= 0) {
+        this.childNodes[idx] = newNode;
+        newNode.parentNode = this;
+        oldNode.parentNode = null;
+      }
+      return oldNode;
+    }
+    contains(other) {
+      if (!other) return false;
+      if (other === this) return true;
+      for (const c of this.childNodes) {
+        if (c === other || c.contains(other)) return true;
+      }
+      return false;
+    }
+    setAttribute(name, value) {
+      const k = String(name);
+      const v = String(value ?? '');
+      this._attrs.set(k, v);
+      if (k === 'class' && this.classList) {
+        this.classList._set.clear();
+        v.trim().split(/\s+/).filter(Boolean).forEach((c) => this.classList.add(c));
+      } else if (k.startsWith('data-')) {
+        const key = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        this.dataset[key] = v;
+      }
+    }
+    setAttributeNS(_ns, name, value) { this.setAttribute(name, value); }
+    getAttribute(name) {
+      if (name === 'class') return this._attrs.has('class') ? this._attrs.get('class') : (this.className || null);
+      return this._attrs.has(name) ? this._attrs.get(name) : null;
+    }
+    getAttributeNS(ns, name) {
+      if (this._attrs.has(name)) return this._attrs.get(name);
+      for (const [k, v] of this._attrs.entries()) {
+        if (k === name || (ns && k.endsWith(':' + name))) return v;
+      }
+      return null;
+    }
+    hasAttribute(name) { return this._attrs.has(name); }
+    removeAttribute(name) {
+      this._attrs.delete(name);
+      if (name === 'class' && this.classList) this.classList._set.clear();
+    }
+    removeAttributeNS(ns, name) {
+      this._attrs.delete(name);
+      if (ns && String(ns).includes('xlink')) this._attrs.delete(`xlink:${name}`);
+    }
+    getElementsByTagName(name) {
+      const target = String(name || '').toLowerCase();
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.childNodes) {
+          if (c.nodeType === 1) {
+            if (target === '*' || c.localName === target || c.tagName.toLowerCase() === target) out.push(c);
+            walk(c);
+          }
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    querySelectorAll(sel) {
+      const out = [];
+      const visit = (n) => {
+        for (const c of n.childNodes) {
+          if (c.nodeType === 1) {
+            if (matchesSelector(c, sel)) out.push(c);
+            visit(c);
+          }
+        }
+      };
+      visit(this);
+      return out;
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur && cur.nodeType === 1) {
+        if (matchesSelector(cur, sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+  }
+
+  return class FidelityDOMParser {
+    parseFromString(str, type = 'application/xml') {
+      const raw = String(str || '');
+      const doc = new FidelityNode(9, '#document');
+      doc.ownerDocument = doc;
+      doc.createElement = (tag) => {
+        const el = new FidelityNode(1, tag);
+        el.ownerDocument = doc;
+        return el;
+      };
+      doc.createTextNode = (txt) => {
+        const t = new FidelityNode(3);
+        t._text = String(txt ?? '');
+        t.ownerDocument = doc;
+        return t;
+      };
+      doc.getElementById = (id) => doc.querySelector(`#${id}`);
+      doc.createTreeWalker = (root, _whatToShow, filter) => {
+        const list = [];
+        const walk = (n) => {
+          if (n.nodeType === 3) {
+            if (!filter || filter.acceptNode(n) === 1) list.push(n);
+            return;
+          }
+          if (n.nodeType === 1 && filter && filter.acceptNode(n) === 2) return;
+          for (const c of n.childNodes) walk(c);
+        };
+        walk(root);
+        let idx = -1;
+        return { nextNode: () => (++idx < list.length ? list[idx] : null) };
+      };
+
+      if (type === 'application/xhtml+xml' || type === 'text/xml' || type === 'application/xml') {
+        const strippedCdata = raw.replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '').replace(/<!--[\s\S]*?-->/g, '');
+        if (/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/i.test(strippedCdata)) {
+          const errEl = doc.createElement('parsererror');
+          doc.appendChild(errEl);
+          return doc;
+        }
+      }
+
+      const clean = raw
+        .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (_m, body) => body.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'))
+        .replace(/<\?[\s\S]*?\?>|<!DOCTYPE[\s\S]*?>|<!--[\s\S]*?-->/gi, '');
+      const stack = [doc];
+      const tokenRe = /<(\/?)([a-zA-Z0-9:_-]+)((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>|([^<]+)/g;
+      let m;
+      while ((m = tokenRe.exec(clean)) !== null) {
+        if (m[5] !== undefined) {
+          const decoded = _decodeDomEntities(m[5]);
+          if (decoded) {
+            const top = stack[stack.length - 1];
+            const target = top.tagName === 'TEMPLATE' && top.content ? top.content : top;
+            target.appendChild(doc.createTextNode(decoded));
+          }
+          continue;
+        }
+        const isClose = m[1] === '/';
+        const tagName = m[2];
+        const lower = tagName.toLowerCase();
+        const local = lower.includes(':') ? lower.split(':').pop() : lower;
+        const attrStr = m[3] || '';
+        const selfClose = m[4] === '/' || (type === 'text/html' && FIDELITY_VOID_TAGS.has(local));
+        if (isClose) {
+          for (let i = stack.length - 1; i >= 1; i--) {
+            if (stack[i].localName === local || stack[i].tagName.toLowerCase() === lower) {
+              stack.length = i;
+              break;
+            }
+          }
+          continue;
+        }
+        const el = doc.createElement(tagName);
+        if (local === 'template') {
+          const frag = new FidelityNode(11, '#document-fragment');
+          frag.ownerDocument = doc;
+          el.content = frag;
+        }
+        for (const am of attrStr.matchAll(/([a-zA-Z0-9:_-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g)) {
+          const aName = am[1];
+          const aVal = am[2] !== undefined ? am[2] : (am[3] !== undefined ? am[3] : (am[4] !== undefined ? am[4] : ''));
+          el.setAttribute(aName, _decodeDomEntities(aVal));
+        }
+        const top = stack[stack.length - 1];
+        const target = top.tagName === 'TEMPLATE' && top.content ? top.content : top;
+        target.appendChild(el);
+        if (local === 'html' && !doc.documentElement) doc.documentElement = el;
+        if (local === 'head' && !doc.head) doc.head = el;
+        if (local === 'body' && !doc.body) doc.body = el;
+        if (!selfClose) stack.push(el);
+      }
+      if (!doc.documentElement) doc.documentElement = doc.children[0] || doc;
+      if (!doc.body) doc.body = doc.getElementsByTagName('body')[0] || null;
+      return doc;
+    }
+  };
+}
+
 module.exports = {
   loadWindowScript,
   loadIsolatedWindowExport,
@@ -764,6 +1058,7 @@ module.exports = {
   createMockDocument,
   createMockElement,
   createClassList,
+  createFidelityDOMParser,
   withPatchedGlobals,
   withMutedConsole
 };

@@ -205,10 +205,10 @@ test.describe('Utils 基础工具函数与 DOM 原语', () => {
     assert.equal(hits.length, 2);
   });
 
-  test.it('Utils.expandSelfClosingNonVoidTags 展开非 void 标签并保护 void 标签/注释/CDATA/脚本样式/属性值', () => {
-    assert.equal(Utils.expandSelfClosingNonVoidTags(''), '');
-    assert.equal(Utils.expandSelfClosingNonVoidTags(null), '');
-    assert.equal(Utils.expandSelfClosingNonVoidTags('<p>plain</p>'), '<p>plain</p>');
+  test.it('EpubSanitizer.expandSelfClosingNonVoidTags 展开非 void 标签并保护 void 标签/注释/CDATA/脚本样式/属性值', () => {
+    assert.equal(EpubSanitizer.expandSelfClosingNonVoidTags(''), '');
+    assert.equal(EpubSanitizer.expandSelfClosingNonVoidTags(null), '');
+    assert.equal(EpubSanitizer.expandSelfClosingNonVoidTags('<p>plain</p>'), '<p>plain</p>');
 
     const input = [
       '<head><title/><meta charset="utf-8"/><link rel="stylesheet" href="a.css"/></head>',
@@ -223,7 +223,7 @@ test.describe('Utils 基础工具函数与 DOM 原语', () => {
       '</body>'
     ].join('');
 
-    const out = Utils.expandSelfClosingNonVoidTags(input);
+    const out = EpubSanitizer.expandSelfClosingNonVoidTags(input);
     assert.ok(out.includes('<title></title>'));
     assert.ok(out.includes('<a id="fn-1" data-label="a/>b"></a>'));
     assert.ok(out.includes('<epub:trigger id="t1"></epub:trigger>'));
@@ -235,7 +235,7 @@ test.describe('Utils 基础工具函数与 DOM 原语', () => {
     assert.ok(out.includes('<style>/* <div/> */</style>'));
   });
 
-  test.it('Utils.sanitizeSubtree 按 chapter 与 footnote 两种安全档位精准清洗子树', () => {
+  test.it('EpubSanitizer.sanitizeSubtree 按 chapter 与 footnote 两种安全档位精准清洗子树', () => {
     function makeNode(tagName, attrs = {}) {
       const map = new Map(Object.entries(attrs));
       return {
@@ -290,7 +290,7 @@ test.describe('Utils 基础工具函数与 DOM 原语', () => {
     });
     chRoot.appendChild(sc);
     chRoot.appendChild(link);
-    Utils.sanitizeSubtree(chRoot, 'chapter');
+    EpubSanitizer.sanitizeSubtree(chRoot, 'chapter');
     assert.equal(chRoot.querySelectorAll('script').length, 0);
     assert.equal(link.getAttribute('href'), null);
     assert.equal(link.getAttribute('target'), null);
@@ -303,7 +303,7 @@ test.describe('Utils 基础工具函数与 DOM 原语', () => {
     const img = makeNode('img', { src: 'x.png' });
     fnRoot.appendChild(p);
     fnRoot.appendChild(img);
-    Utils.sanitizeSubtree(fnRoot);
+    EpubSanitizer.sanitizeSubtree(fnRoot);
     assert.equal(p.getAttribute('class'), null);
     assert.equal(p.getAttribute('style'), null);
     assert.equal(fnRoot.querySelectorAll('img').length, 0);
@@ -455,19 +455,20 @@ test.describe('安全与注入防护 (Utils)', () => {
   });
 
   test.it('isRemoteResourceUrl 与 stripRemoteCssResources 完整边界（协议/引号/转义/空壳/@import）', () => {
-    assert.equal(Utils.isRemoteResourceUrl('HTTPS://cdn.example.com/a.woff2'), true);
-    assert.equal(Utils.isRemoteResourceUrl('http://cdn.example.com/a.css'), true);
-    assert.equal(Utils.isRemoteResourceUrl('//cdn.example.com/a.woff2'), true);
-    assert.equal(Utils.isRemoteResourceUrl('ftp://files.example.com/a.ttf'), true);
-    assert.equal(Utils.isRemoteResourceUrl('ws://socket.example.com'), true);
-    assert.equal(Utils.isRemoteResourceUrl('wss://socket.example.com'), true);
-    assert.equal(Utils.isRemoteResourceUrl('/OEBPS/Styles/main.css'), false);
-    assert.equal(Utils.isRemoteResourceUrl('../Fonts/font.woff2'), false);
-    assert.equal(Utils.isRemoteResourceUrl('blob:chrome-extension://id/123'), false);
-    assert.equal(Utils.isRemoteResourceUrl('data:font/woff2;base64,AAA'), false);
-    assert.equal(Utils.isRemoteResourceUrl('#frag'), false);
+    assert.equal(Utils.sanitizeAuthorCss, undefined, 'EpubSanitizer 不得动态混入 window.Utils');
+    assert.equal(EpubSanitizer.isRemoteResourceUrl('HTTPS://cdn.example.com/a.woff2'), true);
+    assert.equal(EpubSanitizer.isRemoteResourceUrl('http://cdn.example.com/a.css'), true);
+    assert.equal(EpubSanitizer.isRemoteResourceUrl('//cdn.example.com/a.woff2'), true);
+    assert.equal(EpubSanitizer.isRemoteResourceUrl('ftp://files.example.com/a.ttf'), true);
+    assert.equal(EpubSanitizer.isRemoteResourceUrl('ws://socket.example.com'), true);
+    assert.equal(EpubSanitizer.isRemoteResourceUrl('wss://socket.example.com'), true);
+    assert.equal(EpubSanitizer.isRemoteResourceUrl('/OEBPS/Styles/main.css'), false);
+    assert.equal(EpubSanitizer.isRemoteResourceUrl('../Fonts/font.woff2'), false);
+    assert.equal(EpubSanitizer.isRemoteResourceUrl('blob:chrome-extension://id/123'), false);
+    assert.equal(EpubSanitizer.isRemoteResourceUrl('data:font/woff2;base64,AAA'), false);
+    assert.equal(EpubSanitizer.isRemoteResourceUrl('#frag'), false);
 
-    assert.equal(Utils.stripRemoteCssResources(null), '');
+    assert.equal(EpubSanitizer.stripRemoteCssResources(null), '');
 
     const rawCss = [
       '/* @import "https://example.com/commented.css"; */',
@@ -481,7 +482,7 @@ test.describe('安全与注入防护 (Utils)', () => {
       'p::before { content: "a\\"b;c"; background: url(https://cdn.example.com/unquoted.png); border-image: url(\'blob:mock/ok.png\'); }'
     ].join('\n');
 
-    const cleaned = Utils.stripRemoteCssResources(rawCss);
+    const cleaned = EpubSanitizer.stripRemoteCssResources(rawCss);
     assert.ok(cleaned.includes('/* @import "https://example.com/commented.css"; */'));
     assert.ok(!cleaned.includes('cdn.example.com/remote.css'));
     assert.ok(!cleaned.includes('single-quote.css'));
@@ -517,16 +518,19 @@ test.describe('安全与注入防护 (Utils)', () => {
     const chapterRoot = {
       querySelectorAll: (sel) => (sel === '*' ? [formBtn, tabJsLink, smilAnimate] : (sel.includes('animate') ? [smilAnimate] : []))
     };
-    Utils.sanitizeSubtree(chapterRoot, 'chapter');
+    EpubSanitizer.sanitizeSubtree(chapterRoot, 'chapter');
     assert.equal(formBtn.hasAttribute('formaction'), false);
     assert.equal(formBtn.hasAttribute('onclick'), false);
     assert.equal(formBtn.hasAttribute('class'), true);
     assert.equal(tabJsLink.hasAttribute('href'), false, '含控制字符的 java\\tscript: 必须被剥离');
     assert.equal(smilAnimate.removed, true, 'SVG SMIL <animate> 必须被移除');
 
-    const strippedImgSet = Utils.stripRemoteCssResources('div { background-image: image-set("https://evil.test/a.png" 1x, "local.png" 2x); }');
+    const strippedImgSet = EpubSanitizer.stripRemoteCssResources('div { background-image: image-set("https://evil.test/a.png" 1x, "local.png" 2x); }');
     assert.ok(!strippedImgSet.includes('https://evil.test'), 'image-set 远程裸串必须被剥离');
     assert.ok(strippedImgSet.includes('"local.png"'), 'image-set 本地图片应保留');
+
+    const onlyRemoteImgSet = EpubSanitizer.stripRemoteCssResources('div { background-image: image-set("https://evil.test/a.png" 1x); }');
+    assert.ok(onlyRemoteImgSet.includes('background-image: none;'), '全部为远程项的 image-set 应整体置为 none');
 
     const svgEl = makeEl('svg', { onload: 'alert(1)' });
     const mathEl = makeEl('math', {});
@@ -535,7 +539,7 @@ test.describe('安全与注入防护 (Utils)', () => {
       ownerDocument: { createTextNode: (t) => ({ nodeType: 3, textContent: t }) },
       querySelectorAll: () => [svgEl, mathEl, pEl]
     };
-    Utils.sanitizeSubtree(footnoteRoot, 'footnote');
+    EpubSanitizer.sanitizeSubtree(footnoteRoot, 'footnote');
     assert.equal(svgEl.removed, true);
     assert.equal(svgEl.replacedWith?.textContent, '[插图]');
     assert.equal(mathEl.removed, true);
@@ -544,25 +548,30 @@ test.describe('安全与注入防护 (Utils)', () => {
   });
 
 
-  test.it('sanitizeAuthorCss 单点入口清理 @charset / CDATA / !important、配平括号并剥离远程资源', () => {
-    const raw = '@charset "UTF-8"; <![CDATA[ p { color: red !important; background: url("https://evil.test/x.png"); ]]>';
-    const cleaned = Utils.sanitizeAuthorCss(raw);
+  test.it('sanitizeAuthorCss 与 processAuthorCss 单遍净化、提层并映射 html/body/:root', () => {
+    const raw = '@charset "UTF-8"; @namespace epub "http://www.idpf.org/2007/ops"; @font-face { font-family: "F"; src: url("f.woff2"); } <![CDATA[ html, body { text-align: center !important; background: url("https://evil.test/x.png"); } ]]>';
+    const cleaned = EpubSanitizer.sanitizeAuthorCss(raw);
     assert.equal(/@charset/i.test(cleaned), false);
     assert.equal(/CDATA/i.test(cleaned), false);
     assert.equal(/!important/i.test(cleaned), false);
     assert.equal(cleaned.includes('evil.test'), false);
-    assert.equal(cleaned.endsWith('}'), true);
-    assert.equal(Utils.sanitizeAuthorCss(''), '');
+    assert.equal(cleaned.trim().endsWith('}'), true);
+    assert.equal(EpubSanitizer.sanitizeAuthorCss(''), '');
+
+    const processed = EpubSanitizer.processAuthorCss(raw, { rootSelector: ':scope' });
+    assert.equal(processed.namespaces.length, 1);
+    assert.equal(processed.fontFaces.length, 1);
+    assert.ok(processed.body.includes(':scope, :scope {'), `body 应映射为 :scope: ${processed.body}`);
   });
 
   test.it('stripRemoteCssResources 支持嵌套 url() 的 image-set() 与 balanceCssBraces 括号配平', () => {
     const css = 'div { background-image: image-set(url("local.png") 1x, "https://evil.example/2x.png" 2x, -webkit-image-set(url("local2.png") 1x, "http://evil2.example/3x.png" 3x)); }';
-    const cleaned = Utils.stripRemoteCssResources(css);
+    const cleaned = EpubSanitizer.stripRemoteCssResources(css);
     assert.ok(!cleaned.includes('https://evil.example/2x.png'), '嵌套 url() 后的远程 image-set 源必须被剥离');
     assert.ok(!cleaned.includes('http://evil2.example/3x.png'), '嵌套 -webkit-image-set 远程源必须被剥离');
     assert.ok(cleaned.includes('url("local.png")'), '本地 url() 应保留');
 
-    assert.equal(Utils.balanceCssBraces('p { color: red; }} /* } */ div { margin: 0;'), 'p { color: red; } /* } */ div { margin: 0;}');
+    assert.equal(EpubSanitizer.balanceCssBraces('p { color: red; }} /* } */ div { margin: 0;'), 'p { color: red; } /* } */ div { margin: 0;}');
   });
 
   test.it('computeWindowSpeed 与 estimateReadingSpeed 支持滑动窗口去极值均值并自动拦截异常历史速度', () => {
@@ -593,17 +602,17 @@ test.describe('安全与注入防护 (Utils)', () => {
     assert.equal(corrupted.isEstimating, true);
   });
 
-  test.it('Cycle 1 回归：expandSelfClosingNonVoidTags 防 ReDoS、sanitizeSubtree 清洗 template/命名空间/form 与 delegate 边界限制', () => {
+  test.it('Cycle 1/2 回归：expandSelfClosingNonVoidTags 防 ReDoS、sanitizeSubtree 放行 SVG 公式图拦截自定义 xl:href 与 delegate 边界限制', () => {
     // 1) 长属性非自闭合标签必须在极短时间内线性完成（防灾难回溯 ReDoS）
     const nasty = '<div ' + 'a="1"   '.repeat(600) + '/>';
     const t0 = performance.now();
-    const expanded = Utils.expandSelfClosingNonVoidTags(nasty);
+    const expanded = EpubSanitizer.expandSelfClosingNonVoidTags(nasty);
     const elapsed = performance.now() - t0;
     assert.ok(elapsed < 100, `线性状态机耗时应 <100ms，实际 ${elapsed.toFixed(1)}ms`);
     assert.ok(expanded.endsWith('</div>'));
-    assert.equal(Utils.expandSelfClosingNonVoidTags('<textarea><a/></textarea><br/>'), '<textarea><a/></textarea><br/>');
+    assert.equal(EpubSanitizer.expandSelfClosingNonVoidTags('<textarea><a/></textarea><br/>'), '<textarea><a/></textarea><br/>');
 
-    // 2) sanitizeSubtree: chapter 递归清洗 <template>.content 并剥离 form/action/data:image/svg+xml；footnote 用 localName 拦截 svg:svg
+    // 2) sanitizeSubtree: chapter 递归清洗 <template>.content 并放行 <img src="data:image/svg+xml">, 拦截 a/xl:href="javascript:"；footnote 用 localName 拦截 svg:svg
     const makeEl = (tag, attrs = {}, extra = {}) => {
       const attrMap = new Map(Object.entries(attrs));
       return {
@@ -614,7 +623,13 @@ test.describe('安全与注入防护 (Utils)', () => {
         removed: false,
         replacedWith: null,
         content: extra.content || null,
-        get attributes() { return Array.from(attrMap.entries()).map(([name, value]) => ({ name, value })); },
+        get attributes() {
+          return Array.from(attrMap.entries()).map(([name, value]) => ({
+            name,
+            localName: name.includes(':') ? name.split(':').pop().toLowerCase() : name.toLowerCase(),
+            value
+          }));
+        },
         hasAttribute: (n) => attrMap.has(n),
         removeAttribute: (n) => { attrMap.delete(n); },
         remove() { this.removed = true; },
@@ -624,14 +639,18 @@ test.describe('安全与注入防护 (Utils)', () => {
     const innerScript = makeEl('script');
     const tplEl = makeEl('template', {}, { content: { querySelectorAll: () => [innerScript] } });
     const formEl = makeEl('form', { action: 'https://evil.test' });
-    const svgImg = makeEl('img', { src: 'data:image/svg+xml,<svg onload=1>' });
-    Utils.sanitizeSubtree({ querySelectorAll: () => [tplEl, formEl, svgImg] }, 'chapter');
+    const svgImg = makeEl('img', { src: 'data:image/svg+xml,<svg/>' });
+    const svgAnchor = makeEl('a', { href: 'data:image/svg+xml,<svg onload=1>' });
+    const xlLink = makeEl('a', { 'xl:href': 'javascript:alert(1)' });
+    EpubSanitizer.sanitizeSubtree({ querySelectorAll: () => [tplEl, formEl, svgImg, svgAnchor, xlLink] }, 'chapter');
     assert.equal(innerScript.removed, true, '<template>.content 内 script 必须被递归移除');
     assert.equal(formEl.removed, true, '<form> 必须被移除');
-    assert.equal(svgImg.hasAttribute('src'), false, 'data:image/svg+xml 必须被剥离');
+    assert.equal(svgImg.hasAttribute('src'), true, '<img src="data:image/svg+xml..."> 矢量公式图应被放行');
+    assert.equal(svgAnchor.hasAttribute('href'), false, '<a href="data:image/svg+xml..."> 必须被剥离');
+    assert.equal(xlLink.hasAttribute('xl:href'), false, '自定义前缀 xl:href="javascript:" 必须按 localName 剥离');
 
     const nsSvg = makeEl('svg:svg', { onload: 'alert(1)' });
-    Utils.sanitizeSubtree({
+    EpubSanitizer.sanitizeSubtree({
       ownerDocument: { createTextNode: (t) => ({ nodeType: 3, textContent: t }) },
       querySelectorAll: () => [nsSvg]
     }, 'footnote');
@@ -652,10 +671,10 @@ test.describe('安全与注入防护 (Utils)', () => {
 
     // 4) 词法 !important 剥离保留字符串正文，balanceCssBraces 正确跳过 \\\r\n 续行
     const cssIn = 'p::before { content: "Note!important { "; } /* keep !important */ body { color: red !important; }';
-    const cssOut = Utils.sanitizeAuthorCss(cssIn);
+    const cssOut = EpubSanitizer.sanitizeAuthorCss(cssIn);
     assert.ok(cssOut.includes('"Note!important { "'), '字符串内 !important 与左括号不得被篡改');
     assert.ok(!/color:\s*red\s*!important/i.test(cssOut), '声明级 !important 必须被剥离');
     const crlfCss = 'a { content: "line1\\\r\nline2 { "; color: blue; }';
-    assert.equal(Utils.balanceCssBraces(crlfCss), crlfCss, 'CRLF 转义续行字符串内左括号不应触发多余补右括号');
+    assert.equal(EpubSanitizer.balanceCssBraces(crlfCss), crlfCss, 'CRLF 转义续行字符串内左括号不应触发多余补右括号');
   });
 });

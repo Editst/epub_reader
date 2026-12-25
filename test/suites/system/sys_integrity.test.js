@@ -171,9 +171,15 @@ test.describe('项目工程完整性检查', () => {
     }
     const sanitizerSrc = fs.readFileSync('src/engine/epub-sanitizer.js', 'utf8');
     const rendererSrc = fs.readFileSync('src/engine/epub-renderer.js', 'utf8');
+    const utilsSrc = fs.readFileSync('src/utils/utils.js', 'utf8');
     assert.ok(sanitizerSrc.includes('balanceCssBraces(cssText)'), 'epub-sanitizer.js 应作为 balanceCssBraces 单一真源');
     assert.ok(sanitizerSrc.includes('sanitizeAuthorCss(cssText)'), 'epub-sanitizer.js 应作为 sanitizeAuthorCss 单一真源');
-    assert.ok(rendererSrc.includes('Utils.sanitizeAuthorCss'), 'epub-renderer.js 应委托 Utils.sanitizeAuthorCss');
+    assert.ok(sanitizerSrc.includes('processAuthorCss(cssText'), 'epub-sanitizer.js 应提供单遍 processAuthorCss');
+    assert.ok(!sanitizerSrc.includes('Object.assign(window.Utils'), 'epub-sanitizer.js 不应动态污染 window.Utils');
+    assert.ok(!utilsSrc.includes('sanitizeAuthorCss'), 'utils.js 不应混入 EpubSanitizer 接口');
+    assert.ok(rendererSrc.includes('EpubSanitizer.processAuthorCss') && rendererSrc.includes('EpubSanitizer.sanitizeAuthorCss'), 'epub-renderer.js 应显式调用 EpubSanitizer');
+    assert.ok(!rendererSrc.includes('Utils.sanitizeAuthorCss') && !rendererSrc.includes('Utils.sanitizeSubtree'), 'epub-renderer.js 不得经 Utils 转发净化调用');
+    assert.ok(!rendererSrc.includes('sanitizedCssCache'), 'epub-renderer.js 不应保留重复的 sanitizedCssCache');
     assert.ok(!rendererSrc.includes('function _sanitizeAuthorCss'), 'epub-renderer.js 不应保留独立 _sanitizeAuthorCss');
     assert.ok(!rendererSrc.includes('function _balanceCssBraces'), 'epub-renderer.js 不应保留独立 _balanceCssBraces');
   });

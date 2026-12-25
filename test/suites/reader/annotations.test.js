@@ -18,13 +18,14 @@ function createAnnotationsHarness(overrides = {}) {
   const Annotations = loadIsolatedWindowExport('src/reader/annotations.js', 'Annotations', {
     document,
     Utils: global.Utils,
+    EpubSanitizer: global.EpubSanitizer,
     ...overrides
   });
   return { Annotations, document, popup };
 }
 
 test.describe('Annotations 注释与脚注模块', () => {
-  test.it('init/mount/unmount 生命周期幂等、解绑旧 renderer 订阅且切书后仍可用 Escape 关闭弹窗', () => {
+  test.it('init/mount/unmount 生命周期幂等、不再订阅 chapter-rendered 且切书后可用 Escape 关闭弹窗', () => {
     const { Annotations, document } = createAnnotationsHarness();
     const count = (el, type) => (el.listeners.get(type) || []).length;
 
@@ -33,12 +34,12 @@ test.describe('Annotations 注释与脚注模块', () => {
     assert.equal(count(document.getElementById('annotation-close'), 'click'), 1);
     assert.equal(count(document.getElementById('annotation-popup'), 'click'), 1);
 
-    let unsubCount = 0;
-    const r1 = { on: (_ev, _fn, opts) => { const off = () => { unsubCount++; }; opts?.signal?.addEventListener('abort', off, { once: true }); return off; } };
+    let onCalls = 0;
+    const r1 = { on: () => { onCalls++; return () => {}; } };
     const r2 = createMockRenderer();
     Annotations.mount({ book: { spine: [] }, renderer: r1 });
     Annotations.mount({ book: { spine: [] }, renderer: r2 });
-    assert.equal(unsubCount, 1, '重复 mount 应清理前一次订阅（chapter-rendered）');
+    assert.equal(onCalls, 0, 'mount 不再注册冗余 chapter-rendered 钩子');
 
     Annotations.unmount();
     Annotations.mount({ book: { spine: [] }, renderer: r2 });
@@ -48,13 +49,14 @@ test.describe('Annotations 注释与脚注模块', () => {
     assert.equal(popup.classList.contains('is-visible'), false);
   });
 
-  test.it('弹窗内容经 <template> DocumentFragment 逐属性清洗，剥离主动内容、样式、回链与书内属性', () => {
+  test.it('弹窗内容经 <template> DocumentFragment 与 isBackLink 清洗，剥离跨文件回链与书内属性', () => {
     const { Annotations, document } = createAnnotationsHarness();
 
     Annotations.init();
     Annotations._displayContent(
       '<style>body{display:none}</style><iframe srcdoc="危险"></iframe>' +
         '<a class="footnote-backref" href="#fnref1">↩</a>' +
+        '<a href="chapter1.xhtml">返回</a>' +
         '<a href="javascript:alert(1)" onclick="alert(2)">危险链接文本</a>' +
         '<p class="book-style" style="position:fixed" onmouseover="alert(3)">安全正文</p>' +
         '<img src="javascript:alert(4)" onerror="alert(5)">',
@@ -76,7 +78,7 @@ test.describe('Annotations 注释与脚注模块', () => {
     assert.equal(allTags.includes('IMG'), false, '<img> 应被移除');
     assert.deepEqual(allAttrs, [], 'footnote 模式应剥离全部书内属性（href/onclick/style/class/onmouseover）');
     const text = contentNodes.map((n) => n.textContent).join('');
-    assert.doesNotMatch(text, /↩/, 'DOM 级回链清理应移除 footnote-backref 链接');
+    assert.doesNotMatch(text, /↩|返回/, 'DOM 级回链清理应移除 footnote-backref 与跨文件返回链接');
     assert.match(text, /安全正文/);
   });
 
@@ -170,6 +172,23 @@ test.describe('Annotations 注释与脚注模块', () => {
     };
     assert.equal(Annotations.isFootnoteLink(prevTargetLink, baseCtx({ doc })), false);
 
+    // 无 # 的 <sup> + 短标记单文件注释应放行，而 Stage 3 的 vertical-align: bottom 不再误判为上标
+    const noHashSupLink = {
+      textContent: '[1]', className: '', id: '', parentElement: { tagName: 'SUP', textContent: '[1]' },
+      firstElementChild: null, ownerDocument: null,
+      getAttribute: (n) => (n === 'href' ? 'notes.xhtml' : ''), getAttributeNS: () => '',
+      closest: (s) => (s === 'sup' ? { tagName: 'SUP' } : null), querySelector: () => null
+    };
+    assert.equal(Annotations.isFootnoteLink(noHashSupLink, baseCtx()), true);
+
+    const bottomAlignLink = {
+      textContent: 'note', className: '', id: '', parentElement: { tagName: 'SPAN' }, firstElementChild: null,
+      ownerDocument: { defaultView: { getComputedStyle: () => ({ verticalAlign: 'bottom' }) } },
+      getAttribute: (n) => (n === 'href' ? 'notes.xhtml#t' : ''), getAttributeNS: () => '',
+      closest: () => null, querySelector: () => null
+    };
+    assert.equal(Annotations.isFootnoteLink(bottomAlignLink, baseCtx()), false);
+
     // 跨文档目标位于当前 section 之后保留 fragment 弱阳性；之前压低
     const crossLink = {
       textContent: 'note', className: 'note-ref', id: '', parentElement: { tagName: 'SPAN', textContent: 'note' },
@@ -179,15 +198,21 @@ test.describe('Annotations 注释与脚注模块', () => {
     };
     assert.equal(Annotations.isFootnoteLink(crossLink, baseCtx({
       currentSpineIndex: 1, currentSpineHref: 'chapter.xhtml',
-      spineIndexesByHref: new Map([['chapter.xhtml', 1], ['notes.xhtml', 3]]), spineIndexesByFilename: new Map()
+      book: {
+        spine: [{ zipPath: 'intro.xhtml' }, { zipPath: 'chapter.xhtml' }, { zipPath: 'mid.xhtml' }, { zipPath: 'notes.xhtml' }],
+        resolveHref: (_base, h) => ({ spineIndex: h === 'notes.xhtml' ? 3 : -1, zipPath: h })
+      }
     })), true);
     assert.equal(Annotations.isFootnoteLink(crossLink, baseCtx({
       currentSpineIndex: 3, currentSpineHref: 'end.xhtml',
-      spineIndexesByHref: new Map([['end.xhtml', 3], ['notes.xhtml', 0]]), spineIndexesByFilename: new Map()
+      book: {
+        spine: [{ zipPath: 'notes.xhtml' }, { zipPath: 'a.xhtml' }, { zipPath: 'b.xhtml' }, { zipPath: 'end.xhtml' }],
+        resolveHref: (_base, h) => ({ spineIndex: h === 'notes.xhtml' ? 0 : -1, zipPath: h })
+      }
     })), false);
   });
 
-  test.it('识别 XML 命名空间 epub:type、FB2 notes body、_isTocList 短路与 _hookChapter 两阶段标记', () => {
+  test.it('识别 XML 命名空间 epub:type、FB2 notes body、_isTocList 短路与 _lookupSeq 防快点竞态覆写', async () => {
     const { Annotations } = createAnnotationsHarness();
     const asideFootnote = {
       tagName: 'ASIDE',
@@ -231,7 +256,7 @@ test.describe('Annotations 注释与脚注模块', () => {
     assert.equal(Annotations._isTocList(null), false);
     assert.equal(Annotations._isTocList({ children: [{ tagName: 'LI', querySelector: () => ({ textContent: 'Short' }) }] }), false);
 
-    // _hookChapter 两阶段标记 + 空锚点收集 + 超长截断
+    // 点击态无预扫钩子：连点两注脚时 _lookupSeq 自动取消慢请求，防止旧注脚弹窗覆写
     const { document: doc } = createMockDocument();
     const sup = doc.createElement('sup');
     const fnLink = doc.createElement('a');
@@ -246,23 +271,24 @@ test.describe('Annotations 注释与脚注模块', () => {
     Annotations.book = { spine: [{ index: 0, zipPath: 'chapter1.xhtml', href: 'chapter1.xhtml' }] };
     fnLink.ownerDocument = doc;
     normalLink.ownerDocument = doc;
-    Annotations._hookChapter({ spineIndex: 0, doc, sectionEl: doc.body });
-    // 点击态判定：渲染期不再移除 href 破坏键盘可达性
     assert.equal(fnLink.getAttribute('href'), '#note-1');
     assert.equal(fnLink.getAttribute('data-footnote-href'), null);
     assert.equal(normalLink.getAttribute('href'), 'https://example.com');
     const shownCalls = [];
     const origShowFootnote = Annotations.showFootnote;
-    Annotations.showFootnote = async (href, el, ev) => {
-      shownCalls.push({ href, el, ev });
+    Annotations.showFootnote = async (href, el, cancelToken) => {
+      shownCalls.push({ href, el, cancelToken });
+      return true;
     };
     const handledFn = Annotations.tryHandleLinkClick({ href: '#note-1', element: fnLink, sourceSpineIndex: 0 });
+    const firstToken = shownCalls[0]?.cancelToken;
+    assert.equal(firstToken.cancelled, false);
+    Annotations.tryHandleLinkClick({ href: '#note-2', element: fnLink, sourceSpineIndex: 0 });
+    assert.equal(firstToken.cancelled, true, '同章连点新脚注应立即作废前一次慢查 cancelToken');
     const handledNormal = Annotations.tryHandleLinkClick({ href: 'https://example.com', element: normalLink, sourceSpineIndex: 0 });
     Annotations.showFootnote = origShowFootnote;
     assert.equal(handledFn, true, '点击态应识别脚注链接并接管');
     assert.equal(handledNormal, false, '普通外链不应被脚注模块拦截');
-    assert.equal(shownCalls.length, 1);
-    assert.equal(shownCalls[0].href, '#note-1');
 
     const anchor = {
       nodeType: 1, tagName: 'A', textContent: '', innerHTML: '',

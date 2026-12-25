@@ -463,14 +463,13 @@
         _lastTocBookId = currentBookId;
         _lastTocHref = currentHref;
         const tocList = state.book?.toc || [];
-        const findTocFn = typeof Utils !== 'undefined' && typeof Utils.findTocItem === 'function'
-          ? Utils.findTocItem
-          : (typeof ReaderRuntime !== 'undefined' ? ReaderRuntime.findTocItem : null);
-        const getLabelFn = typeof Utils !== 'undefined' && typeof Utils.getTocItemLabel === 'function'
-          ? Utils.getTocItemLabel
-          : (typeof ReaderRuntime !== 'undefined' ? ReaderRuntime.getTocItemLabel : null);
-        const tocItem = findTocFn ? findTocFn(tocList, currentHref) : null;
-        ui.updateChapterTitle(getLabelFn ? getLabelFn(tocItem) : '');
+        const tocItem = typeof Utils !== 'undefined' && typeof Utils.findTocItem === 'function'
+          ? Utils.findTocItem(tocList, currentHref)
+          : null;
+        const chapterLabel = tocItem && typeof Utils !== 'undefined' && typeof Utils.getTocItemLabel === 'function'
+          ? Utils.getTocItemLabel(tocItem)
+          : '';
+        ui.updateChapterTitle(chapterLabel);
         _hooks.onChapterChange?.(currentHref);
       }
 
@@ -506,10 +505,12 @@
       const bookmarkSeq = ++_bookmarkStateSeq;
       const bookId = state.currentBookId;
       const expectedEpoch = state.bookEpoch || undefined;
-      const findTocFn = typeof ReaderRuntime !== 'undefined' ? ReaderRuntime.findTocItem : null;
-      const getLabelFn = typeof ReaderRuntime !== 'undefined' ? ReaderRuntime.getTocItemLabel : null;
-      const tocItem = findTocFn ? findTocFn(state.book?.toc || [], loc.href || '') : null;
-      const chapterName = getLabelFn ? getLabelFn(tocItem) : '';
+      const tocItem = typeof Utils !== 'undefined' && typeof Utils.findTocItem === 'function'
+        ? Utils.findTocItem(state.book?.toc || [], loc.href || '')
+        : null;
+      const chapterName = tocItem && typeof Utils !== 'undefined' && typeof Utils.getTocItemLabel === 'function'
+        ? Utils.getTocItemLabel(tocItem)
+        : '';
       const progress = _extractProgressFromLocation(loc);
       try {
         const isBookmarked = await _hooks.isBookmarked?.(loc.anchor || '', chapterName, progress, loc.spineIndex);

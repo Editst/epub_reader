@@ -543,7 +543,7 @@ test.describe('ReaderUi 界面与交互模块', () => {
         currentLocation: { anchor: 'p:0:10', spineIndex: 0, offset: 10, href: 'ch.xhtml', percentage: 50 }
       });
       const { ReaderUi, document } = createReaderUiHarness({
-        ReaderRuntime: { findTocItem: () => ({ label: '章节一' }), getTocItemLabel: (it) => it?.label || '' },
+        Utils: { ...global.Utils, findTocItem: () => ({ label: '章节一' }), getTocItemLabel: (it) => it?.label || '' },
         Bookmarks: {
           closePanel() {},
           async toggle() { throw new Error('bookmark failed'); },

@@ -240,14 +240,16 @@ async function runShelfAndFixturesScenario(ctx) {
       if (hlBeforeClose > 0) break;
       await new Promise((r) => setTimeout(r, 30));
     }
+    const drawerClosedAfterClick = !document.getElementById('search-panel')?.classList?.contains('open');
     Search.closePanel();
     await new Promise((r) => setTimeout(r, 30));
     const hlAfterClose = iframe.contentWindow.CSS.highlights.get('search-hit')?.size || 0;
-    return { chapterText: item.querySelector('.search-result-chapter')?.textContent || '', hlBeforeClose, hlAfterClose };
+    return { chapterText: item.querySelector('.search-result-chapter')?.textContent || '', drawerClosedAfterClick, hlBeforeClose, hlAfterClose };
   })()`);
   assert.equal(nbspSearch.chapterText, '第一章 正文测试');
+  assert.equal(nbspSearch.drawerClosedAfterClick, true);
   assert.ok(nbspSearch.hlBeforeClose >= 1);
-  assert.equal(nbspSearch.hlAfterClose, nbspSearch.hlBeforeClose);
+  assert.equal(nbspSearch.hlAfterClose, 0);
 
   // ── 5. 竖排、固定版式、MathML、边缘夹具首屏与真实竖排翻页 ─────────────────
   let verticalCheck = null;

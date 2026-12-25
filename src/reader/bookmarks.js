@@ -117,20 +117,23 @@
     async _syncFromStorage() {
       const bookId = this.bookId;
       if (!bookId) return;
-      await this.loadBookmarks();
-      if (bookId !== this.bookId) return;
-      const loc = this.renderer?.getCurrentLocation?.();
-      if (loc && loc.anchor && this.panelController?.updateBookmarkButtonState) {
-        const progress = Number.isFinite(loc.percentage) ? Math.min(1, Math.max(0, loc.percentage / 100)) : null;
-        const tocItem = typeof Utils !== 'undefined' && Utils.findTocItem
-          ? Utils.findTocItem(this.book?.toc || this.renderer?.book?.toc || [], loc.href || '')
-          : null;
-        const chapterName = typeof Utils !== 'undefined' && Utils.getTocItemLabel ? Utils.getTocItemLabel(tocItem) : '';
-        const active = await this.isBookmarked(loc.anchor, chapterName, progress);
-        if (bookId === this.bookId) {
-          this.panelController.updateBookmarkButtonState(active);
+      return this._enqueueWrite(async () => {
+        if (bookId !== this.bookId) return;
+        await this.loadBookmarks();
+        if (bookId !== this.bookId) return;
+        const loc = this.renderer?.getCurrentLocation?.();
+        if (loc && loc.anchor && this.panelController?.updateBookmarkButtonState) {
+          const progress = Number.isFinite(loc.percentage) ? Math.min(1, Math.max(0, loc.percentage / 100)) : null;
+          const tocItem = typeof Utils !== 'undefined' && Utils.findTocItem
+            ? Utils.findTocItem(this.book?.toc || this.renderer?.book?.toc || [], loc.href || '')
+            : null;
+          const chapterName = typeof Utils !== 'undefined' && Utils.getTocItemLabel ? Utils.getTocItemLabel(tocItem) : '';
+          const active = await this.isBookmarked(loc.anchor, chapterName, progress, loc.spineIndex);
+          if (bookId === this.bookId) {
+            this.panelController.updateBookmarkButtonState(active);
+          }
         }
-      }
+      });
     },
 
     unmount() {
@@ -156,9 +159,9 @@
       this._loadBookmarksSafely();
     },
 
-    _OFFSET_TOLERANCE_CHARS: 200,
+    _OFFSET_TOLERANCE_CHARS: 60,
 
-    _findBookmarkIndex(bookmarks, anchor, chapterName, percent, spineIndex = null) {
+    _findBookmarkIndex(bookmarks, anchor, chapterName, percent, spineIndex = null, pageRange = null) {
       if (anchor) {
         const exact = bookmarks.findIndex((b) => b.id === anchor);
         if (exact >= 0) return exact;
@@ -166,14 +169,21 @@
       const parsed = anchor && typeof EpubAnchor !== 'undefined' ? EpubAnchor.parse(anchor) : null;
       const targetSpine = Number.isInteger(spineIndex) ? spineIndex : (parsed ? parsed.s : null);
       const targetOffset = parsed && Number.isFinite(parsed.o) ? parsed.o : null;
+      const hasPageRange = Boolean(
+        pageRange &&
+        Number.isFinite(pageRange.start) &&
+        Number.isFinite(pageRange.end) &&
+        pageRange.end >= pageRange.start
+      );
       return bookmarks.findIndex((b) => {
         const bParsed = b.id && typeof EpubAnchor !== 'undefined' ? EpubAnchor.parse(b.id) : null;
         const bSpine = Number.isInteger(b.s) ? b.s : (bParsed ? bParsed.s : null);
         const bOffset = Number.isInteger(b.o) ? b.o : (bParsed ? bParsed.o : null);
         if (targetSpine !== null && bSpine !== null && bSpine !== targetSpine) return false;
-        if (targetSpine !== null && targetOffset !== null && bSpine !== null && bOffset !== null) {
+        if (targetSpine !== null && bSpine !== null && bOffset !== null) {
           if (chapterName && b.chapter && b.chapter !== chapterName) return false;
-          return Math.abs(bOffset - targetOffset) <= this._OFFSET_TOLERANCE_CHARS;
+          if (hasPageRange) return bOffset >= pageRange.start && bOffset <= pageRange.end;
+          if (targetOffset !== null) return Math.abs(bOffset - targetOffset) <= this._OFFSET_TOLERANCE_CHARS;
         }
         if (!Number.isFinite(percent)) return false;
         if (!chapterName && targetSpine === null) return false;
