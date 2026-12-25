@@ -245,6 +245,78 @@ const READER_UI_IDS = [
   'search-panel', 'btn-search-close', 'search-input', 'btn-do-search', 'search-status', 'search-results-list'
 ];
 
+function createMockStorage(overrides = {}) {
+  const syncListeners = new Set();
+  const base = {
+    async getPreferences() { return { theme: 'light', homeTheme: 'light', homeView: 'grid', fontSize: 18, lineHeight: 1.8 }; },
+    async savePreferences() {},
+    async getShelfSnapshot() { return []; },
+    async getBookMeta() { return null; },
+    async getBookOpenBundle(bookId) {
+      return { meta: await base.getBookMeta(bookId), highlights: await base.getHighlights(bookId), bookmarks: await base.getBookmarks(bookId) };
+    },
+    async recordBookOpened(_bookId, meta) { return meta || null; },
+    async getCover() { return null; },
+    async saveCover() { return null; },
+    async getFile() { return null; },
+    async generateBookId() { return 'book-1'; },
+    async importBookFile() { return { bookId: 'book-1' }; },
+    async importEpubFiles(rawFiles) {
+      const files = Array.from(rawFiles || []);
+      const epubFiles = files.filter((f) => f && f.name && f.name.toLowerCase().endsWith('.epub'));
+      const imported = [];
+      const failed = [];
+      for (const f of epubFiles) {
+        try {
+          const res = await this.importBookFile(f, { skipLRU: true });
+          if (res) imported.push({ ...res, filename: f.name, fileData: f });
+        } catch (err) {
+          failed.push({ file: f, error: err });
+        }
+      }
+      return { imported, failed, invalidCount: files.length - epubFiles.length };
+    },
+    async enforceFileLRU() { return []; },
+    async removeBook() {},
+    async removeAllBooks() {},
+    async getHighlights() { return []; },
+    async putHighlight(_bookId, item) { return { ...item }; },
+    async deleteHighlight() { return true; },
+    async replaceHighlightId(_bookId, _oldId, item) { return { ...item }; },
+    async updateHighlights(_bookId, mutator) { return mutator([]) || []; },
+    async getAllHighlights() { return {}; },
+    async getBookmarks() { return []; },
+    async putBookmark(_bookId, item) { return { ...item }; },
+    async deleteBookmark() { return true; },
+    async flushSessionBundle() { return null; },
+    savePendingFlushSync() { return null; },
+    clearPendingFlushSync() {},
+    hasPendingFlushes() { return false; },
+    async replayPendingFlushes() {},
+    notifyTimerReleased() {},
+    async exportBackupJson() { return '{}'; },
+    async importBackupJson() { return {}; },
+    subscribeSync(fn, opts = null) {
+      const signal = opts && opts.signal;
+      if (signal && signal.aborted) return () => {};
+      syncListeners.add(fn);
+      const off = () => syncListeners.delete(fn);
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', off, { once: true });
+      }
+      return off;
+    },
+    _emitSync(ev) {
+      syncListeners.forEach((fn) => fn(ev));
+    },
+    _syncListenerCount() {
+      return syncListeners.size;
+    },
+    ...overrides
+  };
+  return base;
+}
+
 function createReaderUiHarness(overrides = {}) {
   const { document, elements, ensureElement } = createMockDocument(
     overrides.elementIds || READER_UI_IDS,
@@ -259,16 +331,7 @@ function createReaderUiHarness(overrides = {}) {
   const toasts = [];
   const locationCalls = [];
   const historyCalls = [];
-  const storageStub = overrides.EpubStorage || {
-    getPreferences: async () => ({ theme: 'light', fontSize: 18, lineHeight: 1.8 }),
-    savePreferences: async () => {},
-    getBookMeta: async () => null,
-    subscribeSync: () => () => {},
-    importEpubFiles: async () => ({ imported: [], failed: [] }),
-    addRecentBook: async () => {},
-    generateBookId: async () => 'book-1',
-    importBookFile: async () => ({ bookId: 'book-1' })
-  };
+  const storageStub = createMockStorage(overrides.EpubStorage || {});
 
   const sandboxExtras = {
     document,
@@ -355,40 +418,27 @@ function createBookmarksHarness(overrides = {}) {
   const panelController = overrides.panelController || createPanelControllerMock();
   const win = overrides.window || createWindowMock(overrides.clock || null);
   const alerts = [];
-  const syncListeners = new Set();
-  const storage = overrides.EpubStorage || {
-    _items: [],
-    async getBookmarks() { return this._items.map((x) => ({ ...x })); },
-    async putBookmark(_bookId, item) {
-      const idx = this._items.findIndex((x) => x.id === item.id);
-      const copy = { ...item };
-      if (idx >= 0) this._items[idx] = copy;
-      else this._items.push(copy);
-      this._items.sort((a, b) => a.progress - b.progress);
-      return copy;
-    },
-    async deleteBookmark(_bookId, id) {
-      this._items = this._items.filter((x) => x.id !== id);
-      return true;
-    },
-    async updateBookmarks(bookId, mutator) {
-      const current = await this.getBookmarks(bookId);
-      const next = mutator(current.map((x) => ({ ...x })));
-      if (next === false) return current;
-      const updated = next || current;
-      this._items = updated.map((x) => ({ ...x }));
-      return updated;
-    },
-    subscribeSync(fn, opts = null) {
-      const signal = opts && opts.signal;
-      if (signal && signal.aborted) return () => {};
-      syncListeners.add(fn);
-      const off = () => syncListeners.delete(fn);
-      if (signal && typeof signal.addEventListener === 'function') {
-        signal.addEventListener('abort', off, { once: true });
+  const storage = overrides.EpubStorage
+    ? createMockStorage(overrides.EpubStorage)
+    : createMockStorage({
+      _items: [],
+      async getBookmarks() { return this._items.map((x) => ({ ...x })); },
+      async putBookmark(_bookId, item) {
+        const idx = this._items.findIndex((x) => x.id === item.id);
+        const copy = { ...item };
+        if (idx >= 0) this._items[idx] = copy;
+        else this._items.push(copy);
+        this._items.sort((a, b) => a.progress - b.progress);
+        return copy;
+      },
+      async deleteBookmark(_bookId, id) {
+        this._items = this._items.filter((x) => x.id !== id);
+        return true;
       }
-      return off;
-    }
+    });
+  const syncListeners = {
+    emit: (ev) => storage._emitSync(ev),
+    count: () => storage._syncListenerCount()
   };
   const Bookmarks = loadIsolatedWindowExport('src/reader/bookmarks.js', 'Bookmarks', {
     document,
@@ -408,8 +458,8 @@ function createBookmarksHarness(overrides = {}) {
     panelController,
     EpubStorage: storage,
     alerts,
-    emitSync: (ev) => syncListeners.forEach((fn) => fn(ev)),
-    syncListenerCount: () => syncListeners.size
+    emitSync: (ev) => syncListeners.emit(ev),
+    syncListenerCount: () => syncListeners.count()
   };
 }
 
@@ -492,46 +542,42 @@ function createHighlightsHarness(overrides = {}) {
     return btn;
   });
 
-  const syncListeners = new Set();
   const alerts = [];
-  const storage = overrides.EpubStorage || {
-    _items: [],
-    async getHighlights() { return this._items.map((x) => ({ ...x })); },
-    async putHighlight(_bookId, item) {
-      const idx = this._items.findIndex((x) => x.id === item.id);
-      const copy = { ...item };
-      if (idx >= 0) this._items[idx] = copy;
-      else this._items.push(copy);
-      return copy;
-    },
-    async deleteHighlight(_bookId, id) {
-      this._items = this._items.filter((x) => x.id !== id);
-      return true;
-    },
-    async replaceHighlightId(_bookId, oldId, item) {
-      this._items = this._items.filter((x) => x.id !== oldId && x.id !== item.id);
-      const copy = { ...item };
-      this._items.push(copy);
-      return copy;
-    },
-    async updateHighlights(bookId, mutator) {
-      const current = await this.getHighlights(bookId);
-      const next = mutator(current.map((x) => ({ ...x })));
-      if (next === false) return current;
-      const updated = next || current;
-      this._items = updated.map((x) => ({ ...x }));
-      return updated;
-    },
-    subscribeSync(fn, opts = null) {
-      const signal = opts && opts.signal;
-      if (signal && signal.aborted) return () => {};
-      syncListeners.add(fn);
-      const off = () => syncListeners.delete(fn);
-      if (signal && typeof signal.addEventListener === 'function') {
-        signal.addEventListener('abort', off, { once: true });
+  const hlStorage = overrides.EpubStorage
+    ? createMockStorage(overrides.EpubStorage)
+    : createMockStorage({
+      _items: [],
+      async getHighlights() { return this._items.map((x) => ({ ...x })); },
+      async putHighlight(_bookId, item) {
+        const idx = this._items.findIndex((x) => x.id === item.id);
+        const copy = { ...item };
+        if (idx >= 0) this._items[idx] = copy;
+        else this._items.push(copy);
+        return copy;
+      },
+      async deleteHighlight(_bookId, id) {
+        this._items = this._items.filter((x) => x.id !== id);
+        return true;
+      },
+      async replaceHighlightId(_bookId, oldId, item) {
+        this._items = this._items.filter((x) => x.id !== oldId && x.id !== item.id);
+        const copy = { ...item };
+        this._items.push(copy);
+        return copy;
+      },
+      async updateHighlights(bookId, mutator) {
+        const current = await this.getHighlights(bookId);
+        const next = mutator(current.map((x) => ({ ...x })));
+        if (next === false) return current;
+        const updated = next || current;
+        this._items = updated.map((x) => ({ ...x }));
+        return updated;
       }
-      return off;
-    }
+    });
+  const storage = hlStorage;
+  const syncListeners = {
+    emit: (ev) => storage._emitSync(ev),
+    count: () => storage._syncListenerCount()
   };
   const win = overrides.window || createWindowMock(overrides.clock || null);
   win.innerWidth = overrides.innerWidth ?? 800;
@@ -561,8 +607,8 @@ function createHighlightsHarness(overrides = {}) {
     window: win,
     EpubStorage: storage,
     alerts,
-    emitSync: (ev) => syncListeners.forEach((fn) => fn(ev)),
-    syncListenerCount: () => syncListeners.size
+    emitSync: (ev) => syncListeners.emit(ev),
+    syncListenerCount: () => syncListeners.count()
   };
 }
 
@@ -651,6 +697,7 @@ function createTreeText(text) {
 
 module.exports = {
   extractHtmlIds,
+  createMockStorage,
   createMockRenderer,
   createPanelControllerMock,
   createWindowMock,

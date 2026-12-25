@@ -9,7 +9,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const { createMockDocument, createMockElement, createFakeClock, flushAsync } = require('../../helpers/browser_env');
-const { extractHtmlIds } = require('../../helpers/reader_mocks');
+const { createMockStorage, extractHtmlIds } = require('../../helpers/reader_mocks');
 
 function loadHomeInSandbox({
   mockStorage = {},
@@ -70,20 +70,13 @@ function loadHomeInSandbox({
 
   const savedPreferences = [];
   const syncListeners = [];
-  const defaultStorage = {
+  const defaultStorage = createMockStorage({
     async getPreferences() {
       return { theme: 'light', homeView: 'grid', ...mockPrefs };
     },
     async savePreferences(p) {
       savedPreferences.push(p);
     },
-    async getRecentBooks() { return []; },
-    async getBookMetaBatch() { return {}; },
-    async getCover() { return null; },
-    async getAllHighlights() { return {}; },
-    async importBookFile() { return { bookId: 'mock-book-1' }; },
-    async removeBook() {},
-    async removeAllBooks() {},
     subscribeSync(fn) {
       syncListeners.push(fn);
       return () => {
@@ -92,37 +85,7 @@ function loadHomeInSandbox({
       };
     },
     ...mockStorage
-  };
-  if (typeof defaultStorage.importEpubFiles !== 'function') {
-    defaultStorage.importEpubFiles = async (rawFiles) => {
-      const files = Array.from(rawFiles || []);
-      const epubFiles = files.filter((f) => f && f.name && f.name.toLowerCase().endsWith('.epub'));
-      const imported = [];
-      const failed = [];
-      for (const file of epubFiles) {
-        try {
-          const res = await defaultStorage.importBookFile(file, { skipLRU: true });
-          if (res) imported.push({ ...res, filename: file.name, fileData: file });
-        } catch (err) {
-          failed.push({ file, error: err });
-        }
-      }
-      return { imported, failed, invalidCount: files.length - epubFiles.length };
-    };
-  }
-  if (typeof defaultStorage.getShelfSnapshot !== 'function') {
-    defaultStorage.getShelfSnapshot = async () => {
-      const books = await defaultStorage.getRecentBooks();
-      const out = [];
-      for (const b of books) {
-        const hasFile = typeof defaultStorage.hasFile === 'function'
-          ? await defaultStorage.hasFile(b.id)
-          : (b.hasFile !== undefined ? b.hasFile : true);
-        out.push({ ...b, hasFile });
-      }
-      return out;
-    };
-  }
+  });
 
   const createdUrls = [];
   const revokedUrls = [];
@@ -684,11 +647,11 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
         highlightFetchCount++;
         return { 'ev-book': hls };
       },
-      async updateHighlights(bookId, mutator) {
-        const next = mutator(hls.slice());
-        updatedMutations.push({ bookId, len: next.length });
-        hls.splice(0, hls.length, ...next);
-        return next;
+      async deleteHighlight(bookId, id) {
+        const idx = hls.findIndex((h) => h.id === id);
+        if (idx >= 0) hls.splice(idx, 1);
+        updatedMutations.push({ bookId, len: hls.length });
+        return true;
       }
     };
     const {

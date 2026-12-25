@@ -362,9 +362,7 @@
   }
 
   function navigateTo(target) {
-    if (typeof Utils !== 'undefined' && typeof Utils.safeNavigate === 'function') return Utils.safeNavigate(navigate, renderer, target, 'Search');
-      const fn = typeof navigate === 'function' ? navigate : (t) => renderer?.display?.(t);
-      return typeof fn === 'function' ? Promise.resolve().then(() => fn(target)).catch((err) => console.warn('[Search] navigate failed:', target, err)) : Promise.resolve();
+    return Utils.safeNavigate(navigate, renderer, target, 'Search');
   }
 
   function mount(context) {

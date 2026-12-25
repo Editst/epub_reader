@@ -72,7 +72,7 @@ document.addEventListener('DOMContentLoaded', () => {
       Promise.resolve(EpubStorage.removeBook(bookId))
         .catch((err) => {
           console.warn('[Popup] remove recent book failed:', err);
-          if (typeof Utils !== 'undefined' && typeof Utils.showToast === 'function') Utils.showToast('删除失败，请重试', 'error');
+          Utils.showToast('删除失败，请重试', 'error');
         })
         .finally(() => {
           removingBookIds.delete(bookId);
@@ -121,9 +121,7 @@ document.addEventListener('DOMContentLoaded', () => {
       else if (typeof document.documentElement.setAttribute === 'function') document.documentElement.setAttribute('data-theme', resolved);
     }
   }
-  if (typeof EpubStorage !== 'undefined' && typeof EpubStorage.getPreferences === 'function') {
-    Promise.resolve(EpubStorage.getPreferences()).then(applyPopupTheme).catch(() => {});
-  }
+  Promise.resolve(EpubStorage.getPreferences()).then(applyPopupTheme).catch(() => {});
 
   async function loadRecentBooks(renderSeq) {
     const books = (await EpubStorage.getShelfSnapshot()).slice(0, 20);

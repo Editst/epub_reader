@@ -102,16 +102,14 @@
         this._syncUnsub();
         this._syncUnsub = null;
       }
-      if (typeof EpubStorage !== 'undefined' && typeof EpubStorage.subscribeSync === 'function') {
-        const syncOpts = context.signal ? { signal: context.signal } : undefined;
-        this._syncUnsub = EpubStorage.subscribeSync((msg) => {
-          if (msg && msg.type === 'bookmarks' && (msg.bookId === '*' || (msg.bookId && msg.bookId === this.bookId))) {
-            this._syncFromStorage().catch((err) => {
-              console.warn('[Bookmarks] cross-tab sync failed:', err);
-            });
-          }
-        }, syncOpts);
-      }
+      const syncOpts = context.signal ? { signal: context.signal } : undefined;
+      this._syncUnsub = EpubStorage.subscribeSync((msg) => {
+        if (msg && msg.type === 'bookmarks' && (msg.bookId === '*' || (msg.bookId && msg.bookId === this.bookId))) {
+          this._syncFromStorage().catch((err) => {
+            console.warn('[Bookmarks] cross-tab sync failed:', err);
+          });
+        }
+      }, syncOpts);
     },
 
     async _syncFromStorage() {
@@ -336,9 +334,7 @@
     },
 
     _navigateTo(target) {
-      if (typeof Utils !== 'undefined' && typeof Utils.safeNavigate === 'function') return Utils.safeNavigate(this.navigate, this.renderer, target, 'Bookmarks');
-      const fn = typeof this.navigate === 'function' ? this.navigate : (t) => this.renderer?.display?.(t);
-      return typeof fn === 'function' ? Promise.resolve().then(() => fn(target)).catch((err) => console.warn('[Bookmarks] navigate failed:', target, err)) : Promise.resolve();
+      return Utils.safeNavigate(this.navigate, this.renderer, target, 'Bookmarks');
     },
 
     reset() {

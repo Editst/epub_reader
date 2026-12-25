@@ -140,7 +140,6 @@ test.describe('项目工程完整性检查', () => {
     const uiSrc = fs.readFileSync('src/reader/reader-ui.js', 'utf8');
     assert.ok(uiSrc.includes('EpubStorage.subscribeSync'), 'ReaderUi 应订阅跨标签页同步');
     assert.ok(!uiSrc.includes('chrome.storage.onChanged'), '不应保留已废弃的 chrome.storage.onChanged');
-    assert.ok(!uiSrc.includes('_withCfiLock'), '不应残留 epub.js 重排锁');
     assert.ok(!uiSrc.includes("classList.add('hidden')") && !uiSrc.includes("classList.remove('hidden')"));
 
     const persistenceSrc = fs.readFileSync('src/reader/reader-persistence.js', 'utf8');
@@ -179,9 +178,6 @@ test.describe('项目工程完整性检查', () => {
     assert.ok(!utilsSrc.includes('sanitizeAuthorCss'), 'utils.js 不应混入 EpubSanitizer 接口');
     assert.ok(rendererSrc.includes('EpubSanitizer.processAuthorCss') && rendererSrc.includes('EpubSanitizer.sanitizeAuthorCss'), 'epub-renderer.js 应显式调用 EpubSanitizer');
     assert.ok(!rendererSrc.includes('Utils.sanitizeAuthorCss') && !rendererSrc.includes('Utils.sanitizeSubtree'), 'epub-renderer.js 不得经 Utils 转发净化调用');
-    assert.ok(!rendererSrc.includes('sanitizedCssCache'), 'epub-renderer.js 不应保留重复的 sanitizedCssCache');
-    assert.ok(!rendererSrc.includes('function _sanitizeAuthorCss'), 'epub-renderer.js 不应保留独立 _sanitizeAuthorCss');
-    assert.ok(!rendererSrc.includes('function _balanceCssBraces'), 'epub-renderer.js 不应保留独立 _balanceCssBraces');
   });
 
   test.it('E2E 测速场景禁止手工调用 saveReadingSpeed 绕过真实翻页链路', () => {

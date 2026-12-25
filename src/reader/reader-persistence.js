@@ -202,9 +202,7 @@
       const sample = { units: roundedUnits, seconds: roundedSeconds };
       _pendingSpeedSamples.push(sample);
       const existing = Array.isArray(state.cachedSpeed?.samples) ? state.cachedSpeed.samples : [];
-      const merged = typeof Utils !== 'undefined' && typeof Utils.sanitizeSpeedSamples === 'function'
-        ? Utils.sanitizeSpeedSamples(existing.concat(sample))
-        : existing.concat(sample).slice(-25);
+      const merged = Utils.sanitizeSpeedSamples(existing.concat(sample));
       state.cachedSpeed = {
         sampledSeconds: 0,
         sampledProgress: 0,
@@ -413,12 +411,8 @@
         _lastTocBookId = currentBookId;
         _lastTocHref = currentHref;
         const tocList = state.book?.toc || [];
-        const tocItem = typeof Utils !== 'undefined' && typeof Utils.findTocItem === 'function'
-          ? Utils.findTocItem(tocList, currentHref)
-          : null;
-        const chapterLabel = tocItem && typeof Utils !== 'undefined' && typeof Utils.getTocItemLabel === 'function'
-          ? Utils.getTocItemLabel(tocItem)
-          : '';
+        const tocItem = Utils.findTocItem(tocList, currentHref);
+        const chapterLabel = tocItem ? Utils.getTocItemLabel(tocItem) : '';
         ui.updateChapterTitle(chapterLabel);
         _hooks.onChapterChange?.(currentHref);
       }
@@ -455,12 +449,8 @@
       const bookmarkSeq = ++_bookmarkStateSeq;
       const bookId = state.currentBookId;
       const expectedEpoch = state.bookEpoch || undefined;
-      const tocItem = typeof Utils !== 'undefined' && typeof Utils.findTocItem === 'function'
-        ? Utils.findTocItem(state.book?.toc || [], loc.href || '')
-        : null;
-      const chapterName = tocItem && typeof Utils !== 'undefined' && typeof Utils.getTocItemLabel === 'function'
-        ? Utils.getTocItemLabel(tocItem)
-        : '';
+      const tocItem = Utils.findTocItem(state.book?.toc || [], loc.href || '');
+      const chapterName = tocItem ? Utils.getTocItemLabel(tocItem) : '';
       const progress = _extractProgressFromLocation(loc);
       try {
         const isBookmarked = await _hooks.isBookmarked?.(loc.anchor || '', chapterName, progress, loc.spineIndex);
@@ -571,11 +561,8 @@
         _timerLockRelease = null;
         const done = _timerLockDonePromise;
         try { rel(); } catch (_) { /* ignore */ }
-        if (notifyPeers && prevBookId && typeof EpubStorage !== 'undefined') {
-          const broadcast = () => {
-            if (typeof EpubStorage.notifyTimerReleased === 'function') EpubStorage.notifyTimerReleased(prevBookId);
-            else if (typeof EpubStorage._broadcast === 'function') EpubStorage._broadcast({ type: 'timer-released', bookId: prevBookId });
-          };
+        if (notifyPeers && prevBookId) {
+          const broadcast = () => EpubStorage.notifyTimerReleased(prevBookId);
           if (done) done.then(broadcast);
           else broadcast();
         }
@@ -709,7 +696,7 @@
       const posAnchorAttempted = pos?.anchor || '';
       const posPercentAttempted = pos?.percentage;
 
-      const syncFlushToken = (Boolean(options?.syncFallback) && typeof EpubStorage.savePendingFlushSync === 'function')
+      const syncFlushToken = options?.syncFallback
         ? EpubStorage.savePendingFlushSync(bookId, { pos, readingSeconds, speedSample }, expectedEpoch)
         : null;
 
@@ -725,7 +712,7 @@
       }
       const write = idbWritePromise
         .then((meta) => {
-          if (syncFlushToken && typeof EpubStorage.clearPendingFlushSync === 'function') {
+          if (syncFlushToken) {
             EpubStorage.clearPendingFlushSync(bookId, syncFlushToken);
           }
           if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && meta) {
@@ -802,39 +789,37 @@
         }
         if (state.currentBookId && state.isBookLoaded) {
           startReadingTimer();
-          if (typeof EpubStorage !== 'undefined' && typeof EpubStorage.getBookMeta === 'function') {
-            const syncBookId = state.currentBookId;
-            const expectedEpoch = state.bookEpoch || undefined;
-            Promise.resolve(EpubStorage.getBookMeta(syncBookId)).then((meta) => {
-              if (!meta || syncBookId !== state.currentBookId || expectedEpoch !== (state.bookEpoch || undefined)) return;
-              const remoteObs = Number(meta.pos?.observedAt ?? meta.pos?.timestamp ?? 0);
-              const localObs = Number(state.currentStableObservedAt || 0);
-              const remoteAnchor = meta.pos?.anchor || '';
-              if (
-                remoteAnchor &&
-                Number.isFinite(remoteObs) &&
-                remoteObs > localObs &&
-                remoteAnchor !== state.currentStableAnchor &&
-                state.isLayoutStable &&
-                !state.isResizing &&
-                typeof state.renderer?.display === 'function'
-              ) {
-                state.currentStableAnchor = remoteAnchor;
-                state.currentStableObservedAt = remoteObs;
-                _lastPersistedAnchor = remoteAnchor;
-                if (Number.isFinite(meta.pos.percentage)) {
-                  state.lastPercent = meta.pos.percentage;
-                  _lastPersistedPercent = meta.pos.percentage;
-                  state.lastProgress = Math.min(1, Math.max(0, meta.pos.percentage / 100));
-                }
-                Promise.resolve(state.renderer.display(remoteAnchor)).catch((err) => {
-                  console.warn('[Persistence] sync remote pos on visible failed:', err);
-                });
+          const syncBookId = state.currentBookId;
+          const expectedEpoch = state.bookEpoch || undefined;
+          Promise.resolve(EpubStorage.getBookMeta(syncBookId)).then((meta) => {
+            if (!meta || syncBookId !== state.currentBookId || expectedEpoch !== (state.bookEpoch || undefined)) return;
+            const remoteObs = Number(meta.pos?.observedAt ?? meta.pos?.timestamp ?? 0);
+            const localObs = Number(state.currentStableObservedAt || 0);
+            const remoteAnchor = meta.pos?.anchor || '';
+            if (
+              remoteAnchor &&
+              Number.isFinite(remoteObs) &&
+              remoteObs > localObs &&
+              remoteAnchor !== state.currentStableAnchor &&
+              state.isLayoutStable &&
+              !state.isResizing &&
+              typeof state.renderer?.display === 'function'
+            ) {
+              state.currentStableAnchor = remoteAnchor;
+              state.currentStableObservedAt = remoteObs;
+              _lastPersistedAnchor = remoteAnchor;
+              if (Number.isFinite(meta.pos.percentage)) {
+                state.lastPercent = meta.pos.percentage;
+                _lastPersistedPercent = meta.pos.percentage;
+                state.lastProgress = Math.min(1, Math.max(0, meta.pos.percentage / 100));
               }
-            }).catch((err) => {
-              console.warn('[Persistence] visibility meta check failed:', err);
-            });
-          }
+              Promise.resolve(state.renderer.display(remoteAnchor)).catch((err) => {
+                console.warn('[Persistence] sync remote pos on visible failed:', err);
+              });
+            }
+          }).catch((err) => {
+            console.warn('[Persistence] visibility meta check failed:', err);
+          });
         }
       }
     }
@@ -890,44 +875,36 @@
         window.addEventListener('blur', _onWindowBlur);
         window.addEventListener('focus', _onWindowFocus);
       }
-      if (typeof EpubStorage !== 'undefined' && typeof EpubStorage.subscribeSync === 'function') {
-        if (_timerSyncUnsub) _timerSyncUnsub();
-        let _shelfSyncSeq = 0;
-        _timerSyncUnsub = EpubStorage.subscribeSync((msg) => {
-          if (!msg || !msg.bookId || msg.bookId !== state.currentBookId) return;
-          if (msg.type === 'timer-released') {
-            if (!document.hidden && _hasDocumentFocus() && !state.readingTimer && state.isBookLoaded) {
-              startReadingTimer();
-            }
-          } else if (
-            msg.type === 'shelf' &&
-            _isMounted &&
-            !document.hidden &&
-            state.isBookLoaded &&
-            typeof EpubStorage.getBookMeta === 'function'
-          ) {
-            const bookId = state.currentBookId;
-            const expectedEpoch = state.bookEpoch || undefined;
-            const syncSeq = ++_shelfSyncSeq;
-            EpubStorage.getBookMeta(bookId).then((meta) => {
-              if (!_isMounted || syncSeq !== _shelfSyncSeq || !meta) return;
-              if (bookId !== state.currentBookId || expectedEpoch !== (state.bookEpoch || undefined)) return;
-              if (Number.isFinite(meta.time)) {
-                state.activeReadingSeconds = Math.max(
-                  Number.isFinite(state.activeReadingSeconds) ? state.activeReadingSeconds : 0,
-                  meta.time + _getPendingReadingSeconds()
-                );
-              }
-              if (meta.speed) {
-                state.cachedSpeed = { ...(state.cachedSpeed || {}), ...meta.speed };
-              }
-              updateReadingStats();
-            }).catch((err) => {
-              console.warn('[Persistence] shelf sync stats refresh failed:', err);
-            });
+      if (_timerSyncUnsub) _timerSyncUnsub();
+      let _shelfSyncSeq = 0;
+      _timerSyncUnsub = EpubStorage.subscribeSync((msg) => {
+        if (!msg || !msg.bookId || msg.bookId !== state.currentBookId) return;
+        if (msg.type === 'timer-released') {
+          if (!document.hidden && _hasDocumentFocus() && !state.readingTimer && state.isBookLoaded) {
+            startReadingTimer();
           }
-        });
-      }
+        } else if (msg.type === 'shelf' && _isMounted && !document.hidden && state.isBookLoaded) {
+          const bookId = state.currentBookId;
+          const expectedEpoch = state.bookEpoch || undefined;
+          const syncSeq = ++_shelfSyncSeq;
+          EpubStorage.getBookMeta(bookId).then((meta) => {
+            if (!_isMounted || syncSeq !== _shelfSyncSeq || !meta) return;
+            if (bookId !== state.currentBookId || expectedEpoch !== (state.bookEpoch || undefined)) return;
+            if (Number.isFinite(meta.time)) {
+              state.activeReadingSeconds = Math.max(
+                Number.isFinite(state.activeReadingSeconds) ? state.activeReadingSeconds : 0,
+                meta.time + _getPendingReadingSeconds()
+              );
+            }
+            if (meta.speed) {
+              state.cachedSpeed = { ...(state.cachedSpeed || {}), ...meta.speed };
+            }
+            updateReadingStats();
+          }).catch((err) => {
+            console.warn('[Persistence] shelf sync stats refresh failed:', err);
+          });
+        }
+      });
     }
 
     function unmount() {

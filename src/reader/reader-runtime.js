@@ -585,18 +585,11 @@
         }
       }
 
-      const openBundlePromise = typeof EpubStorage.getBookOpenBundle === 'function'
-        ? _attemptStorage('load book open bundle', () => EpubStorage.getBookOpenBundle(bookId), null)
-        : null;
-      const prefsPromise = openBundlePromise
-        ? openBundlePromise.then((b) => (b && b.prefs ? b.prefs : _attemptStorage('load preferences', () => EpubStorage.getPreferences(), null)))
-        : _attemptStorage('load preferences', () => EpubStorage.getPreferences(), null);
-      const metaPromise = openBundlePromise
-        ? openBundlePromise.then((b) => (b ? b.meta : _attemptStorage('load book metadata', () => EpubStorage.getBookMeta(bookId), null)))
-        : _attemptStorage('load book metadata', () => EpubStorage.getBookMeta(bookId), null);
+      const openBundlePromise = _attemptStorage('load book open bundle', () => EpubStorage.getBookOpenBundle(bookId), null);
+      const prefsPromise = openBundlePromise.then((b) => (b && b.prefs ? b.prefs : _attemptStorage('load preferences', () => EpubStorage.getPreferences(), null)));
+      const metaPromise = openBundlePromise.then((b) => (b ? b.meta : _attemptStorage('load book metadata', () => EpubStorage.getBookMeta(bookId), null)));
       const normalizedData = normalizeBookData(fileData);
-      const rawOpenPromise = openBundlePromise
-        ? openBundlePromise.then((b) => {
+      const rawOpenPromise = openBundlePromise.then((b) => {
           const cachedMeta = {};
           if (b?.meta?.writingMode) {
             cachedMeta.writingMode = b.meta.writingMode;
@@ -607,8 +600,7 @@
           return Object.keys(cachedMeta).length > 0
             ? EpubBook.open(normalizedData, cachedMeta)
             : EpubBook.open(normalizedData);
-        })
-        : EpubBook.open(normalizedData);
+        });
       const bookOpenPromise = Promise.resolve(rawOpenPromise).then((bk) => {
         if (bk && (!isMounted || openSignal?.aborted)) {
           try { bk.destroy?.(); } catch (err) { console.warn('[Runtime] destroy orphaned book failed:', err); }
@@ -625,7 +617,7 @@
       let openBundle;
       try {
         [prefs, meta, nativeBook, , openBundle] = await _runWithLifecycleAbort(
-          Promise.all([prefsPromise, metaPromise, bookOpenPromise, preflightMountPromise, openBundlePromise || Promise.resolve(null)]),
+          Promise.all([prefsPromise, metaPromise, bookOpenPromise, preflightMountPromise, openBundlePromise]),
           openSignal
         );
         _assertOpenActive(openSignal);
@@ -694,9 +686,7 @@
         ui.showLoading(true);
         let record = await EpubStorage.getFile(bookId);
         if (!record) {
-          const meta = typeof EpubStorage.getBookMeta === 'function'
-            ? await EpubStorage.getBookMeta(bookId).catch(() => undefined)
-            : undefined;
+          const meta = await EpubStorage.getBookMeta(bookId).catch(() => undefined);
           if (meta === null || (meta === undefined && await EpubStorage.isBookDeleted(bookId))) {
             if (sessionSeq !== openSessionSeq) return;
             ui.showLoading(false);

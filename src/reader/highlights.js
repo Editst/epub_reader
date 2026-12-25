@@ -512,7 +512,7 @@
 
       const epoch = _bookEpoch || (_getBookEpoch && bookId === _bookId ? _getBookEpoch() : '') || undefined;
       try {
-        if (byOldId.size === 1 && memResult.list.length === prevLen && typeof EpubStorage.replaceHighlightId === 'function') {
+        if (byOldId.size === 1 && memResult.list.length === prevLen) {
           const [[oldId, repair]] = byOldId.entries();
           const repairedId = repair.newId || oldId;
           const repairedItem = highlights.find((h) => h.id === repairedId);
@@ -619,15 +619,13 @@
     const initialEpoch = context.bookEpoch || (_getBookEpoch ? _getBookEpoch() : '') || '';
     const activeSignal = context.signal || (typeof AbortController === 'function' ? (_mountAbort = new AbortController()).signal : null);
     setBookDetails(context.bookId, context.renderer, initialEpoch, context.initialHighlights, activeSignal);
-    if (typeof EpubStorage !== 'undefined' && typeof EpubStorage.subscribeSync === 'function') {
-      EpubStorage.subscribeSync((msg) => {
-        if (msg && msg.type === 'highlights' && (msg.bookId === '*' || (msg.bookId && msg.bookId === _bookId))) {
-          _reloadHighlightsFromStorage().catch((err) => {
-            console.warn('[Highlights] cross-tab sync failed:', err);
-          });
-        }
-      }, activeSignal ? { signal: activeSignal } : undefined);
-    }
+    EpubStorage.subscribeSync((msg) => {
+      if (msg && msg.type === 'highlights' && (msg.bookId === '*' || (msg.bookId && msg.bookId === _bookId))) {
+        _reloadHighlightsFromStorage().catch((err) => {
+          console.warn('[Highlights] cross-tab sync failed:', err);
+        });
+      }
+    }, activeSignal ? { signal: activeSignal } : undefined);
   }
 
   function _reloadHighlightsFromStorage() {

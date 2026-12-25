@@ -75,10 +75,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   window.addEventListener('pagehide', clearRenderedBookCards);
 
   function showToast(message, type = 'info') {
-    if (typeof Utils !== 'undefined' && typeof Utils.showToast === 'function') {
-      return Utils.showToast(message, type);
-    }
-    return null;
+    return Utils.showToast(message, type);
   }
 
   // ── Filter & Sort & Tabs ─────────────────────────────────────────────────
@@ -217,13 +214,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       deleteBtn.disabled = true;
       const prevRenderedCount = Math.max(_renderedAnnotationCount - 1, 0);
       try {
-        if (typeof EpubStorage.deleteHighlight === 'function') {
-          await EpubStorage.deleteHighlight(bookId, hlKey);
-        } else {
-          await EpubStorage.updateHighlights(bookId, (highlights) =>
-            (highlights || []).filter((h) => !(h.id === hlKey && (rawTs ? String(h.timestamp ?? '') === String(rawTs) : true)))
-          );
-        }
+        await EpubStorage.deleteHighlight(bookId, hlKey);
         _cachedRawHighlights = null;
         const activeFilter = document.querySelector('.filter-btn.active');
         loadAnnotationsSafely(activeFilter ? activeFilter.dataset.filter : 'all', true, prevRenderedCount);
@@ -565,9 +556,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   async function refreshSingleBookCard(bookId) {
     if (!bookId) return;
     const seq = bookshelfRenderSeq;
-    const meta = typeof EpubStorage.getBookMeta === 'function'
-      ? await EpubStorage.getBookMeta(bookId).catch(() => undefined)
-      : undefined;
+    const meta = await EpubStorage.getBookMeta(bookId).catch(() => undefined);
     if (seq !== bookshelfRenderSeq) return;
     if (meta === undefined) {
       await loadBookshelfSafely();
@@ -895,9 +884,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         try {
           const nextPrefs = await EpubStorage.getPreferences();
           if (nextPrefs) {
-            currentTheme = typeof Utils !== 'undefined' && typeof Utils.resolveHomeTheme === 'function'
-              ? Utils.resolveHomeTheme(nextPrefs)
-              : (nextPrefs.homeTheme || (nextPrefs.theme === 'dark' ? 'dark' : 'light'));
+            currentTheme = Utils.resolveHomeTheme(nextPrefs);
             currentView = nextPrefs.homeView === 'list' ? 'list' : 'grid';
             setTheme(currentTheme);
             setView(currentView);
@@ -923,9 +910,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     console.warn('[Home] get preferences failed:', err);
   }
   if (!_userChangedTheme) {
-    currentTheme = typeof Utils !== 'undefined' && typeof Utils.resolveHomeTheme === 'function'
-      ? Utils.resolveHomeTheme(currentPrefs)
-      : (currentPrefs.homeTheme || (currentPrefs.theme === 'dark' ? 'dark' : 'light'));
+    currentTheme = Utils.resolveHomeTheme(currentPrefs);
     setTheme(currentTheme);
   }
   if (!_userChangedView) {
@@ -1009,13 +994,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function _attachSyncSubscription() {
-    if (_unsubscribeSync || typeof EpubStorage.subscribeSync !== 'function') return;
+    if (_unsubscribeSync) return;
     _unsubscribeSync = EpubStorage.subscribeSync((msg) => {
       if (!msg) return;
       if (msg.type === 'prefs' && msg.prefs) {
-        const nextTheme = typeof Utils !== 'undefined' && typeof Utils.resolveHomeTheme === 'function'
-          ? Utils.resolveHomeTheme(msg.prefs)
-          : (msg.prefs.homeTheme || (msg.prefs.theme === 'dark' ? 'dark' : 'light'));
+        const nextTheme = Utils.resolveHomeTheme(msg.prefs);
         if (nextTheme !== currentTheme) {
           currentTheme = nextTheme;
           setTheme(currentTheme);
@@ -1087,8 +1070,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   document.addEventListener('visibilitychange', () => {
-    const hasPending = typeof EpubStorage.hasPendingFlushes === 'function' && EpubStorage.hasPendingFlushes();
-    if (hasPending) _needsFullShelf = true;
+    if (EpubStorage.hasPendingFlushes()) _needsFullShelf = true;
     if (document.visibilityState === 'visible' && (_needsFullShelf || _pendingShelfCardIds.size > 0 || _pendingCoverCardIds.size > 0 || _needsRefreshAnnotations)) {
       _flushScheduledSyncUpdates();
     }

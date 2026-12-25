@@ -594,12 +594,8 @@
         if (!state.renderer || !state.isBookLoaded) return;
         const loc = state.renderer.getCurrentLocation?.();
         if (!loc || !loc.anchor) return;
-        const tocItem = typeof Utils !== 'undefined' && typeof Utils.findTocItem === 'function'
-          ? Utils.findTocItem(state.book?.toc || [], loc.href || '')
-          : null;
-        const chapterName = tocItem && typeof Utils !== 'undefined' && typeof Utils.getTocItemLabel === 'function'
-          ? Utils.getTocItemLabel(tocItem)
-          : '';
+        const tocItem = Utils.findTocItem(state.book?.toc || [], loc.href || '');
+        const chapterName = tocItem ? Utils.getTocItemLabel(tocItem) : '';
         const progress = Number.isFinite(loc.percentage) ? Math.min(1, Math.max(0, loc.percentage / 100)) : 0;
         await _hooks.toggleBookmark?.(loc.anchor, chapterName, progress, loc.spineIndex);
         const isBookmarked = await _hooks.isBookmarked?.(loc.anchor, chapterName, progress, loc.spineIndex);
@@ -921,11 +917,7 @@
       const skippedInvalidCount = Math.max(0, rawList.length - fileList.length);
       if (fileList.length === 0) {
         if (rawList.length > 0) {
-          if (typeof Utils !== 'undefined' && typeof Utils.showToast === 'function') {
-            Utils.showToast('请选择有效的 .epub 格式电子书文件。', 'warn');
-          } else if (typeof alert === 'function') {
-            alert('请选择有效的 .epub 格式电子书文件。');
-          }
+          Utils.showToast('请选择有效的 .epub 格式电子书文件。', 'warn');
         }
         return;
       }
@@ -940,11 +932,7 @@
       const reportImportFailure = (message) => {
         showLoading(false);
         if (state.isBookLoaded && state.renderer) {
-          if (typeof Utils !== 'undefined' && typeof Utils.showToast === 'function') {
-            Utils.showToast(message, 'error');
-          } else if (typeof alert === 'function') {
-            alert(message);
-          }
+          Utils.showToast(message, 'error');
           return;
         }
         showLoadError(message);
@@ -953,36 +941,16 @@
         showLoading(true);
         let firstResult = null;
         let hasQuotaFailure = false;
-        if (typeof EpubStorage.importEpubFiles === 'function') {
-          const batch = await EpubStorage.importEpubFiles(fileList, { pinFirst: true });
-          if (batch.imported && batch.imported.length > 0) {
-            const first = batch.imported[0];
-            firstResult = { res: first, file: first.fileData || fileList[0] };
-          }
-          hasQuotaFailure = Array.isArray(batch.failed) && batch.failed.some((f) => isQuotaErr(f?.error));
-          const failedCount = (batch.failed?.length || 0) + (batch.invalidCount || 0) + skippedInvalidCount;
-          if (firstResult && failedCount > 0) {
-            const quotaHint = hasQuotaFailure ? '（存储空间不足）' : '';
-            const msg = `已打开首本电子书，另有 ${failedCount} 个文件导入失败或格式无效${quotaHint}。`;
-            if (typeof Utils !== 'undefined' && typeof Utils.showToast === 'function') {
-              Utils.showToast(msg, 'warn');
-            } else if (typeof alert === 'function') {
-              alert(msg);
-            }
-          }
-        } else {
-          for (const file of fileList) {
-            try {
-              const res = await EpubStorage.importBookFile(file, { skipLRU: true });
-              if (!firstResult && res) firstResult = { res, file };
-            } catch (itemErr) {
-              if (isQuotaErr(itemErr)) hasQuotaFailure = true;
-              console.error('[ReaderUi] failed to import file:', file.name, itemErr);
-            }
-          }
-          if (firstResult && typeof EpubStorage.enforceFileLRU === 'function') {
-            await EpubStorage.enforceFileLRU();
-          }
+        const batch = await EpubStorage.importEpubFiles(fileList, { pinFirst: true });
+        if (batch.imported && batch.imported.length > 0) {
+          const first = batch.imported[0];
+          firstResult = { res: first, file: first.fileData || fileList[0] };
+        }
+        hasQuotaFailure = Array.isArray(batch.failed) && batch.failed.some((f) => isQuotaErr(f?.error));
+        const failedCount = (batch.failed?.length || 0) + (batch.invalidCount || 0) + skippedInvalidCount;
+        if (firstResult && failedCount > 0) {
+          const quotaHint = hasQuotaFailure ? '（存储空间不足）' : '';
+          Utils.showToast(`已打开首本电子书，另有 ${failedCount} 个文件导入失败或格式无效${quotaHint}。`, 'warn');
         }
         if (firstResult) {
           const { bookId, fileData } = firstResult.res;
@@ -1049,13 +1017,11 @@
       bindDragAndDrop();
       bindResize();
 
-      if (typeof EpubStorage.subscribeSync === 'function') {
-        _syncUnsubscribe = EpubStorage.subscribeSync((msg) => {
-          if (msg && msg.type === 'prefs' && msg.prefs) {
-            _applyExternalPreferences(msg.prefs);
-          }
-        });
-      }
+      _syncUnsubscribe = EpubStorage.subscribeSync((msg) => {
+        if (msg && msg.type === 'prefs' && msg.prefs) {
+          _applyExternalPreferences(msg.prefs);
+        }
+      });
       _bindVisibilitySync();
     }
 
@@ -1118,12 +1084,12 @@
       handleKeyNav: (e) => _handleKeyNav(e, _runtime),
       handleWheelNav: (e) => _handleWheelNav(e),
       reconcileOnPageShow: () => {
-        if (!state.currentBookId || !state.isBookLoaded || typeof EpubStorage?.getBookMeta !== 'function') return;
+        if (!state.currentBookId || !state.isBookLoaded) return;
         const restoredBookId = state.currentBookId;
         const restoredEpoch = state.bookEpoch || '';
         Promise.all([
           EpubStorage.getBookMeta(restoredBookId).catch(() => undefined),
-          typeof EpubStorage.getPreferences === 'function' ? EpubStorage.getPreferences().catch(() => null) : Promise.resolve(null)
+          EpubStorage.getPreferences().catch(() => null)
         ]).then(([freshMeta, freshPrefs]) => {
           if (freshMeta === null || (freshMeta && restoredEpoch && freshMeta.epoch && freshMeta.epoch !== restoredEpoch)) {
             if (_runtime?.discardDeletedBook?.(restoredBookId)) {

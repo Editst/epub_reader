@@ -28,15 +28,7 @@
     'backup_v4_snapshot',
     'backup_anchor_v1_snapshot'
   ]);
-  const DEFAULT_PREFERENCES = Object.freeze(
-    typeof Utils !== 'undefined' && typeof Utils.normalizePreferences === 'function'
-      ? Utils.normalizePreferences({})
-      : {
-        theme: 'light', homeTheme: null, fontSize: 18, fontFamily: '',
-        lineHeight: 1.8, paragraphIndent: true, spread: 'auto', layout: 'paginated',
-        customBg: '#ffffff', customText: '#333333', homeView: 'grid'
-      }
-  );
+  const DEFAULT_PREFERENCES = Object.freeze(Utils.normalizePreferences({}));
 
   const STORES = Object.freeze({
     kv: 'kv',
@@ -494,9 +486,7 @@
     // ── Reading Speed ────────────────────────────────────────────────────────
 
     _sanitizeSpeedSamples(rawSamples) {
-      return typeof Utils !== 'undefined' && typeof Utils.sanitizeSpeedSamples === 'function'
-        ? Utils.sanitizeSpeedSamples(rawSamples)
-        : [];
+      return Utils.sanitizeSpeedSamples(rawSamples);
     },
 
     _applySpeedSampleToRecord(currentSpeed, speedSample) {
@@ -1588,9 +1578,7 @@
           if (this._isRecord(data.preferences)) {
             const currentPrefs = this._isRecord(existingPrefRec?.value) ? existingPrefRec.value : DEFAULT_PREFERENCES;
             const mergedPrefs = { ...DEFAULT_PREFERENCES, ...currentPrefs, ...data.preferences };
-            nextPrefs = typeof Utils !== 'undefined' && typeof Utils.normalizePreferences === 'function'
-              ? Utils.normalizePreferences(mergedPrefs)
-              : mergedPrefs;
+            nextPrefs = Utils.normalizePreferences(mergedPrefs);
             kvStore.put({ key: 'preferences', value: nextPrefs });
           }
 
@@ -1689,9 +1677,7 @@
             if (!validBookIds.has(targetHlBookId)) continue;
             const normHl = this._normalizeRecordWithKey(rawHl, targetHlBookId);
             if (!normHl) continue;
-            normHl.color = typeof Utils !== 'undefined' && typeof Utils.sanitizeColor === 'function'
-              ? Utils.sanitizeColor(normHl.color)
-              : normHl.color;
+            normHl.color = Utils.sanitizeColor(normHl.color);
             if (mode === 'merge') {
               const existingHl = existingHlMap.get(`${normHl.bookId}\0${normHl.id}`);
               if (existingHl) {

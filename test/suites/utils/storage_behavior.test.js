@@ -1391,4 +1391,35 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     assert.deepEqual(evicted.sort(), ['b_mid', 'b_old'], 'LRU 超预算后应单调淘汰所有更老书籍而非贪心保留小书');
   });
 
+  test.it('Cycle 4 回归：Mock IndexedDB 在跨非 IDB await / 外部微任务时强制失活并抛 TransactionInactiveError', async () => {
+    resetAll();
+    const db = await EpubStorage.connect();
+    const tx1 = db.transaction('books', 'readwrite');
+    await Promise.resolve();
+    assert.throws(() => {
+      tx1.objectStore('books').put({ id: 'b-late', title: 'x' });
+    }, (err) => err && err.name === 'TransactionInactiveError');
+
+    const tx2 = db.transaction('books', 'readwrite');
+    tx2.objectStore('books').put({ id: 'b-ok', title: 'ok' });
+    await new Promise((r) => { tx2.oncomplete = r; });
+
+    const tx3 = db.transaction('books', 'readwrite');
+    let caughtErr = null;
+    await new Promise((resolve) => {
+      const getReq = tx3.objectStore('books').get('b-ok');
+      getReq.onsuccess = async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        try {
+          tx3.objectStore('books').put({ id: 'b-ok', title: 'after-extra-await' });
+        } catch (e) {
+          caughtErr = e;
+        }
+        resolve();
+      };
+    });
+    assert.equal(caughtErr?.name, 'TransactionInactiveError', 'IDB onsuccess 内额外非 IDB await 后必须禁止再复用同一事务');
+  });
+
 });

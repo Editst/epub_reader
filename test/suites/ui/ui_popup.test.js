@@ -9,7 +9,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const { createMockDocument, flushAsync } = require('../../helpers/browser_env');
-const { extractHtmlIds } = require('../../helpers/reader_mocks');
+const { createMockStorage, extractHtmlIds } = require('../../helpers/reader_mocks');
 
 function loadPopupInSandbox({
   mockStorage = {},
@@ -43,22 +43,7 @@ function loadPopupInSandbox({
     }
   };
 
-  const defaultStorage = {
-    async getRecentBooks() { return []; },
-    async getBookMetaBatch() { return {}; },
-    async getCover() { return null; },
-    async removeBook() {},
-    ...mockStorage
-  };
-  if (typeof defaultStorage.getShelfSnapshot !== 'function') {
-    defaultStorage.getShelfSnapshot = async () => {
-      const books = await defaultStorage.getRecentBooks();
-      const metaMap = books.length > 0 && typeof defaultStorage.getBookMetaBatch === 'function'
-        ? await defaultStorage.getBookMetaBatch(books.map((b) => b.id)).catch(() => ({}))
-        : {};
-      return books.map((b) => ({ ...b, ...(metaMap[b.id] || {}) }));
-    };
-  }
+  const defaultStorage = createMockStorage(mockStorage);
 
   const createdUrls = [];
   const revokedUrls = [];

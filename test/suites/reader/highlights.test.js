@@ -237,7 +237,10 @@ test.describe('Highlights 高亮与笔记模块', () => {
   });
 
   test.it('高亮自愈事件更新内存主键并批量回写存储，保留笔记与颜色', async () => {
-    const saved = [{ id: 'r:0:1:5', cfi: 'r:0:1:5', s: 0, o: 1, e: 5, color: '#ffeb3b', text: 'hello', note: '我的笔记', timestamp: 10 }];
+    const saved = [
+      { id: 'r:0:1:5', cfi: 'r:0:1:5', s: 0, o: 1, e: 5, color: '#ffeb3b', text: 'hello', note: '我的笔记', timestamp: 10 },
+      { id: 'r:0:10:15', cfi: 'r:0:10:15', s: 0, o: 10, e: 15, color: '#a5d6a7', text: 'world', note: '', timestamp: 11 }
+    ];
     const { Highlights } = createHighlightsHarness({
       EpubStorage: {
         async getHighlights() { return saved.map((x) => ({ ...x })); },
@@ -255,7 +258,8 @@ test.describe('Highlights 高亮与笔记模块', () => {
     await Highlights.setBookDetails('book-1', renderer, 'epoch-1');
 
     renderer.emit('highlights-repaired', [
-      { oldId: 'r:0:1:5', newId: 'r:0:2:6', s: 0, o: 2, e: 6 }
+      { oldId: 'r:0:1:5', newId: 'r:0:2:6', s: 0, o: 2, e: 6 },
+      { oldId: 'r:0:10:15', newId: 'r:0:11:16', s: 0, o: 11, e: 16 }
     ]);
     await flushAsync();
 
@@ -264,6 +268,7 @@ test.describe('Highlights 高亮与笔记模块', () => {
     assert.equal(saved[0].e, 6);
     assert.equal(saved[0].note, '我的笔记');
     assert.equal(saved[0].color, '#ffeb3b');
+    assert.equal(saved[1].id, 'r:0:11:16');
     assert.equal(renderer.highlights[0].id, 'r:0:2:6');
   });
 
