@@ -265,4 +265,23 @@ test.describe('EpubZip 零依赖 ZIP 解析契约', () => {
     await assert.rejects(() => zip.readText('huge.txt'), /exceeds safe uncompressed size limit/i);
     zip.close();
   });
+
+  test.it('v3.8 Wave 2 回归：Blob 源 STORED 条目 readBlob 走零拷贝 slice 直通并精准对齐 LFH extraLen', async () => {
+    const imgBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6, 7, 8]);
+    const zipBuf = buildZip([
+      { name: 'OEBPS/cover.png', data: imgBytes, store: true },
+      { name: 'OEBPS/ch1.xhtml', data: Buffer.from('<p>hello</p>', 'utf8'), store: false }
+    ]);
+    const zipBlob = new Blob([zipBuf], { type: 'application/epub+zip' });
+    const zip = await EpubZip.open(zipBlob);
+    const outBlob = await zip.readBlob('OEBPS/cover.png', 'image/png');
+    assert.ok(outBlob instanceof Blob);
+    assert.equal(outBlob.type, 'image/png');
+    assert.equal(outBlob.size, imgBytes.length);
+    assert.deepEqual(Buffer.from(await outBlob.arrayBuffer()), imgBytes);
+
+    const deflatedBlob = await zip.readBlob('OEBPS/ch1.xhtml', 'application/xhtml+xml');
+    assert.equal(await deflatedBlob.text(), '<p>hello</p>');
+    zip.close();
+  });
 });

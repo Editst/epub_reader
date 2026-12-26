@@ -102,8 +102,8 @@
     return 0;
   }
 
-  async function inflateRaw(bytes, maxOutBytes = MAX_UNCOMP_BYTES) {
-    if (!bytes || bytes.length === 0) return new Uint8Array(0);
+  async function inflateRawChunks(bytes, maxOutBytes = MAX_UNCOMP_BYTES) {
+    if (!bytes || bytes.length === 0) return { chunks: [], total: 0 };
     if (typeof DecompressionStream !== 'function') {
       throw new Error('DecompressionStream is not supported in this environment');
     }
@@ -131,6 +131,13 @@
     }
     const writeErr = await writePromise;
     if (writeErr instanceof Error) throw writeErr;
+    return { chunks, total };
+  }
+
+  async function inflateRaw(bytes, maxOutBytes = MAX_UNCOMP_BYTES) {
+    const { chunks, total } = await inflateRawChunks(bytes, maxOutBytes);
+    if (total === 0) return new Uint8Array(0);
+    if (chunks.length === 1) return chunks[0];
     const out = new Uint8Array(total);
     let offset = 0;
     for (const chunk of chunks) {
@@ -312,6 +319,57 @@
       let closed = false;
       let activeSource = blobOrBuf;
 
+      async function _resolveEntryDataOffset(entry) {
+        if (Number.isInteger(entry._dataStart) && entry._dataStart >= 0) {
+          return entry._dataStart;
+        }
+        if (entry.lfhOffset + 30 > totalSize) {
+          throw new Error('Corrupt ZIP local file header out of bounds: ' + entry.name);
+        }
+        const lfhBytes = await sliceBytes(activeSource, entry.lfhOffset, entry.lfhOffset + 30);
+        if (lfhBytes.length < 30) throw new Error('Corrupt ZIP local file header: ' + entry.name);
+        const lfhDv = new DataView(lfhBytes.buffer, lfhBytes.byteOffset, lfhBytes.byteLength);
+        if (lfhDv.getUint32(0, true) !== SIG_LFH) {
+          throw new Error('Invalid ZIP local file header signature: ' + entry.name);
+        }
+        const lfhNameLen = lfhDv.getUint16(26, true);
+        const lfhExtraLen = lfhDv.getUint16(28, true);
+        const dataStart = entry.lfhOffset + 30 + lfhNameLen + lfhExtraLen;
+        if (dataStart + entry.compSize > totalSize) {
+          throw new Error('Corrupt ZIP entry data out of bounds: ' + entry.name);
+        }
+        entry._dataStart = dataStart;
+        return dataStart;
+      }
+
+      async function _readCompressedBytes(entry) {
+        if (Number.isInteger(entry._dataStart) && entry._dataStart >= 0) {
+          return sliceBytes(activeSource, entry._dataStart, entry._dataStart + entry.compSize);
+        }
+        if (entry.lfhOffset + 30 > totalSize) {
+          throw new Error('Corrupt ZIP local file header out of bounds: ' + entry.name);
+        }
+        // Single-slice prefetch: read LFH + expected name + up to 256B extra + compressed payload in 1 I/O
+        const prefetchEnd = Math.min(totalSize, entry.lfhOffset + 30 + (entry.nameLen || 0) + LFH_PREFETCH_EXTRA + entry.compSize);
+        const chunk = await sliceBytes(activeSource, entry.lfhOffset, prefetchEnd);
+        if (chunk.length < 30) throw new Error('Corrupt ZIP local file header: ' + entry.name);
+        const lfhDv = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        if (lfhDv.getUint32(0, true) !== SIG_LFH) {
+          throw new Error('Invalid ZIP local file header signature: ' + entry.name);
+        }
+        const lfhNameLen = lfhDv.getUint16(26, true);
+        const lfhExtraLen = lfhDv.getUint16(28, true);
+        const relDataStart = 30 + lfhNameLen + lfhExtraLen;
+        const dataStart = entry.lfhOffset + relDataStart;
+        if (dataStart + entry.compSize > totalSize) {
+          throw new Error('Corrupt ZIP entry data out of bounds: ' + entry.name);
+        }
+        entry._dataStart = dataStart;
+        return (relDataStart + entry.compSize <= chunk.length)
+          ? chunk.subarray(relDataStart, relDataStart + entry.compSize)
+          : sliceBytes(activeSource, dataStart, dataStart + entry.compSize);
+      }
+
       return {
         entries,
         has(path) {
@@ -326,33 +384,10 @@
           const entry = resolveEntry(path);
           if (!entry) return null;
           const limit = Number.isFinite(maxOutBytes) && maxOutBytes > 0 ? maxOutBytes : MAX_UNCOMP_BYTES;
-
-          if (entry.lfhOffset + 30 > totalSize) {
-            throw new Error('Corrupt ZIP local file header out of bounds: ' + entry.name);
-          }
-          // Single-slice prefetch: read LFH + expected name + up to 256B extra + compressed payload in 1 I/O
-          const prefetchEnd = Math.min(totalSize, entry.lfhOffset + 30 + (entry.nameLen || 0) + LFH_PREFETCH_EXTRA + entry.compSize);
-          const chunk = await sliceBytes(activeSource, entry.lfhOffset, prefetchEnd);
-          if (chunk.length < 30) throw new Error('Corrupt ZIP local file header: ' + entry.name);
-          const lfhDv = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-          if (lfhDv.getUint32(0, true) !== SIG_LFH) {
-            throw new Error('Invalid ZIP local file header signature: ' + entry.name);
-          }
-
-          const lfhNameLen = lfhDv.getUint16(26, true);
-          const lfhExtraLen = lfhDv.getUint16(28, true);
-          const relDataStart = 30 + lfhNameLen + lfhExtraLen;
-          const dataStart = entry.lfhOffset + relDataStart;
-          if (dataStart + entry.compSize > totalSize) {
-            throw new Error('Corrupt ZIP entry data out of bounds: ' + entry.name);
-          }
-          const compBytes = (relDataStart + entry.compSize <= chunk.length)
-            ? chunk.subarray(relDataStart, relDataStart + entry.compSize)
-            : await sliceBytes(activeSource, dataStart, dataStart + entry.compSize);
-
           if (entry.uncompSize > limit) {
             throw new Error('ZIP entry exceeds safe uncompressed size limit: ' + entry.name);
           }
+          const compBytes = await _readCompressedBytes(entry);
           if (entry.method === 0) return compBytes;
           if (entry.method === 8) return inflateRaw(compBytes, limit);
           throw new Error(`Unsupported ZIP compression method ${entry.method} for ${entry.name}`);
@@ -394,6 +429,22 @@
           return utf8Decoder.decode(bytes);
         },
         async readBlob(path, mime = 'application/octet-stream') {
+          if (closed || !activeSource) return null;
+          const entry = resolveEntry(path);
+          if (!entry) return null;
+          if (entry.uncompSize > MAX_UNCOMP_BYTES) {
+            throw new Error('ZIP entry exceeds safe uncompressed size limit: ' + entry.name);
+          }
+          // 零拷贝直通路径：Blob 源 + STORED 未压缩条目仅读 30B LFH 头即返回底层切片
+          if (typeof Blob === 'function' && activeSource instanceof Blob && entry.method === 0) {
+            const dataStart = await _resolveEntryDataOffset(entry);
+            return activeSource.slice(dataStart, dataStart + entry.compSize, mime);
+          }
+          if (entry.method === 8) {
+            const compBytes = await _readCompressedBytes(entry);
+            const { chunks } = await inflateRawChunks(compBytes, MAX_UNCOMP_BYTES);
+            return new Blob(chunks, { type: mime });
+          }
           const bytes = await this.readBytes(path);
           return bytes ? new Blob([bytes], { type: mime }) : null;
         },

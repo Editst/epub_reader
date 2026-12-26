@@ -1,7 +1,6 @@
 /**
  * src/engine/epub-sanitizer.js
- * 原生 EPUB 引擎专用内容安全清洗与 CSS/XHTML 净化原语（仅 reader.html 加载，解耦 home/popup）。
- * 同时兼容挂载至 window.Utils，避免破坏既有调用点。
+ * 原生 EPUB 引擎专用内容安全清洗与真单遍 CSS 词法预编译器（仅 reader.html 加载）。
  */
 (function () {
   'use strict';
@@ -11,29 +10,46 @@
     'link', 'meta', 'param', 'source', 'track', 'wbr'
   ]);
   const REMOTE_URL_PATTERN = /^(?:(?:https?|ftp|wss?):|\/\/)/i;
+  const CHAPTER_BLOCKED_TAGS = new Set([
+    'script', 'base', 'object', 'embed', 'iframe', 'frame', 'frameset',
+    'applet', 'portal', 'form', 'foreignobject',
+    'animate', 'set', 'animatetransform', 'animatemotion'
+  ]);
+  const FOOTNOTE_MEDIA_PLACEHOLDERS = {
+    img: '[插图]', picture: '[插图]', svg: '[插图]',
+    math: '[公式]', video: '[媒体]', audio: '[媒体]'
+  };
+  const FOOTNOTE_BLOCKED_TAGS = new Set([
+    'script', 'style', 'template', 'iframe', 'frame', 'frameset', 'object', 'embed',
+    'applet', 'link', 'meta', 'base', 'form', 'input', 'button', 'textarea',
+    'select', 'option', 'img', 'picture', 'source', 'video', 'audio', 'track',
+    'svg', 'math', 'canvas', 'marquee', 'portal', 'foreignobject',
+    'title', 'xmp', 'noembed', 'noframes', 'plaintext', 'noscript'
+  ]);
+
+  function _isIdentChar(c) {
+    return Boolean(c) && /[a-zA-Z0-9_-]/.test(c);
+  }
 
   function _splitCssTopLevel(str, delimiter) {
     const parts = [];
     let start = 0;
     let quote = '';
-    let parenDepth = 0;
+    let pDepth = 0;
+    let bDepth = 0;
     for (let i = 0; i < str.length; i++) {
       const ch = str[i];
       if (quote) {
-        if (ch === '\\') {
-          i++;
-          continue;
-        }
+        if (ch === '\\') { i++; continue; }
         if (ch === quote) quote = '';
         continue;
       }
-      if (ch === '"' || ch === "'") {
-        quote = ch;
-      } else if (ch === '(') {
-        parenDepth++;
-      } else if (ch === ')' && parenDepth > 0) {
-        parenDepth--;
-      } else if (parenDepth === 0 && ch === delimiter) {
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === '(') pDepth++;
+      else if (ch === ')' && pDepth > 0) pDepth--;
+      else if (ch === '[') bDepth++;
+      else if (ch === ']' && bDepth > 0) bDepth--;
+      else if (pDepth === 0 && bDepth === 0 && ch === delimiter) {
         parts.push(str.slice(start, i));
         start = i + 1;
       }
@@ -42,11 +58,534 @@
     return parts;
   }
 
+  function _findBalancedParen(str, openIdx) {
+    let depth = 1;
+    let quote = '';
+    let i = openIdx + 1;
+    while (i < str.length && depth > 0) {
+      const ch = str[i];
+      if (quote) {
+        if (ch === '\\') {
+          if (str[i + 1] === '\r' && str[i + 2] === '\n') i += 3;
+          else if (i + 1 < str.length) i += 2;
+          else i++;
+          continue;
+        }
+        if (ch === quote) quote = '';
+      } else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === '(') depth++;
+      else if (ch === ')') depth--;
+      i++;
+    }
+    return depth === 0 ? i - 1 : str.length;
+  }
+
+  function _unquoteCssToken(raw) {
+    const t = String(raw || '').trim();
+    if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+      return t.slice(1, -1).trim();
+    }
+    return t;
+  }
+
+  function _transformCssUrlCall(rawInner, resolveUrl, stripRemote) {
+    const ref = _unquoteCssToken(rawInner);
+    if (!ref) return `url(${rawInner})`;
+    if (stripRemote && REMOTE_URL_PATTERN.test(ref)) return 'none';
+    if (typeof resolveUrl === 'function') {
+      const next = resolveUrl(ref);
+      if (next === null || next === '') return 'none';
+      if (typeof next === 'string' && next !== ref) return `url("${next}")`;
+    }
+    return `url(${rawInner})`;
+  }
+
+  function _transformCssValueUrls(val, resolveUrl, stripRemote) {
+    if (!val || (!/url\s*\(/i.test(val) && !/image-set\s*\(/i.test(val))) return val;
+    const len = val.length;
+    let out = '';
+    let quote = '';
+    let i = 0;
+    while (i < len) {
+      const ch = val[i];
+      if (quote) {
+        out += ch;
+        if (ch === '\\' && i + 1 < len) out += val[++i];
+        else if (ch === quote) quote = '';
+        i++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; out += ch; i++; continue; }
+      const lowerRest = val.slice(i, i + 18).toLowerCase();
+      if (lowerRest.startsWith('url(') && (i === 0 || !_isIdentChar(val[i - 1]))) {
+        const closeIdx = _findBalancedParen(val, i + 3);
+        const inner = val.slice(i + 4, closeIdx);
+        out += _transformCssUrlCall(inner, resolveUrl, stripRemote);
+        i = closeIdx + 1;
+        continue;
+      }
+      const isPrefixLen = lowerRest.startsWith('-webkit-image-set(') ? 18 : (lowerRest.startsWith('image-set(') ? 10 : 0);
+      if (isPrefixLen > 0 && (i === 0 || !_isIdentChar(val[i - 1]))) {
+        const prefix = val.slice(i, i + isPrefixLen);
+        const closeIdx = _findBalancedParen(val, i + isPrefixLen - 1);
+        const inner = val.slice(i + isPrefixLen, closeIdx);
+        const kept = [];
+        for (const rawCand of _splitCssTopLevel(inner, ',')) {
+          const cand = rawCand.trim();
+          if (!cand) continue;
+          let hasRemote = false;
+          const rewrittenCand = _transformCssValueUrls(cand, (ref) => {
+            if (stripRemote && REMOTE_URL_PATTERN.test(ref)) {
+              hasRemote = true;
+              return null;
+            }
+            return typeof resolveUrl === 'function' ? resolveUrl(ref) : ref;
+          }, stripRemote);
+          if (stripRemote && !hasRemote) {
+            cand.replace(/(?:"([^"]*)"|'([^']*)')/g, (_, q1, q2) => {
+              if (REMOTE_URL_PATTERN.test(String(q1 !== undefined ? q1 : q2).trim())) hasRemote = true;
+            });
+          }
+          if (!hasRemote && !/^none\b/i.test(rewrittenCand.trim())) {
+            kept.push(rewrittenCand);
+          }
+        }
+        out += kept.length > 0 ? `${prefix}${kept.join(', ')})` : 'none';
+        i = closeIdx + 1;
+        continue;
+      }
+      out += ch;
+      i++;
+    }
+    return out;
+  }
+
+  function _cleanFontFaceBlock(blockText, resolveUrl, stripRemote) {
+    const open = blockText.indexOf('{');
+    const close = blockText.lastIndexOf('}');
+    if (open < 0 || close <= open) return '';
+    const body = blockText.slice(open + 1, close);
+    const decls = _splitCssTopLevel(body, ';');
+    const keptDecls = [];
+    let sawSrc = false;
+    let hasValidSrc = false;
+    for (const rawDecl of decls) {
+      const decl = rawDecl.trim();
+      if (!decl) continue;
+      const srcMatch = /^src\s*:\s*([\s\S]+)$/i.exec(decl);
+      if (!srcMatch) {
+        keptDecls.push(_transformCssValueUrls(decl, resolveUrl, stripRemote));
+        continue;
+      }
+      sawSrc = true;
+      const keptCands = [];
+      for (const rawCand of _splitCssTopLevel(srcMatch[1], ',')) {
+        const cand = rawCand.trim();
+        if (!cand) continue;
+        let hasRemote = false;
+        const rewritten = _transformCssValueUrls(cand, (ref) => {
+          if (stripRemote && REMOTE_URL_PATTERN.test(ref)) {
+            hasRemote = true;
+            return null;
+          }
+          return typeof resolveUrl === 'function' ? resolveUrl(ref) : ref;
+        }, stripRemote);
+        if (!hasRemote && !/\bnone\b/i.test(rewritten)) {
+          keptCands.push(rewritten);
+        }
+      }
+      if (keptCands.length > 0) {
+        hasValidSrc = true;
+        keptDecls.push(`src: ${keptCands.join(', ')}`);
+      }
+    }
+    if ((sawSrc && !hasValidSrc) || keptDecls.length === 0) return '';
+    return `@font-face { ${keptDecls.join('; ')}; }`;
+  }
+
+  function _mapRootSelectors(selectorText, target) {
+    const s = String(selectorText || '');
+    if (!s.trim()) return s;
+
+    const mapSingle = (rawSel) => {
+      let withFn = '';
+      let q = '';
+      for (let i = 0; i < rawSel.length; i++) {
+        const ch = rawSel[i];
+        if (q) {
+          withFn += ch;
+          if (ch === '\\' && i + 1 < rawSel.length) withFn += rawSel[++i];
+          else if (ch === q) q = '';
+          continue;
+        }
+        if (ch === '"' || ch === "'") { q = ch; withFn += ch; continue; }
+        if (ch === ':') {
+          const fnMatch = /^:(is|where)\(/i.exec(rawSel.slice(i));
+          if (fnMatch) {
+            const closeIdx = _findBalancedParen(rawSel, i + fnMatch[0].length - 1);
+            const inner = rawSel.slice(i + fnMatch[0].length, closeIdx);
+            withFn += fnMatch[0] + _mapRootSelectors(inner, target) + (closeIdx < rawSel.length ? ')' : '');
+            i = closeIdx;
+            continue;
+          }
+        }
+        withFn += ch;
+      }
+
+      const tokens = [];
+      let cur = '';
+      let bDepth = 0;
+      let pDepth = 0;
+      q = '';
+      const trimmed = withFn.trim();
+      for (let i = 0; i < trimmed.length; i++) {
+        const ch = trimmed[i];
+        if (q) {
+          cur += ch;
+          if (ch === '\\' && i + 1 < trimmed.length) cur += trimmed[++i];
+          else if (ch === q) q = '';
+          continue;
+        }
+        if (ch === '"' || ch === "'") { q = ch; cur += ch; continue; }
+        if (ch === '[') { bDepth++; cur += ch; continue; }
+        if (ch === ']' && bDepth > 0) { bDepth--; cur += ch; continue; }
+        if (ch === '(') { pDepth++; cur += ch; continue; }
+        if (ch === ')' && pDepth > 0) { pDepth--; cur += ch; continue; }
+        if (bDepth === 0 && pDepth === 0 && /[\s>+~]/.test(ch)) {
+          if (cur) { tokens.push({ type: 'compound', text: cur }); cur = ''; }
+          let comb = '';
+          while (i < trimmed.length && /[\s>+~]/.test(trimmed[i])) comb += trimmed[i++];
+          i--;
+          tokens.push({ type: 'comb', text: /[>+~]/.test(comb) ? ` ${comb.trim()} ` : ' ' });
+          continue;
+        }
+        cur += ch;
+      }
+      if (cur) tokens.push({ type: 'compound', text: cur });
+
+      const parseRoot = (compound) => {
+        const lower = compound.toLowerCase();
+        if (lower.startsWith(':root') && !_isIdentChar(compound[5])) return { kind: 'root', rest: compound.slice(5) };
+        if (lower.startsWith('html') && !_isIdentChar(compound[4])) return { kind: 'html', rest: compound.slice(4) };
+        if (lower.startsWith('body') && !_isIdentChar(compound[4])) return { kind: 'body', rest: compound.slice(4) };
+        if (lower.includes(':root')) {
+          return { kind: 'replaced', text: compound.replace(/:root(?![a-zA-Z0-9_-])/gi, target) };
+        }
+        return null;
+      };
+
+      const out = [];
+      for (let idx = 0; idx < tokens.length; idx++) {
+        const tk = tokens[idx];
+        if (tk.type !== 'compound') { out.push(tk.text); continue; }
+        const parsed = parseRoot(tk.text);
+        if (!parsed) { out.push(tk.text); continue; }
+        if (parsed.kind === 'replaced') { out.push(parsed.text); continue; }
+        let mergedRest = parsed.rest;
+        let curKind = parsed.kind;
+        while ((curKind === 'root' || curKind === 'html') && idx + 2 < tokens.length) {
+          const combTk = tokens[idx + 1];
+          const nextTk = tokens[idx + 2];
+          if (combTk.type !== 'comb' || nextTk.type !== 'compound') break;
+          const tc = combTk.text.trim();
+          if (tc !== '' && tc !== '>') break;
+          const np = parseRoot(nextTk.text);
+          if (!np) break;
+          if ((curKind === 'root' && (np.kind === 'html' || np.kind === 'body')) ||
+              (curKind === 'html' && np.kind === 'body')) {
+            mergedRest += np.rest;
+            curKind = np.kind;
+            idx += 2;
+            continue;
+          }
+          break;
+        }
+        out.push(target + mergedRest);
+      }
+      return out.join('');
+    };
+
+    const leadWs = /^\s*/.exec(s)?.[0] || '';
+    const trailWs = /\s*$/.exec(s)?.[0] || '';
+    const deduped = [];
+    const seen = new Set();
+    for (const part of _splitCssTopLevel(s, ',')) {
+      const mapped = mapSingle(part);
+      if (mapped && !seen.has(mapped)) {
+        seen.add(mapped);
+        deduped.push(mapped);
+      }
+    }
+    return deduped.length ? `${leadWs}${deduped.join(', ')}${trailWs}` : s;
+  }
+
+  /**
+   * 真单遍词法 CSS 预编译器：
+   * 一次扫描完成注释剥离、字符串换行封口、大括号配平、!important 剥离、远程资源过滤/本地 URL 改写、
+   * @namespace/@font-face/@keyframes 提层去重，以及双模式（.epub-chapter / :scope）根选择器链折叠。
+   */
+  function compileAuthorCss(cssText, options = {}) {
+    if (!cssText || typeof cssText !== 'string') {
+      return { namespaces: [], fontFaces: [], keyframes: [], body: '', paginatedBody: '', scopedBody: '' };
+    }
+    const stripRemote = options.stripRemote !== false;
+    const stripImportant = options.stripImportant !== false;
+    const hoist = options.hoist !== false;
+    const keepComments = Boolean(options.keepComments);
+    const mapRoot = options.mapRootSelectors !== false;
+    const emitBothRoots = Boolean(options.emitBothRoots);
+    const rootSelector = options.rootSelector || '.epub-chapter';
+    const resolveUrl = typeof options.resolveUrl === 'function' ? options.resolveUrl : null;
+
+    // 1. 单遍词法净化：丢弃 /*...*/ 注释与 <![CDATA[ ]]>、配平 {}、剥离 !important、规范未闭合字符串
+    const raw = cssText.replace(/<!\[CDATA\[|\]\]>/g, '');
+    const len = raw.length;
+    const cleanBuf = [];
+    let depth = 0;
+    let inStr = '';
+    let i = 0;
+    while (i < len) {
+      const ch = raw[i];
+      const next = raw[i + 1];
+      if (inStr) {
+        if (ch === '\n' || ch === '\r') {
+          inStr = '';
+          cleanBuf.push(ch);
+          i++;
+          continue;
+        }
+        if (ch === '\\') {
+          if (next === '\r' && raw[i + 2] === '\n') { cleanBuf.push('\\\r\n'); i += 3; }
+          else if (next !== undefined) { cleanBuf.push('\\', next); i += 2; }
+          else { cleanBuf.push(ch); i++; }
+          continue;
+        }
+        cleanBuf.push(ch);
+        if (ch === inStr) inStr = '';
+        i++;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        const cStart = i;
+        i += 2;
+        while (i < len && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
+        i = Math.min(len, i + 2);
+        if (keepComments) cleanBuf.push(raw.slice(cStart, i));
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inStr = ch;
+        cleanBuf.push(ch);
+        i++;
+        continue;
+      }
+      if (stripImportant && ch === '!') {
+        let j = i + 1;
+        while (j < len && (raw[j] === ' ' || raw[j] === '\t' || raw[j] === '\r' || raw[j] === '\n' || raw[j] === '\f')) j++;
+        if (raw.slice(j, j + 9).toLowerCase() === 'important' && !_isIdentChar(raw[j + 9])) {
+          while (cleanBuf.length > 0 && /^[ \t\r\n\f]+$/.test(cleanBuf[cleanBuf.length - 1])) cleanBuf.pop();
+          i = j + 9;
+          continue;
+        }
+      }
+      if (ch === '{') {
+        depth++;
+        cleanBuf.push(ch);
+      } else if (ch === '}') {
+        if (depth > 0) {
+          depth--;
+          cleanBuf.push(ch);
+        }
+      } else {
+        cleanBuf.push(ch);
+      }
+      i++;
+    }
+    if (depth > 0) cleanBuf.push('}'.repeat(depth));
+
+    // 2. 结构块扫描：@charset/@import 剥离、@namespace/@font-face/@keyframes 提层、URL 改写与根选择器折叠
+    const s = cleanBuf.join('');
+    const sLen = s.length;
+    const namespaces = [];
+    const fontFaces = [];
+    const keyframes = [];
+    const seenNs = new Set();
+    const seenFf = new Set();
+    const seenKf = new Set();
+    const bodyParts = [];
+    const scopedParts = emitBothRoots ? [] : null;
+    const blockStack = []; // 'group' | 'decl' | 'leaf'
+    let pos = 0;
+    let segStart = 0;
+    inStr = '';
+
+    const pushBoth = (text) => {
+      bodyParts.push(text);
+      if (scopedParts) scopedParts.push(text);
+    };
+
+    const readStatementEnd = (fromIdx) => {
+      let j = fromIdx;
+      let q = '';
+      while (j < sLen) {
+        const c = s[j];
+        if (q) {
+          if (c === '\\' && j + 1 < sLen) { j += 2; continue; }
+          if (c === q) q = '';
+        } else if (c === '"' || c === "'") q = c;
+        else if (c === ';') return j + 1;
+        else if (c === '{' || c === '}') return j;
+        j++;
+      }
+      return j;
+    };
+
+    const readBlockEnd = (fromIdx) => {
+      let j = fromIdx;
+      let q = '';
+      let d = 0;
+      let saw = false;
+      while (j < sLen) {
+        const c = s[j];
+        if (q) {
+          if (c === '\\' && j + 1 < sLen) { j += 2; continue; }
+          if (c === q) q = '';
+        } else if (c === '"' || c === "'") q = c;
+        else if (c === '{') { d++; saw = true; }
+        else if (c === '}') {
+          d--;
+          if (saw && d === 0) return j + 1;
+        }
+        j++;
+      }
+      return j;
+    };
+
+    while (pos < sLen) {
+      const ch = s[pos];
+      if (inStr) {
+        if (ch === '\\' && pos + 1 < sLen) { pos += 2; continue; }
+        if (ch === inStr) inStr = '';
+        pos++;
+        continue;
+      }
+      if (keepComments && ch === '/' && s[pos + 1] === '*') {
+        pos += 2;
+        while (pos < sLen && !(s[pos] === '*' && s[pos + 1] === '/')) pos++;
+        pos = Math.min(sLen, pos + 2);
+        continue;
+      }
+      if (ch === '"' || ch === "'") { inStr = ch; pos++; continue; }
+
+      const inRuleContainer = blockStack.length === 0 || blockStack[blockStack.length - 1] === 'group';
+      if (inRuleContainer && ch === '@') {
+        const head = s.slice(pos, pos + 24).toLowerCase();
+        if (head.startsWith('@charset') && !_isIdentChar(head[8])) {
+          pushBoth(s.slice(segStart, pos));
+          pos = readStatementEnd(pos);
+          segStart = pos;
+          continue;
+        }
+        if (head.startsWith('@import') && !_isIdentChar(head[7])) {
+          pushBoth(s.slice(segStart, pos));
+          const endIdx = readStatementEnd(pos);
+          const stmt = s.slice(pos, endIdx);
+          const m = /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))\s*\)|"([^"]*)"|'([^']*)')/i.exec(stmt);
+          const ref = (m && (m[1] || m[2] || m[3] || m[4] || m[5]) || '').trim();
+          if (!(stripRemote && REMOTE_URL_PATTERN.test(ref))) {
+            pushBoth(stmt);
+          }
+          pos = endIdx;
+          segStart = pos;
+          continue;
+        }
+        if (hoist && blockStack.length === 0 && head.startsWith('@namespace') && !_isIdentChar(head[10])) {
+          pushBoth(s.slice(segStart, pos));
+          const endIdx = readStatementEnd(pos);
+          const rule = s.slice(pos, endIdx).trim();
+          if (rule && !seenNs.has(rule)) { seenNs.add(rule); namespaces.push(rule); }
+          pos = endIdx;
+          segStart = pos;
+          continue;
+        }
+        if (head.startsWith('@font-face') && !_isIdentChar(head[10])) {
+          pushBoth(s.slice(segStart, pos));
+          const endIdx = readBlockEnd(pos);
+          const cleanedFf = _cleanFontFaceBlock(s.slice(pos, endIdx), resolveUrl, stripRemote);
+          if (cleanedFf) {
+            if (hoist) {
+              if (!seenFf.has(cleanedFf)) { seenFf.add(cleanedFf); fontFaces.push(cleanedFf); }
+            } else {
+              pushBoth(cleanedFf);
+            }
+          }
+          pos = endIdx;
+          segStart = pos;
+          continue;
+        }
+        if (hoist && (head.startsWith('@keyframes') || head.startsWith('@-webkit-keyframes'))) {
+          pushBoth(s.slice(segStart, pos));
+          const endIdx = readBlockEnd(pos);
+          const rule = _transformCssValueUrls(s.slice(pos, endIdx).trim(), resolveUrl, stripRemote);
+          if (rule && !seenKf.has(rule)) { seenKf.add(rule); keyframes.push(rule); }
+          pos = endIdx;
+          segStart = pos;
+          continue;
+        }
+      }
+
+      if (ch === '{') {
+        const prelude = s.slice(segStart, pos);
+        const trimmed = prelude.trim().toLowerCase();
+        const isGroup = /^@(?:media|supports|layer|document|container|starting-style)\b/.test(trimmed);
+        if (isGroup) {
+          pushBoth(prelude);
+          pushBoth('{');
+          blockStack.push('group');
+        } else {
+          if (mapRoot && inRuleContainer && !trimmed.startsWith('@')) {
+            if (emitBothRoots) {
+              bodyParts.push(_mapRootSelectors(prelude, '.epub-chapter'));
+              scopedParts.push(_mapRootSelectors(prelude, ':scope'));
+            } else {
+              bodyParts.push(_mapRootSelectors(prelude, rootSelector));
+            }
+          } else {
+            pushBoth(prelude);
+          }
+          pushBoth('{');
+          blockStack.push(trimmed.startsWith('@') ? 'leaf' : 'decl');
+        }
+        segStart = pos + 1;
+      } else if (ch === '}') {
+        const seg = s.slice(segStart, pos);
+        const kind = blockStack.length > 0 ? blockStack.pop() : '';
+        const processedSeg = (kind === 'decl' || kind === 'leaf')
+          ? _transformCssValueUrls(seg, resolveUrl, stripRemote)
+          : seg;
+        pushBoth(processedSeg);
+        pushBoth('}');
+        segStart = pos + 1;
+      }
+      pos++;
+    }
+    if (segStart < sLen) {
+      pushBoth(_transformCssValueUrls(s.slice(segStart), resolveUrl, stripRemote));
+    }
+
+    const body = bodyParts.join('').trim();
+    const scopedBody = scopedParts ? scopedParts.join('').trim() : '';
+    return {
+      namespaces,
+      fontFaces,
+      keyframes,
+      body,
+      paginatedBody: emitBothRoots ? body : (rootSelector === '.epub-chapter' ? body : ''),
+      scopedBody: emitBothRoots ? scopedBody : (rootSelector === ':scope' ? body : '')
+    };
+  }
+
   const EpubSanitizer = {
-    /**
-     * 回退 text/html 解析前，将非 Void 自闭合标签展开为显式闭合标签，避免吞噬后续正文。
-     * 使用 O(N) 线性状态机扫描，杜绝嵌套量词正则 ReDoS 并正确跳过注释/CDATA/原始文本标签与引号属性。
-     */
     expandSelfClosingNonVoidTags(raw) {
       if (!raw || typeof raw !== 'string' || !raw.includes('/>')) return String(raw || '');
       const len = raw.length;
@@ -54,11 +593,9 @@
       let i = 0;
       let lastEmit = 0;
       const rawTextTags = new Set(['script', 'style', 'textarea', 'title']);
-
       while (i < len) {
         const lt = raw.indexOf('<', i);
         if (lt < 0) break;
-
         if (raw.startsWith('<!--', lt)) {
           const end = raw.indexOf('-->', lt + 4);
           i = end < 0 ? len : end + 3;
@@ -69,58 +606,42 @@
           i = end < 0 ? len : end + 3;
           continue;
         }
-
         const firstCh = raw.charCodeAt(lt + 1);
-        const isAlpha = (firstCh >= 65 && firstCh <= 90) || (firstCh >= 97 && firstCh <= 122);
-        if (!isAlpha) {
+        if (!((firstCh >= 65 && firstCh <= 90) || (firstCh >= 97 && firstCh <= 122))) {
           i = lt + 1;
           continue;
         }
-
         let nameEnd = lt + 2;
         while (nameEnd < len) {
           const c = raw.charCodeAt(nameEnd);
-          const ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 58 || c === 45;
-          if (!ok) break;
+          if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 58 || c === 45)) break;
           nameEnd++;
         }
         const tagName = raw.slice(lt + 1, nameEnd);
         const lower = tagName.toLowerCase();
         const local = lower.includes(':') ? lower.split(':').pop() : lower;
-
         let j = nameEnd;
         let quote = '';
         while (j < len) {
           const ch = raw[j];
-          if (quote) {
-            if (ch === quote) quote = '';
-          } else if (ch === '"' || ch === '\'') {
-            quote = ch;
-          } else if (ch === '>') {
-            break;
-          }
+          if (quote) { if (ch === quote) quote = ''; }
+          else if (ch === '"' || ch === "'") quote = ch;
+          else if (ch === '>') break;
           j++;
         }
         if (j >= len) break;
-
         let k = j - 1;
-        while (k >= nameEnd && (raw[k] === ' ' || raw[k] === '\t' || raw[k] === '\r' || raw[k] === '\n')) k--;
-        const isSelfClosing = raw[k] === '/';
-
-        if (isSelfClosing) {
+        while (k >= nameEnd && /\s/.test(raw[k])) k--;
+        if (raw[k] === '/') {
           if (!HTML5_VOID_TAGS.has(local)) {
             let attrEnd = k;
-            while (attrEnd > nameEnd && (raw[attrEnd - 1] === ' ' || raw[attrEnd - 1] === '\t' || raw[attrEnd - 1] === '\r' || raw[attrEnd - 1] === '\n')) {
-              attrEnd--;
-            }
-            const attrs = raw.slice(nameEnd, attrEnd);
-            out.push(raw.slice(lastEmit, lt), `<${tagName}${attrs}></${tagName}>`);
+            while (attrEnd > nameEnd && /\s/.test(raw[attrEnd - 1])) attrEnd--;
+            out.push(raw.slice(lastEmit, lt), `<${tagName}${raw.slice(nameEnd, attrEnd)}></${tagName}>`);
             lastEmit = j + 1;
           }
           i = j + 1;
           continue;
         }
-
         i = j + 1;
         if (rawTextTags.has(local)) {
           const closeRe = new RegExp(`<\\/${tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*>`, 'ig');
@@ -129,735 +650,82 @@
           i = m ? m.index + m[0].length : len;
         }
       }
-
       if (lastEmit === 0) return raw;
       out.push(raw.slice(lastEmit));
       return out.join('');
     },
 
     isRemoteResourceUrl(rawUrl) {
-      const trimmed = String(rawUrl || '').trim();
-      return REMOTE_URL_PATTERN.test(trimmed);
+      return REMOTE_URL_PATTERN.test(String(rawUrl || '').trim());
     },
 
-    /**
-     * 剥离作者 CSS 中常见远程子资源声明（配合 manifest.json CSP 硬拦截，避免控制台报错噪音）。
-     */
-    stripRemoteCssResources(cssText) {
-      if (!cssText || typeof cssText !== 'string') return '';
-      const comments = [];
-      let result = cssText.replace(/\/\*[\s\S]*?\*\//g, (c) => {
-        const idx = comments.length;
-        comments.push(c);
-        return `/*__REMOTE_CSS_CMT_${idx}__*/`;
-      });
-
-      result = result.replace(
-        /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))\s*\)|"([^"]*)"|'([^']*)')[^;]*;?/gi,
-        (full, u1, u2, u3, s1, s2) => {
-          const target = (u1 || u2 || u3 || s1 || s2 || '').trim();
-          return EpubSanitizer.isRemoteResourceUrl(target) ? '' : full;
-        }
-      );
-
-      result = result.replace(/@font-face\s*\{([^}]*)\}/gi, (_full, body) => {
-        const decls = _splitCssTopLevel(body, ';');
-        const keptDecls = [];
-        let sawSrc = false;
-        let hasValidSrc = false;
-
-        for (const rawDecl of decls) {
-          const decl = rawDecl.trim();
-          if (!decl) continue;
-          const srcMatch = /^src\s*:\s*([\s\S]+)$/i.exec(decl);
-          if (!srcMatch) {
-            keptDecls.push(decl);
-            continue;
-          }
-          sawSrc = true;
-          const candidates = _splitCssTopLevel(srcMatch[1], ',');
-          const keptCandidates = [];
-          for (const rawCand of candidates) {
-            const cand = rawCand.trim();
-            if (!cand) continue;
-            let containsRemote = false;
-            cand.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))\s*\)/gi, (_, u1, u2, u3) => {
-              const ref = (u1 || u2 || u3 || '').trim();
-              if (EpubSanitizer.isRemoteResourceUrl(ref)) containsRemote = true;
-            });
-            if (!containsRemote) keptCandidates.push(cand);
-          }
-          if (keptCandidates.length > 0) {
-            hasValidSrc = true;
-            keptDecls.push(`src: ${keptCandidates.join(', ')}`);
-          }
-        }
-
-        if (sawSrc && !hasValidSrc) return '';
-        if (keptDecls.length === 0) return '';
-        return `@font-face { ${keptDecls.join('; ')}; }`;
-      });
-
-      result = EpubSanitizer._stripRemoteImageSetCalls(result);
-
-      result = result.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))\s*\)/gi, (full, u1, u2, u3) => {
-        const ref = (u1 || u2 || u3 || '').trim();
-        return EpubSanitizer.isRemoteResourceUrl(ref) ? 'none' : full;
-      });
-
-      return result.replace(/\/\*__REMOTE_CSS_CMT_(\d+)__\*\//g, (_, idxStr) => comments[Number(idxStr)] || '');
-    },
-
-    _stripRemoteImageSetCalls(cssText) {
-      const s = String(cssText || '');
-      const re = /(?:-webkit-)?image-set\(/gi;
-      let out = '';
-      let cursor = 0;
-      let match;
-      while ((match = re.exec(s)) !== null) {
-        const callStart = match.index;
-        const innerStart = callStart + match[0].length;
-        let depth = 1;
-        let inStr = '';
-        let i = innerStart;
-        while (i < s.length && depth > 0) {
-          const ch = s[i];
-          if (inStr) {
-            if (ch === '\\') {
-              if (s[i + 1] === '\r' && s[i + 2] === '\n') i += 3;
-              else if (i + 1 < s.length) i += 2;
-              else i++;
-              continue;
-            }
-            if (ch === inStr) inStr = '';
-          } else if (ch === '"' || ch === "'") {
-            inStr = ch;
-          } else if (ch === '(') {
-            depth++;
-          } else if (ch === ')') {
-            depth--;
-          }
-          i++;
-        }
-        const innerEnd = depth === 0 ? i - 1 : s.length;
-        const inner = s.slice(innerStart, innerEnd);
-        const candidates = _splitCssTopLevel(inner, ',');
-        const kept = [];
-        let changed = false;
-        for (const rawCand of candidates) {
-          const cand = rawCand.trim();
-          if (!cand) continue;
-          let hasRemote = false;
-          cand.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))\s*\)/gi, (_, u1, u2, u3) => {
-            if (EpubSanitizer.isRemoteResourceUrl(u1 || u2 || u3 || '')) hasRemote = true;
-          });
-          if (!hasRemote) {
-            cand.replace(/(?:"([^"]*)"|'([^']*)')/g, (_, q1, q2) => {
-              if (EpubSanitizer.isRemoteResourceUrl(q1 !== undefined ? q1 : q2)) hasRemote = true;
-            });
-          }
-          if (hasRemote) changed = true;
-          else kept.push(cand);
-        }
-        if (changed) {
-          out += s.slice(cursor, callStart) + (kept.length > 0 ? `${match[0]}${kept.join(', ')})` : 'none');
-        } else {
-          out += s.slice(cursor, i);
-        }
-        cursor = i;
-        re.lastIndex = i;
-      }
-      return cursor === 0 ? s : out + s.slice(cursor);
-    },
-
-    /**
-     * 配平作者 CSS 中的未闭合或多余大括号，避免破坏外层 @layer epub-author 作用域。
-     * 按 CSS 规范在未转义换行符处强制终止未闭合字符串，防止单引号缺失吞噬整张样式表。
-     */
     balanceCssBraces(cssText) {
       const s = String(cssText || '');
       let out = '';
       let depth = 0;
       let inStr = '';
-      let inComment = false;
+      let inCmt = false;
       for (let i = 0; i < s.length; i++) {
         const ch = s[i];
-        const next = s[i + 1];
-        if (inComment) {
+        const nx = s[i + 1];
+        if (inCmt) {
           out += ch;
-          if (ch === '*' && next === '/') {
-            out += next;
-            i++;
-            inComment = false;
-          }
+          if (ch === '*' && nx === '/') { out += nx; i++; inCmt = false; }
           continue;
         }
         if (inStr) {
-          if (ch === '\n' || ch === '\r') {
-            inStr = '';
-            out += ch;
-            continue;
-          }
           out += ch;
-          if (ch === '\\') {
-            if (next === '\r' && s[i + 2] === '\n') {
-              out += '\r\n';
-              i += 2;
-            } else if (next !== undefined) {
-              out += next;
-              i++;
-            }
-          } else if (ch === inStr) {
-            inStr = '';
-          }
+          if (ch === '\n' || ch === '\r') inStr = '';
+          else if (ch === '\\') {
+            if (nx === '\r' && s[i + 2] === '\n') { out += '\r\n'; i += 2; }
+            else if (nx !== undefined) { out += nx; i++; }
+          } else if (ch === inStr) inStr = '';
           continue;
         }
-        if (ch === '/' && next === '*') {
-          out += '/*';
-          i++;
-          inComment = true;
-          continue;
-        }
-        if (ch === '"' || ch === "'") {
-          inStr = ch;
-          out += ch;
-          continue;
-        }
-        if (ch === '{') {
-          depth++;
-          out += ch;
-        } else if (ch === '}') {
-          if (depth > 0) {
-            depth--;
-            out += ch;
-          }
-        } else {
-          out += ch;
-        }
+        if (ch === '/' && nx === '*') { out += '/*'; i++; inCmt = true; continue; }
+        if (ch === '"' || ch === "'") { inStr = ch; out += ch; continue; }
+        if (ch === '{') { depth++; out += ch; }
+        else if (ch === '}') { if (depth > 0) { depth--; out += ch; } }
+        else out += ch;
       }
-      if (depth > 0) out += '}'.repeat(depth);
-      return out;
+      return depth > 0 ? out + '}'.repeat(depth) : out;
     },
 
-    _stripCssImportant(cssText) {
-      const s = String(cssText || '');
-      let out = '';
-      let inStr = '';
-      let inComment = false;
-      for (let i = 0; i < s.length; i++) {
-        const ch = s[i];
-        const next = s[i + 1];
-        if (inComment) {
-          out += ch;
-          if (ch === '*' && next === '/') {
-            out += next;
-            i++;
-            inComment = false;
-          }
-          continue;
-        }
-        if (inStr) {
-          if (ch === '\n' || ch === '\r') {
-            inStr = '';
-            out += ch;
-            continue;
-          }
-          out += ch;
-          if (ch === '\\') {
-            if (next === '\r' && s[i + 2] === '\n') {
-              out += '\r\n';
-              i += 2;
-            } else if (next !== undefined) {
-              out += next;
-              i++;
-            }
-          } else if (ch === inStr) {
-            inStr = '';
-          }
-          continue;
-        }
-        if (ch === '/' && next === '*') {
-          out += '/*';
-          i++;
-          inComment = true;
-          continue;
-        }
-        if (ch === '"' || ch === "'") {
-          inStr = ch;
-          out += ch;
-          continue;
-        }
-        if (ch === '!') {
-          let j = i + 1;
-          while (j < s.length && (s[j] === ' ' || s[j] === '\t' || s[j] === '\r' || s[j] === '\n' || s[j] === '\f')) {
-            j++;
-          }
-          if (s.slice(j, j + 9).toLowerCase() === 'important') {
-            const after = s[j + 9];
-            if (!after || !/[a-zA-Z0-9_-]/.test(after)) {
-              out = out.replace(/[ \t\r\n\f]+$/, '');
-              i = j + 8;
-              continue;
-            }
-          }
-        }
-        out += ch;
-      }
-      return out;
+    stripRemoteCssResources(cssText) {
+      if (!cssText || typeof cssText !== 'string') return '';
+      return compileAuthorCss(cssText, {
+        stripRemote: true,
+        stripImportant: false,
+        hoist: false,
+        keepComments: true,
+        mapRootSelectors: false
+      }).body;
     },
 
     sanitizeAuthorCss(cssText) {
-      if (!cssText) return '';
-      const noMeta = String(cssText)
-        .replace(/@charset\s+[^;]+;/gi, '')
-        .replace(/<!\[CDATA\[|\]\]>/g, '');
-      const cleaned = this.balanceCssBraces(this._stripCssImportant(noMeta));
-      return this.stripRemoteCssResources(cleaned);
+      if (!cssText || typeof cssText !== 'string') return '';
+      return compileAuthorCss(cssText, {
+        stripRemote: true,
+        stripImportant: true,
+        hoist: false,
+        mapRootSelectors: false
+      }).body;
     },
 
-    _mapTopLevelRootSelectors(selectorText, rootSelector = '.epub-chapter') {
-      const target = rootSelector || '.epub-chapter';
-      const s = String(selectorText || '');
-      if (!s.trim()) return s;
+    compileAuthorCss,
 
-      const splitTopLevelCommas = (input) => {
-        const items = [];
-        let start = 0;
-        let inStr = '';
-        let inCmt = false;
-        let bDepth = 0;
-        let pDepth = 0;
-        for (let i = 0; i < input.length; i++) {
-          const ch = input[i];
-          const nx = input[i + 1];
-          if (inCmt) {
-            if (ch === '*' && nx === '/') { inCmt = false; i++; }
-            continue;
-          }
-          if (inStr) {
-            if (ch === '\\' && i + 1 < input.length) { i++; continue; }
-            if (ch === inStr) inStr = '';
-            continue;
-          }
-          if (ch === '/' && nx === '*') { inCmt = true; i++; continue; }
-          if (ch === '"' || ch === "'") { inStr = ch; continue; }
-          if (ch === '[') bDepth++;
-          else if (ch === ']' && bDepth > 0) bDepth--;
-          else if (ch === '(') pDepth++;
-          else if (ch === ')' && pDepth > 0) pDepth--;
-          else if (ch === ',' && bDepth === 0 && pDepth === 0) {
-            items.push(input.slice(start, i));
-            start = i + 1;
-          }
-        }
-        items.push(input.slice(start));
-        return items;
-      };
-
-      const isIdentChar = (c) => Boolean(c) && /[a-zA-Z0-9_-]/.test(c);
-
-      const mapSingleSelector = (rawSel) => {
-        let clean = '';
-        let inStr = '';
-        for (let i = 0; i < rawSel.length; i++) {
-          const ch = rawSel[i];
-          const nx = rawSel[i + 1];
-          if (inStr) {
-            clean += ch;
-            if (ch === '\\' && i + 1 < rawSel.length) clean += rawSel[++i];
-            else if (ch === inStr) inStr = '';
-            continue;
-          }
-          if (ch === '/' && nx === '*') {
-            i += 2;
-            while (i < rawSel.length && !(rawSel[i] === '*' && rawSel[i + 1] === '/')) i++;
-            i++;
-            continue;
-          }
-          if (ch === '"' || ch === "'") { inStr = ch; clean += ch; continue; }
-          clean += ch;
-        }
-
-        let withFunctional = '';
-        inStr = '';
-        for (let i = 0; i < clean.length; i++) {
-          const ch = clean[i];
-          if (inStr) {
-            withFunctional += ch;
-            if (ch === '\\' && i + 1 < clean.length) withFunctional += clean[++i];
-            else if (ch === inStr) inStr = '';
-            continue;
-          }
-          if (ch === '"' || ch === "'") { inStr = ch; withFunctional += ch; continue; }
-          if (ch === ':') {
-            const sub = clean.slice(i);
-            const fnMatch = /^:(is|where)\(/i.exec(sub);
-            if (fnMatch) {
-              const fnPrefix = fnMatch[0];
-              let j = i + fnPrefix.length;
-              let depth = 1;
-              let q = '';
-              while (j < clean.length && depth > 0) {
-                const c = clean[j];
-                if (q) {
-                  if (c === '\\' && j + 1 < clean.length) { j += 2; continue; }
-                  if (c === q) q = '';
-                } else if (c === '"' || c === "'") {
-                  q = c;
-                } else if (c === '(') {
-                  depth++;
-                } else if (c === ')') {
-                  depth--;
-                  if (depth === 0) break;
-                }
-                j++;
-              }
-              const inner = clean.slice(i + fnPrefix.length, j);
-              const mappedInner = this._mapTopLevelRootSelectors(inner, target);
-              withFunctional += fnPrefix + mappedInner + (j < clean.length ? ')' : '');
-              i = j;
-              continue;
-            }
-          }
-          withFunctional += ch;
-        }
-
-        const tokens = [];
-        let cur = '';
-        inStr = '';
-        let bDepth = 0;
-        let pDepth = 0;
-        const flushCompound = () => {
-          if (cur) { tokens.push({ type: 'compound', text: cur }); cur = ''; }
-        };
-        const trimmed = withFunctional.trim();
-        for (let i = 0; i < trimmed.length; i++) {
-          const ch = trimmed[i];
-          if (inStr) {
-            cur += ch;
-            if (ch === '\\' && i + 1 < trimmed.length) cur += trimmed[++i];
-            else if (ch === inStr) inStr = '';
-            continue;
-          }
-          if (ch === '"' || ch === "'") { inStr = ch; cur += ch; continue; }
-          if (ch === '[') { bDepth++; cur += ch; continue; }
-          if (ch === ']' && bDepth > 0) { bDepth--; cur += ch; continue; }
-          if (ch === '(') { pDepth++; cur += ch; continue; }
-          if (ch === ')' && pDepth > 0) { pDepth--; cur += ch; continue; }
-          if (bDepth === 0 && pDepth === 0 && (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '>' || ch === '+' || ch === '~')) {
-            flushCompound();
-            let comb = '';
-            while (i < trimmed.length && (trimmed[i] === ' ' || trimmed[i] === '\t' || trimmed[i] === '\n' || trimmed[i] === '\r' || trimmed[i] === '>' || trimmed[i] === '+' || trimmed[i] === '~')) {
-              comb += trimmed[i++];
-            }
-            i--;
-            const normalizedComb = /[>+~]/.test(comb)
-              ? ` ${comb.trim()} `
-              : ' ';
-            tokens.push({ type: 'comb', text: normalizedComb });
-            continue;
-          }
-          cur += ch;
-        }
-        flushCompound();
-
-        const parseRootCompound = (compound) => {
-          const lower = compound.toLowerCase();
-          if (lower.startsWith(':root') && !isIdentChar(compound[5])) {
-            return { kind: 'root', rest: compound.slice(5) };
-          }
-          if (lower.startsWith('html') && !isIdentChar(compound[4])) {
-            return { kind: 'html', rest: compound.slice(4) };
-          }
-          if (lower.startsWith('body') && !isIdentChar(compound[4])) {
-            return { kind: 'body', rest: compound.slice(4) };
-          }
-          let out = '';
-          let q = '';
-          let bd = 0;
-          let pd = 0;
-          let replaced = false;
-          for (let i = 0; i < compound.length; i++) {
-            const c = compound[i];
-            if (q) {
-              out += c;
-              if (c === '\\' && i + 1 < compound.length) out += compound[++i];
-              else if (c === q) q = '';
-              continue;
-            }
-            if (c === '"' || c === "'") { q = c; out += c; continue; }
-            if (c === '[') { bd++; out += c; continue; }
-            if (c === ']' && bd > 0) { bd--; out += c; continue; }
-            if (c === '(') { pd++; out += c; continue; }
-            if (c === ')' && pd > 0) { pd--; out += c; continue; }
-            if (bd === 0 && pd === 0 && c === ':' && compound.slice(i, i + 5).toLowerCase() === ':root' && !isIdentChar(compound[i + 5])) {
-              out += target;
-              i += 4;
-              replaced = true;
-              continue;
-            }
-            out += c;
-          }
-          return replaced ? { kind: 'replaced', text: out } : null;
-        };
-
-        const outTokens = [];
-        for (let idx = 0; idx < tokens.length; idx++) {
-          const tk = tokens[idx];
-          if (tk.type !== 'compound') {
-            outTokens.push(tk.text);
-            continue;
-          }
-          const parsed = parseRootCompound(tk.text);
-          if (!parsed) {
-            outTokens.push(tk.text);
-            continue;
-          }
-          if (parsed.kind === 'replaced') {
-            outTokens.push(parsed.text);
-            continue;
-          }
-          let mergedRest = parsed.rest;
-          let curKind = parsed.kind;
-          while ((curKind === 'root' || curKind === 'html') && idx + 2 < tokens.length) {
-            const combTk = tokens[idx + 1];
-            const nextTk = tokens[idx + 2];
-            if (combTk.type !== 'comb' || nextTk.type !== 'compound') break;
-            const trimmedComb = combTk.text.trim();
-            if (trimmedComb !== '' && trimmedComb !== '>') break;
-            const nextParsed = parseRootCompound(nextTk.text);
-            if (!nextParsed) break;
-            if ((curKind === 'root' && (nextParsed.kind === 'html' || nextParsed.kind === 'body')) ||
-                (curKind === 'html' && nextParsed.kind === 'body')) {
-              mergedRest += nextParsed.rest;
-              curKind = nextParsed.kind;
-              idx += 2;
-              continue;
-            }
-            break;
-          }
-          outTokens.push(target + mergedRest);
-        }
-        return outTokens.join('');
-      };
-
-      const leadWs = /^\s*/.exec(s)?.[0] || '';
-      const trailWs = /\s*$/.exec(s)?.[0] || '';
-      const parts = splitTopLevelCommas(s);
-      const deduped = [];
-      const seen = new Set();
-      for (const p of parts) {
-        const mapped = mapSingleSelector(p);
-        if (!mapped) continue;
-        if (!seen.has(mapped)) {
-          seen.add(mapped);
-          deduped.push(mapped);
-        }
-      }
-      if (!deduped.length) return s;
-      return `${leadWs}${deduped.join(', ')}${trailWs}`;
-    },
-
-    /**
-     * 单遍词法 CSS 处理：跳过字符串/注释完成净化、括号配平、@namespace/@font-face/@keyframes 提层及顶层 html/body/:root 映射。
-     */
     processAuthorCss(cssText, options = {}) {
-      const sanitized = this.sanitizeAuthorCss(cssText);
-      if (!sanitized) return { namespaces: [], fontFaces: [], keyframes: [], body: '' };
-
-      const mapRootSelectors = options?.mapRootSelectors !== false;
-      const rootSelector = options?.rootSelector || '.epub-chapter';
-      const namespaces = [];
-      const fontFaces = [];
-      const keyframes = [];
-      const seenNamespaces = new Set();
-      const seenFontFaces = new Set();
-      const seenKeyframes = new Set();
-      const bodyParts = [];
-      const s = sanitized;
-      const len = s.length;
-      const blockStack = []; // 'at-rule-group' | 'at-leaf' | 'decl'
-      let i = 0;
-      let segStart = 0;
-      let inStr = '';
-      let inComment = false;
-
-      const skipBalancedBlock = (startIdx) => {
-        let j = startIdx;
-        let q = '';
-        let cmt = false;
-        let d = 0;
-        let sawBrace = false;
-        while (j < len) {
-          const c = s[j];
-          const nc = s[j + 1];
-          if (cmt) {
-            if (c === '*' && nc === '/') { cmt = false; j += 2; continue; }
-            j++;
-            continue;
-          }
-          if (q) {
-            if (c === '\\' && j + 1 < len) { j += 2; continue; }
-            if (c === q) q = '';
-            j++;
-            continue;
-          }
-          if (c === '/' && nc === '*') { cmt = true; j += 2; continue; }
-          if (c === '"' || c === "'") { q = c; j++; continue; }
-          if (c === '{') { d++; sawBrace = true; }
-          else if (c === '}') {
-            d--;
-            if (sawBrace && d === 0) { j++; break; }
-          }
-          j++;
-        }
-        return j;
-      };
-
-      const emitSelectorSegment = (rawSeg) => {
-        const trimmed = rawSeg.trim();
-        if (!trimmed) {
-          bodyParts.push(rawSeg);
-          return;
-        }
-        if (trimmed.startsWith('@')) {
-          bodyParts.push(rawSeg);
-          return;
-        }
-        const parentKind = blockStack.length > 0 ? blockStack[blockStack.length - 1] : 'at-rule-group';
-        if (mapRootSelectors && parentKind === 'at-rule-group') {
-          bodyParts.push(this._mapTopLevelRootSelectors(rawSeg, rootSelector));
-        } else {
-          bodyParts.push(rawSeg);
-        }
-      };
-
-      while (i < len) {
-        const ch = s[i];
-        const next = s[i + 1];
-        if (inComment) {
-          if (ch === '*' && next === '/') {
-            i += 2;
-            inComment = false;
-            continue;
-          }
-          i++;
-          continue;
-        }
-        if (inStr) {
-          if (ch === '\n' || ch === '\r') {
-            inStr = '';
-          } else if (ch === '\\') {
-            if (next === '\r' && s[i + 2] === '\n') i += 2;
-            else if (next !== undefined) i++;
-          } else if (ch === inStr) {
-            inStr = '';
-          }
-          i++;
-          continue;
-        }
-        if (ch === '/' && next === '*') {
-          inComment = true;
-          i += 2;
-          continue;
-        }
-        if (ch === '"' || ch === "'") {
-          inStr = ch;
-          i++;
-          continue;
-        }
-
-        const inRuleContainer = blockStack.length === 0 || blockStack[blockStack.length - 1] === 'at-rule-group';
-        if (inRuleContainer && ch === '@') {
-          const rest = s.slice(i);
-          if (blockStack.length === 0 && /^@namespace\b/i.test(rest)) {
-            bodyParts.push(s.slice(segStart, i));
-            let j = i;
-            let q = '';
-            while (j < len) {
-              const c = s[j];
-              if (q) {
-                if (c === '\\' && j + 1 < len) { j += 2; continue; }
-                if (c === q) q = '';
-              } else if (c === '"' || c === "'") {
-                q = c;
-              } else if (c === ';') {
-                j++;
-                break;
-              }
-              j++;
-            }
-            const rule = s.slice(i, j).trim();
-            if (rule && !seenNamespaces.has(rule)) {
-              seenNamespaces.add(rule);
-              namespaces.push(rule);
-            }
-            i = j;
-            segStart = i;
-            continue;
-          }
-          if (/^@font-face\b/i.test(rest)) {
-            bodyParts.push(s.slice(segStart, i));
-            const j = skipBalancedBlock(i);
-            const rule = s.slice(i, j).trim();
-            if (rule && !seenFontFaces.has(rule)) {
-              seenFontFaces.add(rule);
-              fontFaces.push(rule);
-            }
-            i = j;
-            segStart = i;
-            continue;
-          }
-          if (/^@(?:-webkit-)?keyframes\b/i.test(rest)) {
-            bodyParts.push(s.slice(segStart, i));
-            const j = skipBalancedBlock(i);
-            const rule = s.slice(i, j).trim();
-            if (rule && !seenKeyframes.has(rule)) {
-              seenKeyframes.add(rule);
-              keyframes.push(rule);
-            }
-            i = j;
-            segStart = i;
-            continue;
-          }
-        }
-
-        if (ch === '{') {
-          const prelude = s.slice(segStart, i);
-          const trimmedPrelude = prelude.trim().toLowerCase();
-          const isGroupAtRule = /^@(?:media|supports|layer|document|container|starting-style)\b/.test(trimmedPrelude);
-          if (isGroupAtRule) {
-            bodyParts.push(prelude, '{');
-            blockStack.push('at-rule-group');
-          } else {
-            emitSelectorSegment(prelude);
-            bodyParts.push('{');
-            blockStack.push(trimmedPrelude.startsWith('@') ? 'at-leaf' : 'decl');
-          }
-          segStart = i + 1;
-        } else if (ch === '}') {
-          bodyParts.push(s.slice(segStart, i), '}');
-          if (blockStack.length > 0) blockStack.pop();
-          segStart = i + 1;
-        }
-        i++;
-      }
-      if (segStart < len) {
-        bodyParts.push(s.slice(segStart));
-      }
-      return {
-        namespaces,
-        fontFaces,
-        keyframes,
-        body: bodyParts.join('').trim()
-      };
+      return compileAuthorCss(cssText, {
+        stripRemote: true,
+        stripImportant: true,
+        hoist: true,
+        mapRootSelectors: options?.mapRootSelectors !== false,
+        rootSelector: options?.rootSelector || '.epub-chapter',
+        emitBothRoots: Boolean(options?.emitBothRoots),
+        resolveUrl: options?.resolveUrl
+      });
     },
 
-    /**
-     * 统一 DOM 子树安全清洗入口（单一安全边界）。
-     * - profile='chapter'：用于沙箱 iframe 内正文（保留 MathML/SVG 排版，剥离脚本/逃逸标签、on*、ping、formaction、action、srcdoc、javascript:/svg+xml）
-     * - profile='footnote'（默认最严格）：用于宿主页注释弹窗（封禁全部媒体/表单/脚本/样式标签并替换为纯文本占位符，剥离全部元素属性）
-     */
     sanitizeSubtree(root, profile = 'footnote') {
       if (!root || typeof root.querySelectorAll !== 'function') return root;
       const getLocalTag = (el) => {
@@ -866,14 +734,9 @@
       };
 
       if (profile === 'chapter') {
-        const CHAPTER_BLOCKED = new Set([
-          'script', 'base', 'object', 'embed', 'iframe', 'frame', 'frameset',
-          'applet', 'portal', 'form', 'foreignobject',
-          'animate', 'set', 'animatetransform', 'animatemotion'
-        ]);
-        const cleanChapterElement = (el) => {
+        const cleanEl = (el) => {
           const local = getLocalTag(el);
-          if (CHAPTER_BLOCKED.has(local) || (local === 'meta' && typeof el.hasAttribute === 'function' && el.hasAttribute('http-equiv'))) {
+          if (CHAPTER_BLOCKED_TAGS.has(local) || (local === 'meta' && typeof el.hasAttribute === 'function' && el.hasAttribute('http-equiv'))) {
             el.remove();
             return false;
           }
@@ -896,32 +759,13 @@
           }
           return true;
         };
-        if (root.nodeType === 1) {
-          if (!cleanChapterElement(root)) return root;
-        }
-        for (const el of Array.from(root.querySelectorAll('*'))) {
-          cleanChapterElement(el);
-        }
+        if (root.nodeType === 1 && !cleanEl(root)) return root;
+        for (const el of Array.from(root.querySelectorAll('*'))) cleanEl(el);
         return root;
       }
 
-      const FOOTNOTE_MEDIA_PLACEHOLDERS = {
-        img: '[插图]',
-        picture: '[插图]',
-        svg: '[插图]',
-        math: '[公式]',
-        video: '[媒体]',
-        audio: '[媒体]'
-      };
-      const FOOTNOTE_BLOCKED_TAGS = new Set([
-        'script', 'style', 'template', 'iframe', 'frame', 'frameset', 'object', 'embed',
-        'applet', 'link', 'meta', 'base', 'form', 'input', 'button', 'textarea',
-        'select', 'option', 'img', 'picture', 'source', 'video', 'audio', 'track',
-        'svg', 'math', 'canvas', 'marquee', 'portal', 'foreignobject',
-        'title', 'xmp', 'noembed', 'noframes', 'plaintext', 'noscript'
-      ]);
       const removedBlocked = new Set();
-      const cleanFootnoteElement = (el) => {
+      const cleanFootnoteEl = (el) => {
         let anc = el.parentNode;
         while (anc && anc !== root) {
           if (removedBlocked.has(anc)) return;
@@ -935,21 +779,15 @@
           const textNode = placeholder && ownerDoc && typeof ownerDoc.createTextNode === 'function'
             ? ownerDoc.createTextNode(placeholder)
             : null;
-          if (textNode && typeof el.replaceWith === 'function') {
-            el.replaceWith(textNode);
-          } else if (textNode && el.parentNode && typeof el.parentNode.replaceChild === 'function') {
-            el.parentNode.replaceChild(textNode, el);
-          } else {
-            el.remove();
-          }
+          if (textNode && typeof el.replaceWith === 'function') el.replaceWith(textNode);
+          else if (textNode && el.parentNode && typeof el.parentNode.replaceChild === 'function') el.parentNode.replaceChild(textNode, el);
+          else el.remove();
           return;
         }
-        Array.from(el.attributes || []).forEach((attr) => {
-          el.removeAttribute(attr.name);
-        });
+        Array.from(el.attributes || []).forEach((attr) => el.removeAttribute(attr.name));
       };
-      if (root.nodeType === 1) cleanFootnoteElement(root);
-      Array.from(root.querySelectorAll('*')).forEach(cleanFootnoteElement);
+      if (root.nodeType === 1) cleanFootnoteEl(root);
+      Array.from(root.querySelectorAll('*')).forEach(cleanFootnoteEl);
       return root;
     }
   };

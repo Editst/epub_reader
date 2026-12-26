@@ -6,13 +6,19 @@
   'use strict';
 
   const QUOTE_CONTEXT_LEN = 32;
-  const SKIP_TEXT_ANCESTOR_TAGS = new Set(['head', 'script', 'style', 'noscript', 'template', 'rt', 'rp']);
+  const SKIP_TEXT_ANCESTOR_TAGS = new Set([
+    'head', 'script', 'style', 'noscript', 'template', 'rt', 'rp',
+    'base', 'object', 'embed', 'iframe', 'frame', 'frameset',
+    'applet', 'portal', 'form', 'foreignobject',
+    'animate', 'set', 'animatetransform', 'animatemotion'
+  ]);
 
   function shouldSkipElement(el) {
     if (!el || el.nodeType !== 1) return false;
     const rawTag = String(el.localName || el.tagName || '').toLowerCase();
     const tag = rawTag.includes(':') ? rawTag.split(':').pop() : rawTag;
     if (SKIP_TEXT_ANCESTOR_TAGS.has(tag)) return true;
+    if (tag === 'meta' && typeof el.hasAttribute === 'function' && el.hasAttribute('http-equiv')) return true;
     if (typeof el.hasAttribute === 'function' && el.hasAttribute('hidden')) return true;
     if (typeof el.getAttribute === 'function' && String(el.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return true;
     return false;

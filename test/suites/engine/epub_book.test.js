@@ -395,4 +395,83 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
       book.destroy();
     });
   });
+
+  test.it('v3.8 Wave 2 回归：probeImageDimensions 覆盖 PNG/GIF/WebP/JPEG；4MB 文本 LRU 与 @import supports() 语法', async () => {
+    // 1. PNG (320 x 240)
+    const png = Buffer.alloc(24);
+    Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]).copy(png, 0);
+    png.writeUInt32BE(320, 16);
+    png.writeUInt32BE(240, 20);
+    assert.deepEqual(EpubBook.probeImageDimensions(png, 'image/png'), { width: 320, height: 240 });
+
+    // 2. GIF89a (120 x 90)
+    const gif = Buffer.alloc(10);
+    gif.write('GIF89a', 0, 'ascii');
+    gif.writeUInt16LE(120, 6);
+    gif.writeUInt16LE(90, 8);
+    assert.deepEqual(EpubBook.probeImageDimensions(gif, 'image/gif'), { width: 120, height: 90 });
+
+    // 3. WebP VP8X (800 x 600)
+    const webpX = Buffer.alloc(30);
+    webpX.write('RIFF', 0, 'ascii');
+    webpX.write('WEBPVP8X', 8, 'ascii');
+    webpX[24] = (799) & 0xFF; webpX[25] = (799 >> 8) & 0xFF; webpX[26] = (799 >> 16) & 0xFF;
+    webpX[27] = (599) & 0xFF; webpX[28] = (599 >> 8) & 0xFF; webpX[29] = (599 >> 16) & 0xFF;
+    assert.deepEqual(EpubBook.probeImageDimensions(webpX, 'image/webp'), { width: 800, height: 600 });
+
+    // 4. JPEG SOF0 (1024 x 768)
+    const jpg = Buffer.from([
+      0xFF, 0xD8,
+      0xFF, 0xE0, 0x00, 0x06, 0x4A, 0x46, 0x49, 0x46,
+      0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x03, 0x00, 0x04, 0x00, 0x01, 0x01, 0x11, 0x00,
+      0xFF, 0xD9
+    ]);
+    assert.deepEqual(EpubBook.probeImageDimensions(jpg, 'image/jpeg'), { width: 1024, height: 768 });
+
+    // 5. @import supports(...) 无分号 EOF + 4MB sectionTextCache 命中零重复读取
+    const buf = buildBasicEpub({
+      id: 'wave2-book',
+      title: 'Wave2',
+      language: 'en',
+      chapters: [
+        { href: 'c0.xhtml', title: 'C0', xhtml: '<html><body><p>Hello Wave Two</p><script>alert(1)</script></body></html>' }
+      ],
+      extraFiles: [
+        { href: 'styles/a.css', data: '@import "b.css" supports(display: grid)' },
+        { href: 'styles/b.css', data: 'body p { margin: 4px; }' }
+      ]
+    });
+    await withPatchedGlobals({ DOMParser: MiniDOMParser }, async () => {
+      const origOpen = global.EpubZip.open;
+      let htmlReads = 0;
+      global.EpubZip.open = async (src) => {
+        const z = await origOpen(src);
+        const origRT = z.readText.bind(z);
+        z.readText = async (p) => {
+          if (String(p).endsWith('c0.xhtml')) htmlReads++;
+          return origRT(p);
+        };
+        return z;
+      };
+      let book;
+      try {
+        book = await EpubBook.open(new Uint8Array(buf));
+      } finally {
+        global.EpubZip.open = origOpen;
+      }
+      assert.equal(htmlReads, 0, '明确 en 语种冷开应跳过前 3 章竖排预扫');
+      const t1 = await book.getSectionPlainText(0);
+      assert.equal(t1, 'Hello Wave Two', '剥离 sanitizeSubtree 后仍应精准剪枝 <script> 保持纯文本恒等');
+      assert.equal(htmlReads, 1);
+      const t2 = await book.getSectionPlainText(0);
+      assert.equal(t2, t1);
+      assert.equal(htmlReads, 1, '二次 getSectionPlainText 应 0ms 命中 4MB LRU 缓存');
+
+      const cssRes = await book.getRewrittenCssResult('OEBPS/styles/a.css');
+      assert.ok(cssRes.css.includes('@supports (display: grid)'), `@import supports(...) 应包为 @supports 块，实际: ${cssRes.css}`);
+      assert.equal(cssRes.compiled, true);
+      assert.ok(cssRes.paginatedBody.includes('.epub-chapter p') && cssRes.scopedBody.includes(':scope p'));
+      book.destroy();
+    });
+  });
 });

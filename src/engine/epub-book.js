@@ -6,8 +6,95 @@
   'use strict';
 
   const SECTION_CACHE_LIMIT = 16;
-  const SCAN_FRAME_BUDGET_MS = 16;
-  const SKIP_TAGS = new Set(['head', 'script', 'style', 'noscript', 'template', 'rt', 'rp']);
+  const MAX_PLAIN_TEXT_CACHE_BYTES = 4 * 1024 * 1024;
+  const SCAN_FRAME_BUDGET_MS = 6;
+  const SKIP_TAGS = new Set([
+    'head', 'script', 'style', 'noscript', 'template', 'rt', 'rp',
+    'base', 'object', 'embed', 'iframe', 'frame', 'frameset',
+    'applet', 'portal', 'form', 'foreignobject',
+    'animate', 'set', 'animatetransform', 'animatemotion'
+  ]);
+  const PROBEABLE_IMAGE_RE = /^image\/(?:png|jpeg|jpg|gif|webp)$/i;
+  const HORIZONTAL_ONLY_LANG_RE = /^(?:en|fr|de|es|it|pt|ru|nl|pl|sv)\b/i;
+
+  /**
+   * 二进制头 O(1) 嗅探图片固有尺寸（PNG / GIF / WebP / JPEG，仅扫描前 64KB，< 5μs）。
+   * 返回 { width, height } 或 null。
+   */
+  function probeImageDimensions(bytes, mime = '') {
+    if (!bytes || bytes.byteLength < 10) return null;
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes.buffer, bytes.byteOffset || 0, bytes.byteLength);
+    const len = u8.length;
+
+    // PNG: 89 50 4E 47 0D 0A 1A 0A + IHDR at 16..24 (BE uint32)
+    if (len >= 24 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4E && u8[3] === 0x47 &&
+        u8[4] === 0x0D && u8[5] === 0x0A && u8[6] === 0x1A && u8[7] === 0x0A) {
+      const w = ((u8[16] << 24) | (u8[17] << 16) | (u8[18] << 8) | u8[19]) >>> 0;
+      const h = ((u8[20] << 24) | (u8[21] << 16) | (u8[22] << 8) | u8[23]) >>> 0;
+      return w > 0 && h > 0 ? { width: w, height: h } : null;
+    }
+
+    // GIF: GIF87a / GIF89a (LE uint16 at 6..10)
+    if (len >= 10 && u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38 &&
+        (u8[4] === 0x37 || u8[4] === 0x39) && u8[5] === 0x61) {
+      const w = u8[6] | (u8[7] << 8);
+      const h = u8[8] | (u8[9] << 8);
+      return w > 0 && h > 0 ? { width: w, height: h } : null;
+    }
+
+    // WebP: RIFF....WEBP
+    if (len >= 30 && u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46 &&
+        u8[8] === 0x57 && u8[9] === 0x45 && u8[10] === 0x42 && u8[11] === 0x50) {
+      const c0 = u8[12], c1 = u8[13], c2 = u8[14], c3 = u8[15];
+      // VP8X (extended): 24-bit LE width-1 at 24..26, height-1 at 27..29
+      if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x58) {
+        const w = (u8[24] | (u8[25] << 8) | (u8[26] << 16)) + 1;
+        const h = (u8[27] | (u8[28] << 8) | (u8[29] << 16)) + 1;
+        return w > 0 && h > 0 ? { width: w, height: h } : null;
+      }
+      // VP8  (lossy): keyframe 9D 01 2A at 23..25, 14-bit LE width/height at 26..29
+      if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x20 &&
+          u8[23] === 0x9D && u8[24] === 0x01 && u8[25] === 0x2A) {
+        const w = (u8[26] | (u8[27] << 8)) & 0x3FFF;
+        const h = (u8[28] | (u8[29] << 8)) & 0x3FFF;
+        return w > 0 && h > 0 ? { width: w, height: h } : null;
+      }
+      // VP8L (lossless): signature 0x2F at 20, 14-bit packed width-1 / height-1 at 21..24
+      if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x4C && u8[20] === 0x2F) {
+        const b0 = u8[21], b1 = u8[22], b2 = u8[23], b3 = u8[24];
+        const w = (b0 | ((b1 & 0x3F) << 8)) + 1;
+        const h = (((b1 & 0xC0) >> 6) | (b2 << 2) | ((b3 & 0x0F) << 10)) + 1;
+        return w > 0 && h > 0 ? { width: w, height: h } : null;
+      }
+    }
+
+    // JPEG: FF D8 -> 扫描段头命中 SOF0..SOF15 (排除 C4/C8/CC)
+    if (u8[0] === 0xFF && u8[1] === 0xD8 && (!mime || /jpeg|jpg/i.test(mime))) {
+      let p = 2;
+      const maxScan = Math.min(len, 65536);
+      while (p + 4 < maxScan) {
+        while (p < maxScan && u8[p] !== 0xFF) p++;
+        while (p < maxScan && u8[p] === 0xFF) p++;
+        if (p >= maxScan) break;
+        const marker = u8[p++];
+        if (marker === 0xD9 || marker === 0xDA) break; // EOI / SOS
+        if (marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue; // standalone
+        if (p + 2 > maxScan) break;
+        const segLen = (u8[p] << 8) | u8[p + 1];
+        if (segLen < 2 || p + segLen > maxScan) break;
+        if (marker >= 0xC0 && marker <= 0xCF && marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC) {
+          if (p + 7 <= maxScan) {
+            const h = (u8[p + 3] << 8) | u8[p + 4];
+            const w = (u8[p + 5] << 8) | u8[p + 6];
+            return w > 0 && h > 0 ? { width: w, height: h } : null;
+          }
+          break;
+        }
+        p += segLen;
+      }
+    }
+    return null;
+  }
 
   function _guessMime(path) {
     const ext = String(path || '').split('.').pop().toLowerCase();
@@ -82,8 +169,8 @@
   }
 
   /**
-   * 唯一同源正文提取：DOMParser + EpubSanitizer('chapter') + EpubAnchor.shouldSkipElement，
-   * 保证搜索/字数文本与渲染后 EpubAnchor.buildTextIndex(sectionEl).text 数学级恒等。
+   * 唯一同源正文提取：DOMParser + EpubAnchor.shouldSkipElement 元素层直接剪枝（免无用属性清洗），
+   * 在数学上与渲染后 EpubAnchor.buildTextIndex(sectionEl).text 100% 恒等。
    */
   function extractSectionPlainText(xhtml) {
     if (!xhtml || typeof xhtml !== 'string' || typeof DOMParser !== 'function') return '';
@@ -91,9 +178,6 @@
     let parsed = parser.parseFromString(xhtml, 'application/xhtml+xml');
     if (parsed.querySelector && parsed.querySelector('parsererror')) {
       parsed = parser.parseFromString(_expandHtmlFallback(xhtml), 'text/html');
-    }
-    if (typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.sanitizeSubtree === 'function') {
-      EpubSanitizer.sanitizeSubtree(parsed, 'chapter');
     }
     const root = parsed.body || parsed.documentElement;
     if (!root) return '';
@@ -103,9 +187,11 @@
         const rawTag = String(el.localName || el.tagName || '').toLowerCase();
         const tag = rawTag.includes(':') ? rawTag.split(':').pop() : rawTag;
         return SKIP_TAGS.has(tag) ||
+          (tag === 'meta' && typeof el.hasAttribute === 'function' && el.hasAttribute('http-equiv')) ||
           (typeof el.hasAttribute === 'function' && el.hasAttribute('hidden')) ||
           (typeof el.getAttribute === 'function' && String(el.getAttribute('aria-hidden') || '').toLowerCase() === 'true');
       };
+    if (shouldSkip(root)) return '';
     const out = [];
     const walk = (node) => {
       if (!node) return;
@@ -237,7 +323,11 @@
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
         if (now - lastYield >= SCAN_FRAME_BUDGET_MS) {
           lastYield = now;
-          await new Promise((r) => setTimeout(r, 0));
+          if (typeof scheduler !== 'undefined' && typeof scheduler.yield === 'function') {
+            await scheduler.yield();
+          } else {
+            await new Promise((r) => setTimeout(r, 0));
+          }
           if (isCancelled && isCancelled()) return;
         }
         results[i] = await worker(i);
@@ -250,6 +340,7 @@
 
   const EpubBook = {
     extractSectionPlainText,
+    probeImageDimensions,
 
     async open(source, cachedMeta = null) {
       const zip = await EpubZip.open(source);
@@ -491,6 +582,9 @@
 
       // 缓存与资源生命周期
       const sectionHtmlCache = new Map();
+      const sectionTextCache = new Map();
+      let sectionTextBytes = 0;
+      const rawCssPrefetchMap = new Map();
       const blobUrls = new Map();
       const blobUrlMeta = new Map();
       let blobAccessSeq = 0;
@@ -513,12 +607,39 @@
       const isHorizontalRtlLang = /^(?:ar|he|iw|fa|ur|ps|sd|yi)\b/i.test(String(language || '').trim());
       let writingMode = pageProgression === 'rtl' && !isHorizontalRtlLang ? 'vertical-rl' : 'horizontal-tb';
 
+      function _putSectionTextCache(s, text) {
+        if (destroyed || typeof text !== 'string') return;
+        const bytes = text.length * 2;
+        if (bytes > MAX_PLAIN_TEXT_CACHE_BYTES) return;
+        if (sectionTextCache.has(s)) {
+          sectionTextBytes -= sectionTextCache.get(s).length * 2;
+          sectionTextCache.delete(s);
+        }
+        while (sectionTextBytes + bytes > MAX_PLAIN_TEXT_CACHE_BYTES && sectionTextCache.size > 0) {
+          const oldestKey = sectionTextCache.keys().next().value;
+          const oldestVal = sectionTextCache.get(oldestKey);
+          sectionTextCache.delete(oldestKey);
+          sectionTextBytes -= (oldestVal ? oldestVal.length * 2 : 0);
+        }
+        sectionTextCache.set(s, text);
+        sectionTextBytes += bytes;
+      }
+
       async function getSectionPlainText(s) {
         if (destroyed || s < 0 || s >= spine.length) return '';
+        if (sectionTextCache.has(s)) {
+          const cached = sectionTextCache.get(s);
+          sectionTextCache.delete(s);
+          sectionTextCache.set(s, cached);
+          return cached;
+        }
         const rawHtml = sectionHtmlCache.has(s)
           ? sectionHtmlCache.get(s)
           : await zip.readText(spine[s].zipPath);
-        return extractSectionPlainText(rawHtml);
+        if (destroyed) return '';
+        const text = extractSectionPlainText(rawHtml);
+        _putSectionTextCache(s, text);
+        return text;
       }
 
       async function getSectionRawHtml(s) {
@@ -539,8 +660,8 @@
         return text;
       }
 
-      async function getAssetBlobUrl(zipPath, opts = null) {
-        if (destroyed || !zipPath) return '';
+      async function getAssetInfo(zipPath, opts = null) {
+        if (destroyed || !zipPath) return { url: '', width: 0, height: 0 };
         const shouldPin = Boolean(opts && opts.pinned);
         const norm = (typeof zip.resolveCanonicalPath === 'function' ? zip.resolveCanonicalPath(zipPath) : '') ||
           EpubZip.normalizePath(zipPath);
@@ -549,50 +670,95 @@
           if (meta) {
             meta.lastUsed = ++blobAccessSeq;
             if (shouldPin) meta.pinned = true;
+            return { url: meta.url, width: meta.width || 0, height: meta.height || 0 };
           }
-          return blobUrls.get(norm);
+          return { url: blobUrls.get(norm), width: 0, height: 0 };
         }
         if (pendingBlobUrls.has(norm)) {
-          const url = await pendingBlobUrls.get(norm);
+          const info = await pendingBlobUrls.get(norm);
           if (shouldPin) {
             const meta = blobUrlMeta.get(norm);
             if (meta) meta.pinned = true;
           }
-          return url;
+          return info || { url: '', width: 0, height: 0 };
         }
 
         const task = (async () => {
           const manifestMeta = manifestByZipPath.get(norm) || manifestByLower.get(norm.toLowerCase());
           const mime = manifestMeta?.mediaType || _guessMime(norm);
           const blob = await zip.readBlob(norm, mime);
-          if (!blob || destroyed) return '';
+          if (!blob || destroyed) return { url: '', width: 0, height: 0 };
           if (blobUrls.has(norm)) {
             const meta = blobUrlMeta.get(norm);
             if (meta) {
               meta.lastUsed = ++blobAccessSeq;
               if (shouldPin) meta.pinned = true;
+              return { url: meta.url, width: meta.width || 0, height: meta.height || 0 };
             }
-            return blobUrls.get(norm);
+            return { url: blobUrls.get(norm), width: 0, height: 0 };
           }
+
+          let dims = null;
+          if (PROBEABLE_IMAGE_RE.test(mime) && typeof blob.slice === 'function') {
+            try {
+              const isJpeg = /jpeg|jpg/i.test(mime);
+              const firstLen = Math.min(blob.size || 64, isJpeg ? 4096 : 64);
+              const probeSlice = blob.slice(0, firstLen);
+              if (typeof probeSlice.arrayBuffer === 'function') {
+                const headBuf = await probeSlice.arrayBuffer();
+                if (!destroyed) dims = probeImageDimensions(new Uint8Array(headBuf), mime);
+                if (!dims && !destroyed && isJpeg && (blob.size || 0) > firstLen) {
+                  const wideSlice = blob.slice(0, Math.min(blob.size, 65536));
+                  const wideBuf = await wideSlice.arrayBuffer();
+                  if (!destroyed) dims = probeImageDimensions(new Uint8Array(wideBuf), mime);
+                }
+              }
+            } catch (_probeErr) {
+              dims = null;
+            }
+          }
+
           const url = URL.createObjectURL(blob);
           if (destroyed) {
             try { URL.revokeObjectURL(url); } catch (err) { console.warn('[EpubBook] revokeObjectURL on destroyed failed:', err); }
-            return '';
+            return { url: '', width: 0, height: 0 };
           }
+          const width = dims ? dims.width : 0;
+          const height = dims ? dims.height : 0;
           blobUrls.set(norm, url);
           blobUrlMeta.set(norm, {
             url,
+            width,
+            height,
             bytes: Number.isFinite(blob.size) ? blob.size : 0,
             pinned: shouldPin || PINNED_ASSET_RE.test(norm) || /^font\//i.test(mime) || mime === 'text/css',
             lastUsed: ++blobAccessSeq
           });
-          return url;
+          return { url, width, height };
         })().finally(() => {
           if (pendingBlobUrls.get(norm) === task) pendingBlobUrls.delete(norm);
         });
 
         pendingBlobUrls.set(norm, task);
         return task;
+      }
+
+      async function getAssetBlobUrl(zipPath, opts = null) {
+        const info = await getAssetInfo(zipPath, opts);
+        return info ? info.url : '';
+      }
+
+      function _wrapImportConditions(condRaw, importedCss) {
+        const cond = String(condRaw || '').trim();
+        if (!cond || !importedCss) return importedCss;
+        const supMatch = /^supports\(\s*([\s\S]+?)\s*\)(?:\s+([\s\S]+))?$/i.exec(cond);
+        if (supMatch) {
+          const supExpr = supMatch[1].trim();
+          const restMedia = (supMatch[2] || '').trim();
+          const inner = restMedia ? `@media ${restMedia} {\n${importedCss}\n}` : importedCss;
+          return `@supports (${supExpr}) {\n${inner}\n}`;
+        }
+        return `@media ${cond} {\n${importedCss}\n}`;
       }
 
       async function rewriteCssText(cssText, basePath, seenSet = new Set(), collectedUrls = null) {
@@ -609,8 +775,8 @@
             : /^(?:(?:https?|ftp|wss?):|\/\/)/i.test(String(ref || '').trim())
         );
 
-        // 递归展开 @import（DFS 路径栈防环，保留合法菱形引用；分段单遍替换防同名错换；剥离远程 @import）
-        const importRe = /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)'"\s]+))\s*\)|"([^"]+)"|'([^']+)')\s*([^;]*);/gi;
+        // 递归展开 @import（支持无分号 EOF 与 supports(...) 语法包装；剥离远程 @import）
+        const importRe = /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)'"\s]+))\s*\)|"([^"]+)"|'([^']+)')\s*([^;]*)(?:;|$)/gi;
         const imports = [...result.matchAll(importRe)];
         if (imports.length > 0) {
           const parts = [];
@@ -636,14 +802,13 @@
               for (const u of importedRes.assetUrls) collectedUrls.add(u);
             }
             const importedCss = importedRes?.css || '';
-            const media = (m[6] || '').trim();
-            parts.push(media && importedCss ? `@media ${media} {\n${importedCss}\n}` : importedCss);
+            parts.push(_wrapImportConditions(m[6], importedCss));
           }
           parts.push(result.slice(cursor));
           result = parts.join('');
         }
 
-        // 改写 url(...)（分段单遍替换防同名相对路径错换；按 PINNED_ASSET_RE 仅 pin 字体/CSS，图片走 16MB LRU；未命中 ZIP 置 none）
+        // 改写 url(...)（按 PINNED_ASSET_RE 仅 pin 字体/CSS，图片走 16MB LRU；未命中 ZIP 置 none）
         const urlRe = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)'"\s]+))\s*\)/gi;
         const matches = [...result.matchAll(urlRe)];
         if (matches.length > 0) {
@@ -707,11 +872,32 @@
         activeSeen.add(norm);
 
         const run = (async () => {
-          const cssText = await zip.readText(norm);
+          let cssText;
+          if (rawCssPrefetchMap.has(norm)) {
+            cssText = rawCssPrefetchMap.get(norm);
+            rawCssPrefetchMap.delete(norm);
+          } else {
+            cssText = await zip.readText(norm);
+          }
           if (!cssText || destroyed) return { css: '', assetUrls: new Set() };
           const assetUrls = new Set();
           const css = await rewriteCssText(cssText, norm, activeSeen, assetUrls);
-          const entry = { css, assetUrls };
+          let compiled = null;
+          if (css && typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.compileAuthorCss === 'function') {
+            compiled = EpubSanitizer.compileAuthorCss(css, { emitBothRoots: true });
+          }
+          const entry = compiled
+            ? {
+              css,
+              assetUrls,
+              compiled: true,
+              namespaces: compiled.namespaces,
+              fontFaces: compiled.fontFaces,
+              keyframes: compiled.keyframes,
+              paginatedBody: compiled.paginatedBody,
+              scopedBody: compiled.scopedBody
+            }
+            : { css, assetUrls };
           if (!destroyed) rewrittenCssCache.set(norm, entry);
           return entry;
         })().finally(() => {
@@ -864,10 +1050,7 @@
             DECOMPRESS_CONCURRENCY,
             async (i) => {
               if (spine[i].linear === false) return 0;
-              const rawHtml = sectionHtmlCache.has(i)
-                ? sectionHtmlCache.get(i)
-                : await zip.readText(spine[i].zipPath);
-              const text = extractSectionPlainText(rawHtml);
+              const text = await getSectionPlainText(i);
               return typeof Utils !== 'undefined' && typeof Utils.countReadingUnits === 'function'
                 ? Utils.countReadingUnits(text)
                 : text.length;
@@ -896,10 +1079,12 @@
         return res;
       }
 
-      // 快速竖排检测：若已持久化 cachedMeta.writingMode 则 0ms 复用；否则仅扫 <head> 提取去重 CSS
+      // 快速竖排检测：若已持久化 cachedMeta.writingMode 或明确西文横排语种则 0ms 跳过预扫；
+      // 否则扫前 3 章 <head> 并将预读 CSS 缓存到 rawCssPrefetchMap 供首章免二次解压
+      const isHorizontalOnlyLang = direction !== 'rtl' && HORIZONTAL_ONLY_LANG_RE.test(String(language || '').trim());
       if (cachedMeta && (cachedMeta.writingMode === 'vertical-rl' || cachedMeta.writingMode === 'horizontal-tb')) {
         writingMode = cachedMeta.writingMode;
-      } else if (writingMode === 'horizontal-tb' && spine.length > 0) {
+      } else if (writingMode === 'horizontal-tb' && !isHorizontalOnlyLang && spine.length > 0) {
         const scanCount = Math.min(3, spine.length);
         const checkedCssPaths = new Set();
         for (let si = 0; si < scanCount && writingMode === 'horizontal-tb'; si++) {
@@ -929,6 +1114,11 @@
             if (!cssTarget || checkedCssPaths.has(cssTarget)) continue;
             checkedCssPaths.add(cssTarget);
             const cssSample = await zip.readText(cssTarget);
+            if (cssSample) {
+              const canonCss = (typeof zip.resolveCanonicalPath === 'function' ? zip.resolveCanonicalPath(cssTarget) : '') ||
+                EpubZip.normalizePath(cssTarget);
+              rawCssPrefetchMap.set(canonCss, cssSample);
+            }
             if (_hasRootVerticalWritingMode(cssSample)) {
               writingMode = 'vertical-rl';
               break;
@@ -958,6 +1148,7 @@
         getSectionRawHtml,
         getSectionPlainText,
         getAssetBlobUrl,
+        getAssetInfo,
         releaseChapterAssets(keepUrls = null, maxBytes = 16 * 1024 * 1024) {
           if (destroyed) return 0;
           const keepSet = keepUrls instanceof Set ? keepUrls : (Array.isArray(keepUrls) ? new Set(keepUrls) : null);
@@ -1022,7 +1213,10 @@
           blobUrlMeta.clear();
           rewrittenCssCache.clear();
           pendingCssMap.clear();
+          rawCssPrefetchMap.clear();
           sectionHtmlCache.clear();
+          sectionTextCache.clear();
+          sectionTextBytes = 0;
           zip.close();
         }
       };

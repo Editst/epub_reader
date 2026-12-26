@@ -571,13 +571,13 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
   test.it('翻页热路径单次 capturePageStart 去重、isAtChapterStart()、rewrittenCssSanitized 去重与跨章复用', async () => {
     const sb = createDomSandbox({ width: 768, height: 600 });
     let stripCalls = 0;
-    const origStrip = global.EpubSanitizer.stripRemoteCssResources;
+    const origProcess = global.EpubSanitizer.processAuthorCss;
     let captureCalls = 0;
     const origCapture = global.EpubAnchor.capturePageStart;
     await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
-      global.EpubSanitizer.stripRemoteCssResources = (css) => {
+      global.EpubSanitizer.processAuthorCss = (css, opts) => {
         stripCalls++;
-        return origStrip(css);
+        return origProcess.call(global.EpubSanitizer, css, opts);
       };
       global.EpubAnchor.capturePageStart = (...args) => {
         captureCalls++;
@@ -594,7 +594,8 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
         await renderer.display(0);
         assert.equal(renderer.isAtChapterStart(), false, '首章第 1 页无前章可回退，isAtChapterStart 应为 false');
         const ch0Img = sb.iframeDoc.querySelector('img');
-        assert.equal(ch0Img?.getAttribute('loading'), 'eager', '分页模式应将 img[loading="lazy"] 转为 eager');
+        assert.equal(ch0Img?.getAttribute('decoding'), 'async', '应统一为图片设置 decoding="async" 而不强改 loading="eager"');
+        assert.equal(ch0Img?.getAttribute('loading'), 'lazy', '分页模式不再强改 loading="eager"');
         assert.ok(stripCalls >= 1, '首章加载应经 EpubSanitizer 清洗 common.css');
 
         const stage = sb.iframeDoc.getElementById('epub-stage');
@@ -625,7 +626,7 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
 
         renderer.destroy();
       } finally {
-        global.EpubSanitizer.stripRemoteCssResources = origStrip;
+        global.EpubSanitizer.processAuthorCss = origProcess;
         global.EpubAnchor.capturePageStart = origCapture;
       }
     });
@@ -892,6 +893,48 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       renderer.setThemeVars({ bg: '#1a1a1a', color: '#d4d0c8', accent: '#ff6b81', theme: 'dark' });
       const darkUserCss = sb.iframeDoc.adoptedStyleSheets[2]?.text || '';
       assert.ok(darkUserCss.includes('.epub-chapter [style*="background"]'));
+      renderer.destroy();
+    });
+  });
+
+  test.it('v3.8 Wave 2 回归：getAssetInfo 注入固有宽高跳过图片等待；相同外部 CSS 跨章零 replaceSync；高亮按章 O(1) 索引', async () => {
+    const sb = createDomSandbox({ width: 800, height: 600 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const book = createFakeBook([
+        { href: 'ch0.xhtml', html: '<html><head><link rel="stylesheet" href="shared.css"/></head><body><p>Alpha</p><img src="pic.png"/></body></html>' },
+        { href: 'ch1.xhtml', html: '<html><head><link rel="stylesheet" href="shared.css"/></head><body><p>Beta</p></body></html>' }
+      ], { cssByPath: { 'OEBPS/shared.css': 'p { color: #333; }' } });
+      book.getAssetInfo = async (p) => (p.includes('pic.png') ? { url: 'blob:pic-1', width: 640, height: 480 } : { url: '', width: 0, height: 0 });
+
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+      let authorReplaceCalls = 0;
+      const authorSheet = sb.iframeDoc.adoptedStyleSheets[1];
+      const origReplace = authorSheet.replaceSync.bind(authorSheet);
+      authorSheet.replaceSync = (txt) => {
+        authorReplaceCalls++;
+        return origReplace(txt);
+      };
+
+      const t0 = Date.now();
+      await renderer.display({ spineIndex: 0, offset: 2 });
+      const elapsed = Date.now() - t0;
+      const img = sb.iframeDoc.querySelector('img');
+      assert.equal(img?.getAttribute('width'), '640');
+      assert.equal(img?.getAttribute('height'), '480');
+      assert.equal(img?.getAttribute('decoding'), 'async');
+      assert.ok(elapsed < 200, `已知尺寸图片应 0ms 跳过 400ms 等待，实际 ${elapsed}ms`);
+      const callsAfterCh0 = authorReplaceCalls;
+
+      await renderer.display({ spineIndex: 1 });
+      assert.equal(authorReplaceCalls, callsAfterCh0, '共享相同外部 CSS 且无内联样式时切章应通过 cssSignature 跳过 replaceSync');
+
+      // 注入 500 条其他章高亮 + 1 条当前章高亮，确认高亮精准挂载
+      const hls = Array.from({ length: 500 }, (_, i) => ({ id: `r:9:${i}:${i + 1}`, s: 9, o: i, e: i + 1, color: '#ffeb3b', text: 'x' }));
+      hls.push({ id: 'r:1:0:4', s: 1, o: 0, e: 4, color: '#a5d6a7', text: 'Beta' });
+      renderer.setHighlights(hls);
+      assert.equal(sb.win.CSS.highlights.get('hl-green')?.size, 1);
+      assert.equal(sb.win.CSS.highlights.has('hl-yellow'), false);
       renderer.destroy();
     });
   });

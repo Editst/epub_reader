@@ -156,6 +156,7 @@ function buildBasicEpub({
   id = 'fixture-basic-01',
   title = '测试书籍',
   author = 'Test Fixture',
+  language = 'zh-CN',
   extraMeta = '',
   extraManifest = '',
   extraSpine = '',
@@ -189,7 +190,7 @@ function buildBasicEpub({
     <dc:identifier id="bookid">${id}</dc:identifier>
     <dc:title>${title}</dc:title>
     <dc:creator>${author}</dc:creator>
-    <dc:language>zh-CN</dc:language>
+    <dc:language>${language}</dc:language>
     <meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>
     ${extraMeta}
   </metadata>
