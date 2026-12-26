@@ -30,6 +30,7 @@
 
   function createReaderPersistence({ state, ui, featureHooks = {} }) {
     const _hooks = featureHooks || {};
+    let _runtime = null;
     let _bookmarkStateSeq = 0;
     let _pendingPositionSave = null;
     let _lastTocBookId = '';
@@ -40,6 +41,16 @@
     let _lastStatsRefreshAt = 0;
     let _lastPersistedAnchor = '';
     let _lastPersistedPercent = null;
+    let _flushTokenSeq = 0;
+    const _inFlightFlushes = new Set();
+
+    function bindRuntime(runtime) {
+      _runtime = runtime || null;
+    }
+
+    function _nextFlushToken() {
+      return `${Date.now()}_p${++_flushTokenSeq}_${Math.random().toString(36).slice(2, 6)}`;
+    }
 
     function _resetTocCache() {
       _lastTocBookId = '';
@@ -704,9 +715,16 @@
         ? EpubStorage.savePendingFlushSync(bookId, { pos, readingSeconds, speedSample }, expectedEpoch)
         : null;
 
-      const bundlePayload = syncFlushToken
-        ? { pos, readingSeconds, speedSample, flushToken: syncFlushToken }
+      const hasDeltaPayload = readingSeconds > 0 || Boolean(speedSample);
+      const idempotentToken = syncFlushToken || (hasDeltaPayload ? _nextFlushToken() : null);
+      const bundlePayload = idempotentToken
+        ? { pos, readingSeconds, speedSample, flushToken: idempotentToken }
         : { pos, readingSeconds, speedSample };
+
+      const inFlightEntry = (!syncFlushToken && hasDeltaPayload)
+        ? { bookId, expectedEpoch, pos, readingSeconds, speedSample, flushToken: idempotentToken, rescuedToken: null }
+        : null;
+      if (inFlightEntry) _inFlightFlushes.add(inFlightEntry);
 
       let idbWritePromise;
       try {
@@ -716,6 +734,12 @@
       }
       const write = idbWritePromise
         .then((meta) => {
+          if (inFlightEntry) {
+            _inFlightFlushes.delete(inFlightEntry);
+            if (inFlightEntry.rescuedToken) {
+              EpubStorage.clearPendingFlushSync(bookId, inFlightEntry.rescuedToken);
+            }
+          }
           if (syncFlushToken) {
             EpubStorage.clearPendingFlushSync(bookId, syncFlushToken);
           }
@@ -738,8 +762,10 @@
           return meta;
         })
         .catch((e) => {
-          // 若已成功写入 localStorage syncFallback，不再把同一批时长/样本回滚进内存，避免后续刷盘 + 重放造成双倍累计
-          if (!syncFlushToken && bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined)) {
+          if (inFlightEntry) _inFlightFlushes.delete(inFlightEntry);
+          const hasWalBackup = Boolean(syncFlushToken || inFlightEntry?.rescuedToken);
+          // 若已成功写入 localStorage syncFallback（含 pagehide 抢救），不再把同一批时长/样本回滚进内存，避免后续刷盘 + 重放造成双倍累计
+          if (!hasWalBackup && bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined)) {
             if (readingSeconds > 0) {
               state.pendingReadingSeconds = _getPendingReadingSeconds() + readingSeconds;
             }
@@ -819,17 +845,23 @@
                 _lastPersistedPercent = meta.pos.percentage;
                 state.lastProgress = Math.min(1, Math.max(0, meta.pos.percentage / 100));
               }
-              const prevRestoring = state.isRestoringPosition;
-              state.isRestoringPosition = true;
-              Promise.resolve(state.renderer.display(remoteAnchor))
-                .catch((err) => {
+              if (_runtime && typeof _runtime.syncRemotePosition === 'function') {
+                Promise.resolve(_runtime.syncRemotePosition(remoteAnchor)).catch((err) => {
                   console.warn('[Persistence] sync remote pos on visible failed:', err);
-                })
-                .finally(() => {
-                  if (syncBookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined)) {
-                    state.isRestoringPosition = prevRestoring;
-                  }
                 });
+              } else {
+                const prevRestoring = state.isRestoringPosition;
+                state.isRestoringPosition = true;
+                Promise.resolve(state.renderer.display(remoteAnchor))
+                  .catch((err) => {
+                    console.warn('[Persistence] sync remote pos on visible failed:', err);
+                  })
+                  .finally(() => {
+                    if (syncBookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined)) {
+                      state.isRestoringPosition = prevRestoring;
+                    }
+                  });
+              }
             }
           }).catch((err) => {
             console.warn('[Persistence] visibility meta check failed:', err);
@@ -874,7 +906,34 @@
     function _onPageHide() {
       _stopReadingTimer(true);
       if (state.currentBookId && state.isBookLoaded) {
-        flushSessionBundle(undefined, { syncFallback: true });
+        // 若 visibilitychange(hidden) 刚发起的异步 IDB 刷盘仍在途，沿用同一幂等 flushToken 补写 WAL，
+        // 防止进程在 IDB 提交前被杀丢失时长/速度，同时保证 IDB 若成功提交时重放零双计。
+        let rescuedAnchor = '';
+        for (const entry of _inFlightFlushes) {
+          if (entry.bookId !== state.currentBookId || entry.rescuedToken) continue;
+          const tok = EpubStorage.savePendingFlushSync(
+            entry.bookId,
+            {
+              pos: entry.pos,
+              readingSeconds: entry.readingSeconds,
+              speedSample: entry.speedSample,
+              flushToken: entry.flushToken
+            },
+            entry.expectedEpoch
+          );
+          if (tok) {
+            entry.rescuedToken = tok;
+            if (entry.pos?.anchor) rescuedAnchor = entry.pos.anchor;
+          }
+        }
+        const hasPendingWork = _getPendingReadingSeconds() > 0 ||
+          _pendingSpeedSamples.length > 0 ||
+          Boolean(state.posTimer) ||
+          !rescuedAnchor ||
+          rescuedAnchor !== state.currentStableAnchor;
+        if (hasPendingWork) {
+          flushSessionBundle(undefined, { syncFallback: true });
+        }
       }
     }
 
@@ -973,6 +1032,7 @@
     }
 
     return {
+      bindRuntime,
       mount,
       unmount,
       onRelocated,

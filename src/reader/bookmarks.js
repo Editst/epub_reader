@@ -162,6 +162,33 @@
 
     _OFFSET_TOLERANCE_CHARS: 60,
 
+    _getLazyPageRange(bookmarks, targetSpine) {
+      if (targetSpine === null || !Array.isArray(bookmarks) || bookmarks.length === 0) return null;
+      if (!this.renderer || typeof this.renderer.getCurrentPageRange !== 'function') return null;
+      const hasSameSpineCandidate = bookmarks.some((b) => {
+        if (!b) return false;
+        if (Number.isInteger(b.s)) return b.s === targetSpine;
+        const parsed = b.id && typeof EpubAnchor !== 'undefined' ? EpubAnchor.parse(b.id) : null;
+        return parsed ? parsed.s === targetSpine : false;
+      });
+      if (!hasSameSpineCandidate) return null;
+      try {
+        const range = this.renderer.getCurrentPageRange();
+        if (
+          range &&
+          range.spineIndex === targetSpine &&
+          Number.isFinite(range.start) &&
+          Number.isFinite(range.end) &&
+          range.end >= range.start
+        ) {
+          return { start: range.start, end: range.end };
+        }
+      } catch (err) {
+        console.warn('[Bookmarks] getCurrentPageRange failed:', err);
+      }
+      return null;
+    },
+
     _findBookmarkIndex(bookmarks, anchor, chapterName, percent, spineIndex = null, pageRange = null) {
       if (anchor) {
         const exact = bookmarks.findIndex((b) => b.id === anchor);
@@ -209,7 +236,8 @@
             ? this._cachedBookmarks.slice()
             : ((await EpubStorage.getBookmarks(bookId)) || []).slice();
           if (bookId !== this.bookId) return;
-          const existing = this._findBookmarkIndex(base, anchor, chapterName, progressPercent, resolvedSpine);
+          const pageRange = this._getLazyPageRange(base, resolvedSpine);
+          const existing = this._findBookmarkIndex(base, anchor, chapterName, progressPercent, resolvedSpine, pageRange);
           if (existing >= 0) {
             const targetId = base[existing].id;
             const ok = await EpubStorage.deleteBookmark(bookId, targetId, epoch);
@@ -242,15 +270,19 @@
       const bookId = this.bookId;
       if (!bookId || (!anchor && !Number.isFinite(progress))) return false;
       const progressPercent = Number.isFinite(progress) ? Math.round(progress * 1000) / 10 : null;
+      const parsed = anchor && typeof EpubAnchor !== 'undefined' ? EpubAnchor.parse(anchor) : null;
+      const resolvedSpine = Number.isInteger(spineIndex) ? spineIndex : (parsed ? parsed.s : null);
       try {
         if (this._cachedBookmarks !== null && this._cachedBookId === bookId) {
-          return this._findBookmarkIndex(this._cachedBookmarks, anchor, chapterName, progressPercent, spineIndex) >= 0;
+          const pageRange = this._getLazyPageRange(this._cachedBookmarks, resolvedSpine);
+          return this._findBookmarkIndex(this._cachedBookmarks, anchor, chapterName, progressPercent, resolvedSpine, pageRange) >= 0;
         }
         const bookmarks = await EpubStorage.getBookmarks(bookId);
         if (bookId !== this.bookId || !Array.isArray(bookmarks)) return false;
         this._cachedBookId = bookId;
         this._cachedBookmarks = bookmarks.slice();
-        return this._findBookmarkIndex(bookmarks, anchor, chapterName, progressPercent, spineIndex) >= 0;
+        const pageRange = this._getLazyPageRange(bookmarks, resolvedSpine);
+        return this._findBookmarkIndex(bookmarks, anchor, chapterName, progressPercent, resolvedSpine, pageRange) >= 0;
       } catch (err) {
         console.warn('[Bookmarks] isBookmarked error:', bookId, anchor, err);
         return false;

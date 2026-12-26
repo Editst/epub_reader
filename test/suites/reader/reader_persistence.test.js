@@ -575,6 +575,13 @@ test.describe('ReaderPersistence', () => {
       assert.equal(state.pendingReadingSeconds, 8);
 
       // 切回聚焦再读 3s，随后 1s 内连续触发 visibilitychange(hidden) + pagehide
+      let resolveHiddenFlush;
+      EpubStorage.flushSessionBundle = (_id, b) => {
+        bundles.push(b);
+        return new Promise((resolve) => {
+          resolveHiddenFlush = () => resolve({ time: state.activeReadingSeconds });
+        });
+      };
       focused = true;
       mockWin.dispatchEvent('focus');
       await new Promise((r) => setImmediate(r));
@@ -584,11 +591,22 @@ test.describe('ReaderPersistence', () => {
       assert.equal(syncCalls.length, 0, 'visibilitychange(hidden) 不应写 localStorage WAL');
       assert.equal(bundles.length, 1);
       assert.equal(bundles[0].readingSeconds, 11);
+      assert.ok(bundles[0].flushToken, 'visibilitychange 异步刷盘应携带幂等 flushToken');
 
+      // 情形 A：IDB 尚未提交时紧跟 pagehide，必须沿用同一幂等 flushToken 抢救在途 11s 进 WAL，防止进程被杀丢时长
       fakeNow += 200;
       mockWin.dispatchEvent('pagehide');
       assert.equal(syncCalls.length, 1, '1s 内紧跟的 pagehide 不得被节流吞掉，必须写入 WAL');
-      assert.equal(syncCalls[0].b.readingSeconds, 0, 'visibilitychange 已排空秒数，pagehide WAL 不得双倍计秒');
+      assert.equal(syncCalls[0].b.readingSeconds, 11, '在途 IDB 未落盘时 pagehide WAL 必须抢救 11s');
+      assert.equal(syncCalls[0].b.flushToken, bundles[0].flushToken, '抢救 WAL 必须复用同一幂等 flushToken 防重放双计');
+
+      // 在途 IDB 提交后，再次 pagehide 不得重复写秒数
+      resolveHiddenFlush();
+      await new Promise((r) => setImmediate(r));
+      state.currentStableAnchor = 'p:2:20';
+      mockWin.dispatchEvent('pagehide');
+      assert.equal(syncCalls.length, 2);
+      assert.equal(syncCalls[1].b.readingSeconds, 0, '在途 IDB 已提交后，后续 pagehide WAL 不得双倍计秒');
       persistence.unmount();
     } finally {
       Date.now = origNow;
@@ -1137,6 +1155,18 @@ test.describe('ReaderPersistence', () => {
       assert.deepEqual(displays, ['p:0:500']);
       assert.equal(restoringDuringDisplay, true, '跨端同步跳转期间必须开启 isRestoringPosition 防循环回写');
       assert.equal(state.isRestoringPosition, false);
+
+      // 绑定 runtime 后，切回可见同步远端位置必须走 runtime.syncRemotePosition 串行护栏而非直调 renderer.display
+      const syncViaRuntime = [];
+      persistence.bindRuntime({
+        syncRemotePosition: async (anchor) => { syncViaRuntime.push(anchor); return true; }
+      });
+      EpubStorage.getBookMeta = async () => ({ pos: { anchor: 'p:0:720', percentage: 72, observedAt: 8000 } });
+      document.dispatchEvent('visibilitychange');
+      await new Promise((r) => setImmediate(r));
+      assert.deepEqual(syncViaRuntime, ['p:0:720'], '绑定 runtime 后应走 syncRemotePosition 串行护栏');
+      assert.deepEqual(displays, ['p:0:500'], '绑定 runtime 后不得绕过 navLock 直调 renderer.display');
+
       persistence.unmount();
     } finally {
       Date.now = origNow;

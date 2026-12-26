@@ -861,4 +861,91 @@ test.describe('ReaderRuntime', () => {
     assert.equal(await navP, true);
     assert.deepEqual(order, ['resize:done', 'display:c1.xhtml']);
   });
+
+  test.it('跳转历史栈：navigateTo / displayPercentage 入栈、goBack/goForward 往返、2s 突发合并、切书清栈与 syncRemotePosition 串行不入栈', async () => {
+    let fakeNow = 10_000;
+    const origNow = Date.now;
+    Date.now = () => fakeNow;
+    try {
+      const historyStates = [];
+      let curLoc = { anchor: 'p:0:100', spineIndex: 0, offset: 100, percentage: 10 };
+      const renderer = createFakeRenderer({
+        onDisplay(t) {
+          if (typeof t === 'string' && t.startsWith('p:')) {
+            const parts = t.split(':');
+            curLoc = { anchor: t, spineIndex: Number(parts[1]), offset: Number(parts[2]), percentage: 20 };
+          } else if (t && typeof t === 'object' && Number.isInteger(t.spineIndex)) {
+            const off = Math.round((t.ratio || 0) * 1000);
+            curLoc = { anchor: `p:${t.spineIndex}:${off}`, spineIndex: t.spineIndex, offset: off, percentage: 80 };
+          } else if (t === 'c2.xhtml') {
+            curLoc = { anchor: 'p:2:0', spineIndex: 2, offset: 0, percentage: 60 };
+          } else if (t === 'c3.xhtml') {
+            curLoc = { anchor: 'p:3:0', spineIndex: 3, offset: 0, percentage: 90 };
+          }
+        }
+      });
+      renderer.getCurrentLocation = () => curLoc;
+      global.EpubBook = {
+        async open() {
+          return {
+            metadata: { title: 'HistoryBook' },
+            spine: [
+              { index: 0, zipPath: 'c0.xhtml' },
+              { index: 1, zipPath: 'c1.xhtml' },
+              { index: 2, zipPath: 'c2.xhtml' },
+              { index: 3, zipPath: 'c3.xhtml' }
+            ],
+            anchorFromProgress: () => ({ s: 3, ratio: 0.5 }),
+            async getCoverBlob() { return null; },
+            destroy() {}
+          };
+        }
+      };
+      global.EpubRenderer = { create() { return renderer; } };
+
+      const { state, runtime, ui } = createHarness();
+      ui.updateHistoryButtons = (hs) => historyStates.push(hs);
+      await runtime.openBook(new Uint8Array([1]), 'b-hist', 'hist.epub');
+      assert.deepEqual(runtime.getHistoryState(), { canGoBack: false, canGoForward: false });
+
+      // 跳转到 c2 -> 记录原点 p:0:100
+      await runtime.navigateTo('c2.xhtml');
+      assert.equal(curLoc.anchor, 'p:2:0');
+      assert.deepEqual(runtime.getHistoryState(), { canGoBack: true, canGoForward: false });
+
+      // 500ms 内连续再跳到 c3（突发预览）-> 合并突发，栈顶仍保留原阅读位 p:0:100
+      fakeNow += 500;
+      await runtime.navigateTo('c3.xhtml');
+      assert.equal(curLoc.anchor, 'p:3:0');
+      await runtime.goBack();
+      assert.equal(curLoc.anchor, 'p:0:100', '突发预览跳转后一次返回应直达原阅读位');
+      assert.deepEqual(runtime.getHistoryState(), { canGoBack: false, canGoForward: true });
+
+      // 前进回到 c3
+      await runtime.goForward();
+      assert.equal(curLoc.anchor, 'p:3:0');
+      assert.deepEqual(runtime.getHistoryState(), { canGoBack: true, canGoForward: false });
+
+      // 停留 > 2s 后拖进度条跳转，记录新站点并截断 forwardStack
+      fakeNow += 5000;
+      await runtime.displayPercentage(80);
+      assert.equal(curLoc.anchor, 'p:3:500');
+      await runtime.goBack();
+      assert.equal(curLoc.anchor, 'p:3:0');
+
+      // syncRemotePosition 走串行护栏，执行期间 isRestoringPosition=true 且不污染历史栈
+      const beforeSyncHist = runtime.getHistoryState();
+      await runtime.syncRemotePosition('p:1:250');
+      assert.equal(curLoc.anchor, 'p:1:250');
+      assert.equal(state.isRestoringPosition, false);
+      assert.deepEqual(runtime.getHistoryState(), beforeSyncHist, '跨端同步位置不得写入跳转历史栈');
+
+      // 删书/卸载清空历史栈
+      runtime.discardDeletedBook('b-hist');
+      assert.deepEqual(runtime.getHistoryState(), { canGoBack: false, canGoForward: false });
+      assert.ok(historyStates.length > 0 && historyStates.at(-1).canGoBack === false);
+    } finally {
+      Date.now = origNow;
+    }
+  });
 });

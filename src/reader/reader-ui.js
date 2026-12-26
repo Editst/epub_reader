@@ -74,6 +74,8 @@
       chapterTitleEl:     document.getElementById('chapter-title'),
       btnPrev:            document.getElementById('btn-prev'),
       btnNext:            document.getElementById('btn-next'),
+      btnNavBack:         document.getElementById('btn-nav-back'),
+      btnNavForward:      document.getElementById('btn-nav-forward'),
       progressSlider:     document.getElementById('progress-slider'),
       progressCurrent:    document.getElementById('progress-current'),
       progressLocation:   document.getElementById('progress-location'),
@@ -171,6 +173,11 @@
         btn.classList.toggle('active', isBookmarked);
         btn.title = isBookmarked ? '移除书签 (B)' : '添加书签 (B)';
       }
+    }
+
+    function updateHistoryButtons({ canGoBack = false, canGoForward = false } = {}) {
+      if (dom.btnNavBack) dom.btnNavBack.disabled = !canGoBack;
+      if (dom.btnNavForward) dom.btnNavForward.disabled = !canGoForward;
     }
 
     /**
@@ -535,7 +542,21 @@
         if (e.key === 'Escape') (e.target?.blur ? e.target : active)?.blur();
         return;
       }
-      if (e.altKey) return;
+      if (e.altKey) {
+        if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !e.repeat && runtime) {
+          const altKey = String(e.key || '').toLowerCase();
+          if (altKey === 'arrowleft') {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            runtime.goBack?.();
+          } else if (altKey === 'arrowright') {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            runtime.goForward?.();
+          }
+        }
+        return;
+      }
       const key = e.key;
       const keyLower = String(key || '').toLowerCase();
       const isRtlTurn = state.book?.metadata?.writingMode === 'vertical-rl' ||
@@ -677,6 +698,8 @@
     function bindNavigation() {
       _listen(dom.btnPrev, 'click', () => _runtime && _runtime.prev());
       _listen(dom.btnNext, 'click', () => _runtime && _runtime.next());
+      _listen(dom.btnNavBack, 'click', () => _runtime && _runtime.goBack?.());
+      _listen(dom.btnNavForward, 'click', () => _runtime && _runtime.goForward?.());
 
       _listen(dom.readerMain, 'wheel', (e) => _handleWheelNav(e), { passive: false });
 
@@ -1045,14 +1068,7 @@
     }
 
     function unmount() {
-      if (_resizeTimer !== null) {
-        _clearTimer(_resizeTimer);
-        _resizeTimer = null;
-      }
-      if (_typographyDebounceTimer !== null) {
-        _clearTimer(_typographyDebounceTimer);
-        _typographyDebounceTimer = null;
-      }
+      cancelReflow();
       while (_cleanups.length > 0) {
         const off = _cleanups.pop();
         off();
@@ -1068,7 +1084,6 @@
         _syncUnsubscribe();
         _syncUnsubscribe = null;
       }
-      state.isResizing = false;
     }
 
     return {
@@ -1083,6 +1098,7 @@
       setReaderDimmed,
       updateChapterTitle,
       updateBookmarkButtonState,
+      updateHistoryButtons,
       updateReadingStatsText,
       updateProgressLocation,
       showLoading,

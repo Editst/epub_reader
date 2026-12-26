@@ -4,6 +4,18 @@
 
 ---
 
+## [3.8.1] - 2026-12-27
+
+### Added — 阅读跳转历史栈与惰性页级书签匹配
+- **阅读跳转历史栈 (`src/reader/reader-runtime.js`, `src/reader/reader-ui.js`, `src/reader/reader.html`, `src/reader/reader.css`)**：在 `ReaderRuntime` 内建 50 步 `backStack`/`forwardStack`（支持 `goBack()`、`goForward()`、`getHistoryState()`、2 秒突发跳转自动合并防刷栈、切书/删书清栈与顺序翻页不污染栈）；工具栏新增 `#btn-nav-back` / `#btn-nav-forward` 按钮并接入 `Alt+←` / `Alt+→` 快捷键。
+- **书签惰性 `pageRange` 精确匹配闭环 (`src/engine/epub-anchor.js`, `src/engine/epub-renderer.js`, `src/reader/bookmarks.js`)**：新增 `EpubAnchor.capturePageEnd()` 与 `EpubRenderer.getCurrentPageRange()`（末页 O(1) 直取 `totalLength`）；`Bookmarks` 在 `isBookmarked` / `toggle` 中仅当同章存在书签候选时惰性查询当前页起止偏移，实现同页精准高亮与切换的同时对无书签章节保持 0 DOM 开销。
+
+### Fixed — 关页 WAL 在途抢救、滚动防双倍跳章、起角锚定与并发护栏加固
+- **关页 WAL 在途时长/速度抢救 (`src/utils/storage.js`, `src/reader/reader-persistence.js`)**：`savePendingFlushSync` 支持复用调用方传入的幂等 `flushToken`；`visibilitychange(hidden)` 保持普通切页 0 WAL 写入，同时追踪在途异步 IDB 刷盘，若 `pagehide` 在提交前到达则沿用同一 `flushToken` 将在途阅读秒数与速度样本补写入 WAL（IDB 提交后自动清理，重放零双倍计秒），彻底堵住直接关闭标签丢时长/速度隐患。
+- **滚动前章防 Scroll Anchoring 双重补偿 (`src/engine/epub-renderer.js`)**：滚动模式 `#epub-stage` 显式声明 `overflow-anchor:none`，并在 `_extendScrolledWindow('prev')` 记录 `scrollBefore` 检测浏览器原生滚动锚定，杜绝向上预加载前章时的双重位移跳章。
+- **视口起点锚定防漂移 (`src/engine/epub-anchor.js`)**：收紧 `capturePageStart` 的 `caretRangeFromPoint` 至紧贴阅读起角并校验命中框边界，移除易误命中行中/栏缝/15%深页的探针，使居中标题、双栏与段首缩进场景精准回落至 O(log N) 二分查找。
+- **跨端同步串行护栏与边界缺陷清理 (`src/reader/reader-runtime.js`, `src/reader/reader-persistence.js`, `src/reader/reader.js`, `src/engine/epub-renderer.js`, `src/reader/reader-ui.js`, `src/reader/highlights.js`, `docs/architecture.md`)**：新增 `ReaderRuntime.syncRemotePosition()` 并经 `persistence.bindRuntime(runtime)` 接管 `visibilitychange(visible)` 远端进度同步（走 `navLock + navQueue` 且不污染历史栈）；修复 `setLayout` 空定位回退 `currentSpineIndex` 防白屏、`isAtChapterStart()` 忽略前置 `linear="no"` 章节防闪屏、`ReaderUi.unmount()` 调 `cancelReflow()` 释放 `state.resizePromise`；清理 `highlights.js` 遗留死分支并校正 `docs/architecture.md` 中 `updateHighlights` 签名与 `EpubZip` ZIP64 描述漂移。全量 **257/257** 单元测试、严格微基准门禁与真实 Chrome CDP E2E 回归全部通过。
+
 ## [3.8.0] - 2026-12-26
 
 ### Fixed — 7 项现存缺陷修复与 `countReadingUnits` 性能追回（Wave 1）

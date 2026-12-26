@@ -179,6 +179,12 @@ html, body {
   color: var(--text-primary);
 }
 
+.toolbar-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+  pointer-events: none;
+}
+
 .toolbar-btn svg {
   width: 20px;
   height: 20px;

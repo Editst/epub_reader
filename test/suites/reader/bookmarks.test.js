@@ -283,4 +283,32 @@ test.describe('Bookmarks 书签模块', () => {
     // 传入精确 pageRange 时按可见页起止范围匹配
     assert.equal(Bookmarks._findBookmarkIndex(EpubStorage._items, 'p:1:190', '第二章', 50, 1, { start: 80, end: 220 }), 0);
   });
+
+  test.it('惰性 pageRange 匹配：无同章书签时零 DOM 查询，有同章书签时按 renderer.getCurrentPageRange 精确命中与切换', async () => {
+    let rangeCalls = 0;
+    const renderer = createMockRenderer();
+    renderer.getCurrentPageRange = () => {
+      rangeCalls++;
+      return { spineIndex: 2, start: 100, end: 450 };
+    };
+    const { Bookmarks, EpubStorage } = createBookmarksHarness();
+    EpubStorage._items = [
+      { id: 'p:2:320', s: 2, o: 320, chapter: '第三章', progress: 42.0, timestamp: 1 }
+    ];
+    Bookmarks.init();
+    Bookmarks.mount({ bookId: 'book-lazy', renderer, navigate: () => {} });
+    await flushAsync();
+
+    // 第 1 章无书签 -> O(1) 短路，绝不调用 renderer.getCurrentPageRange
+    assert.equal(await Bookmarks.isBookmarked('p:1:50', '第二章', 0.2, 1), false);
+    assert.equal(rangeCalls, 0, '当前章无书签时不得调用 getCurrentPageRange');
+
+    // 第 2 章页首偏移 100，书签在页中 320（差 220 > 60 字）-> 惰性读取 pageRange [100, 450] 精确命中
+    assert.equal(await Bookmarks.isBookmarked('p:2:100', '第三章', 0.41, 2), true);
+    assert.equal(rangeCalls, 1);
+
+    // toggle 同页应精准移除位于 320 的同页书签而不是重复新增
+    await Bookmarks.toggle('p:2:100', '第三章', 0.41, 2);
+    assert.equal(EpubStorage._items.length, 0, '同页 toggle 应命中并移除页内已有书签');
+  });
 });

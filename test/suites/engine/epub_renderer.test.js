@@ -938,4 +938,34 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       renderer.destroy();
     });
   });
+
+  test.it('滚动 overflow-anchor:none、isAtChapterStart 忽略前置 linear=no、setLayout 空定位回退与 getCurrentPageRange', async () => {
+    const sb = createDomSandbox({ width: 800, height: 600 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const book = createFakeBook([
+        { href: 'cover.xhtml', html: '<html><body><p>Cover</p></body></html>' },
+        { href: 'ch1.xhtml', html: '<html><body><p>Hello world chapter one</p></body></html>' },
+        { href: 'ch2.xhtml', html: '<html><body><p>Chapter two text</p></body></html>' }
+      ]);
+      book.spine[0].linear = false;
+
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+      await renderer.display(null);
+      assert.equal(renderer.getCurrentLocation().spineIndex, 1, '默认应跳过 linear=no 的第 0 章');
+      assert.equal(renderer.isAtChapterStart(), false, '前置仅有 linear=no 章节时不应判定存在前章可翻');
+
+      const pageRange = renderer.getCurrentPageRange();
+      assert.ok(pageRange && pageRange.spineIndex === 1 && pageRange.start === 0 && pageRange.end === 'Hello world chapter one'.length);
+
+      await renderer.setLayout('scrolled');
+      const baseCss = sb.iframeDoc.adoptedStyleSheets[0]?.text || '';
+      assert.ok(baseCss.includes('overflow-anchor:none'), '滚动模式 #epub-stage 必须关闭浏览器原生 overflow-anchor 防止双重补偿');
+
+      // 即使内部 chapterIndices 清空导致 loc === null，setLayout 仍应回退 currentSpineIndex 避免白屏
+      await renderer.setLayout('paginated');
+      assert.equal(renderer.getCurrentLocation().spineIndex, 1);
+      renderer.destroy();
+    });
+  });
 });

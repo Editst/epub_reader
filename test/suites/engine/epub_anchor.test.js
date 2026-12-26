@@ -357,4 +357,47 @@ test.describe('EpubAnchor DOM 唯一坐标与 W3C 自愈契约', () => {
     assert.equal(EpubAnchor.capturePageStart(d3, container, idx3, 'scrolled'), 0, '异章 caret 命中不得被当作本章末尾');
     assert.equal(EpubAnchor.capturePageStart(d3, container, index, 'paginated', { atChapterStart: true }), 0, '章节首页 atChapterStart 短路返回 0');
   });
+
+  test.it('capturePageStart 拒收偏离起角的行中 caret 命中并回退精确二分；capturePageEnd 覆盖 4 布局与章末短路', () => {
+    const container = { getBoundingClientRect: () => ({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 }) };
+    const { root, doc, textNodes } = makeTextTree(['0123456789'], {
+      caretRangeFromPoint: () => ({
+        startContainer: textNodes[0],
+        startOffset: 7,
+        endContainer: textNodes[0],
+        endOffset: 7,
+        // 模拟中线/深页漂移（left=420 远离起角）
+        getBoundingClientRect: () => ({ left: 420, top: 20, right: 430, bottom: 40, width: 10, height: 20 })
+      }),
+      getRect(range) {
+        if (range._node === textNodes[0] && range.startOffset === 0 && range.endOffset === 10) {
+          return { left: 10, top: 10, right: 790, bottom: 590, width: 780, height: 580 };
+        }
+        return { left: -20 + range.startOffset * 10, top: 10, right: -10 + range.startOffset * 10, bottom: 30, width: 10, height: 20 };
+      }
+    });
+    const idx = EpubAnchor.buildTextIndex(root);
+    assert.equal(EpubAnchor.capturePageStart(doc, container, idx, 'paginated'), 2, '偏离起角的行中 caret 命中应被拒绝并由二分精确落回 offset=2');
+
+    // capturePageEnd: atChapterEnd 短路 + 4 种布局下末可见字右闭界
+    assert.equal(EpubAnchor.capturePageEnd(doc, container, idx, 'paginated', { atChapterEnd: true }), 10);
+    const endModes = [
+      { mode: 'paginated', isVertical: false, rectForChar: (i) => ({ left: 740 + i * 10, top: 20, right: 750 + i * 10, bottom: 40, width: 10, height: 20 }), expected: 6 },
+      { mode: 'scrolled', isVertical: false, rectForChar: (i) => ({ left: 20, top: 540 + i * 10, right: 80, bottom: 550 + i * 10, width: 60, height: 10 }), expected: 6 },
+      { mode: 'paginated', isVertical: true, rectForChar: (i) => ({ left: 760, top: 540 + i * 10, right: 780, bottom: 550 + i * 10, width: 20, height: 10 }), expected: 6 },
+      { mode: 'scrolled', isVertical: true, rectForChar: (i) => ({ left: 50 - i * 10, top: 20, right: 60 - i * 10, bottom: 40, width: 10, height: 20 }), expected: 6 }
+    ];
+    for (const tc of endModes) {
+      const { root: rE, doc: dE, textNodes: tE } = makeTextTree(['0123456789'], {
+        getRect(range) {
+          if (range._node === tE[0] && range.startOffset === 0 && range.endOffset === 10) {
+            return { left: 10, top: 10, right: 790, bottom: 590, width: 780, height: 580 };
+          }
+          return tc.rectForChar(range.startOffset);
+        }
+      });
+      const idxE = EpubAnchor.buildTextIndex(rE);
+      assert.equal(EpubAnchor.capturePageEnd(dE, container, idxE, tc.mode, { isVertical: tc.isVertical }), tc.expected, `${tc.mode} vertical=${tc.isVertical} 末可见字符偏移`);
+    }
+  });
 });

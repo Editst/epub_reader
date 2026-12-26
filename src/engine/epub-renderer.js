@@ -402,7 +402,7 @@
               : `width:${stageContentWidth}px;margin:0 auto;height:100%;box-sizing:border-box;padding:0;` +
                 `overflow:hidden;column-width:${colWidth}px;column-gap:${COLUMN_GAP_PX}px;column-fill:auto;`))
           : `width:100%;height:100%;box-sizing:border-box;padding:${STAGE_PADDING_Y}px ${STAGE_PADDING_X}px;` +
-            `overflow-x:${isVertical ? 'auto' : 'hidden'};overflow-y:${isVertical ? 'hidden' : 'auto'};`;
+            `overflow-x:${isVertical ? 'auto' : 'hidden'};overflow-y:${isVertical ? 'hidden' : 'auto'};overflow-anchor:none;`;
 
         const innerBlockMax = isVertical ? innerWidth : innerHeight;
         const reflowMediaCss = isFixed
@@ -1418,7 +1418,9 @@
             const anchorBeforeRect = (anchorEl && typeof anchorEl.getBoundingClientRect === 'function')
               ? anchorEl.getBoundingClientRect()
               : null;
-            const prevSpan = _isVerticalMode() ? stage.scrollWidth : stage.scrollHeight;
+            const isVert = _isVerticalMode();
+            const scrollBefore = isVert ? stage.scrollLeft : stage.scrollTop;
+            const prevSpan = isVert ? stage.scrollWidth : stage.scrollHeight;
             stage.prepend(sectionEl);
             chapterIndices.set(prevS, { sectionEl, textIndex: EpubAnchor.buildTextIndex(sectionEl), usedBlobUrls });
             didExtend = true;
@@ -1436,20 +1438,23 @@
             const anchorAfterRect = (anchorEl && typeof anchorEl.getBoundingClientRect === 'function')
               ? anchorEl.getBoundingClientRect()
               : null;
+            const scrollAfter = isVert ? stage.scrollLeft : stage.scrollTop;
+            const browserAutoShifted = Math.abs(scrollAfter - scrollBefore) > 1;
             let shift = 0;
             if (anchorBeforeRect && anchorAfterRect) {
-              shift = _isVerticalMode()
+              shift = isVert
                 ? (anchorBeforeRect.right - anchorAfterRect.right)
                 : (anchorAfterRect.top - anchorBeforeRect.top);
             }
-            if (!(shift > 0)) {
-              const deltaSpan = (_isVerticalMode() ? stage.scrollWidth : stage.scrollHeight) - prevSpan;
+            // 若浏览器原生 Scroll Anchoring 已自动补偿且锚点未漂移，禁止再次叠加高度回退导致双倍跳章
+            if (!(shift > 0) && !browserAutoShifted) {
+              const deltaSpan = (isVert ? stage.scrollWidth : stage.scrollHeight) - prevSpan;
               if (deltaSpan > 0) shift = deltaSpan;
-              else if (_isVerticalMode() && sectionEl.offsetWidth > 0) shift = sectionEl.offsetWidth;
-              else if (!_isVerticalMode() && sectionEl.offsetHeight > 0) shift = sectionEl.offsetHeight;
+              else if (isVert && sectionEl.offsetWidth > 0) shift = sectionEl.offsetWidth;
+              else if (!isVert && sectionEl.offsetHeight > 0) shift = sectionEl.offsetHeight;
             }
             if (shift > 0) {
-              if (_isVerticalMode()) stage.scrollLeft -= shift;
+              if (isVert) stage.scrollLeft -= shift;
               else stage.scrollTop += shift;
             }
             _pruneChapterAssets();
@@ -1911,11 +1916,12 @@
 
       async function setLayout(nextLayout) {
         const loc = getCurrentLocation();
+        const fallbackSpine = currentSpineIndex;
         layout = nextLayout === 'scrolled' ? 'scrolled' : 'paginated';
         _clearBookView();
         _refreshBaseAndUserSheets();
-        if (book && loc) {
-          await display(loc.anchor);
+        if (book) {
+          await display(loc ? loc.anchor : { spineIndex: fallbackSpine });
         }
       }
 
@@ -2039,6 +2045,29 @@
         iframe.remove();
       }
 
+      function getCurrentPageRange() {
+        if (!book || !stage || chapterIndices.size === 0) return null;
+        const entry = chapterIndices.get(currentSpineIndex);
+        if (!entry || !entry.textIndex) return null;
+        const isVert = _isVerticalMode();
+        const isPaginated = layout !== 'scrolled';
+        const start = EpubAnchor.capturePageStart(doc, stage, entry.textIndex, layout, {
+          isVertical: isVert,
+          atChapterStart: isPaginated && currentPage <= 1
+        });
+        const atChapterEnd = isPaginated && currentPage >= totalPages;
+        const end = atChapterEnd
+          ? entry.textIndex.totalLength
+          : (typeof EpubAnchor.capturePageEnd === 'function'
+            ? EpubAnchor.capturePageEnd(doc, stage, entry.textIndex, layout, { isVertical: isVert })
+            : entry.textIndex.totalLength);
+        return {
+          spineIndex: currentSpineIndex,
+          start,
+          end: Math.max(start, end)
+        };
+      }
+
       return {
         iframe,
         mount,
@@ -2055,8 +2084,9 @@
         setSearchHighlight,
         clearNativeSelection,
         getCurrentLocation,
+        getCurrentPageRange,
         countUnitsInRange,
-        isAtChapterStart: () => layout !== 'scrolled' && currentSpineIndex > 0 && currentPage <= 1,
+        isAtChapterStart: () => layout !== 'scrolled' && currentPage <= 1 && _findNextLinearSpine(currentSpineIndex, -1) >= 0,
         on,
         destroy
       };

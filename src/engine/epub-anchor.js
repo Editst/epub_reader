@@ -379,35 +379,137 @@
     return foundVisible ? ans : 0;
   }
 
-  function capturePageStart(doc, containerEl, index, mode = 'paginated', options = {}) {
-    if (!doc || !containerEl || !index || !index.nodes.length) return 0;
-    if (options?.atChapterStart) return 0;
+  function _lastVisibleOffsetInTextNode(doc, node, classifyRect) {
+    const len = node.data ? node.data.length : 0;
+    if (!len || typeof doc.createRange !== 'function') return len;
+    const str = node.data;
+    const range = doc.createRange();
+    const probeChar = (idx) => {
+      if (idx < 0 || idx >= len) return null;
+      range.setStart(node, idx);
+      range.setEnd(node, idx + 1);
+      const r = range.getBoundingClientRect();
+      if (!r || (r.width === 0 && r.height === 0)) return null;
+      return r;
+    };
+    let lo = 0;
+    let hi = len - 1;
+    let ans = len - 1;
+    let foundVisible = false;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      let rect = probeChar(mid);
+      let probedIdx = mid;
+      if (!rect) {
+        for (let step = 1; step <= 8 && !rect; step++) {
+          if (mid - step >= lo && !/\s/.test(str[mid - step])) {
+            rect = probeChar(mid - step);
+            if (rect) probedIdx = mid - step;
+          }
+          if (!rect && mid + step <= hi && !/\s/.test(str[mid + step])) {
+            rect = probeChar(mid + step);
+            if (rect) probedIdx = mid + step;
+          }
+        }
+      }
+      if (!rect) {
+        let rightIdx = mid + 1;
+        while (rightIdx <= hi && /\s/.test(str[rightIdx])) rightIdx++;
+        let leftIdx = mid - 1;
+        while (leftIdx >= lo && /\s/.test(str[leftIdx])) leftIdx--;
+        if (rightIdx <= hi) {
+          const rightRect = probeChar(rightIdx);
+          if (rightRect) {
+            const rightPos = rightRect.width >= 0 && rightRect.height >= 0 ? classifyRect(rightRect) : 1;
+            if (rightPos === 0) {
+              ans = rightIdx;
+              foundVisible = true;
+              lo = rightIdx + 1;
+              continue;
+            }
+            if (rightPos < 0) {
+              lo = rightIdx + 1;
+              continue;
+            }
+          }
+        }
+        hi = leftIdx;
+        continue;
+      }
+      const pos = rect.width >= 0 && rect.height >= 0 ? classifyRect(rect) : 1;
+      if (pos === 0) {
+        ans = probedIdx;
+        foundVisible = true;
+        lo = Math.max(mid, probedIdx) + 1;
+      } else if (pos < 0) {
+        lo = Math.max(mid, probedIdx) + 1;
+      } else {
+        hi = Math.min(mid, probedIdx) - 1;
+      }
+    }
+    return foundVisible ? ans + 1 : len;
+  }
+
+  function _getViewportBox(doc, containerEl) {
     const rect = containerEl.getBoundingClientRect ? containerEl.getBoundingClientRect() : null;
     const vw = rect ? rect.width : (doc.defaultView?.innerWidth || 0);
     const vh = rect ? rect.height : (doc.defaultView?.innerHeight || 0);
-    const isVertical = Boolean(options?.isVertical);
     const baseLeft = rect ? rect.left : 0;
     const baseRight = rect ? rect.right : vw;
     const baseTop = rect ? rect.top : 0;
     const baseBottom = rect ? rect.bottom : vh;
+    return { vw, vh, baseLeft, baseRight, baseTop, baseBottom };
+  }
 
-    // 1. 尝试 caretRangeFromPoint（覆盖左上/右上角与页顶中线，避免居中 <h1> 被跳过）
+  function _makeClassifyRect(box, mode, isVertical) {
+    const { baseLeft, baseRight, baseTop, baseBottom } = box;
+    return mode === 'scrolled'
+      ? (isVertical
+        ? (r) => (r.left >= baseRight - 2 ? -1 : (r.right <= baseLeft + 2 ? 1 : 0))
+        : (r) => (r.bottom <= baseTop + 2 ? -1 : (r.top >= baseBottom - 2 ? 1 : 0)))
+      : (isVertical
+        ? (r) => (r.bottom <= baseTop + 2 ? -1 : (r.top >= baseBottom - 2 ? 1 : 0))
+        : (r) => (r.right <= baseLeft + 2 ? -1 : (r.left >= baseRight - 2 ? 1 : 0)));
+  }
+
+  function _makeNodeProber(doc, index, classifyRect) {
+    return (idx) => {
+      const node = index.nodes[idx];
+      if (!node || !node.data || !node.data.trim()) return null;
+      try {
+        const nr = doc.createRange();
+        nr.selectNodeContents(node);
+        const nRect = nr.getBoundingClientRect();
+        return nRect ? classifyRect(nRect) : null;
+      } catch (err) {
+        console.warn('[EpubAnchor] node rect probe failed:', err);
+        return null;
+      }
+    };
+  }
+
+  function capturePageStart(doc, containerEl, index, mode = 'paginated', options = {}) {
+    if (!doc || !containerEl || !index || !index.nodes.length) return 0;
+    if (options?.atChapterStart) return 0;
+    const box = _getViewportBox(doc, containerEl);
+    const { vw, vh, baseLeft, baseRight, baseTop, baseBottom } = box;
+    const isVertical = Boolean(options?.isVertical);
+
+    // 1. 仅在紧贴阅读起角做轻量 caretRangeFromPoint 探测（避免中线/15%深探误命中行中或栏缝遮蔽精确二分查找）
     if (typeof doc.caretRangeFromPoint === 'function' && vw > 0 && vh > 0) {
       const padX = mode === 'scrolled' ? Math.min(48, vw * 0.1) : 8;
       const padY = mode === 'scrolled' ? Math.min(32, vh * 0.1) : 8;
       const probes = isVertical
         ? [
           [baseRight - padX - 8, baseTop + padY + 8],
-          [baseRight - padX - 8, baseTop + vh * 0.5],
-          [baseRight - padX - 24, baseTop + padY + 24],
-          [baseLeft + vw * 0.75, baseTop + vh * 0.2]
+          [baseRight - padX - 24, baseTop + padY + 24]
         ]
         : [
           [baseLeft + padX + 8, baseTop + padY + 8],
-          [baseLeft + vw * 0.5, baseTop + padY + 8],
-          [baseLeft + padX + 24, baseTop + padY + 24],
-          [baseLeft + vw * 0.2, baseTop + vh * 0.15]
+          [baseLeft + padX + 24, baseTop + padY + 24]
         ];
+      const maxEdgeX = Math.max(96, vw * 0.15);
+      const maxEdgeY = 48;
       let bestOffset = null;
       for (const [px, py] of probes) {
         try {
@@ -418,8 +520,14 @@
               continue;
             }
             const cr = typeof r.getBoundingClientRect === 'function' ? r.getBoundingClientRect() : null;
-            if (cr && ((cr.width === 0 && cr.height === 0) || cr.right <= baseLeft || cr.left >= baseRight || cr.bottom <= baseTop || cr.top >= baseBottom)) {
-              continue;
+            if (cr) {
+              if ((cr.width === 0 && cr.height === 0) || cr.right <= baseLeft || cr.left >= baseRight || cr.bottom <= baseTop || cr.top >= baseBottom) {
+                continue;
+              }
+              const nearStartEdge = isVertical
+                ? (cr.right >= baseRight - padX - maxEdgeX && cr.top <= baseTop + padY + maxEdgeY)
+                : (cr.left <= baseLeft + padX + maxEdgeX && cr.top <= baseTop + padY + maxEdgeY);
+              if (!nearStartEdge) continue;
             }
             const off = rangeToOffset(index, r);
             if (off && Number.isFinite(off.o)) {
@@ -433,29 +541,9 @@
       if (bestOffset !== null) return bestOffset;
     }
 
-    // 2. 回退：遍历文本节点矩形 + 字符单调三分查找（CJK 长节点精准落位）
-    const classifyRect = mode === 'scrolled'
-      ? (isVertical
-        ? (r) => (r.left >= baseRight - 2 ? -1 : (r.right <= baseLeft + 2 ? 1 : 0))
-        : (r) => (r.bottom <= baseTop + 2 ? -1 : (r.top >= baseBottom - 2 ? 1 : 0)))
-      : (isVertical
-        ? (r) => (r.bottom <= baseTop + 2 ? -1 : (r.top >= baseBottom - 2 ? 1 : 0))
-        : (r) => (r.right <= baseLeft + 2 ? -1 : (r.left >= baseRight - 2 ? 1 : 0)));
-
-    // 2. O(log N) binary search over non-whitespace text nodes
-    const probeNode = (idx) => {
-      const node = index.nodes[idx];
-      if (!node || !node.data || !node.data.trim()) return null;
-      try {
-        const nr = doc.createRange();
-        nr.selectNodeContents(node);
-        const nRect = nr.getBoundingClientRect();
-        return nRect ? classifyRect(nRect) : null;
-      } catch (err) {
-        console.warn('[EpubAnchor] node rect probe failed:', err);
-        return null;
-      }
-    };
+    // 2. 精确 O(log N) 文本节点矩形二分 + 字符二分查找（精确处理居中标题、双栏、段首缩进与长 CJK 节点）
+    const classifyRect = _makeClassifyRect(box, mode, isVertical);
+    const probeNode = _makeNodeProber(doc, index, classifyRect);
 
     let lo = 0;
     let hi = index.nodes.length - 1;
@@ -502,6 +590,58 @@
     return 0;
   }
 
+  function capturePageEnd(doc, containerEl, index, mode = 'paginated', options = {}) {
+    if (!doc || !containerEl || !index || !index.nodes.length) return 0;
+    if (options?.atChapterEnd) return index.totalLength;
+    const box = _getViewportBox(doc, containerEl);
+    const isVertical = Boolean(options?.isVertical);
+    const classifyRect = _makeClassifyRect(box, mode, isVertical);
+    const probeNode = _makeNodeProber(doc, index, classifyRect);
+
+    let lo = 0;
+    let hi = index.nodes.length - 1;
+    let lastVisibleIdx = -1;
+    let lastBeforeIdx = -1;
+    while (lo <= hi) {
+      let mid = (lo + hi) >> 1;
+      let pos = probeNode(mid);
+      if (pos === null) {
+        let found = -1;
+        for (let d = 1; mid + d <= hi || mid - d >= lo; d++) {
+          if (mid + d <= hi) {
+            const pR = probeNode(mid + d);
+            if (pR !== null) { found = mid + d; pos = pR; break; }
+          }
+          if (mid - d >= lo) {
+            const pL = probeNode(mid - d);
+            if (pL !== null) { found = mid - d; pos = pL; break; }
+          }
+        }
+        if (found < 0) break;
+        mid = found;
+      }
+      if (pos === 0) {
+        lastVisibleIdx = mid;
+        lo = mid + 1;
+      } else if (pos < 0) {
+        lastBeforeIdx = Math.max(lastBeforeIdx, mid);
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    if (lastVisibleIdx >= 0) {
+      const localEnd = _lastVisibleOffsetInTextNode(doc, index.nodes[lastVisibleIdx], classifyRect);
+      return Math.min(index.totalLength, index.starts[lastVisibleIdx] + localEnd);
+    }
+    if (lastBeforeIdx >= 0) {
+      const prevNode = index.nodes[lastBeforeIdx];
+      return index.starts[lastBeforeIdx] + (prevNode?.data?.length || 0);
+    }
+    return 0;
+  }
+
   window.EpubAnchor = {
     shouldSkipElement,
     buildTextIndex,
@@ -515,6 +655,7 @@
     extractQuote,
     resolveWithQuote,
     findNthOccurrence,
-    capturePageStart
+    capturePageStart,
+    capturePageEnd
   };
 })();

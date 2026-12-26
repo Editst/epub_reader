@@ -136,14 +136,6 @@
         console.warn('[Highlights] highlight write rejected by epoch guard:', bookId, hlId);
         return undefined;
       }
-      if (
-        contextSeq === _contextSeq &&
-        bookId === _bookId &&
-        Array.isArray(updated) &&
-        (!rollbackCtx || _itemWriteSeq.get(hlId) === rollbackCtx.writeSeq)
-      ) {
-        highlights = updated;
-      }
       return updated;
     };
 

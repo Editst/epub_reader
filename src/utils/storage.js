@@ -690,7 +690,9 @@
       if (typeof localStorage === 'undefined' || typeof localStorage.setItem !== 'function') return null;
       try {
         const now = Date.now();
-        const token = `${now}_${++this._pendingFlushSeq}_${Math.random().toString(36).slice(2, 6)}`;
+        const token = (typeof bundle.flushToken === 'string' && bundle.flushToken.trim())
+          ? bundle.flushToken.trim()
+          : `${now}_${++this._pendingFlushSeq}_${Math.random().toString(36).slice(2, 6)}`;
         const key = PENDING_FLUSH_KEY_PREFIX + token;
         const pos = (this._isRecord(bundle.pos) && (bundle.pos.anchor || bundle.pos.cfi)) ? bundle.pos : null;
         const readingSeconds = Number.isFinite(bundle.readingSeconds) && bundle.readingSeconds > 0

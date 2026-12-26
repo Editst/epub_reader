@@ -694,4 +694,46 @@ test.describe('ReaderUi 界面与交互模块', () => {
     assert.equal(searchToggles, 2);
     ui.unmount();
   });
+
+  test.it('导航历史按钮与 Alt+ArrowLeft/Right 快捷键及 unmount 释放 resizePromise 屏障', async () => {
+    const { ReaderUi, document, window } = createReaderUiHarness();
+    const state = {
+      prefs: { theme: 'light', fontSize: 18, lineHeight: 1.8, fontFamily: '', layout: 'paginated', spread: 'auto' },
+      isBookLoaded: true,
+      isResizing: false,
+      resizePromise: null,
+      renderer: createMockRenderer(),
+      book: { toc: [] }
+    };
+    const calls = [];
+    const runtime = {
+      goBack() { calls.push('back'); },
+      goForward() { calls.push('forward'); }
+    };
+    const ui = ReaderUi.createReaderUi({ state });
+    ui.bindRuntime(runtime, {});
+    ui.mount();
+
+    const btnBack = document.getElementById('btn-nav-back');
+    const btnFwd = document.getElementById('btn-nav-forward');
+    ui.updateHistoryButtons({ canGoBack: true, canGoForward: false });
+    assert.equal(btnBack.disabled, false);
+    assert.equal(btnFwd.disabled, true);
+
+    btnBack.click();
+    btnFwd.click();
+    ui.handleKeyNav({ key: 'ArrowLeft', altKey: true, repeat: false, preventDefault() {}, stopImmediatePropagation() {} });
+    ui.handleKeyNav({ key: 'ArrowRight', altKey: true, repeat: false, preventDefault() {}, stopImmediatePropagation() {} });
+    assert.deepEqual(calls, ['back', 'forward', 'back', 'forward']);
+
+    // resize 期间触发 unmount 必须释放 state.resizePromise 防止调用方永久挂起
+    window.dispatchEvent('resize');
+    assert.equal(state.isResizing, true);
+    const gate = state.resizePromise;
+    assert.ok(gate && typeof gate.then === 'function');
+    ui.unmount();
+    assert.equal(state.isResizing, false);
+    assert.equal(state.resizePromise, null);
+    await gate;
+  });
 });

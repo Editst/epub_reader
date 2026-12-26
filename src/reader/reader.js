@@ -89,6 +89,7 @@
 
     // ── 先同步绑定全部交互（按钮 / 拖放 / 文件选择），再异步加载偏好 ──────────
     ui.bindRuntime(runtime, persistence);
+    persistence.bindRuntime?.(runtime);
     ui.mount();
     persistence.mount();
     await runtime.mount();

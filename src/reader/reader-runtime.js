@@ -15,6 +15,9 @@
   const POST_OPEN_FOCUS_DELAY_MS    = 300;
   const FILE_LOAD_RETRY_ATTEMPTS    = 3;
   const FILE_LOAD_RETRY_INTERVAL_MS = 200;
+  const NAV_HISTORY_MAX             = 50;
+  const NAV_HISTORY_MIN_OFFSET_DELTA = 80;
+  const NAV_HISTORY_BURST_MS        = 2000;
 
   function _delay(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -114,6 +117,60 @@
     let appliedLayout = null;
     let bookAbort = null;
     let lifecycleAbort = new AbortController();
+    let backStack = [];
+    let forwardStack = [];
+    let lastJumpArrivedAt = 0;
+
+    function _notifyHistoryState() {
+      ui.updateHistoryButtons?.({
+        canGoBack: backStack.length > 0,
+        canGoForward: forwardStack.length > 0
+      });
+    }
+
+    function _resetNavHistory() {
+      backStack = [];
+      forwardStack = [];
+      lastJumpArrivedAt = 0;
+      _notifyHistoryState();
+    }
+
+    function _captureHistoryPoint() {
+      const loc = typeof state.renderer?.getCurrentLocation === 'function'
+        ? state.renderer.getCurrentLocation()
+        : null;
+      if (!loc || !loc.anchor) return null;
+      return {
+        anchor: loc.anchor,
+        spineIndex: Number.isInteger(loc.spineIndex) ? loc.spineIndex : 0,
+        offset: Number.isFinite(loc.offset) ? loc.offset : 0
+      };
+    }
+
+    function _isSignificantMove(fromPt, toPt) {
+      if (!fromPt || !toPt || !fromPt.anchor || !toPt.anchor) return false;
+      if (fromPt.anchor === toPt.anchor) return false;
+      if (fromPt.spineIndex !== toPt.spineIndex) return true;
+      return Math.abs(fromPt.offset - toPt.offset) >= NAV_HISTORY_MIN_OFFSET_DELTA;
+    }
+
+    function _pushHistoryOrigin(origin) {
+      if (!origin || !origin.anchor) return;
+      const now = Date.now();
+      if (backStack.length > 0 && lastJumpArrivedAt > 0 && (now - lastJumpArrivedAt) < NAV_HISTORY_BURST_MS) {
+        forwardStack = [];
+        lastJumpArrivedAt = now;
+        _notifyHistoryState();
+        return;
+      }
+      if (backStack.length === 0 || backStack[backStack.length - 1].anchor !== origin.anchor) {
+        backStack.push(origin);
+        if (backStack.length > NAV_HISTORY_MAX) backStack.shift();
+      }
+      forwardStack = [];
+      lastJumpArrivedAt = now;
+      _notifyHistoryState();
+    }
 
     function _createAbortError(message) {
       const error = new Error(message);
@@ -210,6 +267,7 @@
       state.isBookLoaded = false;
       state.isLayoutStable = false;
       state.navLock = false;
+      _resetNavHistory();
       resetReadingSession(state);
     }
 
@@ -222,6 +280,7 @@
         state.isLayoutStable = false;
         state.navLock = false;
         appliedLayout = null;
+        _resetNavHistory();
         resetReadingSession(state);
         return;
       }
@@ -782,19 +841,30 @@
       return run;
     }
 
-    function navigateTo(target) {
+    function navigateTo(target, options = {}) {
       if (!target) return Promise.resolve(false);
-      return _runSerializedNav('display', { coalesce: true }, () => {
+      const shouldRecord = options?.recordHistory !== false;
+      return _runSerializedNav('display', { coalesce: true }, async () => {
+        const origin = shouldRecord && state.isBookLoaded ? _captureHistoryPoint() : null;
         const resolved = resolveTargetToNative(state.book, target);
-        return state.renderer.display(resolved || target);
+        const res = await state.renderer.display(resolved || target);
+        if (res !== false && origin) {
+          const dest = _captureHistoryPoint();
+          if (dest && _isSignificantMove(origin, dest)) {
+            _pushHistoryOrigin(origin);
+          }
+        }
+        return res;
       });
     }
 
     function next() {
+      lastJumpArrivedAt = 0;
       return _runSerializedNav('next', { coalesce: false }, () => state.renderer.next());
     }
 
     function prev() {
+      lastJumpArrivedAt = 0;
       let dimmed = false;
       return _runSerializedNav('prev', { coalesce: false }, async () => {
         if (typeof state.renderer.isAtChapterStart === 'function') {
@@ -814,18 +884,100 @@
       });
     }
 
-    function displayPercentage(percent) {
+    function displayPercentage(percent, options = {}) {
       if (!state.book || !Number.isFinite(percent)) return Promise.resolve(false);
-      return _runSerializedNav('display percentage', { coalesce: true }, () => {
+      const shouldRecord = options?.recordHistory !== false;
+      return _runSerializedNav('display percentage', { coalesce: true }, async () => {
+        const origin = shouldRecord && state.isBookLoaded ? _captureHistoryPoint() : null;
         const clamped = Math.min(100, Math.max(0, percent));
         const res = state.book.anchorFromProgress(clamped / 100);
+        let dispRes;
         if (res && Number.isInteger(res.s) && Number.isFinite(res.ratio)) {
-          return state.renderer.display({ spineIndex: res.s, ratio: res.ratio });
+          dispRes = await state.renderer.display({ spineIndex: res.s, ratio: res.ratio });
+        } else {
+          const anchor = (res && res.anchor)
+            ? res.anchor
+            : (typeof EpubAnchor !== 'undefined' ? EpubAnchor.encodePoint(res?.s || 0, res?.o || 0) : `p:${res?.s || 0}:${res?.o || 0}`);
+          dispRes = await state.renderer.display(anchor);
         }
-        const anchor = (res && res.anchor)
-          ? res.anchor
-          : (typeof EpubAnchor !== 'undefined' ? EpubAnchor.encodePoint(res?.s || 0, res?.o || 0) : `p:${res?.s || 0}:${res?.o || 0}`);
-        return state.renderer.display(anchor);
+        if (dispRes !== false && origin) {
+          const dest = _captureHistoryPoint();
+          if (dest && _isSignificantMove(origin, dest)) {
+            _pushHistoryOrigin(origin);
+          }
+        }
+        return dispRes;
+      });
+    }
+
+    function goBack() {
+      if (!backStack.length || !state.renderer || !state.isBookLoaded) return Promise.resolve(false);
+      return _runSerializedNav('history-back', { coalesce: true }, async () => {
+        if (!backStack.length) return false;
+        const current = _captureHistoryPoint();
+        const entry = backStack.pop();
+        const dispRes = await state.renderer.display(entry.anchor);
+        if (dispRes === false) {
+          backStack.push(entry);
+          _notifyHistoryState();
+          return false;
+        }
+        if (current && current.anchor !== entry.anchor) {
+          forwardStack.push(current);
+          if (forwardStack.length > NAV_HISTORY_MAX) forwardStack.shift();
+        }
+        lastJumpArrivedAt = 0;
+        _notifyHistoryState();
+        return true;
+      });
+    }
+
+    function goForward() {
+      if (!forwardStack.length || !state.renderer || !state.isBookLoaded) return Promise.resolve(false);
+      return _runSerializedNav('history-forward', { coalesce: true }, async () => {
+        if (!forwardStack.length) return false;
+        const current = _captureHistoryPoint();
+        const entry = forwardStack.pop();
+        const dispRes = await state.renderer.display(entry.anchor);
+        if (dispRes === false) {
+          forwardStack.push(entry);
+          _notifyHistoryState();
+          return false;
+        }
+        if (current && current.anchor !== entry.anchor) {
+          backStack.push(current);
+          if (backStack.length > NAV_HISTORY_MAX) backStack.shift();
+        }
+        lastJumpArrivedAt = 0;
+        _notifyHistoryState();
+        return true;
+      });
+    }
+
+    function getHistoryState() {
+      return {
+        canGoBack: backStack.length > 0,
+        canGoForward: forwardStack.length > 0
+      };
+    }
+
+    function syncRemotePosition(target) {
+      if (!target || !state.renderer || !state.isBookLoaded) return Promise.resolve(false);
+      const expectedBookId = state.currentBookId;
+      const expectedEpoch = state.bookEpoch || undefined;
+      return _runSerializedNav('sync-remote', { coalesce: true }, async () => {
+        if (state.currentBookId !== expectedBookId || (state.bookEpoch || undefined) !== expectedEpoch) {
+          return false;
+        }
+        const prevRestoring = state.isRestoringPosition;
+        state.isRestoringPosition = true;
+        try {
+          await state.renderer.display(target);
+        } finally {
+          if (state.currentBookId === expectedBookId && (state.bookEpoch || undefined) === expectedEpoch) {
+            state.isRestoringPosition = prevRestoring;
+          }
+        }
       });
     }
 
@@ -958,6 +1110,10 @@
       navigateTo,
       next,
       prev,
+      goBack,
+      goForward,
+      getHistoryState,
+      syncRemotePosition,
       displayPercentage,
       setLayout,
       setSpread

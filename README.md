@@ -2,13 +2,13 @@
 
 Chrome MV3 EPUB 阅读器扩展。无框架、无构建步骤，直接加载 `src/` 作为 unpacked extension；电子书文件、阅读进度、标注和偏好均保存在浏览器本地。
 
-[![Version](https://img.shields.io/badge/version-3.8.0-blue.svg)]()
+[![Version](https://img.shields.io/badge/version-3.8.1-blue.svg)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ## 核心功能
 
 - 本地书架：导入 `.epub`（支持内容指纹跨文件名去重），管理最近阅读、封面、阅读时间、阅读进度及支持 `merge`/`replace` 模式的 JSON 备份导出/恢复。
-- 阅读体验：分页/滚动布局、目录、书签、全文搜索、主题、字号、行距和字体设置。
+- 阅读体验：分页/滚动布局、目录、跳转历史栈（`Alt+←` / `Alt+→`）、页级精确书签、全文搜索、主题、字号、行距和字体设置。
 - 标注笔记：多色高亮、纯笔记、全局标注管理和 Markdown 导出（基于浏览器原生 `CSS.highlights` 与 W3C 文本片段引用定位）。
 - 注释与图片：EPUB 脚注/尾注弹窗（`<dialog>`）、图片放大查看。
 - 进度恢复：基于渲染后 DOM 唯一文本坐标（`"p:s:o"` / `"r:s:o:e"`）实时换算与恢复阅读位置。

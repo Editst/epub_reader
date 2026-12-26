@@ -235,7 +235,7 @@ function createWindowMock(clock) {
 const READER_UI_IDS = [
   'welcome-screen', 'loading-overlay', 'reader-main', 'epub-viewer', 'bottom-bar', 'toolbar',
   'book-title', 'chapter-title', 'btn-prev', 'btn-next', 'progress-slider', 'progress-current',
-  'progress-location', 'progress-time', 'btn-toc', 'btn-search', 'btn-home', 'btn-bookmarks',
+  'progress-location', 'progress-time', 'btn-toc', 'btn-search', 'btn-nav-back', 'btn-nav-forward', 'btn-home', 'btn-bookmarks',
   'btn-open', 'btn-settings', 'btn-settings-close', 'welcome-open-btn', 'file-input',
   'font-size-slider', 'font-size-value', 'line-height-slider', 'line-height-value',
   'font-family-select', 'paragraph-indent-checkbox', 'spread-select', 'spread-settings-group',
