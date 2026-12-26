@@ -4,13 +4,42 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 
-function parseHexColor(hex) {
-  const clean = String(hex || '').trim().replace(/^#/, '');
-  if (!/^[0-9a-f]{6}$/i.test(clean)) return null;
+function parseColor(raw) {
+  const s = String(raw || '').trim();
+  const hex = s.replace(/^#/, '');
+  if (/^[0-9a-f]{6}$/i.test(hex)) {
+    return [
+      parseInt(hex.slice(0, 2), 16),
+      parseInt(hex.slice(2, 4), 16),
+      parseInt(hex.slice(4, 6), 16),
+      1
+    ];
+  }
+  const rgba = /^rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)(?:\s*,\s*(\d+(?:\.\d+)?))?\s*\)$/i.exec(s);
+  if (rgba) {
+    return [Number(rgba[1]), Number(rgba[2]), Number(rgba[3]), rgba[4] !== undefined ? Number(rgba[4]) : 1];
+  }
+  return null;
+}
+
+function compositeOver(fg, bg) {
+  const a = fg[3] ?? 1;
   return [
-    parseInt(clean.slice(0, 2), 16),
-    parseInt(clean.slice(2, 4), 16),
-    parseInt(clean.slice(4, 6), 16)
+    Math.round(fg[0] * a + bg[0] * (1 - a)),
+    Math.round(fg[1] * a + bg[1] * (1 - a)),
+    Math.round(fg[2] * a + bg[2] * (1 - a)),
+    1
+  ];
+}
+
+function mixSrgb(c1, w1Pct, c2, w2Pct = 100 - w1Pct) {
+  const t1 = w1Pct / (w1Pct + w2Pct);
+  const t2 = w2Pct / (w1Pct + w2Pct);
+  return [
+    Math.round(c1[0] * t1 + c2[0] * t2),
+    Math.round(c1[1] * t1 + c2[1] * t2),
+    Math.round(c1[2] * t1 + c2[2] * t2),
+    1
   ];
 }
 
@@ -22,14 +51,16 @@ function relLuminance([r, g, b]) {
   return 0.2126 * rl + 0.7152 * gl + 0.0722 * bl;
 }
 
-function contrastRatio(hexA, hexB) {
-  const a = parseHexColor(hexA);
-  const b = parseHexColor(hexB);
-  assert.ok(a && b, `Invalid hex colors: ${hexA}, ${hexB}`);
-  const l1 = relLuminance(a);
-  const l2 = relLuminance(b);
+function contrastRatioRgb(rgbA, rgbB) {
+  assert.ok(rgbA && rgbB, `Invalid RGB colors: ${rgbA}, ${rgbB}`);
+  const l1 = relLuminance(rgbA);
+  const l2 = relLuminance(rgbB);
   const [hi, lo] = l1 >= l2 ? [l1, l2] : [l2, l1];
   return (hi + 0.05) / (lo + 0.05);
+}
+
+function contrastRatio(colorA, colorB) {
+  return contrastRatioRgb(parseColor(colorA), parseColor(colorB));
 }
 
 function extractThemeBlocks(cssText) {
@@ -66,7 +97,61 @@ test.describe('统一 themes.css 设计系统与 WCAG AA 对比度校验', () =>
     }
   });
 
-  test.it('三入口统一复用 ../styles/themes.css 且抽屉使用 GPU transform 动画', () => {
+  test.it('组件级 WCAG AA 对比度：popup.css / home.css (color-mix 徽章与 evicted) / reader.css (.welcome-screen)', () => {
+    const themes = extractThemeBlocks(fs.readFileSync('src/styles/themes.css', 'utf8'));
+    const homeCss = fs.readFileSync('src/home/home.css', 'utf8');
+    const popupCss = fs.readFileSync('src/popup/popup.css', 'utf8');
+    const readerCss = fs.readFileSync('src/reader/reader.css', 'utf8');
+
+    // 1. popup.css: .recent-item-evicted 与次级文本（light/dark）
+    assert.match(popupCss, /\.recent-item-evicted[\s\S]*?background:\s*var\(--badge-danger-bg\)/);
+    assert.match(popupCss, /\.recent-item-evicted[\s\S]*?color:\s*var\(--badge-danger-text\)/);
+    for (const name of ['light', 'dark']) {
+      const t = themes[name];
+      const badgeRatio = contrastRatio(t['--badge-danger-text'], t['--badge-danger-bg']);
+      assert.ok(badgeRatio >= 4.5, `popup .recent-item-evicted (${name}) contrast=${badgeRatio.toFixed(2)} < 4.5`);
+      const secRatio = contrastRatio(t['--text-secondary'], t['--bg-primary']);
+      assert.ok(secRatio >= 4.5, `popup .recent-item-date (${name}) contrast=${secRatio.toFixed(2)} < 4.5`);
+    }
+
+    // 2. home.css: color-mix 标注徽章（5 色 × 明暗主题）与 .book-badge.evicted-badge
+    const tintMatches = Array.from(homeCss.matchAll(/\.(badge-(?:yellow|note|green|blue|red))\s*\{\s*--badge-tint:\s*(#[0-9a-f]{6})\s*;/gi));
+    assert.equal(tintMatches.length, 5, 'home.css 应定义 5 种 --badge-tint 标注徽章色');
+    const mixMatch = homeCss.match(/background:\s*color-mix\(in srgb,\s*var\(--badge-tint[^)]*\)\s*(\d+)%,\s*var\(--bg-sidebar\)\)/i);
+    assert.ok(mixMatch, 'home.css .annotation-type-badge 应使用 color-mix 混色背景');
+    const tintPct = Number(mixMatch[1]);
+    for (const name of ['light', 'dark']) {
+      const t = themes[name];
+      const sidebarRgb = parseColor(t['--bg-sidebar']);
+      const textRgb = parseColor(t['--text-primary']);
+      for (const [, cls, tintHex] of tintMatches) {
+        const bgRgb = mixSrgb(parseColor(tintHex), tintPct, sidebarRgb);
+        const ratio = contrastRatioRgb(textRgb, bgRgb);
+        assert.ok(ratio >= 4.5, `home .${cls} (${name}) contrast=${ratio.toFixed(2)} < 4.5`);
+      }
+    }
+
+    const evictedMatch = homeCss.match(/\.book-badge\.evicted-badge\s*\{([^}]+)\}/);
+    assert.ok(evictedMatch, 'home.css 缺少 .book-badge.evicted-badge');
+    const evBg = evictedMatch[1].match(/background:\s*([^;]+);/)?.[1];
+    const evFg = evictedMatch[1].match(/color:\s*([^;]+);/)?.[1];
+    for (const name of ['light', 'dark']) {
+      const bgComp = compositeOver(parseColor(evBg), parseColor(themes[name]['--bg-secondary']));
+      const ratio = contrastRatioRgb(parseColor(evFg), bgComp);
+      assert.ok(ratio >= 4.5, `home .evicted-badge (${name}) contrast=${ratio.toFixed(2)} < 4.5`);
+    }
+
+    // 3. reader.css: .welcome-screen 副标题与提示文字在深色渐变底上 >= 4.5:1
+    const welcomeSubColor = readerCss.match(/\.welcome-subtitle\s*\{[^}]*color:\s*(#[0-9a-f]{6})/i)?.[1];
+    const welcomeHintColor = readerCss.match(/\.welcome-hint\s*\{[^}]*color:\s*(#[0-9a-f]{6})/i)?.[1];
+    assert.ok(welcomeSubColor && welcomeHintColor, 'reader.css 应定义 .welcome-subtitle 与 .welcome-hint 颜色');
+    for (const stop of ['#1a1a2e', '#16213e', '#0f3460']) {
+      assert.ok(contrastRatio(welcomeSubColor, stop) >= 4.5, `.welcome-subtitle(${welcomeSubColor}) on ${stop} < 4.5`);
+      assert.ok(contrastRatio(welcomeHintColor, stop) >= 4.5, `.welcome-hint(${welcomeHintColor}) on ${stop} < 4.5`);
+    }
+  });
+
+  test.it('三入口统一复用 ../styles/themes.css 且抽屉与浮窗共享基类并使用 GPU transform 动画', () => {
     for (const htmlFile of ['src/home/home.html', 'src/popup/popup.html', 'src/reader/reader.html']) {
       const html = fs.readFileSync(htmlFile, 'utf8');
       assert.ok(html.includes('../styles/themes.css'), `${htmlFile} 必须引入 ../styles/themes.css`);
@@ -74,10 +159,13 @@ test.describe('统一 themes.css 设计系统与 WCAG AA 对比度校验', () =>
     const homeCss = fs.readFileSync('src/home/home.css', 'utf8');
     assert.ok(!homeCss.includes('#0f172a') && !homeCss.includes('.badge-yellow {\n  background: #fef3c7'), 'home.css 不得保留割裂双套色板或硬编码 badge 色值');
 
+    const readerHtml = fs.readFileSync('src/reader/reader.html', 'utf8');
+    assert.ok(readerHtml.includes('drawer-panel-right') && readerHtml.includes('floating-popover'), 'reader.html 应复用共享抽屉与浮窗基类');
+
     const readerCss = fs.readFileSync('src/reader/reader.css', 'utf8');
     assert.ok(readerCss.includes('transform: translateX(-100%)'), 'reader.css .sidebar 应使用 GPU transform: translateX');
     assert.ok(readerCss.includes('transform: translateX(100%)'), 'reader.css 右侧抽屉应使用 GPU transform: translateX');
-    assert.match(readerCss, /\.selection-toolbar\s*\{\s*position:\s*fixed;/);
-    assert.match(readerCss, /\.note-popup\s*\{\s*position:\s*fixed;/);
+    assert.match(readerCss, /\.drawer-panel-right[\s\S]*?transform:\s*translateX\(100%\)/);
+    assert.match(readerCss, /\.floating-popover[\s\S]*?position:\s*fixed;/);
   });
 });

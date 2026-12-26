@@ -343,6 +343,33 @@ async function runNodeMicrobenchmarks() {
     };
   }
 
+  // 若本地缺少大型实书样本，使用固定合成 50 万字夹具确保微基准门禁在任何 CI 环境稳定生效
+  if (!results.modern_europe) {
+    const unitChunk = '欧洲现代史文艺复兴宗教改革启蒙运动工业革命与民族国家形成，近代科学方法论与现代社会变迁 The quick brown fox jumps over 12345 lazy dogs. ';
+    const synChapters = Array.from({ length: 40 }, () => unitChunk.repeat(125));
+    const synFull = synChapters.join('\n');
+    const synTimes = benchSync(() => Utils.countReadingUnits(synFull));
+    let synHits = 0;
+    const synSearch = benchSync(() => {
+      const re = /工业革命/giu;
+      let h = 0;
+      for (const c of synChapters) {
+        re.lastIndex = 0;
+        while (re.exec(c) !== null && h < 1000) h++;
+        if (h >= 1000) break;
+      }
+      synHits = h;
+    });
+    results.synthetic_500k = {
+      label: 'synthetic-500k-fixture',
+      textLength: synFull.length,
+      readingUnits: Utils.countReadingUnits(synFull),
+      countReadingUnitsMs: synTimes,
+      streamSearchHits: synHits,
+      streamSearchMs: synSearch
+    };
+  }
+
   // 引擎核心链路（ZIP、单遍 CSS 净化、子树清洗、DOM 文本索引）微基准
   const sampleBook = BOOKS.find((b) => fs.existsSync(b.path));
   let zipBytes = null;
@@ -777,8 +804,55 @@ async function benchExtensionInChrome(book) {
   }
 }
 
+function assertBenchBudgets(report, strict = false) {
+  const failures = [];
+  const staticM = report.staticMetrics;
+  if (staticM.emptyCatchViolations.length > 0) {
+    failures.push(`emptyCatchViolations=${staticM.emptyCatchViolations.length} (expected 0)`);
+  }
+  const readerJsLines = fs.readFileSync(path.join(REPO_ROOT, 'src/reader/reader.js'), 'utf8').split(/\r?\n/).length;
+  if (readerJsLines >= 160) {
+    failures.push(`src/reader/reader.js lines=${readerJsLines} (expected < 160)`);
+  }
+
+  const nm = report.nodeMicrobenchmarks || {};
+  const scaleFactor = strict ? 1 : 1.5;
+  const bigBook = nm.modern_europe || nm.synthetic_500k;
+  if (bigBook) {
+    const cuLimit = +(5.5 * scaleFactor).toFixed(2);
+    const ssLimit = +(2.0 * scaleFactor).toFixed(2);
+    if (bigBook.countReadingUnitsMs.p50 > cuLimit) {
+      failures.push(`${bigBook.label} countReadingUnitsMs.p50=${bigBook.countReadingUnitsMs.p50}ms > ${cuLimit}ms`);
+    }
+    if (bigBook.streamSearchMs.p50 > ssLimit) {
+      failures.push(`${bigBook.label} streamSearchMs.p50=${bigBook.streamSearchMs.p50}ms > ${ssLimit}ms`);
+    }
+  }
+  if (nm.enginePipeline) {
+    const cssLimit = +(1.5 * scaleFactor).toFixed(2);
+    const idxLimit = +(1.5 * scaleFactor).toFixed(2);
+    if (nm.enginePipeline.processAuthorCssMs.p50 > cssLimit) {
+      failures.push(`enginePipeline.processAuthorCssMs.p50=${nm.enginePipeline.processAuthorCssMs.p50}ms > ${cssLimit}ms`);
+    }
+    if (nm.enginePipeline.buildTextIndexMs.p50 > idxLimit) {
+      failures.push(`enginePipeline.buildTextIndexMs.p50=${nm.enginePipeline.buildTextIndexMs.p50}ms > ${idxLimit}ms`);
+    }
+  }
+
+  report.budgetCheck = {
+    mode: strict ? 'strict' : 'default',
+    readerJsLines,
+    ok: failures.length === 0,
+    failures
+  };
+  if (failures.length > 0) {
+    throw new Error('Benchmark budget regression detected:\n  - ' + failures.join('\n  - '));
+  }
+}
+
 async function main() {
   const withChrome = process.argv.includes('--chrome');
+  const strictBudgets = process.argv.includes('--assert-budgets');
   const report = {
     timestamp: new Date().toISOString(),
     nodeVersion: process.version,
@@ -795,6 +869,7 @@ async function main() {
     }
   }
 
+  assertBenchBudgets(report, strictBudgets);
   console.log(JSON.stringify(report, null, 2));
 }
 

@@ -65,7 +65,7 @@
   <div class="sidebar-overlay" id="sidebar-overlay"></div>
 
   <!-- Settings Panel -->
-  <div class="settings-panel" id="settings-panel">
+  <div class="settings-panel drawer-panel-right" id="settings-panel">
     <div class="settings-header">
       <h2>阅读设置</h2>
       <button class="sidebar-close" id="btn-settings-close" aria-label="关闭阅读设置"><svg><use href="#icon-close"/></svg></button>
@@ -149,7 +149,7 @@
   </div>
 
   <!-- Bookmarks Panel -->
-  <div class="bookmarks-panel" id="bookmarks-panel">
+  <div class="bookmarks-panel drawer-panel-right" id="bookmarks-panel">
     <div class="settings-header">
       <h2>书签</h2>
       <button class="sidebar-close" id="btn-bookmarks-close" aria-label="关闭书签"><svg><use href="#icon-close"/></svg></button>
@@ -158,7 +158,7 @@
   </div>
 
   <!-- Search Panel -->
-  <div class="bookmarks-panel" id="search-panel">
+  <div class="bookmarks-panel drawer-panel-right" id="search-panel">
     <div class="settings-header">
       <h2>全文搜索</h2>
       <button class="sidebar-close" id="btn-search-close" aria-label="关闭全文搜索"><svg><use href="#icon-close"/></svg></button>
@@ -224,7 +224,7 @@
   <input type="file" id="file-input" accept=".epub" multiple style="position:absolute;width:0;height:0;opacity:0;pointer-events:none;">
 
   <!-- Selection Toolbar -->
-  <div id="selection-toolbar" class="selection-toolbar">
+  <div id="selection-toolbar" class="selection-toolbar floating-popover">
     <button class="color-btn" data-color="#ffeb3b" style="background-color:#ffeb3b;" title="黄色"></button>
     <button class="color-btn" data-color="#a5d6a7" style="background-color:#a5d6a7;" title="绿色"></button>
     <button class="color-btn" data-color="#90caf9" style="background-color:#90caf9;" title="蓝色"></button>
@@ -235,7 +235,7 @@
   </div>
 
   <!-- Note Input Popup -->
-  <div id="note-popup" class="note-popup">
+  <div id="note-popup" class="note-popup floating-popover">
     <textarea id="note-textarea" placeholder="写下你的想法..."></textarea>
     <div class="note-actions">
       <button id="btn-show-toolbar" class="text-btn">修改标注</button>

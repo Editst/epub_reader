@@ -620,7 +620,10 @@
     const activeSignal = context.signal || (typeof AbortController === 'function' ? (_mountAbort = new AbortController()).signal : null);
     setBookDetails(context.bookId, context.renderer, initialEpoch, context.initialHighlights, activeSignal);
     EpubStorage.subscribeSync((msg) => {
-      if (msg && msg.type === 'highlights' && (msg.bookId === '*' || (msg.bookId && msg.bookId === _bookId))) {
+      if (!msg) return;
+      const shouldReload = msg.type === 'backup-restored' ||
+        (msg.type === 'highlights' && (msg.bookId === '*' || (msg.bookId && msg.bookId === _bookId)));
+      if (shouldReload) {
         _reloadHighlightsFromStorage().catch((err) => {
           console.warn('[Highlights] cross-tab sync failed:', err);
         });

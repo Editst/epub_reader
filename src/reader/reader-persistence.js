@@ -892,7 +892,30 @@
       if (_timerSyncUnsub) _timerSyncUnsub();
       let _shelfSyncSeq = 0;
       _timerSyncUnsub = EpubStorage.subscribeSync((msg) => {
-        if (!msg || !msg.bookId || msg.bookId !== state.currentBookId) return;
+        if (!msg) return;
+        if (msg.type === 'backup-restored') {
+          if (_isMounted && !document.hidden && state.isBookLoaded && state.currentBookId) {
+            const bookId = state.currentBookId;
+            const expectedEpoch = state.bookEpoch || undefined;
+            const syncSeq = ++_shelfSyncSeq;
+            EpubStorage.getBookMeta(bookId).then((meta) => {
+              if (!_isMounted || syncSeq !== _shelfSyncSeq || !meta) return;
+              if (bookId !== state.currentBookId || expectedEpoch !== (state.bookEpoch || undefined)) return;
+              if (Number.isFinite(meta.time)) {
+                state.activeReadingSeconds = Math.max(
+                  Number.isFinite(state.activeReadingSeconds) ? state.activeReadingSeconds : 0,
+                  meta.time + _getPendingReadingSeconds()
+                );
+              }
+              if (meta.speed) state.cachedSpeed = { ...(state.cachedSpeed || {}), ...meta.speed };
+              updateReadingStats();
+            }).catch((err) => {
+              console.warn('[Persistence] backup-restored stats refresh failed:', err);
+            });
+          }
+          return;
+        }
+        if (!msg.bookId || msg.bookId !== state.currentBookId) return;
         if (msg.type === 'timer-released') {
           if (!document.hidden && _hasDocumentFocus() && !state.readingTimer && state.isBookLoaded) {
             startReadingTimer();

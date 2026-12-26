@@ -5,7 +5,21 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 
 const { loadWindowScript } = require('../../helpers/browser_env');
-const { createTreeElement, createTreeText, makeSimpleTreeWalker } = require('../../helpers/reader_mocks');
+const { MockDomNode, createTreeWalker } = require('../../helpers/browser_env');
+const makeSimpleTreeWalker = (root) => createTreeWalker(root, 4);
+const createTreeElement = (tag, attrs = {}) => {
+  const el = new MockDomNode(1, tag, attrs.id || '');
+  if (attrs.className) el.className = attrs.className;
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k !== 'id' && k !== 'className') el.setAttribute(k, v);
+  }
+  return el;
+};
+const createTreeText = (text) => {
+  const t = new MockDomNode(3);
+  t._text = String(text ?? '');
+  return t;
+};
 
 loadWindowScript(path.resolve('src/engine/epub-anchor.js'));
 const EpubAnchor = global.EpubAnchor;

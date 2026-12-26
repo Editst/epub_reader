@@ -368,25 +368,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function createBookCard(book, renderSeq) {
-    const isFileCached = book.hasFile !== undefined ? Boolean(book.hasFile) : true;
     const card = document.createElement('div');
     card.className = 'book-card';
     card.setAttribute('tabindex', '0');
     card.setAttribute('role', 'button');
-    if (!isFileCached) {
-      card.classList.add('is-evicted');
-      card.dataset.evicted = 'true';
-    }
-
-    const bookLabel = book.title || book.filename || '未知书名';
-    const bookAuthor = book.author || '未知作者';
-    const percent = Utils.normalizePercent(book.pos ? book.pos.percentage : 0);
-    const percentText = percent.toFixed(1);
-    const timeText = Utils.formatDuration(book.time || 0);
-    const speedEstimate = Utils.estimateReadingSpeed(book.speed || null);
-    const speedText = speedEstimate.unitsPerMinute !== null
-      ? `${speedEstimate.unitsPerMinute} 字/分`
-      : (speedEstimate.isEstimating ? '速度估算中' : '-- 字/分');
 
     const coverEl = document.createElement('div');
     coverEl.className = 'book-cover';
@@ -394,12 +379,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     placeholderEl.className = 'placeholder';
     placeholderEl.textContent = '📖';
     coverEl.appendChild(placeholderEl);
-    if (!isFileCached) {
-      const badge = document.createElement('div');
-      badge.className = 'book-badge evicted-badge';
-      badge.textContent = '需重新导入';
-      coverEl.appendChild(badge);
-    }
 
     const infoEl = document.createElement('div');
     infoEl.className = 'book-info';
@@ -416,7 +395,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     timeEl.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>';
     const timeValEl = document.createElement('span');
     timeValEl.className = 'book-time-value';
-    timeValEl.textContent = timeText;
     timeEl.appendChild(timeValEl);
 
     const speedEl = document.createElement('div');
@@ -428,7 +406,6 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const dateEl = document.createElement('div');
     dateEl.className = 'book-date';
-    dateEl.textContent = Utils.formatDate(book.lastOpened);
     metaEl.append(timeEl, speedEl, dateEl);
 
     const progWrap = document.createElement('div');
@@ -439,14 +416,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     progLabel.textContent = '阅读进度';
     const progVal = document.createElement('span');
     progVal.className = 'progress-value';
-    progVal.textContent = `${percentText}%`;
     progHeader.append(progLabel, progVal);
 
     const progBar = document.createElement('div');
     progBar.className = 'progress-bar';
     const progFill = document.createElement('div');
     progFill.className = 'progress-fill';
-    progFill.style.setProperty('--progress-width', `${percent}%`);
     progBar.appendChild(progFill);
     progWrap.append(progHeader, progBar);
 
@@ -455,20 +430,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     const delBtn = document.createElement('button');
     delBtn.className = 'book-delete';
     delBtn.title = '删除书籍及记录';
-    delBtn.setAttribute('aria-label', `删除 ${bookLabel}`);
     delBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:16px;height:16px;"><path d="M3 6h18M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2M10 11v6M14 11v6"/></svg>';
 
     card.append(coverEl, infoEl, delBtn);
-
-    titleEl.textContent = bookLabel;
-    titleEl.title = bookLabel;
-    authorEl.textContent = bookAuthor;
-    speedValEl.textContent = speedText;
-
     card.dataset.bookId = book.id;
-    card.dataset.bookLabel = bookLabel;
-    card.dataset.lastOpened = String(Number(book.lastOpened) || 0);
     card.dataset.renderSeq = String(renderSeq);
+    _updateBookCardInPlace(card, book);
     return card;
   }
 
@@ -531,6 +498,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (progVal) progVal.textContent = `${percentText}%`;
     const progFill = card.querySelector('.progress-fill');
     if (progFill) progFill.style.setProperty('--progress-width', `${percent}%`);
+    const delBtn = card.querySelector('.book-delete');
+    if (delBtn) delBtn.setAttribute('aria-label', `删除 ${bookLabel}`);
   }
 
   function _placeCardSortedByLastOpened(card, lastOpened) {
@@ -997,7 +966,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (_unsubscribeSync) return;
     _unsubscribeSync = EpubStorage.subscribeSync((msg) => {
       if (!msg) return;
-      if (msg.type === 'prefs' && msg.prefs) {
+      if ((msg.type === 'prefs' || msg.type === 'backup-restored') && msg.prefs) {
         const nextTheme = Utils.resolveHomeTheme(msg.prefs);
         if (nextTheme !== currentTheme) {
           currentTheme = nextTheme;
@@ -1008,6 +977,15 @@ document.addEventListener('DOMContentLoaded', async () => {
           currentView = nextView;
           setView(currentView);
         }
+      }
+      if (msg.type === 'backup-restored') {
+        if (document.visibilityState === 'visible') {
+          _scheduleSyncRefresh({ fullShelf: true, annotations: true });
+        } else {
+          _needsFullShelf = true;
+          _needsRefreshAnnotations = true;
+        }
+        return;
       }
       // 按广播消息精准单卡就地更新，后台 30s 刷盘不再销毁重绘书架 DOM 或清空标注缓存
       if (msg.type === 'highlights') {

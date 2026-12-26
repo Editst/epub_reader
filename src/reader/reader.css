@@ -56,7 +56,7 @@ html, body {
 
 .welcome-subtitle {
   font-size: 16px;
-  color: #8892b0;
+  color: #a8b2d1;
   margin-bottom: 36px;
 }
 
@@ -323,6 +323,11 @@ html, body {
 .toc-item-level-2 { padding-left: 40px; font-size: 13px; }
 .toc-item-level-3 { padding-left: 56px; font-size: 12px; }
 
+.toc-large .toc-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 38px;
+}
+
 .toc-empty {
   padding: 20px;
   color: var(--text-muted);
@@ -330,8 +335,10 @@ html, body {
   text-align: center;
 }
 
-/* --- Settings Panel --- */
-.settings-panel {
+/* --- Shared Right Drawer Panels (Settings / Bookmarks / Search) --- */
+.drawer-panel-right,
+.settings-panel,
+.bookmarks-panel {
   position: fixed;
   top: 52px;
   right: 0;
@@ -342,6 +349,7 @@ html, body {
   border-bottom: 1px solid var(--border-color);
   border-radius: 0 0 0 16px;
   box-shadow: var(--shadow-lg);
+  /* z-index must exceed overlay (190) so panels are not covered when overlay is visible. */
   z-index: 200;
   transform: translateX(100%);
   transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), background 0.3s ease, visibility 0.3s;
@@ -352,7 +360,9 @@ html, body {
   will-change: transform;
 }
 
-.settings-panel.open {
+.drawer-panel-right.open,
+.settings-panel.open,
+.bookmarks-panel.open {
   transform: translateX(0);
   visibility: visible;
 }
@@ -1075,35 +1085,7 @@ dialog.annotation-popup::backdrop {
   fill: var(--text-accent);
 }
 
-/* --- Bookmarks Panel --- */
-.bookmarks-panel {
-  position: fixed;
-  top: 52px;
-  right: 0;
-  width: 340px;
-  max-height: calc(100vh - 52px);
-  background: var(--bg-sidebar);
-  border-left: 1px solid var(--border-color);
-  border-bottom: 1px solid var(--border-color);
-  border-radius: 0 0 0 16px;
-  box-shadow: var(--shadow-lg);
-  /* z-index must exceed overlay (190) so panels are not covered when overlay is visible.
-     sidebar is 200; panels use the same value so clicks reach panel elements. */
-  z-index: 200;
-  transform: translateX(100%);
-  transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), background 0.3s ease, visibility 0.3s;
-  display: flex;
-  flex-direction: column;
-  overflow-y: auto;
-  visibility: hidden;
-  will-change: transform;
-}
-
-.bookmarks-panel.open {
-  transform: translateX(0);
-  visibility: visible;
-}
-
+/* --- Bookmarks Panel (layout inherited from .drawer-panel-right) --- */
 .bookmarks-list {
   padding: 8px 0;
   overflow-y: auto;
@@ -1206,17 +1188,14 @@ dialog.annotation-popup::backdrop {
   text-decoration: underline;
 }
 
-/* --- Selection Toolbar (Highlights) --- */
-.selection-toolbar {
+/* --- Shared Floating Popovers (Selection Toolbar & Note Popup) --- */
+.floating-popover,
+.selection-toolbar,
+.note-popup {
   position: fixed;
-  z-index: 1000;
-  display: flex;
-  align-items: center;
-  gap: 8px;
   background: var(--bg-sidebar);
   border: 1px solid var(--border-color);
   border-radius: 12px;
-  padding: 8px 12px;
   box-shadow: var(--shadow-lg);
   backdrop-filter: blur(24px);
   -webkit-backdrop-filter: blur(24px);
@@ -1229,24 +1208,40 @@ dialog.annotation-popup::backdrop {
   pointer-events: none;
 }
 
-[data-theme="dark"] .selection-toolbar {
+[data-theme="dark"] .floating-popover,
+[data-theme="dark"] .selection-toolbar,
+[data-theme="dark"] .note-popup {
   box-shadow: 0 8px 30px rgba(0,0,0,0.5), 0 2px 8px rgba(0,0,0,0.3);
 }
 
-.selection-toolbar.show {
+.floating-popover.show,
+.selection-toolbar.show,
+.note-popup.show {
   opacity: 1;
   visibility: visible;
   transform: translate(-50%, -100%) scale(1);
   pointer-events: auto;
 }
 
-.selection-toolbar.flip {
+.floating-popover.flip,
+.selection-toolbar.flip,
+.note-popup.flip {
   transform: translate(-50%, 0);
   margin-top: 10px;
 }
 
-.selection-toolbar.show.flip {
+.floating-popover.show.flip,
+.selection-toolbar.show.flip,
+.note-popup.show.flip {
   transform: translate(-50%, 0) scale(1);
+}
+
+.selection-toolbar {
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
 }
 
 .color-btn {
@@ -1302,43 +1297,9 @@ dialog.annotation-popup::backdrop {
 
 /* --- Note Popup --- */
 .note-popup {
-  position: fixed;
   z-index: 1001;
-  background: var(--bg-sidebar);
-  border: 1px solid var(--border-color);
-  border-radius: 12px;
   padding: 16px;
   width: 300px;
-  box-shadow: var(--shadow-lg);
-  backdrop-filter: blur(24px);
-  -webkit-backdrop-filter: blur(24px);
-  transform: translate(-50%, -100%);
-  margin-top: -10px;
-  opacity: 0;
-  visibility: hidden;
-  color: var(--text-primary);
-  transition: opacity 0.15s ease, transform 0.15s ease, background 0.3s ease, visibility 0.15s ease;
-  pointer-events: none;
-}
-
-[data-theme="dark"] .note-popup {
-  box-shadow: 0 8px 30px rgba(0,0,0,0.5), 0 2px 8px rgba(0,0,0,0.3);
-}
-
-.note-popup.show {
-  opacity: 1;
-  visibility: visible;
-  transform: translate(-50%, -100%) scale(1);
-  pointer-events: auto;
-}
-
-.note-popup.flip {
-  transform: translate(-50%, 0);
-  margin-top: 10px;
-}
-
-.note-popup.show.flip {
-  transform: translate(-50%, 0) scale(1);
 }
 
 .note-popup textarea {

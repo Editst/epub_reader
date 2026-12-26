@@ -5,7 +5,7 @@
 'use strict';
 
 const fs = require('node:fs');
-const { loadIsolatedWindowExport, createMockDocument, createClassList } = require('./browser_env');
+const { loadIsolatedWindowExport, createMockDocument } = require('./browser_env');
 
 function extractHtmlIds(htmlPath) {
   const html = fs.readFileSync(htmlPath, 'utf8');
@@ -612,89 +612,6 @@ function createHighlightsHarness(overrides = {}) {
   };
 }
 
-function makeSimpleTreeWalker(root, showMask = 0x04) {
-  const nodes = [];
-  const walk = (node) => {
-    if (!node) return;
-    if (showMask === 4 ? node.nodeType === 3 : node.nodeType === 1) {
-      nodes.push(node);
-    }
-    const children = (node.childNodes && node.childNodes.length ? node.childNodes : node.children) || [];
-    for (const c of children) walk(c);
-  };
-  walk(root);
-  let idx = -1;
-  return {
-    currentNode: root,
-    nextNode() {
-      idx++;
-      if (idx >= nodes.length) return null;
-      this.currentNode = nodes[idx];
-      return this.currentNode;
-    }
-  };
-}
-
-function createTreeElement(tagName, attrs = {}) {
-  const el = {
-    nodeType: 1,
-    tagName: String(tagName || 'DIV').toUpperCase(),
-    className: attrs.className || '',
-    id: attrs.id || '',
-    childNodes: [],
-    children: [],
-    parentNode: null,
-    parentElement: null,
-    attributes: { ...attrs },
-    classList: createClassList((attrs.className || '').split(/\s+/).filter(Boolean)),
-    getAttribute(name) {
-      if (name === 'class') return this.className || null;
-      if (name === 'id') return this.id || null;
-      return this.attributes[name] !== undefined ? String(this.attributes[name]) : null;
-    },
-    hasAttribute(name) {
-      if (name === 'id') return Boolean(this.id);
-      if (name === 'class') return Boolean(this.className);
-      return Object.prototype.hasOwnProperty.call(this.attributes, name);
-    },
-    appendChild(child) {
-      child.parentNode = this;
-      child.parentElement = this;
-      this.childNodes.push(child);
-      if (child.nodeType === 1) this.children.push(child);
-      return child;
-    }
-  };
-  Object.defineProperty(el, 'textContent', {
-    get() {
-      return this.childNodes.map((c) => c.textContent || '').join('');
-    },
-    set(val) {
-      this.childNodes = [];
-      this.children = [];
-      if (val !== null && val !== undefined && String(val) !== '') {
-        this.appendChild(createTreeText(String(val)));
-      }
-    }
-  });
-  return el;
-}
-
-function createTreeText(text) {
-  let _val = String(text ?? '');
-  return {
-    nodeType: 3,
-    get data() { return _val; },
-    set data(v) { _val = String(v ?? ''); },
-    get textContent() { return _val; },
-    set textContent(v) { _val = String(v ?? ''); },
-    get nodeValue() { return _val; },
-    set nodeValue(v) { _val = String(v ?? ''); },
-    parentNode: null,
-    parentElement: null
-  };
-}
-
 module.exports = {
   extractHtmlIds,
   createMockStorage,
@@ -707,8 +624,5 @@ module.exports = {
   createBookmarksHarness,
   createTocHarness,
   createImageViewerHarness,
-  createHighlightsHarness,
-  makeSimpleTreeWalker,
-  createTreeElement,
-  createTreeText
+  createHighlightsHarness
 };

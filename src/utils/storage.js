@@ -334,6 +334,8 @@
           callback(msg.bookId);
         } else if (msg.type === 'shelf' && msg.cleared === true) {
           callback('*');
+        } else if (msg.type === 'backup-restored' && msg.mode === 'replace') {
+          callback('*');
         }
       }, opts);
     },
@@ -1492,7 +1494,7 @@
         highlights: Array.isArray(highlights) ? highlights : [],
         bookmarks: Array.isArray(bookmarks) ? bookmarks : []
       };
-      return JSON.stringify(payload, null, 2);
+      return JSON.stringify(payload);
     },
 
     async importBackupJson(rawBackup, options = {}) {
@@ -1675,9 +1677,8 @@
             if (!this._isRecord(rawHl) || typeof rawHl.bookId !== 'string' || !rawHl.bookId) continue;
             const targetHlBookId = remappedBookIds.get(rawHl.bookId) || rawHl.bookId;
             if (!validBookIds.has(targetHlBookId)) continue;
-            const normHl = this._normalizeRecordWithKey(rawHl, targetHlBookId);
+            const normHl = this._sanitizeBackupHighlight(rawHl, targetHlBookId);
             if (!normHl) continue;
-            normHl.color = Utils.sanitizeColor(normHl.color);
             if (mode === 'merge') {
               const existingHl = existingHlMap.get(`${normHl.bookId}\0${normHl.id}`);
               if (existingHl) {
@@ -1698,7 +1699,7 @@
             if (!this._isRecord(rawBm) || typeof rawBm.bookId !== 'string' || !rawBm.bookId) continue;
             const targetBmBookId = remappedBookIds.get(rawBm.bookId) || rawBm.bookId;
             if (!validBookIds.has(targetBmBookId)) continue;
-            const normBm = this._normalizeRecordWithKey(rawBm, targetBmBookId);
+            const normBm = this._sanitizeBackupBookmark(rawBm, targetBmBookId);
             if (!normBm) continue;
             if (mode === 'merge') {
               const existingBm = existingBmMap.get(`${normBm.bookId}\0${normBm.id}`);
@@ -1716,13 +1717,60 @@
 
       if (mode === 'replace') {
         this._clearAllPendingFlushesSync();
-        this._broadcast({ type: 'book-deleted', bookId: '*', replaced: true });
       }
-      this._broadcast({ type: 'shelf' });
-      this._broadcast({ type: 'highlights', bookId: '*' });
-      this._broadcast({ type: 'bookmarks', bookId: '*' });
-      if (nextPrefs) this._broadcast({ type: 'prefs', prefs: nextPrefs });
+      this._broadcast({
+        type: 'backup-restored',
+        mode,
+        ...(nextPrefs ? { prefs: nextPrefs } : {})
+      });
       return summary;
+    },
+
+    _clipString(val, maxLen) {
+      if (typeof val !== 'string') return '';
+      return val.length > maxLen ? val.slice(0, maxLen) : val;
+    },
+
+    _sanitizeBackupHighlight(raw, bookId) {
+      const base = this._normalizeRecordWithKey(raw, bookId);
+      if (!base) return null;
+      const out = {
+        bookId: base.bookId,
+        id: this._clipString(base.id, 256),
+        color: Utils.sanitizeColor(base.color),
+        text: this._clipString(base.text, 20000),
+        note: this._clipString(base.note, 20000),
+        chapter: this._clipString(base.chapter, 1024),
+        timestamp: Number.isFinite(base.timestamp) ? Math.max(0, Math.floor(base.timestamp)) : Date.now()
+      };
+      if (Number.isFinite(base.updatedAt) && base.updatedAt >= 0) out.updatedAt = Math.floor(base.updatedAt);
+      if (Number.isInteger(base.s) && base.s >= 0) out.s = base.s;
+      if (Number.isInteger(base.o) && base.o >= 0) out.o = base.o;
+      if (Number.isInteger(base.e) && base.e >= 0) out.e = base.e;
+      if (typeof base.prefix === 'string' && base.prefix) out.prefix = this._clipString(base.prefix, 64);
+      if (typeof base.suffix === 'string' && base.suffix) out.suffix = this._clipString(base.suffix, 64);
+      if (typeof base.anchor === 'string' && base.anchor) out.anchor = this._clipString(base.anchor, 256);
+      if (typeof base.href === 'string' && base.href) out.href = this._clipString(base.href, 512);
+      return out;
+    },
+
+    _sanitizeBackupBookmark(raw, bookId) {
+      const base = this._normalizeRecordWithKey(raw, bookId);
+      if (!base) return null;
+      const out = {
+        bookId: base.bookId,
+        id: this._clipString(base.id, 256),
+        chapter: this._clipString(base.chapter, 1024),
+        timestamp: Number.isFinite(base.timestamp) ? Math.max(0, Math.floor(base.timestamp)) : Date.now()
+      };
+      if (typeof base.anchor === 'string' && base.anchor) out.anchor = this._clipString(base.anchor, 256);
+      if (typeof base.href === 'string' && base.href) out.href = this._clipString(base.href, 512);
+      if (typeof base.label === 'string' && base.label) out.label = this._clipString(base.label, 1024);
+      if (typeof base.text === 'string' && base.text) out.text = this._clipString(base.text, 512);
+      if (Number.isFinite(base.progress)) out.progress = Math.min(100, Math.max(0, Number(base.progress)));
+      if (Number.isInteger(base.s) && base.s >= 0) out.s = base.s;
+      if (Number.isInteger(base.o) && base.o >= 0) out.o = base.o;
+      return out;
     },
 
     _createDefaultSpeed() {
@@ -1743,42 +1791,36 @@
       const speed = this._isRecord(raw.speed) ? raw.speed : {};
       let pos = null;
       const rawPosIsRec = this._isRecord(raw.pos);
-      const hasLegacyCfi = rawPosIsRec && (
-        Object.prototype.hasOwnProperty.call(raw.pos, 'cfi') ||
-        Object.prototype.hasOwnProperty.call(raw.pos, 'locator')
-      );
       const rawPosAnchor = rawPosIsRec ? (raw.pos.anchor || raw.pos.cfi) : '';
       if (rawPosIsRec && typeof rawPosAnchor === 'string' && rawPosAnchor) {
         const clampedPct = Number.isFinite(raw.pos.percentage)
           ? Math.min(100, Math.max(0, raw.pos.percentage))
           : null;
-        if (!hasLegacyCfi && raw.pos.anchor === rawPosAnchor && raw.pos.percentage === clampedPct) {
-          pos = raw.pos;
-        } else {
-          pos = {
-            ...raw.pos,
-            anchor: rawPosAnchor,
-            percentage: clampedPct
-          };
-          if (hasLegacyCfi) {
-            delete pos.cfi;
-            delete pos.locator;
-          }
-        }
+        pos = {
+          anchor: this._clipString(rawPosAnchor, 256),
+          percentage: clampedPct,
+          ...(Number.isFinite(raw.pos.observedAt) ? { observedAt: Math.floor(raw.pos.observedAt) } : {}),
+          ...(Number.isFinite(raw.pos.timestamp) ? { timestamp: Math.floor(raw.pos.timestamp) } : {})
+        };
       }
+      const safeTitle = typeof raw.title === 'string' && raw.title ? this._clipString(raw.title, 1024) : '未知书名';
+      const safeAuthor = typeof raw.author === 'string' ? this._clipString(raw.author, 1024) : '';
+      const safeFilename = typeof raw.filename === 'string' ? this._clipString(raw.filename, 1024) : '';
       return {
-        ...raw,
-        id: raw.id || bookId,
-        title: typeof raw.title === 'string' && raw.title ? raw.title : '未知书名',
-        author: typeof raw.author === 'string' ? raw.author : '',
-        filename: typeof raw.filename === 'string' ? raw.filename : '',
+        id: this._clipString(String(raw.id || bookId), 256),
+        title: safeTitle,
+        author: safeAuthor,
+        filename: safeFilename,
         lastOpened: Number.isFinite(raw.lastOpened) ? raw.lastOpened : 0,
         hasFile: Boolean(raw.hasFile),
         fileTs: Number.isFinite(raw.fileTs) ? raw.fileTs : 0,
-        ...(typeof raw.contentHash === 'string' && raw.contentHash ? { contentHash: raw.contentHash } : {}),
+        ...(typeof raw.contentHash === 'string' && raw.contentHash ? { contentHash: this._clipString(raw.contentHash, 128) } : {}),
         ...(Number.isFinite(raw.fileSize) && raw.fileSize >= 0 ? { fileSize: Math.floor(raw.fileSize) } : {}),
         ...(raw.writingMode === 'vertical-rl' || raw.writingMode === 'horizontal-tb' ? { writingMode: raw.writingMode } : {}),
-        epoch: typeof raw.epoch === 'string' && raw.epoch ? raw.epoch : (options?.ensureEpoch ? _newEpoch() : ''),
+        ...(Array.isArray(raw._appliedFlushTokens) && raw._appliedFlushTokens.length > 0
+          ? { _appliedFlushTokens: raw._appliedFlushTokens.filter((t) => typeof t === 'string').slice(-32) }
+          : {}),
+        epoch: typeof raw.epoch === 'string' && raw.epoch ? this._clipString(raw.epoch, 128) : (options?.ensureEpoch ? _newEpoch() : ''),
         pos,
         time: Number.isFinite(raw.time) ? Math.max(0, Math.floor(raw.time)) : 0,
         speed: {

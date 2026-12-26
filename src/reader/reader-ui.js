@@ -261,9 +261,6 @@
       syncPrefsToControls();
       if (!state.renderer || !state.isBookLoaded) return;
 
-      if (changed.theme) {
-        applyThemeToRenderer(state.prefs.theme);
-      }
       if (changed.layout && _runtime && typeof _runtime.setLayout === 'function') {
         Promise.resolve(_runtime.setLayout(state.prefs.layout, { skipSave: true })).then(() => {
           if (changed.spread) {
@@ -281,6 +278,9 @@
           console.warn('[ReaderUi] cross-tab setLayout failed:', e);
         });
         return;
+      }
+      if (changed.theme) {
+        applyThemeToRenderer(state.prefs.theme);
       }
       if (changed.spread) {
         if (_runtime && typeof _runtime.setSpread === 'function') {
@@ -860,14 +860,10 @@
       _listen(document.getElementById('btn-bookmark'), 'click', () => _toggleBookmarkAtCurrent());
 
       _listen(document, 'click', (e) => {
-        const isInsidePanel = e.target.closest('#settings-panel') ||
-          e.target.closest('#bookmarks-panel') ||
-          e.target.closest('#sidebar') ||
-          e.target.closest('#search-panel') ||
-          e.target.closest('.toolbar-btn') ||
-          e.target.closest('.annotation-popup') ||
-          e.target.closest('#note-popup') ||
-          e.target.closest('#selection-toolbar');
+        if (!hasAnyPanelOpen()) return;
+        const isInsidePanel = e.target?.closest?.(
+          '#settings-panel, #bookmarks-panel, #sidebar, #search-panel, .toolbar-btn, .annotation-popup, #note-popup, #selection-toolbar'
+        );
         if (!isInsidePanel) closeAllPanels();
       });
     }
@@ -1034,7 +1030,7 @@
       bindResize();
 
       _syncUnsubscribe = EpubStorage.subscribeSync((msg) => {
-        if (msg && msg.type === 'prefs' && msg.prefs) {
+        if (msg && (msg.type === 'prefs' || msg.type === 'backup-restored') && msg.prefs) {
           _applyExternalPreferences(msg.prefs);
         }
       });

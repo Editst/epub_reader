@@ -104,7 +104,10 @@
       }
       const syncOpts = context.signal ? { signal: context.signal } : undefined;
       this._syncUnsub = EpubStorage.subscribeSync((msg) => {
-        if (msg && msg.type === 'bookmarks' && (msg.bookId === '*' || (msg.bookId && msg.bookId === this.bookId))) {
+        if (!msg) return;
+        const shouldReload = msg.type === 'backup-restored' ||
+          (msg.type === 'bookmarks' && (msg.bookId === '*' || (msg.bookId && msg.bookId === this.bookId)));
+        if (shouldReload) {
           this._syncFromStorage().catch((err) => {
             console.warn('[Bookmarks] cross-tab sync failed:', err);
           });

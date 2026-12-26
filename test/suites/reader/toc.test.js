@@ -15,7 +15,7 @@ test.describe('TOC 目录模块', () => {
     TOC.init();
     assert.equal(count(document.getElementById('btn-toc'), 'click'), 1);
     assert.equal(count(document.getElementById('btn-toc-close'), 'click'), 1);
-    assert.equal(count(document.getElementById('sidebar-overlay'), 'click'), 1);
+    assert.equal(count(document.getElementById('sidebar-overlay'), 'click'), 0, '共享遮罩关闭已统一托管至 ReaderUi');
 
     const sidebar = document.getElementById('sidebar');
     const btnToc = document.getElementById('btn-toc');
@@ -181,5 +181,22 @@ test.describe('TOC 目录模块', () => {
     assert.deepEqual(navigated, ['toc.xhtml']);
     assert.deepEqual(directDisplays, []);
     assert.equal(panelController.isOpen(document.getElementById('sidebar')), false);
+  });
+
+  test.it('v3.8 Wave 3 回归：超大目录 (>300 项) 自动启用 .toc-large 优化并同步保持 DOM 可查', () => {
+    const { TOC, document } = createTocHarness();
+    TOC.init();
+    const bigToc = Array.from({ length: 320 }, (_, i) => ({
+      label: `条目 ${i + 1}`,
+      href: `ch${i}.xhtml`,
+      zipPath: `OEBPS/ch${i}.xhtml`
+    }));
+    TOC.mount({ book: { toc: bigToc }, renderer: createMockRenderer() });
+    const container = document.getElementById('toc-container');
+    assert.equal(container.classList.contains('toc-large'), true);
+    assert.equal(container.querySelectorAll('.toc-item').length, 320);
+
+    TOC.build([{ label: '短目录', href: 'c0.xhtml', zipPath: 'OEBPS/c0.xhtml' }]);
+    assert.equal(container.classList.contains('toc-large'), false);
   });
 });

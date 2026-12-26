@@ -985,9 +985,9 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       assert.equal((await EpubStorage.getHighlights(cachedId))[0].id, 'hl-bak');
       assert.equal((await EpubStorage.getBookmarks('remote-only-book'))[0].id, 'p:2:1');
 
-      assert.ok(events.some((e) => e.type === 'shelf'));
-      assert.ok(events.some((e) => e.type === 'highlights' && e.bookId === '*'));
-      assert.ok(events.some((e) => e.type === 'prefs' && e.prefs?.theme === 'sepia'));
+      assert.equal(events.length, 1, '备份恢复应合并为单条 backup-restored 广播避免广播风暴');
+      assert.equal(events[0].type, 'backup-restored');
+      assert.equal(events[0].prefs?.theme, 'sepia');
     } finally {
       peer.close();
     }
@@ -1122,7 +1122,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       assert.equal(await EpubStorage.getCover(impA.bookId), null, '孤儿 covers 记录应被清理');
       assert.equal(Boolean(await EpubStorage.getFile(impB.bookId)), true, '保留书 files 应保留');
       assert.ok(await EpubStorage.getCover(impB.bookId), '保留书 covers 应保留');
-      assert.ok(events.some((m) => m?.type === 'bookmarks'), '恢复备份后应广播 bookmarks 同步事件');
+      assert.ok(events.some((m) => m?.type === 'backup-restored' && m.mode === 'replace'), '恢复备份后应广播单条 backup-restored 同步事件');
     } finally {
       peer.close();
     }
@@ -1420,6 +1420,37 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       };
     });
     assert.equal(caughtErr?.name, 'TransactionInactiveError', 'IDB onsuccess 内额外非 IDB await 后必须禁止再复用同一事务');
+  });
+
+  test.it('v3.8 Wave 3 回归：importBackupJson 严格白名单剥离未知扩展字段、裁剪超长文本且 exportBackupJson 输出紧凑 JSON', async () => {
+    const summary = await EpubStorage.importBackupJson({
+      schema: 'epub-reader-backup-v5',
+      books: [{ id: 'wl-book', title: 'WL Book', filename: 'wl.epub', unknownExt: { evil: true } }],
+      bookmarks: [{ bookId: 'wl-book', id: 'p:0:1', anchor: 'p:0:1', chapter: 'Ch1', nestedJunk: { a: 1 } }],
+      highlights: [{
+        bookId: 'wl-book',
+        id: 'r:0:1:5',
+        color: '#ffeb3b',
+        text: 'safe',
+        note: 'N'.repeat(25000),
+        prefix: 'P'.repeat(100),
+        suffix: 'S'.repeat(100),
+        unknownNested: { x: 1 },
+        timestamp: 100
+      }]
+    });
+    assert.equal(summary.booksRestored, 1);
+    const meta = await EpubStorage.getBookMeta('wl-book');
+    assert.equal(meta.unknownExt, undefined);
+    const hls = await EpubStorage.getHighlights('wl-book');
+    assert.equal(hls[0].unknownNested, undefined);
+    assert.equal(hls[0].note.length, 20000);
+    assert.equal(hls[0].prefix.length, 64);
+    assert.equal(hls[0].suffix.length, 64);
+    const bms = await EpubStorage.getBookmarks('wl-book');
+    assert.equal(bms[0].nestedJunk, undefined);
+    const exported = await EpubStorage.exportBackupJson();
+    assert.equal(exported.includes('\n  '), false, 'exportBackupJson 应输出紧凑 JSON');
   });
 
 });

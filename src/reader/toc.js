@@ -31,7 +31,6 @@
 
       document.getElementById('btn-toc')?.addEventListener('click', () => this.toggle());
       document.getElementById('btn-toc-close')?.addEventListener('click', () => this.close());
-      this.overlay?.addEventListener('click', () => this.close());
       Utils.delegate(this.container, 'click', '.toc-item', (_e, itemEl) => {
         const href = itemEl.dataset?.href;
         if (href && (this.renderer || this.navigate)) {
@@ -87,6 +86,7 @@
         }
       };
       flatten(tocItems, 1);
+      this.container.classList?.toggle?.('toc-large', flat.length > 300);
 
       Utils.renderList(
         this.container,
