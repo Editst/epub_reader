@@ -4,6 +4,22 @@
 
 ---
 
+## [3.8.0] - 2026-12-26
+
+### Fixed — 7 项现存缺陷修复与 `countReadingUnits` 性能追回（Wave 1）
+- **滚动滑窗章首落位与排版样式修复 (`src/engine/epub-renderer.js`, `src/engine/epub-sanitizer.js`, `src/engine/epub-anchor.js`)**：修复滚动模式滑窗内跳往章首（`offset = 0`）不滚动的问题；实现 `html body` / `html.a > body.b` / `:is(html, body)` 根选择器链折叠与去重、完整迁移 `<html>` 的 `class`/`lang`/`dir`/`hidden`/`aria-hidden` 至章节容器并扩展 `@keyframes` 及嵌套 `@font-face` 提层去重；将默认媒体 `inline-size/block-size: auto` 迁入 `@layer reader-defaults` 保护作者行内造字小图；竖排分页 `#epub-stage` 锁定整数像素宽高消除分数 DPI 累积漂移；浅色主题保留作者语义块底色分层，非浅色主题柔和接管内联底色；`EpubAnchor` 过滤 `0×0` 退化光标矩形并同步检查根节点跳过边界。
+- **中文书编码乱码、导航抢跑、计时与跨端同步加固 (`src/engine/epub-zip.js`, `src/reader/reader-runtime.js`, `src/reader/reader-ui.js`, `src/reader/reader-persistence.js`, `src/engine/epub-book.js`)**：`EpubZip.readText` 遵循 BOM → 严格 UTF-8 → 声明编码（含 CSS `@charset`）→ GB18030 优先级，彻底修复伪标 `gb2312` 的 UTF-8 中文书乱码，并增设 24 MB 文本解压上限与 Central Directory 签名/体积边界校验；`ReaderUi`/`ReaderRuntime` 新增单飞 `resizePromise` 屏障防止窗口调整期目录/书签跳转抢跑；`ReaderPersistence` 10s tick 失焦时按 `_lastActivityAt` 结算保护失焦前活跃秒数，`visibilitychange(visible)` 校对远端位置时避让未落盘 `pendingPos` 并开启 `isRestoringPosition` 防循环回写；`EpubBook` 统一缓存 `@import` 子样式表并刷新共享 CSS 资产 LRU 活跃度。
+- **字数统计 3x 提速 (`src/utils/utils.js`)**：引入静态 `Uint8Array(128)` ASCII 分类表并内联 CJK 基本汉字极热路径，《欧洲现代史》（92.6 万字）`countReadingUnits` P50 从 `7.72ms` 降至 **`2.54ms`**，同时保持全 BMP 码点与 Unicode 正则模型 100% 恒等。
+
+### Refactored & Performance — 引擎二阶跃升与真瘦身（Wave 2）
+- **图片二进制头 `O(1)` 宽高嗅探与异步解码直排 (`src/engine/epub-book.js`, `src/engine/epub-renderer.js`)**：新增 `EpubBook.probeImageDimensions`（覆盖 PNG / GIF / WebP VP8·VP8L·VP8X / JPEG SOF0–SOF15，PNG/GIF/WebP 仅读 64B、JPEG 先读 4KB），`getAssetInfo` 创建 Blob URL 时自动嗅探固有宽高并注入 `<img width height decoding="async">`；已知尺寸图片 0ms 跳过 400ms 图片解码等待状态机，移除分页强改 `loading="eager"`。
+- **ZIP `STORED` 零拷贝直通与 4 MB 章节纯文本 LRU (`src/engine/epub-zip.js`, `src/engine/epub-anchor.js`, `src/engine/epub-book.js`)**：`Blob` 源 `STORED` 条目 `readBlob` 仅读 30B LFH 头即返回底层 `Blob.slice` 零拷贝切片，`DEFLATED` 条目直接 `new Blob(chunks)` 免二次大块内存拼合；将 `chapter` 封禁元素并入 `EpubAnchor.shouldSkipElement` 剥离 `extractSectionPlainText` 中的冗余 `sanitizeSubtree` 调用，配合 4 MB `sectionTextCache` LRU 与 6ms 帧让步，51 MB《欧洲现代史》实机 Chrome 全文热搜索从 `319ms` 降至 **`2.9ms`**（提速 >100x）。
+- **真单遍 CSS 词法预编译、一维 `AxisAdapter` 与单次同步排版 (`src/engine/epub-sanitizer.js`, `src/engine/epub-book.js`, `src/engine/epub-renderer.js`)**：以单一词法编译器 `EpubSanitizer.compileAuthorCss` 取代分散多遍正则（同步产出分页/滚动双根映射并修复 `@import supports(...)` 与无分号 EOF），在 `EpubBook` 一次预编译缓存并通过 `cssSignature` 实现同样式跨章零 `authorSheet.replaceSync`；提炼 `_getAxis()` 适配器合并分页/滚动挂载骨架为 `_mountChapterView`，同一次干净布局下连续只读测量总栏数与目标偏移消除 `has-odd-tail` 双重强制回流；`setHighlights` 建立按章 `Map` O(1) 索引；明确西文语种冷开跳过竖排预扫并复用预读 CSS 缓存。
+
+### Changed & Testing — UI/存储精简、测试假 DOM 三合一与自动化门禁（Wave 3）
+- **UI 去重、事件短路与备份安全加固 (`src/home/home.js`, `src/home/home.css`, `src/reader/reader.html`, `src/reader/reader.css`, `src/reader/reader-ui.js`, `src/reader/toc.js`, `src/utils/storage.js`, `src/reader/bookmarks.js`, `src/reader/highlights.js`, `src/reader/reader-persistence.js`)**：`home.js` 书卡收敛为 `_updateBookCardInPlace` 单一渲染真源并同步维护删除按钮 `aria-label`；`reader.css` 提取共享 `.drawer-panel-right` 与 `.floating-popover` 基类；`reader-ui.js` 全局点击监听增加 `hasAnyPanelOpen()` O(1) 短路并合并单次 `closest()` 选择器；移除 `toc.js` 在共享遮罩上的重复监听并为 `>300` 项超大目录启用 `.toc-large` `content-visibility: auto` 优化；`storage.js` 备份导出改用紧凑 JSON、导入执行严格 Schema 白名单字段与长度裁剪，并将备份恢复广播合并为单条 `{ type: 'backup-restored', mode, prefs }`（各订阅端统一兼容响应）。
+- **测试基座三合一、组件级 WCAG AA 对比度与微基准预算门禁 (`test/helpers/browser_env.js`, `test/helpers/renderer_dom_sandbox.js`, `test/helpers/reader_mocks.js`, `test/suites/ui/ui_styles.test.js`, `test/bench/run_bench.js`)**：合并三套假 DOM 实现至 `browser_env.js` 单一 `MockDomNode` 真源并移除死代码（`test/helpers/` 净减 ~900 行）；修复 `.evicted-badge` 与 `.welcome-subtitle` 对比度并补齐 `popup.css`/`home.css`（含 `color-mix` 实算）/`reader.css` 组件级 WCAG AA `>= 4.5:1` 校验；`run_bench.js` 新增合成 50 万字兜底基准与 `--assert-budgets` 退化红线断言；全量 **252/252** 单元测试、真实 Chrome CDP E2E 与 `--chrome --assert-budgets` 严格基准全部通过。
+
 ## [3.7.0] - 2026-12-25
 
 ### Fixed — P0 计时/WAL/CSS 级联层/竖排分页/LRU/高亮自愈闭环（PDCA Cycle 1）

@@ -1,8 +1,8 @@
 # EPUB Reader — 模块与架构参考
 
-版本：v3.7.0
+版本：v3.8.0
 
-更新：2026-12-25
+更新：2026-12-26
 
 本文档包含项目系统架构、核心数据模型、模块接口契约与关键调度约束。
 
@@ -40,10 +40,10 @@ flowchart TB
     end
 
     subgraph ENGINE["4. 零依赖原生引擎与沙箱 (Native EPUB Engine)"]
-        EPUB_SAN["EpubSanitizer (epub-sanitizer.js)<br/>(HTML/CSS/SVG 双档位安全清洗)"]
-        EPUB_ZIP["EpubZip + EpubBook<br/>(Blob.slice / DecompressionStream / 资源管理)"]
+        EPUB_SAN["EpubSanitizer (epub-sanitizer.js)<br/>(HTML/SVG 双档位清洗 + 真单遍 compileAuthorCss 预编译器)"]
+        EPUB_ZIP["EpubZip + EpubBook<br/>(STORED 零拷贝 Blob.slice / 图片头 64B 嗅探 / 4MB 纯文本 LRU)"]
         EPUB_ANCHOR["EpubAnchor<br/>(DOM 权威文本偏移 p:s:o / r:s:o:e + W3C 自愈)"]
-        EPUB_REND["EpubRenderer & Sandboxed iframe<br/>(按书隔离 sandbox=allow-same-origin / CSS.highlights / @layer)"]
+        EPUB_REND["EpubRenderer & Sandboxed iframe<br/>(AxisAdapter / 单次排版测量 / 按章高亮 Map / @layer + @scope)"]
     end
 
     subgraph FACADE["5. 存储门面与工具层 (Storage & Utils Facade)"]
@@ -436,7 +436,7 @@ interface IReaderUi {
 | `RESIZE_DEBOUNCE_MS` | `250ms` | 窗口 Resize 重排与位置恢复防抖延迟 |
 | `TYPOGRAPHY_REFLOW_DEBOUNCE_MS` | `200ms` | 字号/行距滑块实时样式与重排防抖延迟 |
 
-原生 `EpubRenderer.setTypography()` / `resize()` 均为同步重排并在 `relocated` 事件中携带 `{ turnType: 'reflow' }`，`ReaderUi` 仅维护防抖定时器并在 `cancelReflow()`（布局切换、切书与卸载前）清空防抖计时与 `state.isResizing`。
+原生 `EpubRenderer.setTypography()` / `resize()` 均为同步重排并在 `relocated` 事件中携带 `{ turnType: 'reflow' }`，`ReaderUi` 维护防抖定时器与单飞 `state.resizePromise` 屏障（防止 `resize` 期目录/书签跳转抢跑），并在 `cancelReflow()`（布局切换、切书与卸载前）清空防抖计时、释放屏障与重置 `state.isResizing`。
 
 ---
 
