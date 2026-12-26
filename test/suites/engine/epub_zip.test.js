@@ -238,4 +238,31 @@ test.describe('EpubZip 零依赖 ZIP 解析契约', () => {
     await assert.rejects(() => bombZip.readBytes('bomb.txt', 1024), /exceeds safe uncompressed size limit/i);
     bombZip.close();
   });
+
+  test.it('v3.8 Wave 1 回归：readText 遵循 UTF-8 优先权防伪标 gb2312 乱码、支持 CSS @charset 与 24MB 文本限流', async () => {
+    const utf8WithFakeGbMeta = Buffer.from('<meta charset="gb2312"><p>真实UTF-8中文正文不乱码</p>', 'utf8');
+    const utf8BomWithFakeGbMeta = Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf]),
+      utf8WithFakeGbMeta
+    ]);
+    const realGbCss = Buffer.concat([
+      Buffer.from('@charset "gb18030"; /* ', 'ascii'),
+      Buffer.from([0xd6, 0xd0, 0xce, 0xc4]), // "中文" in GB18030
+      Buffer.from(' */ body { color: red; }', 'ascii')
+    ]);
+    const zip = await EpubZip.open(new Uint8Array(buildZip([
+      { name: 'utf8.xhtml', data: utf8WithFakeGbMeta, store: true },
+      { name: 'utf8bom.xhtml', data: utf8BomWithFakeGbMeta, store: true },
+      { name: 'gb.css', data: realGbCss, store: true },
+      { name: 'huge.txt', data: Buffer.from('x', 'ascii'), uncompSizeOverride: 25 * 1024 * 1024 }
+    ])));
+    const s1 = await zip.readText('utf8.xhtml');
+    assert.ok(s1.includes('真实UTF-8中文正文不乱码'), `UTF-8 正文伪标 gb2312 不应乱码，实际: ${s1}`);
+    const s2 = await zip.readText('utf8bom.xhtml');
+    assert.ok(s2.includes('真实UTF-8中文正文不乱码') && !s2.startsWith('\uFEFF'), 'UTF-8 BOM 应准确剥离并无乱码');
+    const s3 = await zip.readText('gb.css');
+    assert.ok(s3.includes('中文'), `CSS @charset gb18030 应正确解码，实际: ${s3}`);
+    await assert.rejects(() => zip.readText('huge.txt'), /exceeds safe uncompressed size limit/i);
+    zip.close();
+  });
 });

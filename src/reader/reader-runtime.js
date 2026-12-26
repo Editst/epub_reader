@@ -35,6 +35,7 @@
       currentStableAnchor: null,
       currentStableObservedAt: null,
       isResizing: false,
+      resizePromise: null,
       navLock: false,
       activeReadingSeconds: 0,
       pendingReadingSeconds: 0,
@@ -77,6 +78,7 @@
     state.currentStableAnchor = null;
     state.currentStableObservedAt = null;
     state.isResizing = false;
+    state.resizePromise = null;
     state.isScrubbing = false;
     state.activeReadingSeconds = 0;
     state.pendingReadingSeconds = 0;
@@ -744,6 +746,9 @@
       state.navLock = true;
 
       const run = navQueue.then(async () => {
+        if (coalesce && state.isResizing && state.resizePromise) {
+          await state.resizePromise;
+        }
         if (navId !== navigationSeq || !state.renderer || !state.isLayoutStable) {
           return false;
         }

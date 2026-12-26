@@ -110,30 +110,17 @@ function resolveHomeTheme(prefs) {
   return 'light';
 }
 
-function _classifyReadingCodePoint(cp) {
-  // 0 = other, 1 = CJK char, 2 = non-CJK word char, 3 = apostrophe (' or ’)
-  if (cp < 0x80) {
-    if ((cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)) return 2;
-    if (cp === 0x27) return 3;
-    return 0;
-  }
-  if (
-    (cp >= 0x00C0 && cp <= 0x024F && cp !== 0x00D7 && cp !== 0x00F7) ||
-    (cp >= 0x0400 && cp <= 0x04FF && cp !== 0x0482 && (cp < 0x0483 || cp > 0x0489)) ||
-    (cp >= 0x1E00 && cp <= 0x1EFF)
-  ) {
-    return 2;
-  }
-  if (
-    (cp >= 0x4E00 && cp <= 0x9FFF) ||
-    (cp >= 0x3400 && cp <= 0x4DBF) ||
-    (cp >= 0x3041 && cp <= 0x3096) ||
-    (cp >= 0x30A1 && cp <= 0x30FA) ||
-    (cp >= 0xAC00 && cp <= 0xD7A3)
-  ) {
-    return 1;
-  }
-  if (cp === 0x2019) return 3;
+// 0 = 分隔/标点, 1 = CJK单字, 2 = 西文词字符, 3 = 词内连接符 (' / ’ / -), 4 = 小数点 (.)
+const ASCII_CLASS_TABLE = new Uint8Array(128);
+for (let c = 0x30; c <= 0x39; c++) ASCII_CLASS_TABLE[c] = 2; // 0-9
+for (let c = 0x41; c <= 0x5A; c++) ASCII_CLASS_TABLE[c] = 2; // A-Z
+for (let c = 0x61; c <= 0x7A; c++) ASCII_CLASS_TABLE[c] = 2; // a-z
+ASCII_CLASS_TABLE[0x27] = 3; // '
+ASCII_CLASS_TABLE[0x2D] = 3; // -
+ASCII_CLASS_TABLE[0x2E] = 4; // .
+
+function _classifyNonAsciiCodePoint(cp) {
+  if (cp >= 0x4E00 && cp <= 0x9FFF) return 1;
   if (
     (cp >= 0x2000 && cp <= 0x206F) ||
     (cp >= 0x3000 && cp <= 0x3004) ||
@@ -144,12 +131,31 @@ function _classifyReadingCodePoint(cp) {
     (cp >= 0xFF3B && cp <= 0xFF40) ||
     (cp >= 0xFF5B && cp <= 0xFF65)
   ) {
-    return 0;
+    return cp === 0x2019 ? 3 : 0;
+  }
+  if (
+    (cp >= 0x3400 && cp <= 0x4DBF) ||
+    (cp >= 0x3041 && cp <= 0x3096) ||
+    (cp >= 0x30A1 && cp <= 0x30FA) ||
+    (cp >= 0xAC00 && cp <= 0xD7A3)
+  ) {
+    return 1;
+  }
+  if (
+    (cp >= 0x00C0 && cp <= 0x024F && cp !== 0x00D7 && cp !== 0x00F7) ||
+    (cp >= 0x0400 && cp <= 0x04FF && cp !== 0x0482 && (cp < 0x0483 || cp > 0x0489)) ||
+    (cp >= 0x1E00 && cp <= 0x1EFF)
+  ) {
+    return 2;
   }
   const ch = String.fromCodePoint(cp);
   if (CJK_CHAR_TEST_PATTERN.test(ch)) return 1;
   if (NON_CJK_WORD_CHAR_PATTERN.test(ch)) return 2;
   return 0;
+}
+
+function _classifyReadingCodePoint(cp) {
+  return cp < 0x80 ? ASCII_CLASS_TABLE[cp] : _classifyNonAsciiCodePoint(cp);
 }
 
 const Utils = {
@@ -286,29 +292,60 @@ const Utils = {
     let count = 0;
     let inWord = false;
     for (let i = 0; i < len;) {
-      const cp = value.codePointAt(i);
-      const step = cp > 0xFFFF ? 2 : 1;
-      const cls = _classifyReadingCodePoint(cp);
-      if (cls === 1) {
+      const code = value.charCodeAt(i);
+      // 极热快路径 1：CJK 基本汉字（0x4E00..0x9FFF）直接计数免查表与函数调用
+      if (code >= 0x4E00 && code <= 0x9FFF) {
         count++;
         inWord = false;
-      } else if (cls === 2) {
-        if (!inWord) {
-          count++;
-          inWord = true;
-        }
-      } else if (cls === 3 || cp === 0x2D || cp === 0x2E) {
-        if (inWord && i + step < len) {
-          const nextCp = value.codePointAt(i + step);
-          if (cp === 0x2E) {
-            const prevCp = i > 0 ? value.codePointAt(i - 1) : 0;
-            inWord = (prevCp >= 0x30 && prevCp <= 0x39) && (nextCp >= 0x30 && nextCp <= 0x39);
+        i++;
+        continue;
+      }
+      // 极热快路径 2：ASCII 直接查静态表
+      if (code < 0x80) {
+        const cls = ASCII_CLASS_TABLE[code];
+        if (cls === 0) {
+          inWord = false;
+        } else if (cls === 2) {
+          if (!inWord) {
+            count++;
+            inWord = true;
+          }
+        } else if (inWord && i + 1 < len) {
+          const nextCp = value.codePointAt(i + 1);
+          if (cls === 4) {
+            const prevCode = i > 0 ? value.charCodeAt(i - 1) : 0;
+            inWord = (prevCode >= 0x30 && prevCode <= 0x39) && (nextCp >= 0x30 && nextCp <= 0x39);
           } else {
             inWord = _classifyReadingCodePoint(nextCp) === 2;
           }
         } else {
           inWord = false;
         }
+        i++;
+        continue;
+      }
+      let cp = code;
+      let step = 1;
+      if (code >= 0xD800 && code <= 0xDBFF && i + 1 < len) {
+        const nextCode = value.charCodeAt(i + 1);
+        if (nextCode >= 0xDC00 && nextCode <= 0xDFFF) {
+          cp = ((code - 0xD800) << 10) + (nextCode - 0xDC00) + 0x10000;
+          step = 2;
+        }
+      }
+      const cls = _classifyNonAsciiCodePoint(cp);
+      if (cls === 1) {
+        count++;
+        inWord = false;
+      } else if (cls === 0) {
+        inWord = false;
+      } else if (cls === 2) {
+        if (!inWord) {
+          count++;
+          inWord = true;
+        }
+      } else if (inWord && i + step < len) {
+        inWord = _classifyReadingCodePoint(value.codePointAt(i + step)) === 2;
       } else {
         inWord = false;
       }

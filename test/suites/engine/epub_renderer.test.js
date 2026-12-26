@@ -842,4 +842,57 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       renderer.destroy();
     });
   });
+
+  test.it('v3.8 Wave 1 回归：滚动滑窗内跳章首 (offset=0) 精确落位；<html>属性迁移、@layer 媒体分层与竖排整数锁高', async () => {
+    const sb = createDomSandbox({ width: 800, height: 600, scrollHeight: 1500 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const book = createFakeBook([
+        { href: 'ch0.xhtml', html: '<html class="calibre" lang="zh" dir="ltr"><head><style>html.calibre > body.main p { text-align: right; } @keyframes fade { from { opacity: 0; } to { opacity: 1; } }</style></head><body class="main"><p>Chapter Zero</p></body></html>' },
+        { href: 'ch1.xhtml', html: '<html><body><p>Chapter One</p></body></html>' },
+        { href: 'ch2.xhtml', html: '<html><body><p>Chapter Two</p></body></html>' }
+      ]);
+
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, { layout: 'scrolled', spread: 'none' });
+      const stage = sb.iframeDoc.getElementById('epub-stage');
+      stage.scrollTop = 0;
+      stage.getBoundingClientRect = () => ({ top: 0, bottom: 600, left: 0, right: 800, width: 800, height: 600 });
+
+      await renderer.display(0);
+      const sec0 = stage.childNodes[0];
+      assert.ok(sec0.classList.contains('calibre') && sec0.classList.contains('main'), '<html> 与 <body> 的 class 均应迁移至 sectionEl');
+      assert.equal(sec0.getAttribute('lang'), 'zh');
+      assert.equal(sec0.getAttribute('dir'), 'ltr');
+
+      const authorCss = sb.iframeDoc.adoptedStyleSheets[1]?.text || '';
+      assert.ok(authorCss.includes(':scope.calibre.main p {'), `滚动模式根选择器链应折叠，实际: ${authorCss}`);
+      assert.ok(authorCss.includes('@keyframes fade'), '滚动模式 @keyframes 应提层至 @scope 外');
+
+      const baseCss = sb.iframeDoc.adoptedStyleSheets[0]?.text || '';
+      assert.ok(baseCss.includes('@layer reader-defaults { img, svg, video'), '默认 inline-size/block-size: auto 应置于 @layer reader-defaults');
+      assert.ok(!baseCss.includes('height: auto;'), 'unlayered 媒体规则不得写死 height: auto 覆盖行内造字图');
+
+      // 模拟三章滑窗就地跳至 ch0 章首（offset=0）
+      await renderer.display(0);
+      sec0.getBoundingClientRect = () => ({ top: -420, bottom: 180, left: 0, right: 800, width: 800, height: 600 });
+      stage.scrollTop = 500;
+      await renderer.display('p:0:0');
+      assert.equal(stage.scrollTop, 56, '滑窗内跳往 offset=0 必须按 secRect.top - stRect.top - STAGE_PADDING_Y 精确滚回章首');
+
+      // 竖排分页整数锁高校验
+      book.metadata.writingMode = 'vertical-rl';
+      await renderer.setLayout('paginated');
+      const vBaseCss = sb.iframeDoc.adoptedStyleSheets[0]?.text || '';
+      assert.ok(/width:720px;height:552px;margin:0 auto/.test(vBaseCss), `竖排分页 #epub-stage 必须锁定整数宽高，实际: ${vBaseCss}`);
+
+      // 浅色主题保留语义块底色分层，暗色主题接管底色
+      renderer.setThemeVars({ bg: '#ffffff', color: '#222222', accent: '#c82342', theme: 'light' });
+      const lightUserCss = sb.iframeDoc.adoptedStyleSheets[2]?.text || '';
+      assert.ok(lightUserCss.includes('@layer reader-defaults { td, th, blockquote, aside, pre, code { background-color: transparent; } }'));
+      renderer.setThemeVars({ bg: '#1a1a1a', color: '#d4d0c8', accent: '#ff6b81', theme: 'dark' });
+      const darkUserCss = sb.iframeDoc.adoptedStyleSheets[2]?.text || '';
+      assert.ok(darkUserCss.includes('.epub-chapter [style*="background"]'));
+      renderer.destroy();
+    });
+  });
 });

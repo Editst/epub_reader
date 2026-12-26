@@ -406,7 +406,7 @@
       _syncCustomHostThemeVars(theme);
       if (!state.renderer || typeof state.renderer.setThemeVars !== 'function') return;
       const t = getActiveThemeColors(theme);
-      state.renderer.setThemeVars(t);
+      state.renderer.setThemeVars({ ...t, theme });
     }
 
     /**
@@ -439,12 +439,21 @@
       });
     }
 
+    let _resizeGateResolve = null;
+    function _resolveResizeGate() {
+      const resolve = _resizeGateResolve;
+      _resizeGateResolve = null;
+      state.resizePromise = null;
+      if (typeof resolve === 'function') resolve();
+    }
+
     function cancelReflow() {
       state.isResizing = false;
       if (_resizeTimer !== null) {
         _clearTimer(_resizeTimer);
         _resizeTimer = null;
       }
+      _resolveResizeGate();
       if (_typographyDebounceTimer !== null) {
         _clearTimer(_typographyDebounceTimer);
         _typographyDebounceTimer = null;
@@ -893,6 +902,11 @@
       _listen(window, 'resize', () => {
         if (!state.renderer || !state.isBookLoaded) return;
         state.isResizing = true;
+        if (!state.resizePromise) {
+          state.resizePromise = new Promise((resolve) => {
+            _resizeGateResolve = resolve;
+          });
+        }
         if (_resizeTimer !== null) _clearTimer(_resizeTimer);
         const resizeTimer = _setTimer(() => {
           if (_resizeTimer === resizeTimer) _resizeTimer = null;
@@ -903,6 +917,8 @@
             }
           } catch (e) {
             console.warn('[Ui] bindResize failed:', e);
+          } finally {
+            _resolveResizeGate();
           }
         }, RESIZE_DEBOUNCE_MS);
         _resizeTimer = resizeTimer;

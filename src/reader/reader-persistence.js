@@ -584,9 +584,13 @@
       if (state.readingTimer) clearInterval(state.readingTimer);
       _activeSince = Date.now();
       _lastStatsRefreshAt = _activeSince;
-      // 10s 低频检查（替代 1Hz 常驻轮询，CPU 唤醒降 10x）；失焦/隐藏先清 _activeSince 再停表释放锁，不把未知失焦时段算入时长
+      // 10s 低频检查（替代 1Hz 常驻轮询，CPU 唤醒降 10x）；失焦/隐藏仅结算至最后一次真实交互时刻，既不把未知后台挂机算入时长，也不丢失失焦前活跃秒
       state.readingTimer = setInterval(() => {
         if (document.hidden || !_hasDocumentFocus() || !state.currentBookId || !state.isBookLoaded) {
+          if (_activeSince !== null && state.currentBookId && state.isBookLoaded) {
+            const safeEnd = Math.max(_activeSince, _lastActivityAt);
+            _settleElapsedActiveTime(safeEnd);
+          }
           _activeSince = null;
           _stopReadingTimer(true);
           return;
@@ -793,8 +797,10 @@
           const expectedEpoch = state.bookEpoch || undefined;
           Promise.resolve(EpubStorage.getBookMeta(syncBookId)).then((meta) => {
             if (!meta || syncBookId !== state.currentBookId || expectedEpoch !== (state.bookEpoch || undefined)) return;
+            if (state.isRestoringPosition) return;
             const remoteObs = Number(meta.pos?.observedAt ?? meta.pos?.timestamp ?? 0);
-            const localObs = Number(state.currentStableObservedAt || 0);
+            const pendingObs = Number(_pendingPositionSave?.observedAt || 0);
+            const localObs = Math.max(Number(state.currentStableObservedAt || 0), pendingObs);
             const remoteAnchor = meta.pos?.anchor || '';
             if (
               remoteAnchor &&
@@ -813,9 +819,17 @@
                 _lastPersistedPercent = meta.pos.percentage;
                 state.lastProgress = Math.min(1, Math.max(0, meta.pos.percentage / 100));
               }
-              Promise.resolve(state.renderer.display(remoteAnchor)).catch((err) => {
-                console.warn('[Persistence] sync remote pos on visible failed:', err);
-              });
+              const prevRestoring = state.isRestoringPosition;
+              state.isRestoringPosition = true;
+              Promise.resolve(state.renderer.display(remoteAnchor))
+                .catch((err) => {
+                  console.warn('[Persistence] sync remote pos on visible failed:', err);
+                })
+                .finally(() => {
+                  if (syncBookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined)) {
+                    state.isRestoringPosition = prevRestoring;
+                  }
+                });
             }
           }).catch((err) => {
             console.warn('[Persistence] visibility meta check failed:', err);

@@ -683,17 +683,27 @@
         return restored;
       }
 
+      function _touchCssAssetUrls(assetUrls) {
+        if (!assetUrls || !assetUrls.size) return;
+        for (const meta of blobUrlMeta.values()) {
+          if (assetUrls.has(meta.url)) {
+            meta.lastUsed = ++blobAccessSeq;
+          }
+        }
+      }
+
       async function getRewrittenCssResult(cssPath, seenSet = null) {
         if (destroyed || !cssPath) return { css: '', assetUrls: new Set() };
         const norm = (typeof zip.resolveCanonicalPath === 'function' ? zip.resolveCanonicalPath(cssPath) : '') ||
           EpubZip.normalizePath(cssPath);
-        const isTopLevel = !seenSet;
-        if (isTopLevel) {
-          if (rewrittenCssCache.has(norm)) return rewrittenCssCache.get(norm);
-          if (pendingCssMap.has(norm)) return pendingCssMap.get(norm);
-        }
         const activeSeen = seenSet || new Set();
         if (activeSeen.has(norm)) return { css: '', assetUrls: new Set() };
+        if (rewrittenCssCache.has(norm)) {
+          const cached = rewrittenCssCache.get(norm);
+          _touchCssAssetUrls(cached.assetUrls);
+          return cached;
+        }
+        if (pendingCssMap.has(norm)) return pendingCssMap.get(norm);
         activeSeen.add(norm);
 
         const run = (async () => {
@@ -702,13 +712,13 @@
           const assetUrls = new Set();
           const css = await rewriteCssText(cssText, norm, activeSeen, assetUrls);
           const entry = { css, assetUrls };
-          if (isTopLevel && !destroyed) rewrittenCssCache.set(norm, entry);
+          if (!destroyed) rewrittenCssCache.set(norm, entry);
           return entry;
         })().finally(() => {
-          if (isTopLevel && pendingCssMap.get(norm) === run) pendingCssMap.delete(norm);
+          if (pendingCssMap.get(norm) === run) pendingCssMap.delete(norm);
         });
 
-        if (isTopLevel) pendingCssMap.set(norm, run);
+        pendingCssMap.set(norm, run);
         return run;
       }
 

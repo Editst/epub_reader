@@ -543,7 +543,18 @@ test.describe('安全与注入防护 (Utils)', () => {
     const processed = EpubSanitizer.processAuthorCss(raw, { rootSelector: ':scope' });
     assert.equal(processed.namespaces.length, 1);
     assert.equal(processed.fontFaces.length, 1);
-    assert.ok(processed.body.includes(':scope, :scope {'), `body 应映射为 :scope: ${processed.body}`);
+    assert.ok(processed.body.includes(':scope {'), `html, body 应映射并去重为 :scope: ${processed.body}`);
+
+    const folded = EpubSanitizer.processAuthorCss(
+      'html body p { text-align: right; } html.calibre > body.text > p { margin: 0; } :is(html, body) h1 { font-weight: bold; } @media screen { @font-face { font-family: "M"; src: url("m.woff2"); } @keyframes fade { from { opacity: 0; } to { opacity: 1; } } }',
+      { rootSelector: '.epub-chapter' }
+    );
+    assert.ok(folded.body.includes('.epub-chapter p {'), `html body p 应折叠为单层 .epub-chapter p: ${folded.body}`);
+    assert.ok(folded.body.includes('.epub-chapter.calibre.text > p {'), `html.calibre > body.text > p 应折叠合并修饰符: ${folded.body}`);
+    assert.ok(folded.body.includes(':is(.epub-chapter) h1 {'), `:is(html, body) 应递归折叠去重: ${folded.body}`);
+    assert.equal(folded.fontFaces.length, 1);
+    assert.equal(folded.keyframes.length, 1);
+    assert.ok(folded.keyframes[0].includes('@keyframes fade'));
   });
 
   test.it('stripRemoteCssResources 支持嵌套 url() 的 image-set() 与 balanceCssBraces 括号配平', () => {

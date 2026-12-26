@@ -825,4 +825,40 @@ test.describe('ReaderRuntime', () => {
     assert.equal(await navP, true, '重排期 coalesce=true 跳转应排队在 setLayout 完成后执行');
     assert.ok(renderer.displays.includes('c1.xhtml'));
   });
+
+  test.it('v3.8 Wave 1 回归：isResizing 期间 navigateTo 等待 resizePromise 完成后再执行，不抢跑', async () => {
+    const order = [];
+    const renderer = createFakeRenderer({
+      onDisplay(t) { order.push(`display:${t}`); }
+    });
+    global.EpubBook = {
+      async open() {
+        return {
+          metadata: { title: 'ResizeBarrierBook' },
+          spine: [{ index: 0, zipPath: 'c0.xhtml' }, { index: 1, zipPath: 'c1.xhtml' }],
+          async getCoverBlob() { return null; },
+          destroy() {}
+        };
+      }
+    };
+    global.EpubRenderer = { create() { return renderer; } };
+    const { state, runtime } = createHarness();
+    await runtime.openBook(new Uint8Array([1]), 'b-resize', 'r.epub');
+    order.length = 0;
+
+    let releaseResize;
+    state.isResizing = true;
+    state.resizePromise = new Promise((resolve) => { releaseResize = resolve; });
+
+    const navP = runtime.navigateTo('c1.xhtml');
+    await flushAsync();
+    assert.deepEqual(order, [], 'resize 完成前 navigateTo 不得抢跑调用 display');
+
+    order.push('resize:done');
+    state.isResizing = false;
+    state.resizePromise = null;
+    releaseResize();
+    assert.equal(await navP, true);
+    assert.deepEqual(order, ['resize:done', 'display:c1.xhtml']);
+  });
 });

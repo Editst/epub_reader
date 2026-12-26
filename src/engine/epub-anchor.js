@@ -34,7 +34,7 @@
     const nodeToIdx = new Map();
     let totalLength = 0;
 
-    if (!root) return { nodes, starts, nodeToIdx, text: '', totalLength: 0 };
+    if (!root || shouldSkipElement(root)) return { nodes, starts, nodeToIdx, text: '', totalLength: 0 };
     const doc = root.ownerDocument || (root.nodeType === 9 ? root : null);
     if (!doc || typeof doc.createTreeWalker !== 'function') {
       const txt = root.textContent || '';
@@ -412,7 +412,7 @@
               continue;
             }
             const cr = typeof r.getBoundingClientRect === 'function' ? r.getBoundingClientRect() : null;
-            if (cr && (cr.right < baseLeft || cr.left > baseRight || cr.bottom < baseTop || cr.top > baseBottom)) {
+            if (cr && ((cr.width === 0 && cr.height === 0) || cr.right <= baseLeft || cr.left >= baseRight || cr.bottom <= baseTop || cr.top >= baseBottom)) {
               continue;
             }
             const off = rangeToOffset(index, r);

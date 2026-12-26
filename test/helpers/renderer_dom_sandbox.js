@@ -388,7 +388,14 @@ function createDomSandbox({ width = 801, height = 600, scrollHeight = 1200, care
       const attrStr = m[3] || '';
       const selfClose = m[4] === '/' || VOID_HTML_TAGS.has(tag);
 
-      if (tag === 'html') continue;
+      if (tag === 'html') {
+        if (!isClose) {
+          for (const am of attrStr.matchAll(/([a-zA-Z0-9:_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+            d.documentElement.setAttribute(am[1], am[2] !== undefined ? am[2] : am[3]);
+          }
+        }
+        continue;
+      }
       if (tag === 'head') {
         inHead = !isClose;
         continue;

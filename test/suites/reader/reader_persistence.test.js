@@ -1082,4 +1082,67 @@ test.describe('ReaderPersistence', () => {
       console.warn = origWarn;
     }
   });
+
+  test.it('v3.8 Wave 1 回归：10s tick 失焦保留最后交互前活跃秒；visibilitychange 校对远端 pos 不覆盖更新中 pendingPos 且设 restoring 保护', async () => {
+    const origNow = Date.now;
+    const origSetInterval = global.setInterval;
+    const origClearInterval = global.clearInterval;
+    const origGetMeta = EpubStorage.getBookMeta;
+    let fakeNow = 5_000_000;
+    let tickFn = null;
+    Date.now = () => fakeNow;
+    global.setInterval = (fn) => { tickFn = fn; return 88; };
+    global.clearInterval = () => { tickFn = null; };
+    try {
+      const { document, state, persistence } = createHarness();
+      document.hidden = false;
+      let focused = true;
+      document.hasFocus = () => focused;
+      global.document = document;
+      persistence.mount();
+      persistence.startReadingTimer();
+      await new Promise((r) => setImmediate(r));
+      assert.ok(tickFn);
+
+      // 用户在第 4 秒交互翻页，第 9 秒后台失焦，第 10 秒 tick 触发：应保留 4 秒活跃时长而不算 9 秒
+      fakeNow += 4_000;
+      persistence.recordUserActivity();
+      fakeNow += 5_000;
+      focused = false;
+      tickFn();
+      assert.equal(state.activeReadingSeconds, 4, '失焦前已确认的 4s 活跃阅读不应被抹零，也不应计入失焦后 5s');
+
+      // visibilitychange(visible) 校对：若本地存在更新 pendingPos 不应被较旧远端覆盖
+      const displays = [];
+      let restoringDuringDisplay = null;
+      state.isLayoutStable = true;
+      state.renderer.display = async (a) => {
+        restoringDuringDisplay = state.isRestoringPosition;
+        displays.push(a);
+      };
+      state.currentStableAnchor = 'p:0:100';
+      state.currentStableObservedAt = 1000;
+      persistence.schedulePositionSave(state.currentBookId, 'p:0:200', 20, 3000);
+      EpubStorage.getBookMeta = async () => ({ pos: { anchor: 'p:0:150', percentage: 15, observedAt: 2000 } });
+      document.hidden = false;
+      focused = true;
+      document.dispatchEvent('visibilitychange');
+      await new Promise((r) => setImmediate(r));
+      assert.equal(displays.length, 0, '远端 observedAt <= 本地 pendingPos 时不得倒退跳转');
+
+      // 远端更新于 pendingPos 时执行跳转并在 display 期间置 isRestoringPosition=true
+      EpubStorage.getBookMeta = async () => ({ pos: { anchor: 'p:0:500', percentage: 50, observedAt: 5000 } });
+      document.dispatchEvent('visibilitychange');
+      await new Promise((r) => setImmediate(r));
+      assert.deepEqual(displays, ['p:0:500']);
+      assert.equal(restoringDuringDisplay, true, '跨端同步跳转期间必须开启 isRestoringPosition 防循环回写');
+      assert.equal(state.isRestoringPosition, false);
+      persistence.unmount();
+    } finally {
+      Date.now = origNow;
+      global.setInterval = origSetInterval;
+      global.clearInterval = origClearInterval;
+      EpubStorage.getBookMeta = origGetMeta;
+    }
+  });
 });

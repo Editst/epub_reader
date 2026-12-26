@@ -13,7 +13,10 @@
   const TAIL_MAX_BYTES = 65577;
   const LFH_PREFETCH_EXTRA = 256;
   const MAX_UNCOMP_BYTES = 256 * 1024 * 1024;
+  const MAX_TEXT_ENTRY_BYTES = 24 * 1024 * 1024;
+  const MAX_CD_BYTES = 64 * 1024 * 1024;
   const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
+  const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
   const latin1Decoder = new TextDecoder('latin1');
   let gb18030Decoder = null;
   try { gb18030Decoder = new TextDecoder('gb18030', { fatal: false }); } catch (_err) { gb18030Decoder = null; }
@@ -217,7 +220,7 @@
         throw new Error('Multi-disk ZIP archive is not supported');
       }
 
-      if (cdOffset + cdSize > totalSize) {
+      if (cdSize > MAX_CD_BYTES || cdOffset + cdSize > totalSize) {
         throw new Error('Invalid EPUB archive: central directory out of bounds');
       }
 
@@ -228,7 +231,9 @@
       let p = 0;
 
       while (p + 46 <= cdBytes.length) {
-        if (cdDv.getUint32(p, true) !== SIG_CD) break;
+        if (cdDv.getUint32(p, true) !== SIG_CD) {
+          throw new Error('Invalid EPUB archive: corrupt central directory entry');
+        }
         const flags = cdDv.getUint16(p + 8, true);
         const method = cdDv.getUint16(p + 10, true);
         let compSize = cdDv.getUint32(p + 20, true);
@@ -353,8 +358,11 @@
           throw new Error(`Unsupported ZIP compression method ${entry.method} for ${entry.name}`);
         },
         async readText(path) {
-          const bytes = await this.readBytes(path);
+          const bytes = await this.readBytes(path, MAX_TEXT_ENTRY_BYTES);
           if (!bytes) return '';
+          if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+            return utf8Decoder.decode(bytes.subarray(3));
+          }
           if (bytes.length >= 2) {
             if (bytes[0] === 0xff && bytes[1] === 0xfe) {
               return new TextDecoder('utf-16le').decode(bytes);
@@ -363,16 +371,25 @@
               return new TextDecoder('utf-16be').decode(bytes);
             }
           }
+          try {
+            return utf8FatalDecoder.decode(bytes);
+          } catch (_utf8Err) {
+            /* non-UTF-8 byte sequence: fall through to declared charset sniffing */
+          }
           const headProbe = latin1Decoder.decode(bytes.subarray(0, Math.min(512, bytes.length)));
           const encMatch = /<\?xml[^>]*\bencoding\s*=\s*["']([^"']+)["']/i.exec(headProbe) ||
-            /<meta[^>]*\bcharset\s*=\s*["']?([^"'\s/>;]+)/i.exec(headProbe);
+            /<meta[^>]*\bcharset\s*=\s*["']?([^"'\s/>;]+)/i.exec(headProbe) ||
+            /^\s*@charset\s+["']([^"']+)["']/i.exec(headProbe);
           if (encMatch) {
             const declared = encMatch[1].trim().toLowerCase();
             if (declared && declared !== 'utf-8' && declared !== 'utf8') {
               try {
                 return new TextDecoder(declared, { fatal: false }).decode(bytes);
-              } catch (_encErr) { /* unsupported label, fallback to UTF-8 */ }
+              } catch (_encErr) { /* unsupported label, fallback below */ }
             }
+          }
+          if (gb18030Decoder) {
+            return gb18030Decoder.decode(bytes);
           }
           return utf8Decoder.decode(bytes);
         },

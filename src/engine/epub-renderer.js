@@ -94,7 +94,7 @@
       return EpubSanitizer.processAuthorCss(cssText, { rootSelector });
     }
     // Fail-closed：缺少净化器时不放行未校验作者样式
-    return { namespaces: [], fontFaces: [], body: '' };
+    return { namespaces: [], fontFaces: [], keyframes: [], body: '' };
   }
 
   function _isDarkBackground(hex) {
@@ -380,16 +380,17 @@
           ? (isFixed
             ? `display:flex;align-items:center;justify-content:center;overflow:hidden;width:100%;height:100%;padding:0;`
             : (isVertical
-              ? `width:100%;height:100%;box-sizing:border-box;padding:0;overflow:hidden;` +
+              ? `width:${innerWidth}px;height:${innerHeight}px;margin:0 auto;box-sizing:border-box;padding:0;overflow:hidden;` +
                 `column-width:${innerHeight}px;column-gap:${COLUMN_GAP_PX}px;column-fill:auto;`
               : `width:${stageContentWidth}px;margin:0 auto;height:100%;box-sizing:border-box;padding:0;` +
                 `overflow:hidden;column-width:${colWidth}px;column-gap:${COLUMN_GAP_PX}px;column-fill:auto;`))
           : `width:100%;height:100%;box-sizing:border-box;padding:${STAGE_PADDING_Y}px ${STAGE_PADDING_X}px;` +
             `overflow-x:${isVertical ? 'auto' : 'hidden'};overflow-y:${isVertical ? 'hidden' : 'auto'};`;
 
+        const innerBlockMax = isVertical ? innerWidth : innerHeight;
         const reflowMediaCss = isFixed
           ? ''
-          : `img, svg, video { max-width: 100%; max-height: calc(${innerHeight}px); height: auto; object-fit: contain; break-inside: avoid; }`;
+          : `@layer reader-defaults { img, svg, video { max-inline-size: 100%; max-block-size: ${innerBlockMax}px; inline-size: auto; block-size: auto; object-fit: contain; break-inside: avoid; } }\n          img, svg, video { max-width: 100%; max-height: ${innerHeight}px; break-inside: avoid; }`;
         return `
           @layer reader-defaults, epub-author;
           html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
@@ -409,14 +410,18 @@
         `;
       }
 
-      function _buildUserCss(isFixed, indentEnabled = true) {
+      function _buildUserCss(isFixed, indentEnabled = true, themeName = 'light') {
         if (isFixed) {
           return `html, body { background-color: var(--r-bg); color: var(--r-color); }`;
         }
+        const isLightTheme = !themeName || themeName === 'light';
         // 分级控制：字号仅设于 html,body 使作者标题/小字按比例缩放；paragraphIndent=true 入 reader-defaults 尊重扉页居中，false 时强行清零压制 Calibre
         const indentCss = indentEnabled
           ? `@layer reader-defaults { p { text-indent: 2em; margin-block-end: 0.5em; } }`
           : `@layer reader-defaults { p { margin-block-end: 0.5em; } }\n          p { text-indent: 0; }`;
+        const semanticBgCss = isLightTheme
+          ? `@layer reader-defaults { td, th, blockquote, aside, pre, code { background-color: transparent; } }\n          body, p, div, span, li, dd, dt, section, article, figcaption, kbd, samp, table, tr { color: var(--r-color); background-color: transparent; }\n          td, th, blockquote, aside, pre, code { color: var(--r-color); }`
+          : `body, p, div, span, li, td, th, dd, dt, blockquote, section, article, aside, figcaption, pre, code, kbd, samp, table, tr { color: var(--r-color); background-color: transparent; }\n          .epub-chapter [style*="color"] { color: var(--r-color) !important; }\n          .epub-chapter [style*="background"] { background-color: transparent !important; }`;
         return `
           html, body {
             color-scheme: var(--r-color-scheme);
@@ -427,13 +432,11 @@
             font-family: var(--r-font-family);
             -webkit-font-smoothing: antialiased;
           }
-          body, p, div, span, li, td, th, dd, dt, blockquote, section, article, aside, figcaption, pre, code, kbd, samp, table, tr {
-            color: var(--r-color);
-            background-color: transparent;
-          }
+          ${semanticBgCss}
           pre, code, kbd, samp {
             background-color: var(--r-code-bg);
             max-width: 100%;
+            max-inline-size: 100%;
             box-sizing: border-box;
           }
           pre {
@@ -442,6 +445,7 @@
           }
           table, tr {
             max-width: 100%;
+            max-inline-size: 100%;
             box-sizing: border-box;
           }
           body, p, div, li, blockquote, dd, dt {
@@ -483,9 +487,10 @@
         }
         const isFixed = book?.metadata?.layout === 'pre-paginated';
         const indentEnabled = typography.paragraphIndent !== false;
-        const nextUserKey = `${isFixed}:${indentEnabled}`;
+        const themeName = themeVars.theme || (_isDarkBackground(themeVars.bg) ? 'dark' : 'light');
+        const nextUserKey = `${isFixed}:${indentEnabled}:${themeName}`;
         if (lastUserSheetKey !== nextUserKey) {
-          userSheet.replaceSync(_buildUserCss(isFixed, indentEnabled));
+          userSheet.replaceSync(_buildUserCss(isFixed, indentEnabled, themeName));
           lastUserSheetKey = nextUserKey;
         }
         _syncUserCssVars();
@@ -854,12 +859,32 @@
         sectionEl.className = 'epub-chapter';
         sectionEl.dataset.spineIndex = String(s);
 
+        const htmlEl = srcDoc.documentElement;
+        if (htmlEl) {
+          const htmlClass = htmlEl.getAttribute?.('class');
+          const htmlLang = htmlEl.getAttribute?.('lang') || htmlEl.getAttribute?.('xml:lang');
+          const htmlDir = htmlEl.getAttribute?.('dir');
+          const htmlAriaHidden = htmlEl.getAttribute?.('aria-hidden');
+          if (htmlClass) {
+            for (const cls of htmlClass.trim().split(/\s+/)) {
+              if (cls && cls !== 'epub-chapter') sectionEl.classList.add(cls);
+            }
+          }
+          if (htmlLang) sectionEl.setAttribute('lang', htmlLang);
+          if (htmlDir) sectionEl.setAttribute('dir', htmlDir);
+          if (htmlEl.hasAttribute?.('hidden')) sectionEl.setAttribute('hidden', '');
+          if (htmlAriaHidden) sectionEl.setAttribute('aria-hidden', htmlAriaHidden);
+        }
+
         if (srcDoc.body) {
           const bodyName = srcDoc.body.getAttribute('name');
           const bodyClass = srcDoc.body.getAttribute('class');
           const bodyId = srcDoc.body.getAttribute('id');
           const bodyEpubType = srcDoc.body.getAttribute('epub:type') || srcDoc.body.getAttributeNS?.('http://www.idpf.org/2007/ops', 'type');
           const bodyRole = srcDoc.body.getAttribute('role');
+          const bodyLang = srcDoc.body.getAttribute('lang') || srcDoc.body.getAttribute('xml:lang');
+          const bodyDir = srcDoc.body.getAttribute('dir');
+          const bodyAriaHidden = srcDoc.body.getAttribute('aria-hidden');
           if (bodyName) sectionEl.dataset.bodyName = bodyName;
           if (bodyClass) {
             sectionEl.dataset.bodyClass = bodyClass;
@@ -870,6 +895,10 @@
           if (bodyId && !sectionEl.id) sectionEl.id = bodyId;
           if (bodyEpubType) sectionEl.setAttribute('epub:type', bodyEpubType);
           if (bodyRole) sectionEl.setAttribute('role', bodyRole);
+          if (bodyLang) sectionEl.setAttribute('lang', bodyLang);
+          if (bodyDir) sectionEl.setAttribute('dir', bodyDir);
+          if (srcDoc.body.hasAttribute?.('hidden')) sectionEl.setAttribute('hidden', '');
+          if (bodyAriaHidden) sectionEl.setAttribute('aria-hidden', bodyAriaHidden);
         }
 
         const bodyChildren = Array.from(srcDoc.body ? srcDoc.body.childNodes : srcDoc.documentElement?.childNodes || []);
@@ -947,6 +976,14 @@
           : targetOffset;
         if (effectiveOffset > 0) {
           _scrollToOffsetInChapter(s, effectiveOffset);
+        } else if (layout === 'scrolled' && sectionEl && stage && typeof sectionEl.getBoundingClientRect === 'function' && typeof stage.getBoundingClientRect === 'function') {
+          const secRect = sectionEl.getBoundingClientRect();
+          const stRect = stage.getBoundingClientRect();
+          if (_isVerticalMode()) {
+            stage.scrollLeft += (secRect.right - stRect.right + STAGE_PADDING_X);
+          } else {
+            stage.scrollTop += (secRect.top - stRect.top - STAGE_PADDING_Y);
+          }
         }
       }
 
@@ -1091,6 +1128,7 @@
         const sheetParts = [];
         if (hoisted.namespaces.length) sheetParts.push(hoisted.namespaces.join('\n'));
         if (hoisted.fontFaces.length) sheetParts.push(hoisted.fontFaces.join('\n'));
+        if (hoisted.keyframes && hoisted.keyframes.length) sheetParts.push(hoisted.keyframes.join('\n'));
         if (hoisted.body) sheetParts.push(`@layer epub-author {\n${hoisted.body}\n}`);
         const nextAuthorCss = sheetParts.join('\n');
         if (nextAuthorCss !== lastAuthorCssText) {
@@ -1174,21 +1212,24 @@
       }
 
       function _rebuildScrolledAuthorSheet(scopeCssMap) {
-        const allNamespaces = [];
-        const allFontFaces = [];
+        const allNamespaces = new Set();
+        const allFontFaces = new Set();
+        const allKeyframes = new Set();
         const blocks = [];
         for (const [s, cssText] of scopeCssMap.entries()) {
           if (!cssText) continue;
           const hoisted = _processAuthorCss(cssText, ':scope');
-          allNamespaces.push(...hoisted.namespaces);
-          allFontFaces.push(...hoisted.fontFaces);
+          for (const ns of hoisted.namespaces) allNamespaces.add(ns);
+          for (const ff of hoisted.fontFaces) allFontFaces.add(ff);
+          for (const kf of (hoisted.keyframes || [])) allKeyframes.add(kf);
           if (hoisted.body) {
             blocks.push(`@scope (.epub-chapter[data-spine-index="${s}"]) {\n${hoisted.body}\n}`);
           }
         }
         const sheetParts = [];
-        if (allNamespaces.length) sheetParts.push(allNamespaces.join('\n'));
-        if (allFontFaces.length) sheetParts.push(allFontFaces.join('\n'));
+        if (allNamespaces.size) sheetParts.push(Array.from(allNamespaces).join('\n'));
+        if (allFontFaces.size) sheetParts.push(Array.from(allFontFaces).join('\n'));
+        if (allKeyframes.size) sheetParts.push(Array.from(allKeyframes).join('\n'));
         if (blocks.length) sheetParts.push(`@layer epub-author {\n${blocks.join('\n')}\n}`);
         const nextAuthorCss = sheetParts.join('\n');
         if (nextAuthorCss !== lastAuthorCssText) {
@@ -1888,7 +1929,7 @@
 
       function setThemeVars(vars) {
         themeVars = { ...themeVars, ...vars };
-        _syncUserCssVars();
+        _refreshBaseAndUserSheets();
       }
 
       function resize() {

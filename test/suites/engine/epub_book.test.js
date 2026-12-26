@@ -338,11 +338,34 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
     URL.revokeObjectURL = (u) => { revoked.push(u); };
     try {
       await withPatchedGlobals({ DOMParser: MiniDOMParser }, async () => {
-        const book = await EpubBook.open(new Uint8Array(buf));
+        const origOpen = global.EpubZip.open;
+        let cssReads = 0;
+        let counting = false;
+        global.EpubZip.open = async (src) => {
+          const z = await origOpen(src);
+          const origRT = z.readText.bind(z);
+          z.readText = async (p) => {
+            if (counting && String(p).endsWith('.css')) cssReads++;
+            return origRT(p);
+          };
+          return z;
+        };
+        let book;
+        try {
+          book = await EpubBook.open(new Uint8Array(buf));
+        } finally {
+          global.EpubZip.open = origOpen;
+        }
         const css = await book.getRewrittenCss('OEBPS/styles/main.css');
         const sharedCount = (css.match(/\.shared/g) || []).length;
         assert.equal(sharedCount, 2, '合法菱形 @import 两支均应展开 common.css，不被全局 seenSet 误杀');
         assert.equal(book.rewrittenCssSanitized, true);
+
+        // 再次读取 main.css 与子表 common.css 均应命中重写缓存，无需重复解压
+        counting = true;
+        await book.getRewrittenCss('OEBPS/styles/common.css');
+        await book.getRewrittenCss('OEBPS/styles/main.css');
+        assert.equal(cssReads, 0, '子样式表 common.css 应与顶层样式表一样写入 rewrittenCssCache');
 
         // 背景图不永久 pinned，maxBytes=0 且未在 keepUrls 时应被 LRU 释放
         const released = book.releaseChapterAssets(new Set(), 0);

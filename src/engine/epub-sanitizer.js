@@ -418,83 +418,301 @@
     _mapTopLevelRootSelectors(selectorText, rootSelector = '.epub-chapter') {
       const target = rootSelector || '.epub-chapter';
       const s = String(selectorText || '');
-      let out = '';
-      let inStr = '';
-      let bracketDepth = 0;
-      let parenDepth = 0;
-      for (let i = 0; i < s.length; i++) {
-        const ch = s[i];
-        if (inStr) {
-          out += ch;
-          if (ch === '\\' && i + 1 < s.length) {
-            out += s[i + 1];
-            i++;
-          } else if (ch === inStr) {
-            inStr = '';
-          }
-          continue;
-        }
-        if (ch === '"' || ch === "'") {
-          inStr = ch;
-          out += ch;
-          continue;
-        }
-        if (ch === '[') { bracketDepth++; out += ch; continue; }
-        if (ch === ']' && bracketDepth > 0) { bracketDepth--; out += ch; continue; }
-        if (ch === '(') { parenDepth++; out += ch; continue; }
-        if (ch === ')' && parenDepth > 0) { parenDepth--; out += ch; continue; }
+      if (!s.trim()) return s;
 
-        if (bracketDepth === 0 && parenDepth === 0) {
-          const prev = i > 0 ? s[i - 1] : '';
-          if (ch === ':' && s.slice(i, i + 5).toLowerCase() === ':root') {
-            const next = s[i + 5] || '';
-            if (!/[a-zA-Z0-9_-]/.test(next) && !/[a-zA-Z0-9_.-]/.test(prev)) {
+      const splitTopLevelCommas = (input) => {
+        const items = [];
+        let start = 0;
+        let inStr = '';
+        let inCmt = false;
+        let bDepth = 0;
+        let pDepth = 0;
+        for (let i = 0; i < input.length; i++) {
+          const ch = input[i];
+          const nx = input[i + 1];
+          if (inCmt) {
+            if (ch === '*' && nx === '/') { inCmt = false; i++; }
+            continue;
+          }
+          if (inStr) {
+            if (ch === '\\' && i + 1 < input.length) { i++; continue; }
+            if (ch === inStr) inStr = '';
+            continue;
+          }
+          if (ch === '/' && nx === '*') { inCmt = true; i++; continue; }
+          if (ch === '"' || ch === "'") { inStr = ch; continue; }
+          if (ch === '[') bDepth++;
+          else if (ch === ']' && bDepth > 0) bDepth--;
+          else if (ch === '(') pDepth++;
+          else if (ch === ')' && pDepth > 0) pDepth--;
+          else if (ch === ',' && bDepth === 0 && pDepth === 0) {
+            items.push(input.slice(start, i));
+            start = i + 1;
+          }
+        }
+        items.push(input.slice(start));
+        return items;
+      };
+
+      const isIdentChar = (c) => Boolean(c) && /[a-zA-Z0-9_-]/.test(c);
+
+      const mapSingleSelector = (rawSel) => {
+        let clean = '';
+        let inStr = '';
+        for (let i = 0; i < rawSel.length; i++) {
+          const ch = rawSel[i];
+          const nx = rawSel[i + 1];
+          if (inStr) {
+            clean += ch;
+            if (ch === '\\' && i + 1 < rawSel.length) clean += rawSel[++i];
+            else if (ch === inStr) inStr = '';
+            continue;
+          }
+          if (ch === '/' && nx === '*') {
+            i += 2;
+            while (i < rawSel.length && !(rawSel[i] === '*' && rawSel[i + 1] === '/')) i++;
+            i++;
+            continue;
+          }
+          if (ch === '"' || ch === "'") { inStr = ch; clean += ch; continue; }
+          clean += ch;
+        }
+
+        let withFunctional = '';
+        inStr = '';
+        for (let i = 0; i < clean.length; i++) {
+          const ch = clean[i];
+          if (inStr) {
+            withFunctional += ch;
+            if (ch === '\\' && i + 1 < clean.length) withFunctional += clean[++i];
+            else if (ch === inStr) inStr = '';
+            continue;
+          }
+          if (ch === '"' || ch === "'") { inStr = ch; withFunctional += ch; continue; }
+          if (ch === ':') {
+            const sub = clean.slice(i);
+            const fnMatch = /^:(is|where)\(/i.exec(sub);
+            if (fnMatch) {
+              const fnPrefix = fnMatch[0];
+              let j = i + fnPrefix.length;
+              let depth = 1;
+              let q = '';
+              while (j < clean.length && depth > 0) {
+                const c = clean[j];
+                if (q) {
+                  if (c === '\\' && j + 1 < clean.length) { j += 2; continue; }
+                  if (c === q) q = '';
+                } else if (c === '"' || c === "'") {
+                  q = c;
+                } else if (c === '(') {
+                  depth++;
+                } else if (c === ')') {
+                  depth--;
+                  if (depth === 0) break;
+                }
+                j++;
+              }
+              const inner = clean.slice(i + fnPrefix.length, j);
+              const mappedInner = this._mapTopLevelRootSelectors(inner, target);
+              withFunctional += fnPrefix + mappedInner + (j < clean.length ? ')' : '');
+              i = j;
+              continue;
+            }
+          }
+          withFunctional += ch;
+        }
+
+        const tokens = [];
+        let cur = '';
+        inStr = '';
+        let bDepth = 0;
+        let pDepth = 0;
+        const flushCompound = () => {
+          if (cur) { tokens.push({ type: 'compound', text: cur }); cur = ''; }
+        };
+        const trimmed = withFunctional.trim();
+        for (let i = 0; i < trimmed.length; i++) {
+          const ch = trimmed[i];
+          if (inStr) {
+            cur += ch;
+            if (ch === '\\' && i + 1 < trimmed.length) cur += trimmed[++i];
+            else if (ch === inStr) inStr = '';
+            continue;
+          }
+          if (ch === '"' || ch === "'") { inStr = ch; cur += ch; continue; }
+          if (ch === '[') { bDepth++; cur += ch; continue; }
+          if (ch === ']' && bDepth > 0) { bDepth--; cur += ch; continue; }
+          if (ch === '(') { pDepth++; cur += ch; continue; }
+          if (ch === ')' && pDepth > 0) { pDepth--; cur += ch; continue; }
+          if (bDepth === 0 && pDepth === 0 && (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '>' || ch === '+' || ch === '~')) {
+            flushCompound();
+            let comb = '';
+            while (i < trimmed.length && (trimmed[i] === ' ' || trimmed[i] === '\t' || trimmed[i] === '\n' || trimmed[i] === '\r' || trimmed[i] === '>' || trimmed[i] === '+' || trimmed[i] === '~')) {
+              comb += trimmed[i++];
+            }
+            i--;
+            const normalizedComb = /[>+~]/.test(comb)
+              ? ` ${comb.trim()} `
+              : ' ';
+            tokens.push({ type: 'comb', text: normalizedComb });
+            continue;
+          }
+          cur += ch;
+        }
+        flushCompound();
+
+        const parseRootCompound = (compound) => {
+          const lower = compound.toLowerCase();
+          if (lower.startsWith(':root') && !isIdentChar(compound[5])) {
+            return { kind: 'root', rest: compound.slice(5) };
+          }
+          if (lower.startsWith('html') && !isIdentChar(compound[4])) {
+            return { kind: 'html', rest: compound.slice(4) };
+          }
+          if (lower.startsWith('body') && !isIdentChar(compound[4])) {
+            return { kind: 'body', rest: compound.slice(4) };
+          }
+          let out = '';
+          let q = '';
+          let bd = 0;
+          let pd = 0;
+          let replaced = false;
+          for (let i = 0; i < compound.length; i++) {
+            const c = compound[i];
+            if (q) {
+              out += c;
+              if (c === '\\' && i + 1 < compound.length) out += compound[++i];
+              else if (c === q) q = '';
+              continue;
+            }
+            if (c === '"' || c === "'") { q = c; out += c; continue; }
+            if (c === '[') { bd++; out += c; continue; }
+            if (c === ']' && bd > 0) { bd--; out += c; continue; }
+            if (c === '(') { pd++; out += c; continue; }
+            if (c === ')' && pd > 0) { pd--; out += c; continue; }
+            if (bd === 0 && pd === 0 && c === ':' && compound.slice(i, i + 5).toLowerCase() === ':root' && !isIdentChar(compound[i + 5])) {
               out += target;
               i += 4;
+              replaced = true;
               continue;
             }
+            out += c;
           }
-          if ((ch === 'h' || ch === 'H') && s.slice(i, i + 4).toLowerCase() === 'html') {
-            const next = s[i + 4] || '';
-            if (!/[a-zA-Z0-9_-]/.test(next) && !/[.#a-zA-Z0-9_-]/.test(prev)) {
-              out += target;
-              i += 3;
+          return replaced ? { kind: 'replaced', text: out } : null;
+        };
+
+        const outTokens = [];
+        for (let idx = 0; idx < tokens.length; idx++) {
+          const tk = tokens[idx];
+          if (tk.type !== 'compound') {
+            outTokens.push(tk.text);
+            continue;
+          }
+          const parsed = parseRootCompound(tk.text);
+          if (!parsed) {
+            outTokens.push(tk.text);
+            continue;
+          }
+          if (parsed.kind === 'replaced') {
+            outTokens.push(parsed.text);
+            continue;
+          }
+          let mergedRest = parsed.rest;
+          let curKind = parsed.kind;
+          while ((curKind === 'root' || curKind === 'html') && idx + 2 < tokens.length) {
+            const combTk = tokens[idx + 1];
+            const nextTk = tokens[idx + 2];
+            if (combTk.type !== 'comb' || nextTk.type !== 'compound') break;
+            const trimmedComb = combTk.text.trim();
+            if (trimmedComb !== '' && trimmedComb !== '>') break;
+            const nextParsed = parseRootCompound(nextTk.text);
+            if (!nextParsed) break;
+            if ((curKind === 'root' && (nextParsed.kind === 'html' || nextParsed.kind === 'body')) ||
+                (curKind === 'html' && nextParsed.kind === 'body')) {
+              mergedRest += nextParsed.rest;
+              curKind = nextParsed.kind;
+              idx += 2;
               continue;
             }
+            break;
           }
-          if ((ch === 'b' || ch === 'B') && s.slice(i, i + 4).toLowerCase() === 'body') {
-            const next = s[i + 4] || '';
-            if (!/[a-zA-Z0-9_-]/.test(next) && !/[.#a-zA-Z0-9_-]/.test(prev)) {
-              out += target;
-              i += 3;
-              continue;
-            }
-          }
+          outTokens.push(target + mergedRest);
         }
-        out += ch;
+        return outTokens.join('');
+      };
+
+      const leadWs = /^\s*/.exec(s)?.[0] || '';
+      const trailWs = /\s*$/.exec(s)?.[0] || '';
+      const parts = splitTopLevelCommas(s);
+      const deduped = [];
+      const seen = new Set();
+      for (const p of parts) {
+        const mapped = mapSingleSelector(p);
+        if (!mapped) continue;
+        if (!seen.has(mapped)) {
+          seen.add(mapped);
+          deduped.push(mapped);
+        }
       }
-      return out;
+      if (!deduped.length) return s;
+      return `${leadWs}${deduped.join(', ')}${trailWs}`;
     },
 
     /**
-     * 单遍词法 CSS 处理：跳过字符串/注释完成净化、括号配平、@namespace/@font-face 提层及顶层 html/body/:root 映射。
+     * 单遍词法 CSS 处理：跳过字符串/注释完成净化、括号配平、@namespace/@font-face/@keyframes 提层及顶层 html/body/:root 映射。
      */
     processAuthorCss(cssText, options = {}) {
       const sanitized = this.sanitizeAuthorCss(cssText);
-      if (!sanitized) return { namespaces: [], fontFaces: [], body: '' };
+      if (!sanitized) return { namespaces: [], fontFaces: [], keyframes: [], body: '' };
 
       const mapRootSelectors = options?.mapRootSelectors !== false;
       const rootSelector = options?.rootSelector || '.epub-chapter';
       const namespaces = [];
       const fontFaces = [];
+      const keyframes = [];
+      const seenNamespaces = new Set();
+      const seenFontFaces = new Set();
+      const seenKeyframes = new Set();
       const bodyParts = [];
       const s = sanitized;
       const len = s.length;
-      const blockStack = []; // 'at-rule-group' | 'decl'
+      const blockStack = []; // 'at-rule-group' | 'at-leaf' | 'decl'
       let i = 0;
       let segStart = 0;
       let inStr = '';
       let inComment = false;
+
+      const skipBalancedBlock = (startIdx) => {
+        let j = startIdx;
+        let q = '';
+        let cmt = false;
+        let d = 0;
+        let sawBrace = false;
+        while (j < len) {
+          const c = s[j];
+          const nc = s[j + 1];
+          if (cmt) {
+            if (c === '*' && nc === '/') { cmt = false; j += 2; continue; }
+            j++;
+            continue;
+          }
+          if (q) {
+            if (c === '\\' && j + 1 < len) { j += 2; continue; }
+            if (c === q) q = '';
+            j++;
+            continue;
+          }
+          if (c === '/' && nc === '*') { cmt = true; j += 2; continue; }
+          if (c === '"' || c === "'") { q = c; j++; continue; }
+          if (c === '{') { d++; sawBrace = true; }
+          else if (c === '}') {
+            d--;
+            if (sawBrace && d === 0) { j++; break; }
+          }
+          j++;
+        }
+        return j;
+      };
 
       const emitSelectorSegment = (rawSeg) => {
         const trimmed = rawSeg.trim();
@@ -549,9 +767,10 @@
           continue;
         }
 
-        if (blockStack.length === 0 && ch === '@') {
+        const inRuleContainer = blockStack.length === 0 || blockStack[blockStack.length - 1] === 'at-rule-group';
+        if (inRuleContainer && ch === '@') {
           const rest = s.slice(i);
-          if (/^@namespace\b/i.test(rest)) {
+          if (blockStack.length === 0 && /^@namespace\b/i.test(rest)) {
             bodyParts.push(s.slice(segStart, i));
             let j = i;
             let q = '';
@@ -568,42 +787,35 @@
               }
               j++;
             }
-            namespaces.push(s.slice(i, j).trim());
+            const rule = s.slice(i, j).trim();
+            if (rule && !seenNamespaces.has(rule)) {
+              seenNamespaces.add(rule);
+              namespaces.push(rule);
+            }
             i = j;
             segStart = i;
             continue;
           }
           if (/^@font-face\b/i.test(rest)) {
             bodyParts.push(s.slice(segStart, i));
-            let j = i;
-            let q = '';
-            let cmt = false;
-            let d = 0;
-            let sawBrace = false;
-            while (j < len) {
-              const c = s[j];
-              const nc = s[j + 1];
-              if (cmt) {
-                if (c === '*' && nc === '/') { cmt = false; j += 2; continue; }
-                j++;
-                continue;
-              }
-              if (q) {
-                if (c === '\\' && j + 1 < len) { j += 2; continue; }
-                if (c === q) q = '';
-                j++;
-                continue;
-              }
-              if (c === '/' && nc === '*') { cmt = true; j += 2; continue; }
-              if (c === '"' || c === "'") { q = c; j++; continue; }
-              if (c === '{') { d++; sawBrace = true; }
-              else if (c === '}') {
-                d--;
-                if (sawBrace && d === 0) { j++; break; }
-              }
-              j++;
+            const j = skipBalancedBlock(i);
+            const rule = s.slice(i, j).trim();
+            if (rule && !seenFontFaces.has(rule)) {
+              seenFontFaces.add(rule);
+              fontFaces.push(rule);
             }
-            fontFaces.push(s.slice(i, j).trim());
+            i = j;
+            segStart = i;
+            continue;
+          }
+          if (/^@(?:-webkit-)?keyframes\b/i.test(rest)) {
+            bodyParts.push(s.slice(segStart, i));
+            const j = skipBalancedBlock(i);
+            const rule = s.slice(i, j).trim();
+            if (rule && !seenKeyframes.has(rule)) {
+              seenKeyframes.add(rule);
+              keyframes.push(rule);
+            }
             i = j;
             segStart = i;
             continue;
@@ -636,6 +848,7 @@
       return {
         namespaces,
         fontFaces,
+        keyframes,
         body: bodyParts.join('').trim()
       };
     },
