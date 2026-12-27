@@ -1,6 +1,6 @@
 # EPUB Reader — Roadmap
 
-> 更新：2026-12-27（v3.8.1）
+> 更新：2026-12-27（v3.9.0）
 
 本文件只记录未来方向和仍需评估的工作。已完成版本、修复细节与历史演进统一归档到 `CHANGELOG.md`；架构约束与设计决策统一维护在 `docs/architecture.md`。
 
@@ -19,7 +19,7 @@
 
 - [ ] EPUB 3 Media Overlays（SMIL 同步朗读）支持。
 - [ ] RTL（从右到左）文字方向布局适配。
-- [ ] 键盘快捷键体系增强：章节跳转、标注操作、搜索导航。
+- [ ] 键盘快捷键体系增强：章节跳转、标注操作（搜索导航 `F3`/`Shift+F3` 与历史栈 `Alt+←`/`Alt+→` 已于 `v3.8.1`–`v3.9.0` 落地）。
 - [ ] 标注导出格式扩展：PDF 批注、Anki 卡片。
 
 ## 持续巡检
@@ -30,7 +30,7 @@
 
 ## 活跃技术债与审计待办
 
-当前无未决 P0/P1 技术债（`v3.8.0` 已完整落地 Wave 1–3 修复与二阶优化：修复滚动滑窗章首落位、UTF-8 编码优先权、根选择器链折叠、`@layer` 行内图与竖排整数锁高、`resize` 导航屏障与 10s 计时活跃秒保护；落地 64B 图片头宽高嗅探、ZIP `STORED` 零拷贝、4MB 章节纯文本 LRU、真单遍 `compileAuthorCss` 预编译、一维 `AxisAdapter` 与按章高亮 `Map` 索引；完成书架卡片单一渲染真源、抽屉/浮窗 CSS 去重、备份白名单与单条 `backup-restored` 广播、测试基座假 DOM 三合一以及组件级 WCAG AA 对比度与 `--assert-budgets` 自动化退化门禁）；以下为持续评估的 P2 架构演进项：
+当前无未决 P0/P1 技术债（`v3.9.0` 已落地全局防 Bug 底座、结构性状态减法与体验/性能三阶段升级：补齐 `sys_integrity` 能力边界红线、`sys_invariants` 固定种子混沌模糊套件与 4 条真实 Chrome 物理断言；收敛 `state.phase` 单一真源 FSM 与单一 `reconcileOnVisible()`；经 `GATE-1` 实测移除 `caretRangeFromPoint` 双轨猜点并升级 CSS 真单遍与 DEFLATE 首块零拷贝嗅探；新增桌面宽屏舒适阅读行宽、CJK 排版细节、`OffscreenCanvas` WebP 封面压缩、16MB 纯文本 LRU + 4 路流水线搜索与文内命中导航条，并经 `GATE-2` 实测补齐分页 `s±1` HTML+CSS 轻预热）；以下为持续评估的 P2 架构演进项：
 
 - [ ] **P2 — `annotations.js` / `epub-renderer.js` 内部模块化评估**：在保持零构建与脚本加载数克制的前提下，仅在新增实质需求时再评估进一步拆分内部纯逻辑，避免制造纯文件切分负担。
 

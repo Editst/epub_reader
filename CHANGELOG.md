@@ -4,6 +4,28 @@
 
 ---
 
+## [3.9.0] - 2026-12-27
+
+### Added — 全局防 Bug 底座、宽屏舒适排版、WebP 封面压缩与并发流水线搜索
+- **防线底座与真实 Chrome 物理断言 (`test/suites/system/sys_integrity.test.js`, `test/suites/system/sys_invariants.test.js`, `test/e2e/scenarios/reader_layout_and_highlights.js`, `test/e2e/scenarios/search_timer_and_multitab.js`)**：
+  - 扩展零误报能力边界红线，禁止 `src/reader/*.js`（除 `reader-runtime.js`）绕过 `ReaderRuntime` 直调渲染器导航/布局写操作或直写核心状态标志。
+  - 新增固定种子混沌模糊与不变量套件 `sys_invariants.test.js`：覆盖 Reader 三层 120 步并发操作（无死锁 `INV-1`、虚拟时钟时间守恒 `INV-2`、`epoch` 代数隔离 `INV-3`、历史栈合法性 `INV-4`）、Storage 60 步多端并发 + `QuotaExceededError` 注入（参照完整性 `DB-1`、事务原子性 `DB-2`、备份幂等 `DB-3`）以及 50 组畸形 XHTML 正文同源与锚点往返性质 `TEXT-1`。
+  - 真 Chrome CDP E2E 增补 4 条物理不变量：`PHYS-1`（滚动前章图文 prepend 漂移 `<= 5px`）、`PHYS-2`（双栏+首行缩进与宽屏滚动 `capturePageStart` 首行几何精确性）、`PHYS-3`（字号 `18px -> 26px` 重排 `pageRange` 书签不变性）、`PHYS-4`（目录跳转 + `Alt+←`/`Alt+→` 按钮联动闭环）。
+- **桌面宽屏舒适阅读行宽与 CJK 排版细节 (`src/utils/utils.js`, `src/engine/epub-renderer.js`, `src/reader/reader-ui.js`, `src/reader/reader.html`, `src/reader/reader-runtime.js`)**：`PREF_SCHEMA` 新增 `readingWidth: 'narrow' | 'medium' | 'wide'`（默认 `'medium'`，单栏/滚动 `640/760/920px` 居中，双栏单栏上限 `680px`），严格限定于横排流式书（不干预 `vertical-rl` 与 `pre-paginated`）；基准层补充 `line-break: strict; hanging-punctuation: allow-end; overflow-wrap: break-word;`。
+- **封面 `OffscreenCanvas` WebP 缩略图管线 (`src/utils/utils.js`, `src/reader/reader-runtime.js`)**：新增 `Utils.compressCoverBlob`（`maxDim: 420, quality: 0.82, minBytes: 80KB`），大图异步压缩为 WebP 缩略图并在 `finally` 释放 `ImageBitmap`；SVG、小图及非浏览器环境无感降级透传原 `Blob`。
+- **大书 4 路并发流水线搜索、16MB 纯文本 LRU 与文内命中导航 (`src/engine/epub-book.js`, `src/reader/search.js`, `src/reader/reader.html`, `src/reader/reader.css`, `src/reader/reader-ui.js`, `src/reader/reader.js`)**：章节纯文本 LRU 上限从 4MB 提升至 **16MB**；`Search.doSearch` 升级为 4 路并发滑动窗口预解压并按章序流式渲染；新增浮动命中导航条 `#search-nav-bar` 与 `F3` / `Shift+F3` 连续跳转支持。
+
+### Fixed & Refactored — 结构性状态减法、GATE-1/GATE-2 实测落地与并发缺陷根治
+- **修复 Phase 1 防线逼出的 3 项真实生产缺陷 (`src/reader/reader-runtime.js`, `src/engine/epub-renderer.js`, `src/engine/epub-anchor.js`)**：
+  - 修复 `_runSerializedNav` 与 `setLayout` 队列早退分支漏释 `state.navLock = false` 的永久卡锁隐患。
+  - 修复滚动模式短章/末章 `else if (nearTop)` 被 `nearBottom` 短路导致无法向上加载前章的陷阱。
+  - 经 **`GATE-1`** 真实 Chrome CDP 消融实测（纯 `O(log N)` 二分翻页 P50 持平略优于原版且根治宽屏滚动 `padY` 跳过首行 67 字缺陷），删除 `capturePageStart` 中 ~50 行 `caretRangeFromPoint` 猜点双轨代码。
+- **`state.phase` 单一真源 FSM 与单一 `reconcileOnVisible()` (`src/reader/reader-runtime.js`, `src/reader/reader-ui.js`, `src/reader/reader-persistence.js`, `src/reader/reader.js`)**：以 `state.phase`（`'idle' | 'opening' | 'ready' | 'switching-layout' | 'error'`）作为唯一阶段枚举并将 `isBookLoaded` / `isLayoutStable` 设为派生只读 getter；合并 `ReaderUi` / `ReaderPersistence` 重复的 `visibilitychange(visible)` 查询为单一 `ReaderRuntime.reconcileOnVisible()`（单次 `Promise.all([getBookMeta, getPreferences])` 按确定性顺序执行删书校验 → 偏好同步 → `syncRemotePosition()` → 恢复计时），同步清理非 runtime 越权直调回退分支。
+- **CSS 真单遍、DEFLATE 首块零拷贝、分页 `s±1` 轻预热与存储去重补漏 (`src/engine/epub-book.js`, `src/engine/epub-zip.js`, `src/engine/epub-renderer.js`, `src/utils/storage.js`)**：
+  - `EpubBook.getRewrittenCssResult` 直接经 `EpubSanitizer.compileAuthorCss(..., { resolveUrl, emitBothRoots: true })` 真单遍完成 URL 改写、远程剔除与双根编译，并在 `@import` 嵌套场景复用已编译子表；`EpubZip.readBlobWithHead` 从 DEFLATE 首块同步嗅探图片宽高，免去二次 `blob.slice().arrayBuffer()` 拷贝。
+  - 经 **`GATE-2`** 实测（《欧洲现代史》等实书跨章渲染 `> 50ms`），新增分页模式空闲期 `s±1` `prefetchChapterLight`（仅预解压原始 HTML 与 CSS 原文，零图片 Blob URL 分配）。
+  - `EpubStorage.importBackupJson(mode: 'merge')` 补充同章同 `text + prefix + suffix` 语义去重；`enforceFileLRU` 对缺失 `fileSize` 的历史旧书按保守默认值（2MB）计入 512MB 预算。全量 **265/265** 单元测试（~1.16s）、严格微基准门禁（`reader.js` 149 行）与真机 Chrome CDP E2E（含 PHYS-1~4）全部通过。
+
 ## [3.8.1] - 2026-12-27
 
 ### Added — 阅读跳转历史栈与惰性页级书签匹配

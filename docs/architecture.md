@@ -1,6 +1,6 @@
 # EPUB Reader — 模块与架构参考
 
-版本：v3.8.1
+版本：v3.9.0
 
 更新：2026-12-27
 
@@ -41,7 +41,7 @@ flowchart TB
 
     subgraph ENGINE["4. 零依赖原生引擎与沙箱 (Native EPUB Engine)"]
         EPUB_SAN["EpubSanitizer (epub-sanitizer.js)<br/>(HTML/SVG 双档位清洗 + 真单遍 compileAuthorCss 预编译器)"]
-        EPUB_ZIP["EpubZip + EpubBook<br/>(STORED 零拷贝 Blob.slice / 图片头 64B 嗅探 / 4MB 纯文本 LRU)"]
+        EPUB_ZIP["EpubZip + EpubBook<br/>(STORED 零拷贝 / DEFLATE 首块嗅探 / 16MB 纯文本 LRU / 分页 s±1 轻预热)"]
         EPUB_ANCHOR["EpubAnchor<br/>(DOM 权威文本偏移 p:s:o / r:s:o:e + W3C 自愈)"]
         EPUB_REND["EpubRenderer & Sandboxed iframe<br/>(AxisAdapter / 单次排版测量 / 按章高亮 Map / @layer + @scope)"]
     end
@@ -331,6 +331,7 @@ Utils.delegate(container: HTMLElement, eventType: string, selector: string, hand
 Utils.showToast(message: string, type?: 'info' | 'warn' | 'error' | 'success', durationMs?: number): void
 Utils.formatRemoveBookConfirm(title: string): string
 Utils.resolveHomeTheme(prefs?: Partial<Preferences>): 'light' | 'dark'
+Utils.compressCoverBlob(blob: Blob, options?: { maxDim?: number; quality?: number; minBytes?: number }): Promise<Blob>
 ```
 
 ---
@@ -349,6 +350,7 @@ interface IReaderRuntime {
   cancelPendingLoad(): void;
   loadFileByBookId(bookId: string, options?: { targetCfi?: string | null }): Promise<void>;
   discardDeletedBook(bookId: string): boolean;
+  reconcileOnVisible(): Promise<void>;
   navigateTo(target: string, options?: { recordHistory?: boolean }): Promise<boolean>;
   next(): Promise<boolean>;
   prev(): Promise<boolean>;
@@ -358,8 +360,11 @@ interface IReaderRuntime {
   syncRemotePosition(target: string): Promise<boolean>;
   displayPercentage(percentage: number, options?: { recordHistory?: boolean }): Promise<boolean>;
   setLayout(layout: 'paginated' | 'scrolled'): Promise<boolean>;
+  setSpread(spread: 'auto' | 'none', options?: { skipSave?: boolean }): Promise<boolean>;
 }
 ```
+
+`state.phase` 为唯一阶段真源（`'idle' | 'opening' | 'ready' | 'switching-layout' | 'error'`），`state.isBookLoaded` 与 `state.isLayoutStable` 设为由 `phase` 派生的只读 getter；`visibilitychange(visible)` 与 bfcache `pageshow(persisted)` 统一收敛至 `reconcileOnVisible()` 单次 `Promise.all([getBookMeta, getPreferences])`（按 ① 删书/epoch 校验 → ② 外部偏好同步 → ③ `syncRemotePosition()` 远端较新位置同步 → ④ 恢复活跃计时 顺序执行）。
 
 **调度与渲染常量表**：
 
@@ -379,6 +384,8 @@ interface IReaderPersistence {
   onRelocated(location: object): void;
   schedulePositionSave(bookId: string, anchor: string, percent?: number | null, observedAt?: number): void;
   flushSessionBundle(bookId?: string): Promise<BookMeta | undefined>;
+  acceptRemotePosition(meta: BookMeta): string | null;
+  resumeOnVisible(): void;
   updateReadingStats(location?: object): void;
   startReadingTimer(): void;
   stopReadingTimer(notifyPeers?: boolean): void;
