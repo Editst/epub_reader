@@ -17,7 +17,7 @@ function createHarness(overrides = {}) {
   const state = ReaderRuntime.createReaderState();
   state.currentBookId = 'book-1';
   state.bookEpoch = 'epoch-1';
-  state.isBookLoaded = true;
+  state.phase = 'ready';
   state.book = { toc: [] };
   state.renderer = {
     getCurrentLocation() {
@@ -623,7 +623,7 @@ test.describe('ReaderPersistence', () => {
     state.currentBookId = 'book-restore-flush';
     state.currentStableAnchor = 'p:4:800';
     state.book = { toc: [{ label: '第三章', href: 'chapter3.xhtml' }] };
-    state.isBookLoaded = true;
+    state.phase = 'ready';
     state.isRestoringPosition = true;
     global.TOC = { setActiveCalls: [], setActive(h) { this.setActiveCalls.push(h); } };
     global.Bookmarks = { async isBookmarked() { return true; } };
@@ -1130,42 +1130,24 @@ test.describe('ReaderPersistence', () => {
       tickFn();
       assert.equal(state.activeReadingSeconds, 4, '失焦前已确认的 4s 活跃阅读不应被抹零，也不应计入失焦后 5s');
 
-      // visibilitychange(visible) 校对：若本地存在更新 pendingPos 不应被较旧远端覆盖
-      const displays = [];
-      let restoringDuringDisplay = null;
-      state.isLayoutStable = true;
-      state.renderer.display = async (a) => {
-        restoringDuringDisplay = state.isRestoringPosition;
-        displays.push(a);
-      };
+      // acceptRemotePosition 校对：若本地存在更新 pendingPos 不应被较旧远端覆盖
+      state.phase = 'ready';
       state.currentStableAnchor = 'p:0:100';
       state.currentStableObservedAt = 1000;
       persistence.schedulePositionSave(state.currentBookId, 'p:0:200', 20, 3000);
-      EpubStorage.getBookMeta = async () => ({ pos: { anchor: 'p:0:150', percentage: 15, observedAt: 2000 } });
-      document.hidden = false;
-      focused = true;
-      document.dispatchEvent('visibilitychange');
-      await new Promise((r) => setImmediate(r));
-      assert.equal(displays.length, 0, '远端 observedAt <= 本地 pendingPos 时不得倒退跳转');
+      assert.equal(
+        persistence.acceptRemotePosition({ pos: { anchor: 'p:0:150', percentage: 15, observedAt: 2000 } }),
+        null,
+        '远端 observedAt <= 本地 pendingPos 时不得倒退跳转'
+      );
 
-      // 远端更新于 pendingPos 时执行跳转并在 display 期间置 isRestoringPosition=true
-      EpubStorage.getBookMeta = async () => ({ pos: { anchor: 'p:0:500', percentage: 50, observedAt: 5000 } });
-      document.dispatchEvent('visibilitychange');
-      await new Promise((r) => setImmediate(r));
-      assert.deepEqual(displays, ['p:0:500']);
-      assert.equal(restoringDuringDisplay, true, '跨端同步跳转期间必须开启 isRestoringPosition 防循环回写');
-      assert.equal(state.isRestoringPosition, false);
-
-      // 绑定 runtime 后，切回可见同步远端位置必须走 runtime.syncRemotePosition 串行护栏而非直调 renderer.display
-      const syncViaRuntime = [];
-      persistence.bindRuntime({
-        syncRemotePosition: async (anchor) => { syncViaRuntime.push(anchor); return true; }
-      });
-      EpubStorage.getBookMeta = async () => ({ pos: { anchor: 'p:0:720', percentage: 72, observedAt: 8000 } });
-      document.dispatchEvent('visibilitychange');
-      await new Promise((r) => setImmediate(r));
-      assert.deepEqual(syncViaRuntime, ['p:0:720'], '绑定 runtime 后应走 syncRemotePosition 串行护栏');
-      assert.deepEqual(displays, ['p:0:500'], '绑定 runtime 后不得绕过 navLock 直调 renderer.display');
+      // 远端更新于 pendingPos 时返回远端锚点供 ReaderRuntime.reconcileOnVisible 串行同步
+      assert.equal(
+        persistence.acceptRemotePosition({ pos: { anchor: 'p:0:720', percentage: 72, observedAt: 8000 } }),
+        'p:0:720',
+        '远端位置更新于本地时应返回目标锚点并更新稳定位置'
+      );
+      assert.equal(state.currentStableAnchor, 'p:0:720');
 
       persistence.unmount();
     } finally {

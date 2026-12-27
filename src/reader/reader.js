@@ -68,6 +68,8 @@
       closeToc: () => typeof TOC !== 'undefined' && TOC.close?.(),
       toggleSearch: () => typeof Search !== 'undefined' && Search.togglePanel?.(),
       closeSearch: () => typeof Search !== 'undefined' && Search.closePanel?.(),
+      nextSearchMatch: () => typeof Search !== 'undefined' && Search.nextMatch?.(),
+      prevSearchMatch: () => typeof Search !== 'undefined' && Search.prevMatch?.(),
       closeBookmarks: () => typeof Bookmarks !== 'undefined' && Bookmarks.closePanel?.(),
       closeFloatingPanels: () => typeof Highlights !== 'undefined' && Highlights.closePanels?.(),
       tryHandleLinkClick: (payload) =>
@@ -124,8 +126,7 @@
     window.addEventListener('pageshow', (e) => {
       if (e?.persisted) {
         attachDeletionSub();
-        persistence.ensureReadingTimer?.();
-        ui.reconcileOnPageShow?.();
+        runtime.reconcileOnVisible?.();
       }
     });
 

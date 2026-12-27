@@ -86,6 +86,7 @@
       lineHeightValue:    document.getElementById('line-height-value'),
       fontFamilySelect:   document.getElementById('font-family-select'),
       paragraphIndentCheckbox: document.getElementById('paragraph-indent-checkbox'),
+      readingWidthSelect: document.getElementById('reading-width-select'),
       spreadSelect:       document.getElementById('spread-select'),
       spreadSettingsGroup: document.getElementById('spread-settings-group'),
       settingsPanel:      document.getElementById('settings-panel'),
@@ -270,13 +271,8 @@
 
       if (changed.layout && _runtime && typeof _runtime.setLayout === 'function') {
         Promise.resolve(_runtime.setLayout(state.prefs.layout, { skipSave: true })).then(() => {
-          if (changed.spread) {
-            if (typeof _runtime.setSpread === 'function') {
-              return _runtime.setSpread(state.prefs.spread, { skipSave: true });
-            }
-            if (state.renderer && typeof state.renderer.setSpread === 'function') {
-              state.renderer.setSpread(state.prefs.spread);
-            }
+          if (changed.spread && typeof _runtime.setSpread === 'function') {
+            return _runtime.setSpread(state.prefs.spread, { skipSave: true });
           }
         }).then(() => {
           if (changed.theme) applyThemeToRenderer(state.prefs.theme);
@@ -289,48 +285,14 @@
       if (changed.theme) {
         applyThemeToRenderer(state.prefs.theme);
       }
-      if (changed.spread) {
-        if (_runtime && typeof _runtime.setSpread === 'function') {
-          Promise.resolve(_runtime.setSpread(state.prefs.spread, { skipSave: true })).catch((e) => {
-            console.warn('[ReaderUi] cross-tab setSpread failed:', e);
-          });
-        } else if (typeof state.renderer.setSpread === 'function') {
-          state.renderer.setSpread(state.prefs.spread);
-        }
+      if (changed.spread && _runtime && typeof _runtime.setSpread === 'function') {
+        Promise.resolve(_runtime.setSpread(state.prefs.spread, { skipSave: true })).catch((e) => {
+          console.warn('[ReaderUi] cross-tab setSpread failed:', e);
+        });
       }
       if (changed.typography) {
         _applyTypographyToRenderer();
       }
-    }
-
-    let _visibilityBound = false;
-    function _bindVisibilitySync() {
-      if (_visibilityBound) return;
-      _visibilityBound = true;
-      _listen(document, 'visibilitychange', async () => {
-        if (document.visibilityState !== 'visible') return;
-        try {
-          const [freshPrefs, freshBook] = await Promise.all([
-            EpubStorage.getPreferences().catch(() => null),
-            state.currentBookId && state.isBookLoaded
-              ? EpubStorage.getBookMeta(state.currentBookId).catch(() => undefined)
-              : Promise.resolve(undefined)
-          ]);
-          if (freshPrefs) _applyExternalPreferences(freshPrefs);
-          if (
-            state.currentBookId &&
-            state.isBookLoaded &&
-            freshBook !== undefined &&
-            (!freshBook || (state.bookEpoch && freshBook.epoch && freshBook.epoch !== state.bookEpoch))
-          ) {
-            if (_runtime && typeof _runtime.discardDeletedBook === 'function' && _runtime.discardDeletedBook(state.currentBookId)) {
-              showLoadError('这本书已从书架删除。若要继续阅读，请重新导入 EPUB 文件。');
-            }
-          }
-        } catch (err) {
-          console.warn('[ReaderUi] visibility recheck failed:', err);
-        }
-      });
     }
 
     function luminance(hexColor) {
@@ -442,7 +404,8 @@
         fontSize: prefs.fontSize,
         lineHeight: prefs.lineHeight,
         fontFamily: prefs.fontFamily,
-        paragraphIndent: prefs.paragraphIndent !== false
+        paragraphIndent: prefs.paragraphIndent !== false,
+        readingWidth: prefs.readingWidth
       });
     }
 
@@ -604,6 +567,13 @@
             _hooks.toggleSearch?.();
           }
           break;
+        case 'f3':
+          if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+            e.preventDefault();
+            if (e.shiftKey) _hooks.prevSearchMatch?.();
+            else _hooks.nextSearchMatch?.();
+          }
+          break;
         case 'o':
           if (!e.repeat && !e.ctrlKey && !e.metaKey) dom.fileInput && dom.fileInput.click(); break;
         case 's':
@@ -655,6 +625,9 @@
       if (dom.fontFamilySelect) dom.fontFamilySelect.value = state.prefs.fontFamily;
       if (dom.paragraphIndentCheckbox) {
         dom.paragraphIndentCheckbox.checked = state.prefs.paragraphIndent !== false;
+      }
+      if (dom.readingWidthSelect) {
+        dom.readingWidthSelect.value = state.prefs.readingWidth || 'medium';
       }
       if (dom.spreadSelect) {
         dom.spreadSelect.value = state.prefs.spread || 'auto';
@@ -858,21 +831,21 @@
         _applyImmediateTypography('paragraphIndent', Boolean(e.target.checked));
       });
 
+      _listen(dom.readingWidthSelect, 'change', (e) => {
+        const readingWidth = PREF_SCHEMA.readingWidth.sanitize(e.target.value);
+        e.target.value = readingWidth;
+        _applyImmediateTypography('readingWidth', readingWidth);
+      });
+
       _listen(dom.spreadSelect, 'change', (e) => {
         const spread = PREF_SCHEMA.spread.sanitize(e.target.value);
         state.prefs.spread = spread;
         e.target.value = spread;
         _savePreferencesSafely({ spread });
-        if (state.isBookLoaded) {
-          if (_runtime && typeof _runtime.setSpread === 'function') {
-            Promise.resolve(_runtime.setSpread(spread, { skipSave: true })).catch((err) => {
-              console.warn('[ReaderUi] spreadSelect setSpread failed:', err);
-            });
-          } else if (state.renderer && typeof state.renderer.setSpread === 'function') {
-            Promise.resolve(state.renderer.setSpread(spread)).catch((err) => {
-              console.warn('[ReaderUi] spreadSelect setSpread failed:', err);
-            });
-          }
+        if (state.isBookLoaded && _runtime && typeof _runtime.setSpread === 'function') {
+          Promise.resolve(_runtime.setSpread(spread, { skipSave: true })).catch((err) => {
+            console.warn('[ReaderUi] spreadSelect setSpread failed:', err);
+          });
         }
       });
     }
@@ -1057,7 +1030,6 @@
           _applyExternalPreferences(msg.prefs);
         }
       });
-      _bindVisibilitySync();
     }
 
     // ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -1074,7 +1046,6 @@
         off();
       }
       _resizeBound = false;
-      _visibilityBound = false;
       _isRuntimeBound = false;
       if (_eventAbortController) {
         _eventAbortController.abort();
@@ -1112,23 +1083,7 @@
       handleKeyNav: (e) => _handleKeyNav(e, _runtime),
       handleWheelNav: (e) => _handleWheelNav(e),
       reconcileOnPageShow: () => {
-        if (!state.currentBookId || !state.isBookLoaded) return;
-        const restoredBookId = state.currentBookId;
-        const restoredEpoch = state.bookEpoch || '';
-        Promise.all([
-          EpubStorage.getBookMeta(restoredBookId).catch(() => undefined),
-          EpubStorage.getPreferences().catch(() => null)
-        ]).then(([freshMeta, freshPrefs]) => {
-          if (freshMeta === null || (freshMeta && restoredEpoch && freshMeta.epoch && freshMeta.epoch !== restoredEpoch)) {
-            if (_runtime?.discardDeletedBook?.(restoredBookId)) {
-              showLoadError('这本书已从书架删除。若要继续阅读，请重新导入 EPUB 文件。');
-            }
-            return;
-          }
-          if (freshPrefs) _applyExternalPreferences(freshPrefs);
-        }).catch((err) => {
-          console.warn('[ReaderUi] bfcache pageshow reconcile failed:', err);
-        });
+        _runtime?.reconcileOnVisible?.();
       },
       hasAnyPanelOpen,
       closeAllPanels,

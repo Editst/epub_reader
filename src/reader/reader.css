@@ -1382,6 +1382,57 @@ body.image-viewer-open {
   overflow: hidden;
 }
 
+/* Floating Search Match Navigator */
+.search-nav-bar {
+  position: absolute;
+  top: 12px;
+  right: 20px;
+  z-index: 60;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  background: var(--bg-tooltip);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+  box-shadow: var(--shadow-popup);
+  font-size: 12px;
+  user-select: none;
+}
+
+.search-nav-count {
+  min-width: 44px;
+  text-align: center;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.search-nav-btn {
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.search-nav-btn:hover:not(:disabled) {
+  background: var(--btn-hover-bg);
+}
+
+.search-nav-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
 /* Touch device optimization: prevent invisible click obstruction */
 @media (hover: none) {
   .nav-arrow {

@@ -670,4 +670,42 @@ test.describe('安全与注入防护 (Utils)', () => {
     const crlfCss = 'a { content: "line1\\\r\nline2 { "; color: blue; }';
     assert.equal(EpubSanitizer.balanceCssBraces(crlfCss), crlfCss, 'CRLF 转义续行字符串内左括号不应触发多余补右括号');
   });
+
+  test.it('Phase 3: PREF_SCHEMA readingWidth 校验与 compressCoverBlob WebP 缩略图压缩及降级', async () => {
+    assert.equal(Utils.normalizePreferences({ readingWidth: 'narrow' }).readingWidth, 'narrow');
+    assert.equal(Utils.normalizePreferences({ readingWidth: 'wide' }).readingWidth, 'wide');
+    assert.equal(Utils.normalizePreferences({ readingWidth: 'invalid' }).readingWidth, 'medium');
+
+    // 小图或 SVG 封面透传原 Blob
+    const smallPng = new Blob([new Uint8Array(1024)], { type: 'image/png' });
+    assert.equal(await Utils.compressCoverBlob(smallPng), smallPng);
+    const bigSvg = new Blob([new Uint8Array(120 * 1024)], { type: 'image/svg+xml' });
+    assert.equal(await Utils.compressCoverBlob(bigSvg), bigSvg);
+
+    // 模拟浏览器 createImageBitmap + OffscreenCanvas 压缩大图为更小 WebP
+    const bigJpg = new Blob([new Uint8Array(150 * 1024)], { type: 'image/jpeg' });
+    const origCIB = global.createImageBitmap;
+    const origOC = global.OffscreenCanvas;
+    let closedBitmap = false;
+    let drawnSize = null;
+    try {
+      global.createImageBitmap = async () => ({ width: 1200, height: 1600, close() { closedBitmap = true; } });
+      global.OffscreenCanvas = class {
+        constructor(w, h) { this.width = w; this.height = h; }
+        getContext() { return { drawImage: (_bm, _x, _y, w, h) => { drawnSize = [w, h]; } }; }
+        async convertToBlob(opts) {
+          assert.equal(opts.type, 'image/webp');
+          return new Blob([new Uint8Array(18 * 1024)], { type: 'image/webp' });
+        }
+      };
+      const out = await Utils.compressCoverBlob(bigJpg, { maxDim: 420, quality: 0.82 });
+      assert.equal(out.type, 'image/webp');
+      assert.equal(out.size, 18 * 1024);
+      assert.deepEqual(drawnSize, [315, 420], '应按最大边 420 等比缩放');
+      assert.equal(closedBitmap, true, '压缩完成后必须关闭 ImageBitmap 释放显存');
+    } finally {
+      global.createImageBitmap = origCIB;
+      global.OffscreenCanvas = origOC;
+    }
+  });
 });

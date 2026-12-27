@@ -799,74 +799,58 @@
 
     // ── Visibility & Pagehide ─────────────────────────────────────────────────
 
+    function acceptRemotePosition(meta) {
+      if (!meta || !state.currentBookId || !state.isBookLoaded || state.isRestoringPosition) return null;
+      const remoteObs = Number(meta.pos?.observedAt ?? meta.pos?.timestamp ?? 0);
+      const pendingObs = Number(_pendingPositionSave?.observedAt || 0);
+      const localObs = Math.max(Number(state.currentStableObservedAt || 0), pendingObs);
+      const remoteAnchor = meta.pos?.anchor || '';
+      if (
+        remoteAnchor &&
+        Number.isFinite(remoteObs) &&
+        remoteObs > localObs &&
+        remoteAnchor !== state.currentStableAnchor &&
+        state.isLayoutStable &&
+        !state.isResizing
+      ) {
+        state.currentStableAnchor = remoteAnchor;
+        state.currentStableObservedAt = remoteObs;
+        _lastPersistedAnchor = remoteAnchor;
+        if (Number.isFinite(meta.pos.percentage)) {
+          state.lastPercent = meta.pos.percentage;
+          _lastPersistedPercent = meta.pos.percentage;
+          state.lastProgress = Math.min(1, Math.max(0, meta.pos.percentage / 100));
+        }
+        return remoteAnchor;
+      }
+      return null;
+    }
+
+    function resumeOnVisible() {
+      if (
+        state.isBookLoaded &&
+        Number.isFinite(state.lastProgress) &&
+        state.lastProgress >= 0 &&
+        state.lastProgress <= 1
+      ) {
+        const curLoc = typeof state.renderer?.getCurrentLocation === 'function'
+          ? state.renderer.getCurrentLocation()
+          : null;
+        state.sessionStart = _createSessionAnchor(curLoc, state.lastProgress, Date.now());
+      }
+      if (state.currentBookId && state.isBookLoaded) {
+        startReadingTimer();
+      }
+    }
+
     function _onVisibilityChange() {
       if (document.hidden) {
         _stopReadingTimer(true);
         if (state.currentBookId && state.isBookLoaded) {
           flushSessionBundle(undefined, { syncFallback: false });
         }
-      } else {
-        if (
-          state.isBookLoaded &&
-          Number.isFinite(state.lastProgress) &&
-          state.lastProgress >= 0 &&
-          state.lastProgress <= 1
-        ) {
-          const curLoc = typeof state.renderer?.getCurrentLocation === 'function'
-            ? state.renderer.getCurrentLocation()
-            : null;
-          state.sessionStart = _createSessionAnchor(curLoc, state.lastProgress, Date.now());
-        }
-        if (state.currentBookId && state.isBookLoaded) {
-          startReadingTimer();
-          const syncBookId = state.currentBookId;
-          const expectedEpoch = state.bookEpoch || undefined;
-          Promise.resolve(EpubStorage.getBookMeta(syncBookId)).then((meta) => {
-            if (!meta || syncBookId !== state.currentBookId || expectedEpoch !== (state.bookEpoch || undefined)) return;
-            if (state.isRestoringPosition) return;
-            const remoteObs = Number(meta.pos?.observedAt ?? meta.pos?.timestamp ?? 0);
-            const pendingObs = Number(_pendingPositionSave?.observedAt || 0);
-            const localObs = Math.max(Number(state.currentStableObservedAt || 0), pendingObs);
-            const remoteAnchor = meta.pos?.anchor || '';
-            if (
-              remoteAnchor &&
-              Number.isFinite(remoteObs) &&
-              remoteObs > localObs &&
-              remoteAnchor !== state.currentStableAnchor &&
-              state.isLayoutStable &&
-              !state.isResizing &&
-              typeof state.renderer?.display === 'function'
-            ) {
-              state.currentStableAnchor = remoteAnchor;
-              state.currentStableObservedAt = remoteObs;
-              _lastPersistedAnchor = remoteAnchor;
-              if (Number.isFinite(meta.pos.percentage)) {
-                state.lastPercent = meta.pos.percentage;
-                _lastPersistedPercent = meta.pos.percentage;
-                state.lastProgress = Math.min(1, Math.max(0, meta.pos.percentage / 100));
-              }
-              if (_runtime && typeof _runtime.syncRemotePosition === 'function') {
-                Promise.resolve(_runtime.syncRemotePosition(remoteAnchor)).catch((err) => {
-                  console.warn('[Persistence] sync remote pos on visible failed:', err);
-                });
-              } else {
-                const prevRestoring = state.isRestoringPosition;
-                state.isRestoringPosition = true;
-                Promise.resolve(state.renderer.display(remoteAnchor))
-                  .catch((err) => {
-                    console.warn('[Persistence] sync remote pos on visible failed:', err);
-                  })
-                  .finally(() => {
-                    if (syncBookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined)) {
-                      state.isRestoringPosition = prevRestoring;
-                    }
-                  });
-              }
-            }
-          }).catch((err) => {
-            console.warn('[Persistence] visibility meta check failed:', err);
-          });
-        }
+      } else if (!_runtime || typeof _runtime.reconcileOnVisible !== 'function') {
+        resumeOnVisible();
       }
     }
 
@@ -1038,6 +1022,8 @@
       onRelocated,
       schedulePositionSave,
       flushSessionBundle,
+      acceptRemotePosition,
+      resumeOnVisible,
       updateReadingStats,
       startReadingTimer,
       stopReadingTimer: _stopReadingTimer,

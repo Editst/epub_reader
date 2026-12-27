@@ -584,8 +584,7 @@ test.describe('ReaderRuntime', () => {
     const { state, runtime } = createHarness();
     state.renderer = renderer;
     state.book = { spine: [{ index: 0, zipPath: 'c0.xhtml' }] };
-    state.isBookLoaded = true;
-    state.isLayoutStable = true;
+    state.phase = 'ready';
 
     const rFail = await runtime.navigateTo('bad.xhtml');
     assert.equal(rFail, false);
@@ -946,6 +945,66 @@ test.describe('ReaderRuntime', () => {
       assert.ok(historyStates.length > 0 && historyStates.at(-1).canGoBack === false);
     } finally {
       Date.now = origNow;
+    }
+  });
+
+  test.it('Phase 2: state.phase 单一真源 FSM 与单一 reconcileOnVisible() 确定性顺序', async () => {
+    const order = [];
+    const renderer = createFakeRenderer({
+      async onDisplay(target) {
+        order.push(`display:${target}`);
+      }
+    });
+    const { state, ui, runtime } = createHarness({
+      ui: {
+        applyExternalPreferences(p) { order.push(`prefs:${p.theme}`); },
+        showLoadError(msg) { order.push(`error:${msg}`); }
+      },
+      persistence: {
+        acceptRemotePosition(meta) {
+          order.push(`acceptPos:${meta.pos?.anchor || ''}`);
+          return meta.pos?.anchor || null;
+        },
+        resumeOnVisible() { order.push('resumeTimer'); }
+      }
+    });
+
+    assert.equal(state.phase, 'idle');
+    assert.equal(state.isBookLoaded, false);
+    assert.equal(state.isLayoutStable, false);
+    assert.throws(() => { state.isBookLoaded = true; }, TypeError);
+
+    state.book = { spine: [{ index: 0, zipPath: 'c0.xhtml' }] };
+    state.renderer = renderer;
+    state.currentBookId = 'b-vis';
+    state.bookEpoch = 'ep-1';
+    state.phase = 'ready';
+    assert.equal(state.isBookLoaded, true);
+    assert.equal(state.isLayoutStable, true);
+
+    const origGetMeta = EpubStorage.getBookMeta;
+    const origGetPrefs = EpubStorage.getPreferences;
+    let metaCalls = 0;
+    try {
+      // 1) 正常切回：单次 getBookMeta + getPreferences，顺序为 偏好 -> 远端位置 -> 恢复计时
+      EpubStorage.getBookMeta = async () => { metaCalls++; return { id: 'b-vis', epoch: 'ep-1', pos: { anchor: 'p:0:400', observedAt: 9999 } }; };
+      EpubStorage.getPreferences = async () => ({ theme: 'sepia' });
+      await runtime.reconcileOnVisible();
+      assert.equal(metaCalls, 1, 'reconcileOnVisible 仅发 1 次 getBookMeta');
+      assert.deepEqual(order, ['prefs:sepia', 'acceptPos:p:0:400', 'display:p:0:400', 'resumeTimer']);
+
+      // 2) 已被删除或 epoch 变更：立即丢弃并提示，不执行偏好/位置/计时恢复
+      order.length = 0;
+      EpubStorage.getBookMeta = async () => null;
+      await runtime.reconcileOnVisible();
+      assert.equal(state.phase, 'idle');
+      assert.equal(state.isBookLoaded, false);
+      assert.equal(order.length, 1);
+      assert.match(order[0], /^error:这本书已从书架删除/);
+      assert.equal(ui.error, null);
+    } finally {
+      EpubStorage.getBookMeta = origGetMeta;
+      EpubStorage.getPreferences = origGetPrefs;
     }
   });
 });

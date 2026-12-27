@@ -238,7 +238,7 @@ const READER_UI_IDS = [
   'progress-location', 'progress-time', 'btn-toc', 'btn-search', 'btn-nav-back', 'btn-nav-forward', 'btn-home', 'btn-bookmarks',
   'btn-open', 'btn-settings', 'btn-settings-close', 'welcome-open-btn', 'file-input',
   'font-size-slider', 'font-size-value', 'line-height-slider', 'line-height-value',
-  'font-family-select', 'paragraph-indent-checkbox', 'spread-select', 'spread-settings-group',
+  'font-family-select', 'paragraph-indent-checkbox', 'reading-width-select', 'spread-select', 'spread-settings-group',
   'settings-panel', 'custom-theme-options', 'custom-bg-color', 'custom-text-color',
   'drag-overlay', 'btn-bookmark', 'sidebar-overlay', 'sidebar', 'btn-toc-close', 'toc-container',
   'bookmarks-panel', 'btn-bookmarks-close', 'bookmarks-list',
@@ -391,8 +391,10 @@ function createReaderUiHarness(overrides = {}) {
 function createSearchHarness(overrides = {}) {
   const { document, elements, ensureElement } = createMockDocument([
     'search-panel', 'search-input', 'btn-do-search',
-    'search-results-list', 'search-status', 'btn-search', 'btn-search-close', 'sidebar-overlay'
+    'search-results-list', 'search-status', 'btn-search', 'btn-search-close', 'sidebar-overlay',
+    'search-nav-bar', 'search-nav-count', 'btn-search-nav-prev', 'btn-search-nav-next', 'btn-search-nav-close'
   ]);
+  ensureElement('search-nav-bar').classList.add('is-hidden');
   const panelController = overrides.panelController || createPanelControllerMock();
   const win = overrides.window || createWindowMock(overrides.clock || null);
   const sandboxExtras = {

@@ -7,6 +7,7 @@
   const _SEARCH_MAX_RESULTS = 1000;
   const _SEARCH_FOCUS_DELAY_MS = 100;
   const _SEARCH_TIME_BUDGET_MS = 5;
+  const _SEARCH_CONCURRENCY = 4;
 
   function _yieldToMain() {
     const sched = (typeof scheduler !== 'undefined' && scheduler)
@@ -27,6 +28,11 @@
   let searchBtn = null;
   let resultsList = null;
   let statusEl = null;
+  let navBar = null;
+  let navCountEl = null;
+  let navPrevBtn = null;
+  let navNextBtn = null;
+  let navCloseBtn = null;
   let isSearching = false;
   let currentSearchId = 0;
   let focusTimerId = null;
@@ -35,6 +41,9 @@
   let _keydownHandler = null;
   let _isKeyDownBound = false;
   let _resultDataMap = new WeakMap();
+  let _activeMatches = [];
+  let _activeMatchIndex = -1;
+  let _activeMatchSearchId = 0;
 
   function _buildExcerptParts(text, index, matchLen) {
     if (text.length < 150) {
@@ -63,6 +72,59 @@
     _isKeyDownBound = true;
   }
 
+  function _updateNavBar() {
+    if (!navBar) return;
+    if (_activeMatches.length > 0 && _activeMatchIndex >= 0 && _activeMatchIndex < _activeMatches.length) {
+      navBar.classList.remove('is-hidden');
+      if (navCountEl) navCountEl.textContent = `${_activeMatchIndex + 1} / ${_activeMatches.length}`;
+      const single = _activeMatches.length <= 1;
+      if (navPrevBtn) navPrevBtn.disabled = single;
+      if (navNextBtn) navNextBtn.disabled = single;
+    } else {
+      navBar.classList.add('is-hidden');
+      if (navCountEl) navCountEl.textContent = '';
+    }
+  }
+
+  function _hideNavBar() {
+    _activeMatchIndex = -1;
+    if (navBar) navBar.classList.add('is-hidden');
+    if (navCountEl) navCountEl.textContent = '';
+  }
+
+  function _selectMatchAt(idx, closeDrawer = false) {
+    if (!_activeMatches.length || _activeMatchSearchId !== currentSearchId) return false;
+    const total = _activeMatches.length;
+    const wrapped = ((idx % total) + total) % total;
+    const entry = _activeMatches[wrapped];
+    if (!entry) return false;
+    _activeMatchIndex = wrapped;
+    resultsList?.querySelector('.search-result-item.active')?.classList.remove('active');
+    entry.el?.classList?.add('active');
+    _updateNavBar();
+    navigateTo(entry.target);
+    if (closeDrawer) {
+      if (panelController) panelController.closePanelWithOverlayCheck(panel);
+      else if (panel) panel.classList.remove('open');
+    }
+    return true;
+  }
+
+  function nextMatch() {
+    if (!_activeMatches.length || _activeMatchSearchId !== currentSearchId) return false;
+    return _selectMatchAt(_activeMatchIndex < 0 ? 0 : _activeMatchIndex + 1, false);
+  }
+
+  function prevMatch() {
+    if (!_activeMatches.length || _activeMatchSearchId !== currentSearchId) return false;
+    return _selectMatchAt(_activeMatchIndex < 0 ? _activeMatches.length - 1 : _activeMatchIndex - 1, false);
+  }
+
+  function closeNavBar() {
+    _hideNavBar();
+    clearSearchHighlight();
+  }
+
   function init() {
     cancelPendingFocus();
     panel = document.getElementById('search-panel');
@@ -70,6 +132,11 @@
     searchBtn = document.getElementById('btn-do-search');
     resultsList = document.getElementById('search-results-list');
     statusEl = document.getElementById('search-status');
+    navBar = document.getElementById('search-nav-bar');
+    navCountEl = document.getElementById('search-nav-count');
+    navPrevBtn = document.getElementById('btn-search-nav-prev');
+    navNextBtn = document.getElementById('btn-search-nav-next');
+    navCloseBtn = document.getElementById('btn-search-nav-close');
 
     if (_boundDocument === document) {
       _bindGlobalEvents();
@@ -79,15 +146,14 @@
 
     document.getElementById('btn-search')?.addEventListener('click', togglePanel);
     document.getElementById('btn-search-close')?.addEventListener('click', closePanel);
+    navPrevBtn?.addEventListener('click', () => prevMatch());
+    navNextBtn?.addEventListener('click', () => nextMatch());
+    navCloseBtn?.addEventListener('click', () => closeNavBar());
 
     const activateDelegated = (itemEl) => {
       const payload = _resultDataMap.get(itemEl);
       if (!payload || payload.searchId !== currentSearchId || payload.activeBook !== book) return;
-      resultsList?.querySelector('.search-result-item.active')?.classList.remove('active');
-      itemEl.classList.add('active');
-      navigateTo(payload.target);
-      if (panelController) panelController.closePanelWithOverlayCheck(panel);
-      else if (panel) panel.classList.remove('open');
+      _selectMatchAt(payload.matchIndex, true);
     };
     Utils.delegate(resultsList, 'click', '.search-result-item', (_e, itemEl) => activateDelegated(itemEl));
     Utils.delegate(resultsList, 'keydown', '.search-result-item', (e, itemEl) => {
@@ -125,6 +191,9 @@
     cancelPendingFocus();
     isSearching = false;
     currentSearchId++;
+    _activeMatches = [];
+    _activeMatchSearchId = 0;
+    _hideNavBar();
     if (searchBtn) searchBtn.disabled = false;
     clearSearchHighlight();
 
@@ -169,6 +238,9 @@
     }
     isSearching = false;
     currentSearchId++;
+    _activeMatches = [];
+    _activeMatchSearchId = 0;
+    _hideNavBar();
     if (searchBtn) searchBtn.disabled = false;
     clearSearchHighlight();
   }
@@ -192,6 +264,9 @@
     const activeBook = book;
     isSearching = true;
     _resultDataMap = new WeakMap();
+    _activeMatches = [];
+    _activeMatchSearchId = searchId;
+    _hideNavBar();
     if (resultsList?.children?.length > 0) clearSearchHighlight();
     if (resultsList) resultsList.innerHTML = '';
     if (statusEl) {
@@ -215,9 +290,27 @@
       let results = [];
       let lastYield = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
+      // 4 路并发流水线预解压章节纯文本，同时严格按章序流式扫描与渲染结果
+      const inflight = new Map();
+      let nextFetch = 0;
+      const fillPipeline = () => {
+        while (nextFetch < totalChapters && inflight.size < _SEARCH_CONCURRENCY) {
+          const idx = nextFetch++;
+          let raw;
+          try {
+            raw = Promise.resolve(activeBook.getSectionPlainText(idx));
+          } catch (syncErr) {
+            raw = Promise.reject(syncErr);
+          }
+          const p = raw.then((text) => ({ ok: true, text }), (error) => ({ ok: false, error }));
+          inflight.set(idx, p);
+        }
+      };
+
       for (let c = 0; c < totalChapters; c++) {
         if (searchId !== currentSearchId || !isSearching || activeBook !== book) break;
         if (results.length >= _SEARCH_MAX_RESULTS) break;
+        fillPipeline();
 
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
         if (now - lastYield >= _SEARCH_TIME_BUDGET_MS) {
@@ -230,8 +323,12 @@
         const sp = activeBook.spine[c];
         const spineIndex = Number.isInteger(sp?.index) ? sp.index : c;
         const href = sp?.zipPath || sp?.href || '';
-        const chText = String(await activeBook.getSectionPlainText(c) || '');
+        const fetched = await inflight.get(c);
+        inflight.delete(c);
+        if (!fetched.ok) throw fetched.error;
+        const chText = String(fetched.text || '');
         if (searchId !== currentSearchId || !isSearching || activeBook !== book) break;
+        if (results.length < _SEARCH_MAX_RESULTS) fillPipeline();
 
         const hits = [];
         let chapterLabel = null;
@@ -342,17 +439,22 @@
       }
       itemEl.appendChild(textEl);
 
+      const target = {
+        spineIndex: res.spineIndex,
+        searchQuery: res.query,
+        occurrenceIndex: res.occurrenceIndex,
+        text: res.text,
+        prefix: res.prefix,
+        suffix: res.suffix
+      };
+      const matchIndex = _activeMatches.length;
+      _activeMatches.push({ el: itemEl, target });
+
       _resultDataMap.set(itemEl, {
         searchId,
         activeBook,
-        target: {
-          spineIndex: res.spineIndex,
-          searchQuery: res.query,
-          occurrenceIndex: res.occurrenceIndex,
-          text: res.text,
-          prefix: res.prefix,
-          suffix: res.suffix
-        }
+        matchIndex,
+        target
       });
 
       (fragment || resultsList).appendChild(itemEl);
@@ -381,6 +483,6 @@
     reset();
   }
 
-  const Search = { init, setBook, togglePanel, closePanel, reset, mount, unmount, doSearch, clearSearchHighlight };
+  const Search = { init, setBook, togglePanel, closePanel, reset, mount, unmount, doSearch, clearSearchHighlight, nextMatch, prevMatch, closeNavBar };
   window.Search = Search;
 })();

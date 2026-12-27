@@ -477,17 +477,14 @@ test.describe('ReaderUi 界面与交互模块', () => {
     ui.unmount();
   });
 
-  test.it('响应 subscribeSync 跨标签页偏好变更与 _bindVisibilitySync 切回校对和删书拦截', async () => {
+  test.it('响应 subscribeSync 跨标签页偏好变更并委托 reconcileOnPageShow 给 ReaderRuntime', async () => {
     let capturedLayout = null;
     let spreadSet = null;
-    let discardedId = null;
-    let remotePrefs = { layout: 'paginated', spread: 'auto', fontSize: 18, lineHeight: 1.8, fontFamily: '', theme: 'light', paragraphIndent: true };
-    let remoteMeta = { id: 'book-vis', epoch: 'ep-1' };
+    let reconcileCalls = 0;
+    const remotePrefs = { layout: 'paginated', spread: 'auto', fontSize: 18, lineHeight: 1.8, fontFamily: '', theme: 'light', paragraphIndent: true };
     const syncListeners = [];
 
-    const renderer = createMockRenderer({
-      setSpread(val) { spreadSet = val; }
-    });
+    const renderer = createMockRenderer();
     const state = {
       currentBookId: 'book-vis',
       bookEpoch: 'ep-1',
@@ -498,8 +495,6 @@ test.describe('ReaderUi 界面与交互模块', () => {
     };
     const { ReaderUi, document } = createReaderUiHarness({
       EpubStorage: {
-        async getPreferences() { return remotePrefs; },
-        async getBookMeta() { return remoteMeta; },
         async savePreferences() {},
         subscribeSync(fn) { syncListeners.push(fn); return () => {}; }
       }
@@ -507,7 +502,8 @@ test.describe('ReaderUi 界面与交互模块', () => {
     const ui = ReaderUi.createReaderUi({ state });
     ui.bindRuntime({
       async setLayout(l) { capturedLayout = l; },
-      discardDeletedBook(id) { discardedId = id; return true; }
+      async setSpread(val) { spreadSet = val; },
+      reconcileOnVisible() { reconcileCalls++; }
     }, { onRelocated() {} });
 
     syncListeners[0]({ type: 'prefs', prefs: { ...state.prefs, homeTheme: 'dark' } });
@@ -519,15 +515,10 @@ test.describe('ReaderUi 界面与交互模块', () => {
     syncListeners[0]({ type: 'prefs', prefs: { ...state.prefs, spread: 'none' } });
     assert.equal(spreadSet, 'none');
 
-    // 切回可见时校对偏好及发现本书已被删后拦截
-    remotePrefs = { ...state.prefs, theme: 'dark' };
-    remoteMeta = null;
-    document.visibilityState = 'visible';
-    document.dispatchEvent('visibilitychange');
-    await flushAsync();
+    ui.applyExternalPreferences({ ...state.prefs, theme: 'dark' });
     assert.equal(document.documentElement.attrs['data-theme'], 'dark');
-    assert.equal(discardedId, 'book-vis');
-    assert.match(document.getElementById('reader-main').querySelector('.reader-error-detail')?.textContent || '', /已从书架删除/);
+    ui.reconcileOnPageShow();
+    assert.equal(reconcileCalls, 1, 'reconcileOnPageShow 应委托至单一 ReaderRuntime.reconcileOnVisible');
     ui.unmount();
   });
 
@@ -570,7 +561,7 @@ test.describe('ReaderUi 界面与交互模块', () => {
           isBookmarked: async () => false
         }
       });
-      ui.bindRuntime({ next() {}, prev() {}, setLayout() {}, displayPercentage() {} }, {});
+      ui.bindRuntime({ next() {}, prev() {}, setLayout() {}, setSpread(s) { spreadCalls.push(s); }, displayPercentage() {} }, {});
       ui.syncPrefsToControls();
 
       document.getElementById('btn-bookmark').click();

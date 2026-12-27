@@ -314,40 +314,62 @@ test.describe('Search 全文搜索模块', () => {
   });
 
 
-  test.it('优先逐章流式调用 getSectionPlainText 避免全书语料常驻，且取消时中止后续章节解压', async () => {
+  test.it('Phase 3: 4 路并发流水线预解压按章序流式输出、取消中止后续解压，并支持浮动命中导航条', async () => {
     const { Search, document } = createSearchHarness();
     const readChapters = [];
     let resolveCh1;
+    const navigated = [];
     const book = {
-      spine: [
-        { index: 0, zipPath: 'c0.xhtml' },
-        { index: 1, zipPath: 'c1.xhtml' },
-        { index: 2, zipPath: 'c2.xhtml' }
-      ],
+      spine: Array.from({ length: 6 }, (_, i) => ({ index: i, zipPath: `c${i}.xhtml` })),
       toc: [],
       async getSectionPlainText(idx) {
         readChapters.push(idx);
-        if (idx === 0) return '第0章 命中目标';
         if (idx === 1) {
           await new Promise((r) => { resolveCh1 = r; });
-          return '第1章 命中目标';
         }
-        return '第2章 命中目标';
-      },
-
+        return `第${idx}章 命中目标`;
+      }
     };
 
     Search.init();
-    Search.mount({ book, renderer: createMockRenderer() });
+    Search.mount({ book, renderer: createMockRenderer(), navigate: (t) => navigated.push(t) });
     const p = Search.doSearch('命中目标');
     await flushAsync();
-    assert.deepEqual(readChapters, [0, 1], '第 0 章应立即可见，第 1 章挂起时不应解压第 2 章');
+    // 4 路并发滑动窗口：第 0 章完成后补入第 4 章维持 4 路在途，第 1 章挂起时仅渲染第 0 章且不提前解压第 5 章
+    assert.deepEqual(readChapters, [0, 1, 2, 3, 4]);
     assert.equal(document.getElementById('search-results-list').children.length, 1);
 
     Search.closePanel();
     resolveCh1();
     await p;
-    assert.deepEqual(readChapters, [0, 1], '关闭搜索面板后不得继续解压第 2 章');
+    assert.deepEqual(readChapters, [0, 1, 2, 3, 4], '关闭搜索面板后不得继续预解压第 5 章');
     assert.equal(document.getElementById('search-results-list').children.length, 1);
+
+    // 完整搜索后点击结果唤起浮动导航条，支持 nextMatch / prevMatch 循环导航与关闭
+    const fastBook = createStreamBook([
+      { spineIndex: 0, href: 'c0.xhtml', text: '甲 命中目标 乙' },
+      { spineIndex: 1, href: 'c1.xhtml', text: '丙 命中目标 丁' }
+    ]);
+    Search.mount({ book: fastBook, renderer: createMockRenderer(), navigate: (t) => navigated.push(t) });
+    await Search.doSearch('命中目标');
+    const items = document.getElementById('search-results-list').children;
+    assert.equal(items.length, 2);
+    navigated.length = 0;
+
+    items[0].click();
+    const navBar = document.getElementById('search-nav-bar');
+    assert.equal(navBar.classList.contains('is-hidden'), false, '选中搜索结果后应展示浮动导航条');
+    assert.equal(document.getElementById('search-nav-count').textContent, '1 / 2');
+    assert.equal(navigated.at(-1).spineIndex, 0);
+
+    assert.equal(Search.nextMatch(), true);
+    assert.equal(document.getElementById('search-nav-count').textContent, '2 / 2');
+    assert.equal(navigated.at(-1).spineIndex, 1);
+
+    assert.equal(Search.prevMatch(), true);
+    assert.equal(document.getElementById('search-nav-count').textContent, '1 / 2');
+
+    Search.closeNavBar();
+    assert.equal(navBar.classList.contains('is-hidden'), true);
   });
 });

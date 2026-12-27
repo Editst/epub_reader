@@ -19,6 +19,7 @@ const NON_CJK_WORD_CHAR_PATTERN = /[\p{L}\p{N}\p{M}]/u;
 const VALID_THEMES = new Set(['light', 'dark', 'sepia', 'green', 'custom']);
 const VALID_LAYOUTS = new Set(['paginated', 'scrolled']);
 const VALID_SPREADS = new Set(['auto', 'none']);
+const VALID_READING_WIDTHS = new Set(['narrow', 'medium', 'wide']);
 const VALID_FONT_FAMILIES = new Set([
   '',
   "'Noto Serif SC', 'Source Han Serif CN', serif",
@@ -74,6 +75,11 @@ const PREF_SCHEMA = Object.freeze({
   paragraphIndent: {
     default: true,
     sanitize: (v) => (typeof v === 'boolean' ? v : true),
+    category: 'typography'
+  },
+  readingWidth: {
+    default: 'medium',
+    sanitize: (v) => (VALID_READING_WIDTHS.has(v) ? v : 'medium'),
     category: 'typography'
   },
   layout: {
@@ -769,6 +775,52 @@ const Utils = {
       }, ttl);
     }
     return toast;
+  },
+
+  /**
+   * 使用 OffscreenCanvas 将大于 minBytes 的光栅封面压缩为 WebP 缩略图。
+   * 对 SVG、小图、非浏览器环境或编解码异常无感降级透传原 Blob。
+   *
+   * @param {Blob} blob
+   * @param {{ maxDim?: number, quality?: number, minBytes?: number }} [options]
+   * @returns {Promise<Blob>}
+   */
+  async compressCoverBlob(blob, options = {}) {
+    if (!blob || typeof blob !== 'object') return blob;
+    const maxDim = Number.isFinite(options?.maxDim) && options.maxDim > 0 ? Math.floor(options.maxDim) : 420;
+    const quality = Number.isFinite(options?.quality) ? Math.min(1, Math.max(0.1, options.quality)) : 0.82;
+    const minBytes = Number.isFinite(options?.minBytes) && options.minBytes >= 0 ? options.minBytes : (80 * 1024);
+    const mime = String(blob.type || '').toLowerCase();
+    if (!/^image\/(?:jpeg|jpg|png|webp|gif)$/.test(mime)) return blob;
+    if (!Number.isFinite(blob.size) || blob.size <= minBytes) return blob;
+    if (typeof createImageBitmap !== 'function' || typeof OffscreenCanvas !== 'function') return blob;
+
+    let bitmap = null;
+    try {
+      bitmap = await createImageBitmap(blob);
+      const srcW = bitmap?.width || 0;
+      const srcH = bitmap?.height || 0;
+      if (srcW <= 0 || srcH <= 0) return blob;
+      const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+      const dstW = Math.max(1, Math.round(srcW * scale));
+      const dstH = Math.max(1, Math.round(srcH * scale));
+      const canvas = new OffscreenCanvas(dstW, dstH);
+      const ctx = canvas.getContext('2d');
+      if (!ctx || typeof canvas.convertToBlob !== 'function') return blob;
+      ctx.drawImage(bitmap, 0, 0, dstW, dstH);
+      const webpBlob = await canvas.convertToBlob({ type: 'image/webp', quality });
+      if (webpBlob && Number.isFinite(webpBlob.size) && webpBlob.size > 0 && webpBlob.size < blob.size) {
+        return webpBlob;
+      }
+      return blob;
+    } catch (err) {
+      console.warn('[Utils] compressCoverBlob fallback to original:', err);
+      return blob;
+    } finally {
+      if (bitmap && typeof bitmap.close === 'function') {
+        try { bitmap.close(); } catch (closeErr) { console.warn('[Utils] bitmap.close failed:', closeErr); }
+      }
+    }
   }
 };
 
