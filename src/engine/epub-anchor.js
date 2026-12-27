@@ -492,56 +492,9 @@
     if (!doc || !containerEl || !index || !index.nodes.length) return 0;
     if (options?.atChapterStart) return 0;
     const box = _getViewportBox(doc, containerEl);
-    const { vw, vh, baseLeft, baseRight, baseTop, baseBottom } = box;
     const isVertical = Boolean(options?.isVertical);
 
-    // 1. 仅在紧贴阅读起角做轻量 caretRangeFromPoint 探测（避免中线/15%深探误命中行中或栏缝遮蔽精确二分查找）
-    if (typeof doc.caretRangeFromPoint === 'function' && vw > 0 && vh > 0) {
-      const padX = mode === 'scrolled' ? Math.min(48, vw * 0.1) : 8;
-      const padY = mode === 'scrolled' ? Math.min(32, vh * 0.1) : 8;
-      const probes = isVertical
-        ? [
-          [baseRight - padX - 8, baseTop + padY + 8],
-          [baseRight - padX - 24, baseTop + padY + 24]
-        ]
-        : [
-          [baseLeft + padX + 8, baseTop + padY + 8],
-          [baseLeft + padX + 24, baseTop + padY + 24]
-        ];
-      const maxEdgeX = Math.max(96, vw * 0.15);
-      const maxEdgeY = 48;
-      let bestOffset = null;
-      for (const [px, py] of probes) {
-        try {
-          const r = doc.caretRangeFromPoint(px, py);
-          if (r && r.startContainer && r.startContainer.nodeType === 3) {
-            // 滚动多章模式下校验节点归属当前章，防止章末/大留白章首串读到下一章返回 100%
-            if (index.nodeToIdx && !index.nodeToIdx.has(r.startContainer)) {
-              continue;
-            }
-            const cr = typeof r.getBoundingClientRect === 'function' ? r.getBoundingClientRect() : null;
-            if (cr) {
-              if ((cr.width === 0 && cr.height === 0) || cr.right <= baseLeft || cr.left >= baseRight || cr.bottom <= baseTop || cr.top >= baseBottom) {
-                continue;
-              }
-              const nearStartEdge = isVertical
-                ? (cr.right >= baseRight - padX - maxEdgeX && cr.top <= baseTop + padY + maxEdgeY)
-                : (cr.left <= baseLeft + padX + maxEdgeX && cr.top <= baseTop + padY + maxEdgeY);
-              if (!nearStartEdge) continue;
-            }
-            const off = rangeToOffset(index, r);
-            if (off && Number.isFinite(off.o)) {
-              if (bestOffset === null || off.o < bestOffset) bestOffset = off.o;
-            }
-          }
-        } catch (err) {
-          console.warn('[EpubAnchor] caretRangeFromPoint probe failed:', err);
-        }
-      }
-      if (bestOffset !== null) return bestOffset;
-    }
-
-    // 2. 精确 O(log N) 文本节点矩形二分 + 字符二分查找（精确处理居中标题、双栏、段首缩进与长 CJK 节点）
+    // 精确 O(log N) 文本节点矩形二分 + 字符二分查找（精确处理居中标题、双栏、段首缩进、宽屏滚动与长 CJK 节点）
     const classifyRect = _makeClassifyRect(box, mode, isVertical);
     const probeNode = _makeNodeProber(doc, index, classifyRect);
 

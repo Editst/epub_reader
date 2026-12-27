@@ -471,6 +471,18 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
       assert.ok(cssRes.css.includes('@supports (display: grid)'), `@import supports(...) 应包为 @supports 块，实际: ${cssRes.css}`);
       assert.equal(cssRes.compiled, true);
       assert.ok(cssRes.paginatedBody.includes('.epub-chapter p') && cssRes.scopedBody.includes(':scope p'));
+
+      // Phase 3 (GATE-2): prefetchChapterLight 仅预热 HTML+CSS 文本，零 Blob URL 分配
+      let createdBlobs = 0;
+      const origCreateObj = URL.createObjectURL;
+      URL.createObjectURL = (...args) => { createdBlobs++; return origCreateObj.apply(URL, args); };
+      try {
+        const ok = await book.prefetchChapterLight(0);
+        assert.equal(ok, true);
+        assert.equal(createdBlobs, 0, 'prefetchChapterLight 严禁预分配图片/字体 Blob URL');
+      } finally {
+        URL.createObjectURL = origCreateObj;
+      }
       book.destroy();
     });
   });

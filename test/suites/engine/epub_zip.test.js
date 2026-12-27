@@ -282,6 +282,15 @@ test.describe('EpubZip 零依赖 ZIP 解析契约', () => {
 
     const deflatedBlob = await zip.readBlob('OEBPS/ch1.xhtml', 'application/xhtml+xml');
     assert.equal(await deflatedBlob.text(), '<p>hello</p>');
+
+    // Phase 2: DEFLATE 条目 readBlobWithHead 直接返回解压首块，免去二次 blob.slice().arrayBuffer()
+    const deflatedPngZip = await EpubZip.open(new Blob([buildZip([
+      { name: 'OEBPS/img.png', data: imgBytes, store: false }
+    ])]));
+    const withHead = await deflatedPngZip.readBlobWithHead('OEBPS/img.png', 'image/png', 16);
+    assert.ok(withHead && withHead.blob instanceof Blob && withHead.headBytes instanceof Uint8Array);
+    assert.deepEqual(Buffer.from(withHead.headBytes), imgBytes);
+    deflatedPngZip.close();
     zip.close();
   });
 });

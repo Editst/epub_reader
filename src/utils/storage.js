@@ -19,6 +19,7 @@
   const DEFAULT_FILE_LRU_MAX_BYTES = 512 * 1024 * 1024;
   const DEFAULT_FILE_LRU_MIN_COUNT = 10;
   const DEFAULT_FILE_LRU_MAX_COUNT = 200;
+  const DEFAULT_UNKNOWN_FILE_SIZE  = 2 * 1024 * 1024;
   const PENDING_FLUSH_KEY_PREFIX = 'epub_pf_';
   const PENDING_FLUSH_MAX_KEYS = 32;
   const PENDING_FLUSH_MAX_TOKENS = 32;
@@ -1234,11 +1235,12 @@
           const keepUnpinned = Math.max(0, maxCount - pinned.length);
           toEvict = unpinned.slice(keepUnpinned);
         } else {
+          const estSize = (b) => (Number.isFinite(b.fileSize) && b.fileSize > 0 ? b.fileSize : DEFAULT_UNKNOWN_FILE_SIZE);
           let keptCount = pinned.length;
-          let keptBytes = pinned.reduce((sum, b) => sum + (Number.isFinite(b.fileSize) && b.fileSize > 0 ? b.fileSize : 0), 0);
+          let keptBytes = pinned.reduce((sum, b) => sum + estSize(b), 0);
           let budgetExceeded = false;
           for (const item of unpinned) {
-            const itemSize = Number.isFinite(item.fileSize) && item.fileSize > 0 ? item.fileSize : 0;
+            const itemSize = estSize(item);
             const withinCountCap = keptCount < maxCount;
             const belowMinFloor = keptCount < minCount;
             const withinByteBudget = keptBytes + itemSize <= maxBytes;
@@ -1673,6 +1675,18 @@
             }
           }
 
+          const _hlSemanticKey = (h) => {
+            if (!h || !h.bookId || !Number.isInteger(h.s) || typeof h.text !== 'string' || !h.text.trim()) return '';
+            return `${h.bookId}\0${h.s}\0${h.text}\0${h.prefix || ''}\0${h.suffix || ''}`;
+          };
+          const existingHlSemanticMap = new Map();
+          if (mode === 'merge') {
+            for (const hl of existingHlMap.values()) {
+              const sk = _hlSemanticKey(hl);
+              if (sk && !existingHlSemanticMap.has(sk)) existingHlSemanticMap.set(sk, hl);
+            }
+          }
+
           let highlightsRestored = 0;
           if (mode === 'replace') hlStore.clear();
           for (const rawHl of rawHighlights) {
@@ -1682,14 +1696,22 @@
             const normHl = this._sanitizeBackupHighlight(rawHl, targetHlBookId);
             if (!normHl) continue;
             if (mode === 'merge') {
-              const existingHl = existingHlMap.get(`${normHl.bookId}\0${normHl.id}`);
+              const semKey = _hlSemanticKey(normHl);
+              const existingHl = existingHlMap.get(`${normHl.bookId}\0${normHl.id}`) ||
+                (semKey ? existingHlSemanticMap.get(semKey) : null);
               if (existingHl) {
                 const exEditTs = Number(existingHl.updatedAt || existingHl.timestamp || 0);
                 const inEditTs = Number(normHl.updatedAt || normHl.timestamp || 0);
                 if (exEditTs > inEditTs || (exEditTs === inEditTs && Boolean(existingHl.note) && !normHl.note)) {
                   continue;
                 }
+                if (existingHl.id !== normHl.id) {
+                  hlStore.delete([existingHl.bookId, existingHl.id]);
+                  existingHlMap.delete(`${existingHl.bookId}\0${existingHl.id}`);
+                }
               }
+              existingHlMap.set(`${normHl.bookId}\0${normHl.id}`, normHl);
+              if (semKey) existingHlSemanticMap.set(semKey, normHl);
             }
             hlStore.put(normHl);
             highlightsRestored++;

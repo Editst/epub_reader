@@ -17,6 +17,8 @@
     'transparent': 'hl-note'
   });
   const TWO_COLUMN_MIN_WIDTH = 900;
+  const TWO_COLUMN_MAX_COL_WIDTH = 680;
+  const READING_WIDTH_MAX_PX = Object.freeze({ narrow: 640, medium: 760, wide: 920 });
   const COLUMN_GAP_PX = 48;
   const STAGE_PADDING_X = 40;
   const STAGE_PADDING_Y = 24;
@@ -315,7 +317,7 @@
       let book = null;
       let layout = 'paginated';
       let spread = 'auto';
-      let typography = { fontSize: 18, lineHeight: 1.8, fontFamily: '', paragraphIndent: true };
+      let typography = { fontSize: 18, lineHeight: 1.8, fontFamily: '', paragraphIndent: true, readingWidth: 'medium' };
       let themeVars = { bg: '#ffffff', color: '#2d2d2d', accent: '#e94560' };
 
       let currentSpineIndex = 0;
@@ -342,6 +344,8 @@
       let activeChapterTarget = null;
       let cancelImageWait = null;
       let imageReflowTimer = null;
+      let prefetchTimer = null;
+      let prefetchIdleId = null;
 
       function emit(ev, payload) {
         const list = listeners.get(ev);
@@ -383,9 +387,10 @@
         columnsPerView = isPaginated && !isFixed && !isVertical && spread !== 'none' && vw >= TWO_COLUMN_MIN_WIDTH ? 2 : 1;
         const innerWidth = Math.max(240, vw - STAGE_PADDING_X * 2);
         const innerHeight = Math.max(180, vh - STAGE_PADDING_Y * 2);
+        const maxReadingPx = READING_WIDTH_MAX_PX[typography.readingWidth] || READING_WIDTH_MAX_PX.medium;
         const colWidth = columnsPerView === 2
-          ? Math.floor((innerWidth - COLUMN_GAP_PX) / 2)
-          : innerWidth;
+          ? Math.min(TWO_COLUMN_MAX_COL_WIDTH, Math.floor((innerWidth - COLUMN_GAP_PX) / 2))
+          : ((!isFixed && !isVertical) ? Math.min(maxReadingPx, innerWidth) : innerWidth);
         const stageContentWidth = columnsPerView === 2 ? (colWidth * 2 + COLUMN_GAP_PX) : colWidth;
         columnStepPx = columnsPerView === 2 ? (colWidth * 2 + COLUMN_GAP_PX * 2) : (colWidth + COLUMN_GAP_PX);
 
@@ -404,6 +409,9 @@
           : `width:100%;height:100%;box-sizing:border-box;padding:${STAGE_PADDING_Y}px ${STAGE_PADDING_X}px;` +
             `overflow-x:${isVertical ? 'auto' : 'hidden'};overflow-y:${isVertical ? 'hidden' : 'auto'};overflow-anchor:none;`;
 
+        const scrolledWidthCss = (!isPaginated && !isVertical && !isFixed)
+          ? `max-width: ${maxReadingPx}px; margin-inline: auto;`
+          : '';
         const innerBlockMax = isVertical ? innerWidth : innerHeight;
         const reflowMediaCss = isFixed
           ? ''
@@ -413,7 +421,7 @@
           html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
           body { margin: 0; ${bodyPadCss} width: 100%; height: 100%; overflow: hidden; }
           #epub-stage { ${stageLayoutCss} ${isVertical ? 'writing-mode: vertical-rl;' : ''} }
-          .epub-chapter { margin-block-end: ${isPaginated ? '0' : '48px'}; }
+          .epub-chapter { margin-block-end: ${isPaginated ? '0' : '48px'}; ${scrolledWidthCss} }
           #epub-stage.has-odd-tail::after { content: ''; display: block; break-before: column; height: 1px; width: 1px; visibility: hidden; }
           #epub-stage.is-positioning { visibility: hidden; }
           ${reflowMediaCss}
@@ -468,6 +476,13 @@
           body, p, div, li, blockquote, dd, dt {
             line-height: var(--r-line-height);
             font-family: var(--r-font-family);
+          }
+          @layer reader-defaults {
+            body, p, div, li, blockquote, dd, dt {
+              line-break: strict;
+              hanging-punctuation: allow-end;
+              overflow-wrap: break-word;
+            }
           }
           h1, h2, h3, h4, h5, h6 {
             color: var(--r-color);
@@ -1287,6 +1302,42 @@
               _fillScrolledViewportIfNeeded(seq).catch((err) => console.warn('[EpubRenderer] preload scrolled next failed:', err));
             }
           }, 0);
+        } else if (mode !== 'scrolled' && typeof book.prefetchChapterLight === 'function') {
+          _schedulePaginatedAdjacentPrefetch(s, seq);
+        }
+      }
+
+      function _cancelAdjacentPrefetch() {
+        if (prefetchTimer !== null) {
+          clearTimeout(prefetchTimer);
+          prefetchTimer = null;
+        }
+        if (prefetchIdleId !== null && typeof cancelIdleCallback === 'function') {
+          cancelIdleCallback(prefetchIdleId);
+          prefetchIdleId = null;
+        }
+      }
+
+      function _schedulePaginatedAdjacentPrefetch(s, seq) {
+        _cancelAdjacentPrefetch();
+        const runPrefetch = () => {
+          prefetchTimer = null;
+          prefetchIdleId = null;
+          if (destroyed || seq !== renderSeq || layout === 'scrolled' || !book || typeof book.prefetchChapterLight !== 'function') return;
+          const nextS = _findNextLinearSpine(s, 1);
+          const prevS = _findNextLinearSpine(s, -1);
+          const targets = [];
+          if (nextS >= 0) targets.push(nextS);
+          if (prevS >= 0) targets.push(prevS);
+          if (!targets.length) return;
+          Promise.all(targets.map((idx) => book.prefetchChapterLight(idx))).catch((err) => {
+            console.warn('[EpubRenderer] paginated adjacent prefetch failed:', err);
+          });
+        };
+        if (typeof requestIdleCallback === 'function') {
+          prefetchIdleId = requestIdleCallback(runPrefetch, { timeout: 300 });
+        } else {
+          prefetchTimer = setTimeout(runPrefetch, 80);
         }
       }
 
@@ -1671,18 +1722,21 @@
             activeChapterTarget.userNavigated = true;
           }
           emit('scroll-activity', {});
+          const loaded = Array.from(chapterIndices.keys()).sort((a, b) => a - b);
+          const hasNext = loaded.length > 0 && _findNextLinearSpine(loaded[loaded.length - 1], 1) >= 0;
+          const hasPrev = loaded.length > 0 && _findNextLinearSpine(loaded[0], -1) >= 0;
           if (_isVerticalMode()) {
             const scrolledDist = Math.abs(stage.scrollLeft);
             const maxDist = Math.max(0, stage.scrollWidth - stage.clientWidth);
-            if (scrolledDist >= maxDist - SCROLL_PREFETCH_THRESHOLD_PX) {
+            if (hasNext && scrolledDist >= maxDist - SCROLL_PREFETCH_THRESHOLD_PX) {
               safeExtend('next');
-            } else if (scrolledDist <= SCROLL_PREFETCH_THRESHOLD_PX) {
+            } else if (hasPrev && scrolledDist <= SCROLL_PREFETCH_THRESHOLD_PX) {
               safeExtend('prev');
             }
           } else {
-            if (stage.scrollTop + stage.clientHeight >= stage.scrollHeight - SCROLL_PREFETCH_THRESHOLD_PX) {
+            if (hasNext && stage.scrollTop + stage.clientHeight >= stage.scrollHeight - SCROLL_PREFETCH_THRESHOLD_PX) {
               safeExtend('next');
-            } else if (stage.scrollTop <= SCROLL_PREFETCH_THRESHOLD_PX) {
+            } else if (hasPrev && stage.scrollTop <= SCROLL_PREFETCH_THRESHOLD_PX) {
               safeExtend('prev');
             }
           }
@@ -1696,6 +1750,7 @@
         clearTimeout(scrollTimer);
         clearTimeout(selectionTimer);
         clearTimeout(imageReflowTimer);
+        _cancelAdjacentPrefetch();
         scrollTimer = null;
         selectionTimer = null;
         imageReflowTimer = null;
@@ -2016,6 +2071,7 @@
         clearTimeout(scrollTimer);
         clearTimeout(selectionTimer);
         clearTimeout(imageReflowTimer);
+        _cancelAdjacentPrefetch();
         scrollTimer = null;
         selectionTimer = null;
         imageReflowTimer = null;

@@ -294,33 +294,12 @@ test.describe('EpubAnchor DOM 唯一坐标与 W3C 自愈契约', () => {
     );
   });
 
-  test.it('capturePageStart 与 _firstVisibleOffsetInTextNode 覆盖 caret 过滤及 4 种布局二分回退', () => {
+  test.it('capturePageStart 与 _firstVisibleOffsetInTextNode 覆盖纯 O(log N) 二分 4 种布局与章首短路', () => {
     const container = { getBoundingClientRect: () => ({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 }) };
-    const { root, doc, textNodes } = makeTextTree(['0123456789', 'abcdefghij'], {
-      caretRangeFromPoint(x, _y) {
-        // 越界 rect 应被过滤掉，不误用；若在右上方探测点 (x > 700) 返回第2节点 offset 4
-        if (x > 700) {
-          return {
-            startContainer: textNodes[1],
-            startOffset: 4,
-            endContainer: textNodes[1],
-            endOffset: 4,
-            getBoundingClientRect: () => ({ left: 750, top: 20, right: 770, bottom: 40 })
-          };
-        }
-        return {
-          startContainer: textNodes[0],
-          startOffset: 2,
-          endContainer: textNodes[0],
-          endOffset: 2,
-          getBoundingClientRect: () => ({ left: -50, top: 20, right: -10, bottom: 40 })
-        };
-      }
-    });
+    const { root, doc } = makeTextTree(['0123456789', 'abcdefghij']);
     const index = EpubAnchor.buildTextIndex(root);
-    assert.equal(EpubAnchor.capturePageStart(doc, container, index, 'paginated', { isVertical: true }), 14, '竖排应探测右上角起点');
 
-    // 回退分支：无 caretRangeFromPoint，检验 4 种 (mode × isVertical) 下的节点扫描 + 单字二分查找
+    // 4 种 (mode × isVertical) 下的节点二分 + 单字二分查找（已经 GATE-1 消融移除易偏航的 caretRangeFromPoint 快路径）
     const modes = [
       { mode: 'paginated', isVertical: false, rectForChar: (i) => ({ left: -30 + i * 10, top: 50, right: -20 + i * 10, bottom: 70, width: 10, height: 20 }), expected: 3 },
       { mode: 'scrolled', isVertical: false, rectForChar: (i) => ({ left: 20, top: -30 + i * 10, right: 80, bottom: -20 + i * 10, width: 60, height: 10 }), expected: 3 },
@@ -341,7 +320,7 @@ test.describe('EpubAnchor DOM 唯一坐标与 W3C 自愈契约', () => {
       assert.equal(startOff, tc.expected, `${tc.mode} vertical=${tc.isVertical} 二分起点定位`);
     }
 
-    // parse 剥离去重后缀 #2；caretRangeFromPoint 命中异章节点时跳过不串读至章尾
+    // parse 剥离去重后缀 #2；章首短路与纯二分不受失真 caretRangeFromPoint 干扰
     assert.deepEqual(EpubAnchor.parse('r:4:10:25#2'), { type: 'range', s: 4, o: 10, e: 25 });
     const foreignNode = { nodeType: 3, data: 'next chapter text', parentNode: null };
     const { root: r3, doc: d3 } = makeTextTree(['hello'], {
@@ -355,10 +334,10 @@ test.describe('EpubAnchor DOM 唯一坐标与 W3C 自愈契约', () => {
     });
     const idx3 = EpubAnchor.buildTextIndex(r3);
     assert.equal(EpubAnchor.capturePageStart(d3, container, idx3, 'scrolled'), 0, '异章 caret 命中不得被当作本章末尾');
-    assert.equal(EpubAnchor.capturePageStart(d3, container, index, 'paginated', { atChapterStart: true }), 0, '章节首页 atChapterStart 短路返回 0');
+    assert.equal(EpubAnchor.capturePageStart(doc, container, index, 'paginated', { atChapterStart: true }), 0, '章节首页 atChapterStart 短路返回 0');
   });
 
-  test.it('capturePageStart 拒收偏离起角的行中 caret 命中并回退精确二分；capturePageEnd 覆盖 4 布局与章末短路', () => {
+  test.it('capturePageStart 无视失真 caret 猜点直接二分精准落位；capturePageEnd 覆盖 4 布局与章末短路', () => {
     const container = { getBoundingClientRect: () => ({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 }) };
     const { root, doc, textNodes } = makeTextTree(['0123456789'], {
       caretRangeFromPoint: () => ({

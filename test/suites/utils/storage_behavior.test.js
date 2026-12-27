@@ -1453,4 +1453,42 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     assert.equal(exported.includes('\n  '), false, 'exportBackupJson 应输出紧凑 JSON');
   });
 
+  test.it('Phase 2: importBackupJson(merge) 同章同引文语义去重且 enforceFileLRU 对缺失 fileSize 旧书按保守估值预算', async () => {
+    await EpubStorage.importBackupJson({
+      schema: 'epub-reader-backup-v5',
+      books: [{ id: 'sem-book', title: 'Sem Book', filename: 'sem.epub', hasFile: false }],
+      highlights: [{
+        bookId: 'sem-book', id: 'r:2:100:112', s: 2, o: 100, e: 112,
+        text: '相同引文句子', prefix: '前文上下文', suffix: '后文上下文',
+        color: '#ffeb3b', note: '旧笔记', timestamp: 1000, updatedAt: 1000
+      }]
+    }, { mode: 'replace' });
+
+    await EpubStorage.importBackupJson({
+      schema: 'epub-reader-backup-v5',
+      books: [{ id: 'sem-book', title: 'Sem Book', filename: 'sem.epub', hasFile: false }],
+      highlights: [{
+        bookId: 'sem-book', id: 'r:2:104:116', s: 2, o: 104, e: 116,
+        text: '相同引文句子', prefix: '前文上下文', suffix: '后文上下文',
+        color: '#a5d6a7', note: '更新笔记', timestamp: 1000, updatedAt: 5000
+      }]
+    }, { mode: 'merge' });
+    const hls = await EpubStorage.getHighlights('sem-book');
+    assert.equal(hls.length, 1, '同章同引文不同坐标高亮 merge 后不应产生重复记录');
+    assert.equal(hls[0].id, 'r:2:104:116');
+    assert.equal(hls[0].note, '更新笔记');
+
+    const db = await EpubStorage.connect();
+    const tx = db.transaction(['books', 'files'], 'readwrite');
+    for (let i = 0; i < 3; i++) {
+      tx.objectStore('books').put({
+        id: `legacy-sz-${i}`, title: `L${i}`, filename: `l${i}.epub`,
+        hasFile: true, fileTs: 1000 + i * 100, lastOpened: 1000 + i * 100
+      });
+      tx.objectStore('files').put({ bookId: `legacy-sz-${i}`, data: new Blob(['x']), filename: `l${i}.epub` });
+    }
+    await new Promise((r) => { tx.oncomplete = r; });
+    const evicted = await EpubStorage.enforceFileLRU({ maxBytes: 3 * 1024 * 1024, minCount: 1, maxCount: 10 });
+    assert.deepEqual(evicted.sort(), ['legacy-sz-0', 'legacy-sz-1'], '缺失 fileSize 的历史旧书应按保守默认体积参与预算淘汰');
+  });
 });

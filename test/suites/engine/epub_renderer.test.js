@@ -81,7 +81,7 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       renderer.setThemeVars({ bg: '#f8f0dc', color: '#3e2f1c', accent: '#9e3826' });
       assert.equal(rootStyle.getPropertyValue('--r-accent'), '#9e3826');
       await renderer.setSpread('none');
-      assert.match(sb.iframeDoc.adoptedStyleSheets[0].text, /column-width:\s*821px/);
+      assert.match(sb.iframeDoc.adoptedStyleSheets[0].text, /column-width:\s*760px/);
 
       renderer.destroy();
       assert.equal(sb.iframe.onload, null);
@@ -966,6 +966,47 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       await renderer.setLayout('paginated');
       assert.equal(renderer.getCurrentLocation().spineIndex, 1);
       renderer.destroy();
+    });
+  });
+
+  test.it('Phase 3: 桌面宽屏舒适阅读行宽与 CJK 排版细节仅作用于横排流式书，绝不误伤竖排与固定版式', async () => {
+    const sb = createDomSandbox({ width: 1600, height: 900 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const horizBook = createFakeBook([{ href: 'c0.xhtml', html: '<html><body><p>中文排版测试正文。</p></body></html>' }]);
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(horizBook, { layout: 'paginated', spread: 'none', typography: { readingWidth: 'narrow' } });
+      await renderer.display(0);
+      let baseCss = sb.iframeDoc.adoptedStyleSheets[0]?.text || '';
+      const userCss = sb.iframeDoc.adoptedStyleSheets[2]?.text || '';
+      assert.ok(baseCss.includes('width:640px;margin:0 auto'), `单栏 narrow 应限制 640px 居中: ${baseCss}`);
+      assert.ok(userCss.includes('line-break: strict') && userCss.includes('hanging-punctuation: allow-end'), '应包含 CJK 排版细节');
+
+      await renderer.setSpread('auto');
+      baseCss = sb.iframeDoc.adoptedStyleSheets[0]?.text || '';
+      assert.ok(baseCss.includes('column-width:680px'), `双栏宽屏单栏上限应锁定 680px: ${baseCss}`);
+
+      await renderer.setLayout('scrolled');
+      renderer.setTypography({ readingWidth: 'wide' });
+      baseCss = sb.iframeDoc.adoptedStyleSheets[0]?.text || '';
+      assert.ok(baseCss.includes('max-width: 920px; margin-inline: auto;'), `滚动 wide 应居中限宽 920px: ${baseCss}`);
+      renderer.destroy();
+
+      // 竖排 vertical-rl 与固定版式 pre-paginated 绝不受 readingWidth 干预
+      const vertBook = createFakeBook([{ href: 'v0.xhtml', html: '<html><body><p>縦書き</p></body></html>' }], { writingMode: 'vertical-rl' });
+      const sbV = createDomSandbox({ width: 1600, height: 900 });
+      const rV = EpubRenderer.create(sbV.container);
+      await rV.loadBook(vertBook, { layout: 'scrolled', typography: { readingWidth: 'narrow' } });
+      const vertCss = sbV.iframeDoc.adoptedStyleSheets[0]?.text || '';
+      assert.equal(vertCss.includes('max-width: 640px'), false, '竖排不得被注入横排 max-width');
+      rV.destroy();
+
+      const fixedBook = createFakeBook([{ href: 'f0.xhtml', html: '<html><body><p>Fixed</p></body></html>' }], { layout: 'pre-paginated' });
+      const sbF = createDomSandbox({ width: 1600, height: 900 });
+      const rF = EpubRenderer.create(sbF.container);
+      await rF.loadBook(fixedBook, { layout: 'paginated', typography: { readingWidth: 'narrow' } });
+      const fixedCss = sbF.iframeDoc.adoptedStyleSheets[0]?.text || '';
+      assert.equal(fixedCss.includes('width:640px'), false, '固定版式不得被注入流式行宽限制');
+      rF.destroy();
     });
   });
 });

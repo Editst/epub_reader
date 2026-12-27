@@ -429,24 +429,53 @@
           return utf8Decoder.decode(bytes);
         },
         async readBlob(path, mime = 'application/octet-stream') {
+          const res = await this.readBlobWithHead(path, mime, 0);
+          return res ? res.blob : null;
+        },
+        async readBlobWithHead(path, mime = 'application/octet-stream', maxHeadBytes = 4096) {
           if (closed || !activeSource) return null;
           const entry = resolveEntry(path);
           if (!entry) return null;
           if (entry.uncompSize > MAX_UNCOMP_BYTES) {
             throw new Error('ZIP entry exceeds safe uncompressed size limit: ' + entry.name);
           }
+          const wantHead = Number.isFinite(maxHeadBytes) && maxHeadBytes > 0 ? Math.floor(maxHeadBytes) : 0;
           // 零拷贝直通路径：Blob 源 + STORED 未压缩条目仅读 30B LFH 头即返回底层切片
           if (typeof Blob === 'function' && activeSource instanceof Blob && entry.method === 0) {
             const dataStart = await _resolveEntryDataOffset(entry);
-            return activeSource.slice(dataStart, dataStart + entry.compSize, mime);
+            return {
+              blob: activeSource.slice(dataStart, dataStart + entry.compSize, mime),
+              headBytes: null
+            };
           }
           if (entry.method === 8) {
             const compBytes = await _readCompressedBytes(entry);
-            const { chunks } = await inflateRawChunks(compBytes, MAX_UNCOMP_BYTES);
-            return new Blob(chunks, { type: mime });
+            const { chunks, total } = await inflateRawChunks(compBytes, MAX_UNCOMP_BYTES);
+            let headBytes = null;
+            if (wantHead > 0 && chunks.length > 0) {
+              const first = chunks[0];
+              if (first.byteLength >= wantHead || chunks.length === 1) {
+                headBytes = first.subarray(0, Math.min(first.byteLength, wantHead));
+              } else {
+                const headLen = Math.min(total, wantHead);
+                headBytes = new Uint8Array(headLen);
+                let off = 0;
+                for (const c of chunks) {
+                  if (off >= headLen) break;
+                  const take = Math.min(c.byteLength, headLen - off);
+                  headBytes.set(c.subarray(0, take), off);
+                  off += take;
+                }
+              }
+            }
+            return { blob: new Blob(chunks, { type: mime }), headBytes };
           }
           const bytes = await this.readBytes(path);
-          return bytes ? new Blob([bytes], { type: mime }) : null;
+          if (!bytes) return null;
+          return {
+            blob: new Blob([bytes], { type: mime }),
+            headBytes: wantHead > 0 ? bytes.subarray(0, Math.min(bytes.length, wantHead)) : null
+          };
         },
         close() {
           closed = true;
