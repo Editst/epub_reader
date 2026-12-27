@@ -170,6 +170,26 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
   const pctAfterJump = await pClient.eval(`Number(document.getElementById('progress-slider')?.value || 0)`);
   assert.ok(pctAfterJump > tocJumpRes.beforePct + 10, `目录点击应真实跳至书中段: before=${tocJumpRes.beforePct}%, after=${pctAfterJump}%`);
 
+  // 3b) PHYS-4: 跳转历史栈真实闭环（Alt+← / Alt+→ 往返定位与按钮 disabled 状态联动）
+  const phys4Check = await pClient.eval(`(async () => {
+    const btnBack = document.getElementById('btn-nav-back');
+    const btnFwd = document.getElementById('btn-nav-forward');
+    const stateAfterJump = { backDisabled: Boolean(btnBack?.disabled), fwdDisabled: Boolean(btnFwd?.disabled), pct: Number(document.getElementById('progress-slider')?.value || 0) };
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', altKey: true, bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 350));
+    const stateAfterBack = { backDisabled: Boolean(btnBack?.disabled), fwdDisabled: Boolean(btnFwd?.disabled), pct: Number(document.getElementById('progress-slider')?.value || 0) };
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', altKey: true, bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 350));
+    const stateAfterFwd = { backDisabled: Boolean(btnBack?.disabled), fwdDisabled: Boolean(btnFwd?.disabled), pct: Number(document.getElementById('progress-slider')?.value || 0) };
+    return { stateAfterJump, stateAfterBack, stateAfterFwd };
+  })()`);
+  assert.equal(phys4Check.stateAfterJump.backDisabled, false, `PHYS-4 目录跳转后后退按钮应启用: ${JSON.stringify(phys4Check)}`);
+  assert.equal(phys4Check.stateAfterJump.fwdDisabled, true, `PHYS-4 目录跳转后前进按钮应禁用: ${JSON.stringify(phys4Check)}`);
+  assert.ok(Math.abs(phys4Check.stateAfterBack.pct - tocJumpRes.beforePct) < 5, `PHYS-4 Alt+← 应返回跳转前位置: before=${tocJumpRes.beforePct}, back=${phys4Check.stateAfterBack.pct}`);
+  assert.equal(phys4Check.stateAfterBack.fwdDisabled, false, `PHYS-4 后退后前进按钮应启用: ${JSON.stringify(phys4Check)}`);
+  assert.ok(Math.abs(phys4Check.stateAfterFwd.pct - pctAfterJump) < 5, `PHYS-4 Alt+→ 应重新前进到目标位置: jump=${pctAfterJump}, fwd=${phys4Check.stateAfterFwd.pct}`);
+  assert.equal(phys4Check.stateAfterFwd.fwdDisabled, true, `PHYS-4 前进到栈顶后前进按钮应禁用: ${JSON.stringify(phys4Check)}`);
+
   const timerCheck = await pClient.eval(`(async () => {
     window.dispatchEvent(new Event('pagehide'));
     await new Promise((r) => setTimeout(r, 300));
@@ -427,7 +447,7 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
   assert.equal(v7Verify.migKeyRemoved, true, 'v7 应清理遗留 migrated_v5 / backup_v4_snapshot 键');
   assert.equal(v7Verify.preservedBookHash, 'ch-v6-1', 'v7 升级应完整保留既有 v6 书籍记录');
 
-  return { seymourHits: seymourRes.count, reloadCheck, timerCheck, multiTabCheck, popupCheck, closeReplayCheck, v7Verify };
+  return { seymourHits: seymourRes.count, reloadCheck, timerCheck, phys4Check, multiTabCheck, popupCheck, closeReplayCheck, v7Verify };
 }
 
 module.exports = { runSearchTimerAndMultiTabScenario };

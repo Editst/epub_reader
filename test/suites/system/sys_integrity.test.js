@@ -208,4 +208,20 @@ test.describe('项目工程完整性检查', () => {
       assert.equal(src.includes('computeSessionWeight'), false, `${file} 不得重新引入 computeSessionWeight`);
     }
   });
+
+  test.it('能力边界红线：reader 模块禁止绕过 ReaderRuntime 直调渲染导航/布局或直写核心状态标志', () => {
+    const readerDir = 'src/reader';
+    const files = fs.readdirSync(readerDir)
+      .filter((f) => f.endsWith('.js') && f !== 'reader-runtime.js')
+      .map((f) => `${readerDir}/${f}`);
+    const forbiddenRendererCalls = /\brenderer\.(display|setLayout|setSpread|next|prev)\s*\(/g;
+    const forbiddenStateWrites = /\bstate\.(isRestoringPosition|isLayoutStable|isBookLoaded)\s*=(?!=)/g;
+    for (const file of files) {
+      const src = fs.readFileSync(file, 'utf8');
+      const rMatches = src.match(forbiddenRendererCalls) || [];
+      assert.deepEqual(rMatches, [], `${file} 禁止绕过 ReaderRuntime 直调渲染写操作: ${rMatches.join(', ')}`);
+      const sMatches = src.match(forbiddenStateWrites) || [];
+      assert.deepEqual(sMatches, [], `${file} 禁止绕过 ReaderRuntime 直写核心状态标志: ${sMatches.join(', ')}`);
+    }
+  });
 });

@@ -108,6 +108,61 @@ async function runLayoutAndHighlightsScenario(ctx) {
     `跨章回翻应定位到第 1 章末页而非章首: ${JSON.stringify(spreadAndBackCheck)}`
   );
 
+  // ── 6c. PHYS-1: 滚动模式向上加载图文前章，原可视首段 top 漂移 <= 5px ───────────
+  const phys1Check = await pClient.eval(`(async () => {
+    const waitSpine = async (pred) => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const doc = document.querySelector('#epub-viewer iframe')?.contentDocument;
+        const secs = doc ? [...doc.querySelectorAll('.epub-chapter')] : [];
+        if (pred(doc, secs)) return { doc, secs };
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return null;
+    };
+    document.getElementById('btn-next').click();
+    await waitSpine((_d, secs) => secs.length === 1 && Number(secs[0].dataset.spineIndex) === 1);
+    document.querySelector('.layout-btn[data-layout="scrolled"]').click();
+    const ready = await waitSpine((doc, secs) => {
+      const st = doc?.getElementById('epub-stage');
+      const win = doc?.defaultView;
+      return st && win && win.getComputedStyle(st).overflowY === 'auto' && secs.some((s) => Number(s.dataset.spineIndex) === 1);
+    });
+    if (!ready) return { ok: false, reason: 'ch2 not ready' };
+    const { doc, secs } = ready;
+    const stage = doc.getElementById('epub-stage');
+    const ch2 = secs.find((s) => Number(s.dataset.spineIndex) === 1);
+    const targetP = ch2.querySelector('p');
+    const beforeSpines = secs.map((s) => Number(s.dataset.spineIndex));
+    const topBefore = targetP.getBoundingClientRect().top;
+    const scrollBefore = stage.scrollTop;
+    let manualShift = 0;
+    if (!beforeSpines.includes(0)) {
+      const targetScroll = Math.max(0, scrollBefore - 40);
+      manualShift = scrollBefore - targetScroll;
+      stage.scrollTop = targetScroll;
+      stage.dispatchEvent(new Event('scroll'));
+      await waitSpine((_d, s) => s.some((el) => Number(el.dataset.spineIndex) === 0));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    }
+    const topAfter = targetP.getBoundingClientRect().top;
+    const delta = Math.abs(topAfter - topBefore - manualShift);
+    const spinesAfter = [...doc.querySelectorAll('.epub-chapter')].map((el) => Number(el.dataset.spineIndex));
+    document.querySelector('.layout-btn[data-layout="paginated"]').click();
+    await new Promise((r) => setTimeout(r, 200));
+    return {
+      ok: true,
+      prepended: !beforeSpines.includes(0),
+      spinesAfter,
+      topBefore: +topBefore.toFixed(2),
+      topAfter: +topAfter.toFixed(2),
+      driftPx: +delta.toFixed(2)
+    };
+  })()`);
+  assert.equal(phys1Check.ok, true, `PHYS-1 夹具初始化失败: ${JSON.stringify(phys1Check)}`);
+  assert.ok(phys1Check.spinesAfter.includes(0), `PHYS-1 应成功拼接图文前章: ${JSON.stringify(phys1Check)}`);
+  assert.ok(phys1Check.driftPx <= 5, `PHYS-1 滚动前章 prepend 视口漂移应 <= 5px: ${JSON.stringify(phys1Check)}`);
+
   // ── 7. 《九故事》真实鼠标划词 → 高亮 → 换色 → 写笔记 ────────────────────────
   const nineId = ids.nine;
   await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(nineId)}` });
@@ -251,12 +306,51 @@ async function runLayoutAndHighlightsScenario(ctx) {
       await new Promise((r) => setTimeout(r, 40));
     }
     const afterUpSpines = readSpines();
+
+    // PHYS-2 (scrolled): 宽屏滚动模式下 capturePageStart 必须命中首行且前方无可见非空白字符
+    if (stage) {
+      stage.scrollTop = Math.max(240, Math.floor(stage.scrollHeight * 0.35));
+      stage.dispatchEvent(new Event('scroll'));
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    const verifyFirstLineGeom = (mode) => {
+      const stageRect = stage.getBoundingClientRect();
+      const chs = [...doc.querySelectorAll('.epub-chapter')];
+      const activeSec = chs.find((el) => {
+        const r = el.getBoundingClientRect();
+        return mode === 'scrolled' ? (r.bottom > stageRect.top + 2 && r.top < stageRect.bottom - 2) : true;
+      }) || chs[0];
+      const idx = EpubAnchor.buildTextIndex(activeSec);
+      const off = EpubAnchor.capturePageStart(doc, stage, idx, mode, { isVertical: false });
+      const rStart = EpubAnchor.offsetToRange(doc, idx, off, Math.min(idx.totalLength, off + 1));
+      const startRect = rStart ? rStart.getBoundingClientRect() : null;
+      let earlierVisibleChar = null;
+      for (let i = Math.max(0, off - 120); i < off; i++) {
+        if (/\\s/.test(idx.text[i])) continue;
+        const rr = EpubAnchor.offsetToRange(doc, idx, i, i + 1);
+        const cr = rr ? rr.getBoundingClientRect() : null;
+        if (cr && cr.width > 0 && cr.height > 0 &&
+            cr.left >= stageRect.left - 1 && cr.right <= stageRect.right + 1 &&
+            cr.top >= stageRect.top - 1 && cr.bottom <= stageRect.bottom + 1) {
+          earlierVisibleChar = { i, ch: idx.text[i], top: cr.top, left: cr.left, stageTop: stageRect.top, stageLeft: stageRect.left };
+          break;
+        }
+      }
+      return {
+        off,
+        inViewport: Boolean(startRect && startRect.top >= stageRect.top - 2 && startRect.bottom <= stageRect.bottom + 2),
+        earlierVisibleChar
+      };
+    };
+    const phys2Scrolled = verifyFirstLineGeom('scrolled');
+
     return {
       chapterCount: afterDownSpines.length,
       maxChapterCount,
       initialSpines,
       spines: afterDownSpines,
-      afterUpSpines
+      afterUpSpines,
+      phys2Scrolled
     };
   })()`);
   assert.ok(scrolledCheck.chapterCount >= 2, `滚动模式触底应拼接下一章形成多章滑动窗口: ${JSON.stringify(scrolledCheck)}`);
@@ -274,11 +368,13 @@ async function runLayoutAndHighlightsScenario(ctx) {
     Math.min(...scrolledCheck.spines) > Math.min(...scrolledCheck.initialSpines),
     `滑动窗口应真实发生首/尾章节淘汰（而非无限追加）: ${JSON.stringify(scrolledCheck)}`
   );
+  assert.equal(scrolledCheck.phys2Scrolled.inViewport, true, `PHYS-2 滚动模式首行字符应落在视口内: ${JSON.stringify(scrolledCheck.phys2Scrolled)}`);
+  assert.equal(scrolledCheck.phys2Scrolled.earlierVisibleChar, null, `PHYS-2 滚动模式 capturePageStart 前方不应存在视口内可见字符: ${JSON.stringify(scrolledCheck.phys2Scrolled)}`);
 
   await pClient.eval(`document.querySelector('.layout-btn[data-layout="paginated"]').click()`);
   await delay(300);
 
-  // 进度条跳转 30% -> 调整字号/主题/resize 验证保锚不归零
+  // 进度条跳转 30% -> 2栏+首行缩进 PHYS-2 检验 + PHYS-3 字号重排书签不变性 + 主题/resize 保锚
   await pClient.eval(`(() => {
     const s = document.getElementById('progress-slider');
     s.value = '30';
@@ -286,6 +382,70 @@ async function runLayoutAndHighlightsScenario(ctx) {
     s.dispatchEvent(new Event('change', { bubbles: true }));
   })()`);
   await waitUntil(() => pClient.eval(`Number(document.querySelector('#epub-viewer iframe')?.contentDocument?.querySelector('.epub-chapter')?.dataset?.spineIndex || 0) >= 2`), 12000, 40);
+  await delay(200);
+
+  const phys2Paginated = await pClient.eval(`(() => {
+    const doc = document.querySelector('#epub-viewer iframe').contentDocument;
+    const stage = doc.getElementById('epub-stage');
+    const sec = doc.querySelector('.epub-chapter');
+    const stageRect = stage.getBoundingClientRect();
+    const idx = EpubAnchor.buildTextIndex(sec);
+    const off = EpubAnchor.capturePageStart(doc, stage, idx, 'paginated', { isVertical: false });
+    const rStart = EpubAnchor.offsetToRange(doc, idx, off, Math.min(idx.totalLength, off + 1));
+    const startRect = rStart ? rStart.getBoundingClientRect() : null;
+    let earlierVisibleChar = null;
+    for (let i = Math.max(0, off - 120); i < off; i++) {
+      if (/\\s/.test(idx.text[i])) continue;
+      const rr = EpubAnchor.offsetToRange(doc, idx, i, i + 1);
+      const cr = rr ? rr.getBoundingClientRect() : null;
+      if (cr && cr.width > 0 && cr.height > 0 &&
+          cr.left >= stageRect.left + 1 && cr.right <= stageRect.right - 1 &&
+          cr.top >= stageRect.top + 1 && cr.bottom <= stageRect.bottom - 1) {
+        earlierVisibleChar = { i, ch: idx.text[i], left: cr.left, top: cr.top };
+        break;
+      }
+    }
+    return {
+      off,
+      inViewport: Boolean(startRect && startRect.left >= stageRect.left - 2 && startRect.right <= stageRect.right + 2 && startRect.top >= stageRect.top - 2 && startRect.bottom <= stageRect.bottom + 2),
+      earlierVisibleChar
+    };
+  })()`);
+  assert.equal(phys2Paginated.inViewport, true, `PHYS-2 双栏分页首行字符应落在视口内: ${JSON.stringify(phys2Paginated)}`);
+  assert.equal(phys2Paginated.earlierVisibleChar, null, `PHYS-2 双栏分页 capturePageStart 前方不应存在视口内可见字符: ${JSON.stringify(phys2Paginated)}`);
+
+  // PHYS-3: 页中打书签 -> 字号 18px -> 26px 重排 -> 书签仍亮灯且再次 toggle 精确删原书签归 0
+  const phys3Check = await pClient.eval(`(async () => {
+    const btn = document.getElementById('btn-bookmark');
+    if (btn.classList.contains('active')) {
+      btn.click();
+      await new Promise((r) => setTimeout(r, 180));
+    }
+    btn.click();
+    await new Promise((r) => setTimeout(r, 220));
+    const addedCount = (await EpubStorage.getBookmarks(${JSON.stringify(nineId)})).length;
+    const activeBefore = btn.classList.contains('active');
+    const fsSlider = document.getElementById('font-size-slider');
+    fsSlider.value = '26';
+    fsSlider.dispatchEvent(new Event('input', { bubbles: true }));
+    fsSlider.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 320));
+    const activeAfterReflow = btn.classList.contains('active');
+    btn.click();
+    await new Promise((r) => setTimeout(r, 220));
+    const activeAfterToggleOff = btn.classList.contains('active');
+    const finalCount = (await EpubStorage.getBookmarks(${JSON.stringify(nineId)})).length;
+    fsSlider.value = '18';
+    fsSlider.dispatchEvent(new Event('input', { bubbles: true }));
+    fsSlider.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 250));
+    return { addedCount, activeBefore, activeAfterReflow, activeAfterToggleOff, finalCount };
+  })()`);
+  assert.equal(phys3Check.addedCount, 1, `PHYS-3 应添加 1 条书签: ${JSON.stringify(phys3Check)}`);
+  assert.equal(phys3Check.activeBefore, true, 'PHYS-3 打书签后按钮应亮灯');
+  assert.equal(phys3Check.activeAfterReflow, true, `PHYS-3 字号 18->26 重排后书签按钮应保持亮灯: ${JSON.stringify(phys3Check)}`);
+  assert.equal(phys3Check.activeAfterToggleOff, false, 'PHYS-3 再次 toggle 后按钮应熄灭');
+  assert.equal(phys3Check.finalCount, 0, `PHYS-3 再次 toggle 应精确删除原书签归 0: ${JSON.stringify(phys3Check)}`);
 
   const reflowBefore = await pClient.eval(`(() => {
     const sec = document.querySelector('#epub-viewer iframe')?.contentDocument?.querySelector('.epub-chapter');
@@ -309,7 +469,7 @@ async function runLayoutAndHighlightsScenario(ctx) {
   assert.equal(reflowAfter.spine, reflowBefore.spine, '字号/主题/resize 重排后应保持当前章节不漂移');
   assert.ok(Math.abs(reflowAfter.pct - reflowBefore.pct) < 10, '重排后进度不应归零或大幅漂移');
 
-  return { warmSnapCheck, imageViewerCheck, spreadAndBackCheck, hlFlow, scrolledCheck, reflowBefore, reflowAfter };
+  return { warmSnapCheck, imageViewerCheck, spreadAndBackCheck, phys1Check, phys2Paginated, phys3Check, hlFlow, scrolledCheck, reflowBefore, reflowAfter };
 }
 
 module.exports = { runLayoutAndHighlightsScenario };
