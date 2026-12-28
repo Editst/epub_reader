@@ -108,8 +108,34 @@
     return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 < 0.25;
   }
 
+  const CSS_UNIT_DIM_ATTR_RE = /^\d+(?:\.\d+)?(?:em|rem|ex|ch|pt|pc|cm|mm|in)$/i;
+
+  function _normalizeImgUnitDimensionAttrs(el) {
+    const styleAdds = [];
+    const rawW = (el.getAttribute('width') || '').trim();
+    if (rawW && CSS_UNIT_DIM_ATTR_RE.test(rawW)) {
+      el.removeAttribute('width');
+      el.setAttribute('data-epub-attr-w', '1');
+      styleAdds.push(`--epub-attr-w:${rawW}`);
+    }
+    const rawH = (el.getAttribute('height') || '').trim();
+    if (rawH && CSS_UNIT_DIM_ATTR_RE.test(rawH)) {
+      el.removeAttribute('height');
+      el.setAttribute('data-epub-attr-h', '1');
+      styleAdds.push(`--epub-attr-h:${rawH}`);
+    }
+    if (styleAdds.length > 0) {
+      const prevStyle = el.getAttribute('style') || '';
+      const sep = prevStyle && !/;\s*$/.test(prevStyle) ? ';' : '';
+      el.setAttribute('style', `${prevStyle}${sep}${styleAdds.join(';')}`);
+    }
+  }
+
   function _rewriteUrlAttribute(el, attrName, chapterZipPath, book, pendingTasks, usedBlobUrls, isImgSrc = false) {
-    if (isImgSrc) el.setAttribute('decoding', 'async');
+    if (isImgSrc) {
+      el.setAttribute('decoding', 'async');
+      _normalizeImgUnitDimensionAttrs(el);
+    }
     const raw = el.getAttribute(attrName);
     if (!raw) return;
     if (_isRemoteUrl(raw)) {
@@ -128,9 +154,16 @@
         if (info && info.url) {
           usedBlobUrls?.add(info.url.split('#')[0]);
           el.setAttribute(attrName, info.url);
-          if (info.width > 0 && info.height > 0 && !el.getAttribute('width') && !el.getAttribute('height')) {
-            el.setAttribute('width', String(info.width));
-            el.setAttribute('height', String(info.height));
+          if (info.width > 0 && info.height > 0) {
+            const rawW = el.getAttribute('width');
+            const rawH = el.getAttribute('height');
+            if (!rawW && !rawH) {
+              el.setAttribute('width', String(info.width));
+              el.setAttribute('height', String(info.height));
+              el.setAttribute('data-epub-intrinsic-dims', '1');
+            } else if (Number(rawW) === info.width && Number(rawH) === info.height) {
+              el.setAttribute('data-epub-intrinsic-dims', '1');
+            }
           }
         } else {
           el.removeAttribute(attrName);
@@ -415,7 +448,7 @@
         const innerBlockMax = isVertical ? innerWidth : innerHeight;
         const reflowMediaCss = isFixed
           ? ''
-          : `@layer reader-defaults { img, svg, video { max-inline-size: 100%; max-block-size: ${innerBlockMax}px; inline-size: auto; block-size: auto; object-fit: contain; break-inside: avoid; } }\n          img, svg, video { max-width: 100%; max-height: ${innerHeight}px; break-inside: avoid; }`;
+          : `@layer reader-defaults { img, svg, video { max-inline-size: 100%; max-block-size: ${innerBlockMax}px; object-fit: contain; break-inside: avoid; } img[data-epub-intrinsic-dims] { inline-size: auto; block-size: auto; } img[width][height]:not([data-epub-intrinsic-dims]):not([width$="%"]):not([height$="%"]), svg[width][height][viewBox]:not([width$="%"]):not([height$="%"]) { block-size: auto; } img[data-epub-attr-w] { width: var(--epub-attr-w); } img[data-epub-attr-h] { height: var(--epub-attr-h); } }\n          img, svg, video { max-width: 100%; max-height: ${innerHeight}px; break-inside: avoid; }`;
         return `
           @layer reader-defaults, epub-author;
           html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
@@ -442,7 +475,7 @@
         const isLightTheme = !themeName || themeName === 'light';
         // 分级控制：字号仅设于 html,body 使作者标题/小字按比例缩放；paragraphIndent=true 入 reader-defaults 尊重扉页居中，false 时强行清零压制 Calibre
         const indentCss = indentEnabled
-          ? `@layer reader-defaults { p { text-indent: 2em; margin-block-end: 0.5em; } }`
+          ? `@layer reader-defaults { p { text-indent: 2em; margin-block-end: 0.5em; } p[align="center"], p[align="right"], p[style*="text-align: center"], p[style*="text-align:center"], figcaption, figcaption p { text-indent: 0; } }`
           : `@layer reader-defaults { p { margin-block-end: 0.5em; } }\n          p { text-indent: 0; }`;
         const semanticBgCss = isLightTheme
           ? `@layer reader-defaults { td, th, blockquote, aside, pre, code { background-color: transparent; } }\n          body, p, div, span, li, dd, dt, section, article, figcaption, kbd, samp, table, tr { color: var(--r-color); background-color: transparent; }\n          td, th, blockquote, aside, pre, code { color: var(--r-color); }`
@@ -483,11 +516,33 @@
               hanging-punctuation: allow-end;
               overflow-wrap: break-word;
             }
+            .epub-chapter div, .epub-chapter p, .epub-chapter h1, .epub-chapter h2, .epub-chapter h3, .epub-chapter h4, .epub-chapter h5, .epub-chapter h6, .epub-chapter figure, .epub-chapter blockquote, .epub-chapter section, .epub-chapter article, .epub-chapter aside, .epub-chapter pre, .epub-chapter table, .epub-chapter td, .epub-chapter th {
+              box-sizing: border-box;
+            }
+            h1, h2, h3, h4, h5, h6 {
+              line-height: 1.35;
+              break-after: avoid;
+            }
+            pre {
+              line-height: 1.45;
+            }
+            figcaption {
+              break-before: avoid;
+            }
+            tr {
+              break-inside: avoid;
+            }
+            hr {
+              border: none;
+              border-block-start: 1px solid color-mix(in srgb, var(--r-color) 24%, transparent);
+            }
+            svg:not([fill]) {
+              fill: currentColor;
+            }
           }
           h1, h2, h3, h4, h5, h6 {
             color: var(--r-color);
             font-family: var(--r-font-family);
-            line-height: inherit;
           }
           ${indentCss}
           svg { color: var(--r-color); }

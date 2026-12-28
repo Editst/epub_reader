@@ -1,8 +1,8 @@
 # EPUB Reader — 模块与架构参考
 
-版本：v3.9.0
+版本：v3.9.1
 
-更新：2026-12-27
+更新：2026-12-28
 
 本文档包含项目系统架构、核心数据模型、模块接口契约与关键调度约束。
 
@@ -284,11 +284,11 @@ interface IEpubStorage {
 
 ### 3.2 零依赖原生引擎 (`src/engine/`)
 
-- **`EpubSanitizer` (`src/engine/epub-sanitizer.js`)**：独立 HTML/CSS/SVG 安全净化模块（仅 `reader.html` 按需显式加载为 `window.EpubSanitizer`），包含 O(N) 线性 `expandSelfClosingNonVoidTags`、`isRemoteResourceUrl`、`stripRemoteCssResources`、`balanceCssBraces`、`sanitizeAuthorCss`、单遍 `processAuthorCss`（一次产出 `{ namespaces, fontFaces, body, assetPaths }` 并映射顶层 `html/body/:root` 至 `.epub-chapter` 或 `:scope`）与双档位 `sanitizeSubtree(root, 'chapter' | 'footnote')`（支持 `<template>.content` 递归与命名空间 `localName` 检查）。
+- **`EpubSanitizer` (`src/engine/epub-sanitizer.js`)**：独立 HTML/CSS/SVG 安全净化模块（仅 `reader.html` 按需显式加载为 `window.EpubSanitizer`），包含 O(N) 线性 `expandSelfClosingNonVoidTags`、`isRemoteResourceUrl`、`stripRemoteCssResources`、`balanceCssBraces`、`sanitizeAuthorCss`、单遍 `processAuthorCss`（一次产出 `{ namespaces, fontFaces, keyframes, body, paginatedBody, scopedBody }`、映射顶层 `html/body/:root` 至 `.epub-chapter` 或 `:scope` 并将 Kindle `@media amzn-kf8` 归一化为 `all`）与双档位 `sanitizeSubtree(root, 'chapter' | 'footnote')`（支持 `<template>.content` 递归与命名空间 `localName` 检查）。
 - **`EpubZip` (`src/engine/epub-zip.js`)**：`EpubZip.open(blobOrBuf)` → `{ entries, has, readBytes, readText, readBlob, close }`；`Blob.slice` 仅读取 EOCD/CD（`TAIL_MAX_BYTES = 65577` 兼容长注释）与按需条目，单次切片读取 LFH+正文与原生 `DecompressionStream('deflate-raw')` 流式解压（限制单条目输出上限 256 MB 防压缩炸弹），支持 XML `encoding` 字符集嗅探（`GB18030/Big5/Shift_JIS`）、GB18030 文件名、UTF-16LE/BE BOM 与 ZIP64，显式拒绝多盘 ZIP 与加密条目。
 - **`EpubAnchor` (`src/engine/epub-anchor.js`)**：基于渲染后 DOM `TreeWalker(SHOW_TEXT)` 的唯一权威文本索引；编码 `"p:s:o"` / `"r:s:o:e"`；与 `EpubBook.extractSectionPlainText` 同源跳过规则，支持 W3C `prefix`/`text`/`suffix` 自愈重定位、跳过节点的 `findFirstVisibleOffset` / 邻近有效偏移回落与章内第 `n` 次搜索匹配（含 `\u00a0` 归一化）。
 - **`EpubBook` (`src/engine/epub-book.js`)**：`EpubBook.open(source)` → EPUB2/3 OPF/NAV/NCX 解析（含 XHTML 自闭合标签展开后 `text/html` 回退，`linear="no"` 排除出全书进度权重分母）、5 级封面回退提取、`getRewrittenCss` 跨章 CSS 改写（支持菱形 `@import` 与单遍索引 URL 替换）、章节按需资源 Blob URL 改写与 `releaseChapterAssets()` / `destroy()` 释放、`t=0` 字节权重进度估算、`computeReadingUnitsOnly()` / `hydrateCachedUnits()` 持久化字词统计与 `getSectionPlainText(s)` 逐章流式纯文本读取（无全书语料常驻）；`resolveHref` 支持章节相对路径、ZIP 根路径与 OPF 相对路径多级匹配及 URI 编码兼容。
-- **`EpubRenderer` (`src/engine/epub-renderer.js`)**：`EpubRenderer.create(containerEl)` → 按书隔离的 `sandbox="allow-same-origin"` `<iframe>`（`destroy()` 彻底卸载），基于 `@layer reader-defaults, epub-author` 隔离，统一调用 `EpubSanitizer.processAuthorCss` 完成净化与作用域映射、渲染前剥离书内 CSS/DOM 远程子资源（`http:`/`https:`/`ftp:`/`//`，仅放行 `<a href>` 点击外跳）、分页/滚动定位及跨章回翻末页前等待图片布局就绪（`400ms` 上限）并按原目标意图处理慢图重排、`vertical-rl` 保持 `#epub-stage` 零横向间距/内边距精准多栏对齐、CSS Multi-Column 分页与 1–3 章滚动滑动窗口就地切换（共享 `_applyChapterTarget` 处理片段锚点/搜索/偏移定位）、章节级 `tocFragments` 偏移缓存与 `usedBlobUrls` 精准回收、翻页单次 `capturePageStart` 去重与 O(1) `isAtChapterStart()`、16 MB 窗口化 Blob URL LRU、6 桶 `CSS.highlights`、分级安全清洗、`destroy()` 对未完成 `mount()` 立即 `AbortError` 解锁与键盘/点击/选区事件桥接。
+- **`EpubRenderer` (`src/engine/epub-renderer.js`)**：`EpubRenderer.create(containerEl)` → 按书隔离的 `sandbox="allow-same-origin"` `<iframe>`（`destroy()` 彻底卸载），基于 `@layer reader-defaults, epub-author` 隔离（精确隔离引擎探测/自然分辨率 `img[data-epub-intrinsic-dims]` 以保护作者 HTML/SVG `width`/`height` 与非 px 单位尺寸属性，基准层补齐暗色 SVG `fill: currentColor`、标题/代码块行距、分页防断裂、居中段去缩进与块容器 `border-box`），统一调用 `EpubSanitizer.processAuthorCss` 完成净化与作用域映射、渲染前剥离书内 CSS/DOM 远程子资源（`http:`/`https:`/`ftp:`/`//`，仅放行 `<a href>` 点击外跳）、分页/滚动定位及跨章回翻末页前等待图片布局就绪（`400ms` 上限）并按原目标意图处理慢图重排、`vertical-rl` 保持 `#epub-stage` 零横向间距/内边距精准多栏对齐、CSS Multi-Column 分页与 1–3 章滚动滑动窗口就地切换（共享 `_applyChapterTarget` 处理片段锚点/搜索/偏移定位）、章节级 `tocFragments` 偏移缓存与 `usedBlobUrls` 精准回收、翻页单次 `capturePageStart` 去重与 O(1) `isAtChapterStart()`、16 MB 窗口化 Blob URL LRU、6 桶 `CSS.highlights`、分级安全清洗、`destroy()` 对未完成 `mount()` 立即 `AbortError` 解锁与键盘/点击/选区事件桥接。
 
 ### 3.3 Utils (`src/utils/utils.js`)
 

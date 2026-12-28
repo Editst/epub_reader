@@ -555,6 +555,15 @@ test.describe('安全与注入防护 (Utils)', () => {
     assert.equal(folded.fontFaces.length, 1);
     assert.equal(folded.keyframes.length, 1);
     assert.ok(folded.keyframes[0].includes('@keyframes fade'));
+
+    // Kindle KF8 @media 归一化：amzn-kf8 映射为 all 生效，not amzn-kf8 映射为 not all 跳过，amzn-mobi 保持不生效
+    const kf8 = EpubSanitizer.processAuthorCss(
+      '@media amzn-kf8 { img.ornament { width: 2em; } } @media not amzn-kf8 { img.ornament { width: 100%; } } @media amzn-mobi { img.ornament { width: 90%; } }',
+      { rootSelector: '.epub-chapter' }
+    );
+    assert.ok(kf8.body.includes('@media all { img.ornament { width: 2em; } }'), `amzn-kf8 应归一化为 @media all: ${kf8.body}`);
+    assert.ok(kf8.body.includes('@media not all { img.ornament { width: 100%; } }'), `not amzn-kf8 应归一化为 @media not all: ${kf8.body}`);
+    assert.ok(kf8.body.includes('@media amzn-mobi {'), `amzn-mobi 应保持不触发: ${kf8.body}`);
   });
 
   test.it('stripRemoteCssResources 支持嵌套 url() 的 image-set() 与 balanceCssBraces 括号配平', () => {

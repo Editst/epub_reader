@@ -34,6 +34,40 @@ async function runLayoutAndHighlightsScenario(ctx) {
   assert.equal(warmSnapCheck.spine, coldSnapCheck.spine, '重开书首屏章节应一致');
   assert.equal(warmSnapCheck.textHead, coldSnapCheck.textHead, '重开书首屏正文应一致');
 
+  // 6a-2. 小节装饰图与行内 SVG 物理尺寸及排版基准层验证（高 DPI 600px 图不得被拉宽至整栏宽）
+  const mediaSizingCheck = await pClient.eval(`(() => {
+    const iframe = document.querySelector('#epub-viewer iframe');
+    const doc = iframe?.contentDocument;
+    const win = iframe?.contentWindow;
+    const rectOf = (id) => {
+      const el = doc?.getElementById(id);
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { w: +r.width.toFixed(1), h: +r.height.toFixed(1) };
+    };
+    const centerP = doc?.getElementById('ornament-center-p');
+    const svgEl = doc?.getElementById('ornament-svg');
+    const svgStyle = svgEl && win ? win.getComputedStyle(svgEl) : null;
+    return {
+      px: rectOf('ornament-px'),
+      em: rectOf('ornament-em'),
+      kf8: rectOf('ornament-kf8'),
+      naturalH: rectOf('ornament-natural-h'),
+      svg: rectOf('ornament-svg'),
+      half: rectOf('probed-half'),
+      centerIndent: centerP && win ? win.getComputedStyle(centerP).textIndent : '',
+      svgFillMatchesColor: Boolean(svgStyle && svgStyle.fill && svgStyle.fill === svgStyle.color)
+    };
+  })()`);
+  assert.ok(mediaSizingCheck.px && mediaSizingCheck.px.w >= 30 && mediaSizingCheck.px.w <= 34 && mediaSizingCheck.px.h <= 34, `HTML width/height 装饰图应保持 32x32: ${JSON.stringify(mediaSizingCheck)}`);
+  assert.ok(mediaSizingCheck.em && mediaSizingCheck.em.w >= 24 && mediaSizingCheck.em.w <= 48 && mediaSizingCheck.em.h <= 48, `HTML width="2em" 装饰图应按 2em 渲染而非 2px 或整栏宽: ${JSON.stringify(mediaSizingCheck)}`);
+  assert.ok(mediaSizingCheck.kf8 && mediaSizingCheck.kf8.w >= 24 && mediaSizingCheck.kf8.w <= 48 && mediaSizingCheck.kf8.h <= 48, `@media amzn-kf8 装饰图应按 2em 生效: ${JSON.stringify(mediaSizingCheck)}`);
+  assert.ok(mediaSizingCheck.naturalH && mediaSizingCheck.naturalH.w >= 20 && mediaSizingCheck.naturalH.w <= 40 && Math.abs(mediaSizingCheck.naturalH.w - mediaSizingCheck.naturalH.h) <= 2, `自然分辨率属性图配单轴 height:1.5em 应等比缩放: ${JSON.stringify(mediaSizingCheck)}`);
+  assert.ok(mediaSizingCheck.svg && mediaSizingCheck.svg.w >= 22 && mediaSizingCheck.svg.w <= 26 && mediaSizingCheck.svg.h <= 26, `行内 SVG width/height 应保持 24x24 而非拉满栏宽: ${JSON.stringify(mediaSizingCheck)}`);
+  assert.ok(mediaSizingCheck.half && mediaSizingCheck.half.w > 100 && Math.abs((mediaSizingCheck.half.w / mediaSizingCheck.half.h) - 2) < 0.1, `无属性 2:1 图片配 width:50% 应保持 2:1 纵横比: ${JSON.stringify(mediaSizingCheck)}`);
+  assert.equal(mediaSizingCheck.centerIndent, '0px', `居中装饰图段落不得被 2em 首行缩进推偏: ${JSON.stringify(mediaSizingCheck)}`);
+  assert.equal(mediaSizingCheck.svgFillMatchesColor, true, `未显式设 fill 的行内 SVG 应继承当前主题文字色: ${JSON.stringify(mediaSizingCheck)}`);
+
   // 6b. #image-viewer 真点击书内 <img> 打开、单击图片不误关、双击 2x 缩放、滚轮缩放、拖拽平移与 Esc 关闭
   const imgPt = await pClient.eval(`(() => {
     const iframe = document.querySelector('#epub-viewer iframe');

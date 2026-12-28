@@ -539,7 +539,10 @@
         const trimmed = prelude.trim().toLowerCase();
         const isGroup = /^@(?:media|supports|layer|document|container|starting-style)\b/.test(trimmed);
         if (isGroup) {
-          pushBoth(prelude);
+          const normalizedPrelude = trimmed.startsWith('@media')
+            ? prelude.replace(/\bamzn-kf8\b/gi, 'all')
+            : prelude;
+          pushBoth(normalizedPrelude);
           pushBoth('{');
           blockStack.push('group');
         } else {

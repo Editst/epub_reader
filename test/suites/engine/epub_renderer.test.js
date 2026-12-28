@@ -1009,4 +1009,70 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       rF.destroy();
     });
   });
+
+  test.it('小节装饰图/行内 SVG 尺寸保真与排版基准层：保留 HTML/SVG 固有属性、识别自然分辨率、归一化 CSS 单位与基准层细节', async () => {
+    const sb = createDomSandbox({ width: 1200, height: 800 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const book = createFakeBook([{
+        href: 'ch0.xhtml',
+        html: '<html><body>' +
+          '<img id="author-px" src="ornament.png" width="32" height="32"/>' +
+          '<img id="author-natural" src="ornament.png" width="600" height="600"/>' +
+          '<img id="author-unit" src="ornament.png" width="2em"/>' +
+          '<img id="probed-only" src="photo.png"/>' +
+          '<svg id="inline-svg" width="24" height="24" viewBox="0 0 100 100"><circle cx="50" cy="50" r="40"/></svg>' +
+          '</body></html>'
+      }]);
+      book.getAssetInfo = async (p) => (
+        p.includes('ornament.png')
+          ? { url: 'blob:ornament', width: 600, height: 600 }
+          : { url: 'blob:photo', width: 1200, height: 800 }
+      );
+
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, { layout: 'paginated', spread: 'auto' });
+      await renderer.display(0);
+
+      const baseCss = sb.iframeDoc.adoptedStyleSheets[0]?.text || '';
+      const userCss = sb.iframeDoc.adoptedStyleSheets[2]?.text || '';
+      // 不得再对所有 img, svg, video 无差别声明 inline-size: auto; block-size: auto; 覆盖 HTML/SVG width/height
+      assert.equal(
+        /img,\s*svg,\s*video\s*\{[^}]*inline-size:\s*auto/.test(baseCss),
+        false,
+        `不得对所有 img/svg/video 声明 inline-size: auto 抹除 HTML/SVG 尺寸属性: ${baseCss}`
+      );
+      assert.ok(baseCss.includes('img[data-epub-intrinsic-dims] { inline-size: auto; block-size: auto; }'));
+      assert.ok(baseCss.includes('img[width][height]:not([data-epub-intrinsic-dims])'));
+      assert.ok(baseCss.includes('img[data-epub-attr-w] { width: var(--epub-attr-w); }'));
+
+      // 排版基准层：暗色 SVG 继承色、hr 柔和分割线、分页防断裂、居中段去缩进、块容器 border-box 与不强覆标题行距
+      assert.ok(userCss.includes('svg:not([fill])'));
+      assert.ok(userCss.includes('break-after: avoid;'));
+      assert.ok(userCss.includes('break-before: avoid;'));
+      assert.ok(userCss.includes('break-inside: avoid;'));
+      assert.ok(userCss.includes('p[align="center"]'));
+      assert.ok(userCss.includes('box-sizing: border-box;'));
+      assert.equal(userCss.includes('line-height: inherit;'), false, 'unlayered 标题规则不得覆盖作者行距');
+
+      const authorPx = sb.iframeDoc.querySelector('#author-px');
+      assert.equal(authorPx.getAttribute('width'), '32');
+      assert.equal(authorPx.getAttribute('height'), '32');
+      assert.equal(authorPx.getAttribute('data-epub-intrinsic-dims'), null, '作者显式缩放 width/height 不得标记为引擎探测尺寸');
+
+      const authorNatural = sb.iframeDoc.querySelector('#author-natural');
+      assert.equal(authorNatural.getAttribute('data-epub-intrinsic-dims'), '1', 'HTML width/height 与原图自然分辨率完全一致时应标记以兼容单轴作者 CSS');
+
+      const authorUnit = sb.iframeDoc.querySelector('#author-unit');
+      assert.equal(authorUnit.getAttribute('data-epub-attr-w'), '1');
+      assert.ok((authorUnit.getAttribute('style') || '').includes('--epub-attr-w:2em'));
+      assert.equal(authorUnit.getAttribute('data-epub-intrinsic-dims'), '1', '剥离非 px 单位后可继续补充固有宽高比占位');
+
+      const probedOnly = sb.iframeDoc.querySelector('#probed-only');
+      assert.equal(probedOnly.getAttribute('width'), '1200');
+      assert.equal(probedOnly.getAttribute('height'), '800');
+      assert.equal(probedOnly.getAttribute('data-epub-intrinsic-dims'), '1');
+
+      renderer.destroy();
+    });
+  });
 });

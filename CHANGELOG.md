@@ -4,6 +4,18 @@
 
 ---
 
+## [3.9.1] - 2026-12-28
+
+### Fixed — 小节装饰图/行内 SVG 尺寸保真、Kindle KF8 媒体查询兼容与排版基准层打磨
+- **修复小节起始装饰图与行内 SVG 被拉宽至整栏宽的问题 (`src/engine/epub-renderer.js`, `src/engine/epub-sanitizer.js`, `src/engine/epub-book.js`)**：
+  - 移除 `@layer reader-defaults` 对全部 `img, svg, video` 无差别的 `inline-size: auto; block-size: auto;`（避免按 CSS Cascade 覆盖 HTML/SVG `width`/`height` 表现层属性）；改由 `data-epub-intrinsic-dims="1"` 精确标记引擎探测补齐尺寸及与原图自然分辨率一致的 `<img>`（继续兼容单轴作者 CSS 如 `width: 80%` / `height: 1.5em` 并消除超长竖图留白），对作者显式缩放 `[width][height]` 图像与带 `viewBox` 的 `<svg>` 保留行内尺寸并仅设 `block-size: auto`。
+  - 新增 `_normalizeImgUnitDimensionAttrs` 将旧版 EPUB/Kindle 的 `<img width="2em">` 等带 CSS 长度单位属性无损归一化至 `@layer reader-defaults` 的 `--epub-attr-w`/`--epub-attr-h` 变量（不压制作者 CSS，避免 HTML5 错解为 `2px`）。
+  - 在 `EpubSanitizer.compileAuthorCss` 与 `EpubBook._wrapImportConditions` 中将 Kindle `@media amzn-kf8` / `@import ... amzn-kf8` 归一化为 `all`（`not amzn-kf8` 同步映射为 `not all` 跳过，`amzn-mobi` 保持不触发）。
+- **排版基准层细节修复 (`src/engine/epub-renderer.js`)**：
+  - 移除 unlayered `h1..h6 { line-height: inherit; }`（不再强行覆盖作者标题行距），在 `@layer reader-defaults` 补充 `h1–h6 { line-height: 1.35; break-after: avoid; }`、`pre { line-height: 1.45; }`、`figcaption { break-before: avoid; }`、`tr { break-inside: avoid; }`。
+  - 在 `@layer reader-defaults` 增加 `svg:not([fill]) { fill: currentColor; }`（修复暗色模式下未显式设 `fill` 的行内 `<svg>` 不可见）、柔和 `<hr>` 基准分割线、开启首行缩进时居中 `<p>` 与 `<figcaption>` 的 `text-indent: 0` 去偏移，以及块级容器 `box-sizing: border-box` 防止 `width + padding` 溢出双栏栏缝。
+  - 新增单测与真机 Chrome CDP E2E 物理尺寸/计算样式断言；全量 **266/266** 单元测试、严格微基准门禁与 Chrome E2E 回归全部通过。
+
 ## [3.9.0] - 2026-12-27
 
 ### Added — 全局防 Bug 底座、宽屏舒适排版、WebP 封面压缩与并发流水线搜索

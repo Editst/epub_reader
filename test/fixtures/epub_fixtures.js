@@ -33,6 +33,29 @@ function crc32(buf) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
+function buildSolidPng(width, height) {
+  const makeChunk = (type, data) => {
+    const t = Buffer.from(type, 'ascii');
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+    return Buffer.concat([len, t, data, crcBuf]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 0; // grayscale
+  const raw = Buffer.alloc((width + 1) * height);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    makeChunk('IHDR', ihdr),
+    makeChunk('IDAT', zlib.deflateSync(raw)),
+    makeChunk('IEND', Buffer.alloc(0))
+  ]);
+}
+
 /**
  * 构建可高度定制的 ZIP Buffer（支持 STORED/DEFLATE、Data Descriptor、extra、comment、畸形边界覆盖）。
  * @param {Array<object>} files
@@ -410,21 +433,38 @@ function buildImageLayoutEpub() {
   const ch2Body = Array.from({ length: 10 }, (_, i) =>
     `<p>第二章第 ${i + 1} 段正文内容，包含内嵌图片与锚点目标，供跨章回翻定位末页使用。</p>`
   ).join('\n');
+  const hiDpiSquarePng = buildSolidPng(600, 600);
+  const hiDpiWidePng = buildSolidPng(600, 300);
   return buildBasicEpub({
     id: 'fixture-image-layout-01',
     title: '图文多页排版样本',
-    extraManifest: '<item id="img-inline" href="images/dot.png" media-type="image/png"/>',
-    extraFiles: [{ href: 'images/dot.png', data: TINY_PNG_BUF }],
+    extraManifest: [
+      '<item id="img-inline" href="images/dot.png" media-type="image/png"/>',
+      '<item id="img-ornament" href="images/ornament.png" media-type="image/png"/>',
+      '<item id="img-wide" href="images/wide.png" media-type="image/png"/>',
+      '<item id="css-main" href="styles/main.css" media-type="text/css"/>'
+    ].join('\n    '),
+    extraFiles: [
+      { href: 'images/dot.png', data: TINY_PNG_BUF },
+      { href: 'images/ornament.png', data: hiDpiSquarePng },
+      { href: 'images/wide.png', data: hiDpiWidePng },
+      {
+        href: 'styles/main.css',
+        data: '.half-w { width: 50%; }\n.h-em { height: 1.5em; }\n@media amzn-kf8 { .kf8-ornament { width: 2em; } }\n'
+      }
+    ],
     chapters: [
       {
         href: 'ch1.xhtml',
         title: '第一章 图文正文',
         xhtml: `<?xml version="1.0" encoding="UTF-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml">
-<head><title>第一章</title></head>
+<head><title>第一章</title><link rel="stylesheet" type="text/css" href="styles/main.css"/></head>
 <body>
   <h1>第一章 图文正文</h1>
   <figure><img src="images/dot.png" alt="内嵌图" width="320" height="240"/></figure>
+  <p id="ornament-center-p" style="text-align:center"><img id="ornament-px" src="images/ornament.png" alt="" width="32" height="32"/><img id="ornament-em" src="images/ornament.png" alt="" width="2em"/><img id="ornament-kf8" class="kf8-ornament" src="images/ornament.png" alt=""/><img id="ornament-natural-h" class="h-em" src="images/ornament.png" alt="" width="600" height="600"/><svg id="ornament-svg" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 100 100"><circle cx="50" cy="50" r="40"/></svg></p>
+  <p><img id="probed-half" class="half-w" src="images/wide.png" alt=""/></p>
   ${ch1Body}
 </body>
 </html>`

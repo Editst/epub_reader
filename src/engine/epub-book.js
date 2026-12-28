@@ -770,7 +770,7 @@
       }
 
       function _wrapImportConditions(condRaw, importedCss) {
-        const cond = String(condRaw || '').trim();
+        const cond = String(condRaw || '').trim().replace(/\bamzn-kf8\b/gi, 'all');
         if (!cond || !importedCss) return importedCss;
         const supMatch = /^supports\(\s*([\s\S]+?)\s*\)(?:\s+([\s\S]+))?$/i.exec(cond);
         if (supMatch) {
