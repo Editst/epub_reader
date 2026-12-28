@@ -190,6 +190,7 @@
 
 .is-hidden { display: none !important; }
 .svg-sprite { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }
+.sr-file-input { position: absolute; width: 0; height: 0; opacity: 0; pointer-events: none; }
 
 .drag-overlay {
   position: fixed;
@@ -201,7 +202,6 @@
   align-items: center;
   justify-content: center;
 }
-.drag-overlay.is-hidden { display: none !important; }
 .drag-overlay-content {
   text-align: center;
   color: var(--text-accent, #c82342);

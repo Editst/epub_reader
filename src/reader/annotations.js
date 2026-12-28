@@ -998,7 +998,7 @@ const Annotations = {
           scanned++;
           const idx = _asSpineIndex(item.index) >= 0 ? item.index : i;
           try {
-            const rawHtml = await activeBook.getSectionRawHtml(idx);
+            const rawHtml = await activeBook.getSectionRawHtml(idx, { noCache: true });
             if (cancelToken?.cancelled || !this._isCurrentContext(context)) return null;
             if (!rawHtml || (typeof rawHtml === 'string' && !attrPreFilterRe.test(rawHtml))) continue;
             const cacheKey = item.zipPath || item.href || String(idx);

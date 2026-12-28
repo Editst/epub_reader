@@ -59,7 +59,8 @@
             this.renderList(bms);
             const loc = this.renderer?.getCurrentLocation?.();
             if (loc && this.panelController?.updateBookmarkButtonState) {
-              const tocItem = typeof Utils !== 'undefined' && Utils.findTocItem ? Utils.findTocItem(this.book?.toc || [], loc.href || '')
+              const tocItem = typeof Utils !== 'undefined' && Utils.findTocItem
+                ? Utils.findTocItem(this.book?.toc || [], loc.href || '', this.book?.spine)
                 : null;
               const chapterName = tocItem && typeof Utils !== 'undefined' && Utils.getTocItemLabel ? Utils.getTocItemLabel(tocItem)
                 : '';
@@ -126,7 +127,11 @@
         if (loc && loc.anchor && this.panelController?.updateBookmarkButtonState) {
           const progress = Number.isFinite(loc.percentage) ? Math.min(1, Math.max(0, loc.percentage / 100)) : null;
           const tocItem = typeof Utils !== 'undefined' && Utils.findTocItem
-            ? Utils.findTocItem(this.book?.toc || this.renderer?.book?.toc || [], loc.href || '')
+            ? Utils.findTocItem(
+              this.book?.toc || this.renderer?.book?.toc || [],
+              loc.href || '',
+              this.book?.spine || this.renderer?.book?.spine
+            )
             : null;
           const chapterName = typeof Utils !== 'undefined' && Utils.getTocItemLabel ? Utils.getTocItemLabel(tocItem) : '';
           const active = await this.isBookmarked(loc.anchor, chapterName, progress, loc.spineIndex);

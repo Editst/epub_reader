@@ -15,18 +15,13 @@
     _zipPathItemMap: new Map(),
     _activeEl: null,
     _boundDocument: null,
-    _keydownHandler: null,
-    _isKeyDownBound: false,
 
     init() {
       this.container = document.getElementById('toc-container');
       this.sidebar = document.getElementById('sidebar');
       this.overlay = document.getElementById('sidebar-overlay');
 
-      if (this._boundDocument === document) {
-        this._bindGlobalEvents();
-        return;
-      }
+      if (this._boundDocument === document) return;
       this._boundDocument = document;
 
       document.getElementById('btn-toc')?.addEventListener('click', () => this.toggle());
@@ -50,10 +45,6 @@
       });
     },
 
-    _bindGlobalEvents() {
-      // 't' 快捷键已统一收口至 ReaderUi.handleKeyNav
-    },
-
     mount(context) {
       this.init();
       if (!context?.book) {
@@ -68,10 +59,6 @@
     },
 
     unmount() {
-      if (this._keydownHandler && this._isKeyDownBound) {
-        document.removeEventListener('keydown', this._keydownHandler);
-        this._isKeyDownBound = false;
-      }
       this.reset();
     },
 

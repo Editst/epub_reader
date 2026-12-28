@@ -949,21 +949,21 @@
       });
     }
 
-    function goBack() {
-      if (!backStack.length || !state.renderer || !state.isBookLoaded) return Promise.resolve(false);
-      return _runSerializedNav('history-back', { coalesce: true }, async () => {
-        if (!backStack.length) return false;
+    function _stepHistory(label, fromStack, toStack) {
+      if (!fromStack.length || !state.renderer || !state.isBookLoaded) return Promise.resolve(false);
+      return _runSerializedNav(label, { coalesce: true }, async () => {
+        if (!fromStack.length) return false;
         const current = _captureHistoryPoint();
-        const entry = backStack.pop();
+        const entry = fromStack.pop();
         const dispRes = await state.renderer.display(entry.anchor);
         if (dispRes === false) {
-          backStack.push(entry);
+          fromStack.push(entry);
           _notifyHistoryState();
           return false;
         }
         if (current && current.anchor !== entry.anchor) {
-          forwardStack.push(current);
-          if (forwardStack.length > NAV_HISTORY_MAX) forwardStack.shift();
+          toStack.push(current);
+          if (toStack.length > NAV_HISTORY_MAX) toStack.shift();
         }
         lastJumpArrivedAt = 0;
         _notifyHistoryState();
@@ -971,26 +971,12 @@
       });
     }
 
+    function goBack() {
+      return _stepHistory('history-back', backStack, forwardStack);
+    }
+
     function goForward() {
-      if (!forwardStack.length || !state.renderer || !state.isBookLoaded) return Promise.resolve(false);
-      return _runSerializedNav('history-forward', { coalesce: true }, async () => {
-        if (!forwardStack.length) return false;
-        const current = _captureHistoryPoint();
-        const entry = forwardStack.pop();
-        const dispRes = await state.renderer.display(entry.anchor);
-        if (dispRes === false) {
-          forwardStack.push(entry);
-          _notifyHistoryState();
-          return false;
-        }
-        if (current && current.anchor !== entry.anchor) {
-          backStack.push(current);
-          if (backStack.length > NAV_HISTORY_MAX) backStack.shift();
-        }
-        lastJumpArrivedAt = 0;
-        _notifyHistoryState();
-        return true;
-      });
+      return _stepHistory('history-forward', forwardStack, backStack);
     }
 
     function getHistoryState() {

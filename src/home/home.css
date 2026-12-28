@@ -133,7 +133,7 @@ html:not(.home-preload) body {
 
 .primary-btn:hover {
   transform: translateY(-2px);
-  box-shadow: 0 6px 16px rgba(233, 69, 96, 0.4);
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--accent-btn-bg) 42%, transparent);
 }
 
 .primary-btn.is-importing {
@@ -143,7 +143,7 @@ html:not(.home-preload) body {
 
 .primary-btn.is-importing:hover {
   transform: none;
-  box-shadow: 0 4px 12px rgba(233, 69, 96, 0.3);
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--accent-btn-bg) 32%, transparent);
 }
 
 .text-btn {
@@ -457,6 +457,12 @@ html:not(.home-preload) body {
   display: flex;
   align-items: center;
   gap: 8px;
+  cursor: pointer;
+  transition: color 0.2s;
+}
+
+.annotation-book:hover {
+  color: var(--text-accent);
 }
 
 .annotation-quote {
@@ -561,15 +567,6 @@ html:not(.home-preload) body {
   justify-content: space-between;
   align-items: center;
   margin-bottom: 12px;
-}
-
-.annotation-book {
-  cursor: pointer;
-  transition: color 0.2s;
-}
-
-.annotation-book:hover {
-  color: var(--text-accent);
 }
 
 .annotation-type-badge {

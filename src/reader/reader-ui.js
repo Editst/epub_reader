@@ -34,7 +34,6 @@
     let _isRuntimeBound = false;
     let _openLocalFileQueue = Promise.resolve();
     let _resizeTimer = null;
-    let _persistence = null;
     let _typographyDebounceTimer = null;
     let _syncUnsubscribe = null;
     let _eventAbortController = null;
@@ -216,7 +215,7 @@
 
       // 保留固定挂载节点 #epub-viewer，清空残留内容并替换旧错误提示；
       // 用户在错误页重新导入时，runtime 仍需复用同一个 #epub-viewer。
-      const epubViewer = document.getElementById('epub-viewer');
+      const epubViewer = dom.viewerContainer || document.getElementById('epub-viewer');
       if (epubViewer) epubViewer.replaceChildren();
       const oldWrapper = rm.querySelector('.reader-error-wrapper');
       if (oldWrapper) oldWrapper.remove();
@@ -299,10 +298,8 @@
     }
 
     function luminance(hexColor) {
-      const [r, g, b] = [1, 3, 5]
-        .map((idx) => parseInt(hexColor.slice(idx, idx + 2), 16) / 255)
-        .map((v) => (v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)));
-      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      const lum = Utils.relativeLuminance?.(hexColor);
+      return lum !== null && lum !== undefined ? lum : 0;
     }
 
     function contrastRatio(a, b) {
@@ -443,7 +440,6 @@
     // ── Panels ────────────────────────────────────────────────────────────────
 
     function hasAnyPanelOpen() {
-      if (dom.settingsPanel?.classList.contains('open')) return true;
       if (dom.sidebarOverlay?.classList.contains('visible')) return true;
       const panels = _sharedSidebarPanels();
       for (let i = 0; i < panels.length; i++) {
@@ -534,10 +530,7 @@
       }
       const key = e.key;
       const keyLower = String(key || '').toLowerCase();
-      const isRtlTurn = state.book?.metadata?.writingMode === 'vertical-rl' ||
-        state.book?.metadata?.direction === 'rtl' ||
-        state.book?.writingMode === 'vertical-rl' ||
-        state.book?.direction === 'rtl';
+      const isRtlTurn = _isRtlBook();
       switch (keyLower) {
         case 'escape':
           e.preventDefault(); closeAllPanels(); break;
@@ -692,10 +685,7 @@
       const primaryAbs = Math.max(absX, absY);
       if (primaryAbs < 1) return false;
 
-      const isRtlTurn = state.book?.metadata?.writingMode === 'vertical-rl' ||
-        state.book?.metadata?.direction === 'rtl' ||
-        state.book?.writingMode === 'vertical-rl' ||
-        state.book?.direction === 'rtl';
+      const isRtlTurn = _isRtlBook();
       const forward = absY >= absX
         ? deltaY > 0
         : (isRtlTurn ? deltaX < 0 : deltaX > 0);
@@ -796,10 +786,7 @@
           e.preventDefault();
           e.stopImmediatePropagation();
           if (!_runtime) return;
-          const isRtlTurn = state.book?.metadata?.writingMode === 'vertical-rl' ||
-            state.book?.metadata?.direction === 'rtl' ||
-            state.book?.writingMode === 'vertical-rl' ||
-            state.book?.direction === 'rtl';
+          const isRtlTurn = _isRtlBook();
           if (e.key === 'ArrowLeft') {
             if (isRtlTurn) _runtime.next(); else _runtime.prev();
           } else {
@@ -944,26 +931,10 @@
     }
 
     function bindDragAndDrop() {
-      _listen(document, 'dragover', (e) => {
-        const types = e.dataTransfer?.types;
-        if (types && types.length > 0 && !Array.from(types).includes('Files')) return;
-        e.preventDefault();
-        e.stopPropagation();
-        dom.dragOverlay?.classList.remove('is-hidden');
-      });
-      _listen(document, 'dragleave', (e) => {
-        if (e.relatedTarget === null || e.relatedTarget === document.documentElement) {
-          dom.dragOverlay?.classList.add('is-hidden');
-        }
-      });
-      _listen(document, 'drop', async (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        dom.dragOverlay?.classList.add('is-hidden');
-        const files = e.dataTransfer?.files;
+      Utils.bindFileDropOverlay(dom.dragOverlay, async (files) => {
         if (!files || files.length === 0) return;
         if (_runtime) await openLocalFiles(files, _runtime);
-      });
+      }, { listen: _listen, target: document });
     }
 
     let _resizeBound = false;
@@ -1021,7 +992,7 @@
         runtime.cancelPendingLoad();
       }
 
-      const isQuotaErr = (err) => Boolean(err && (err.name === 'QuotaExceededError' || /quota/i.test(String(err.message || ''))));
+      const isQuotaErr = Utils.isQuotaError;
       const reportImportFailure = (message) => {
         showLoading(false);
         if (state.isBookLoaded && state.renderer) {
@@ -1078,9 +1049,8 @@
     /**
      * 注册所有顶层事件监听，必须在 runtime 实例化后调用。
      */
-    function bindRuntime(runtime, persistence) {
+    function bindRuntime(runtime) {
       _runtime = runtime;
-      _persistence = persistence;
       if (_isRuntimeBound) return;
       _isRuntimeBound = true;
 

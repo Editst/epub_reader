@@ -461,7 +461,7 @@
       const bookmarkSeq = ++_bookmarkStateSeq;
       const bookId = state.currentBookId;
       const expectedEpoch = state.bookEpoch || undefined;
-      const tocItem = Utils.findTocItem(state.book?.toc || [], loc.href || '');
+      const tocItem = Utils.findTocItem(state.book?.toc || [], loc.href || '', state.book?.spine);
       const chapterName = tocItem ? Utils.getTocItemLabel(tocItem) : '';
       const progress = _extractProgressFromLocation(loc);
       try {
@@ -935,28 +935,30 @@
       }
       if (_timerSyncUnsub) _timerSyncUnsub();
       let _shelfSyncSeq = 0;
+      const _refreshStatsFromStorage = (reason) => {
+        if (!_isMounted || document.hidden || !state.isBookLoaded || !state.currentBookId) return;
+        const bookId = state.currentBookId;
+        const expectedEpoch = state.bookEpoch || undefined;
+        const syncSeq = ++_shelfSyncSeq;
+        EpubStorage.getBookMeta(bookId).then((meta) => {
+          if (!_isMounted || syncSeq !== _shelfSyncSeq || !meta) return;
+          if (bookId !== state.currentBookId || expectedEpoch !== (state.bookEpoch || undefined)) return;
+          if (Number.isFinite(meta.time)) {
+            state.activeReadingSeconds = Math.max(
+              Number.isFinite(state.activeReadingSeconds) ? state.activeReadingSeconds : 0,
+              meta.time + _getPendingReadingSeconds()
+            );
+          }
+          if (meta.speed) state.cachedSpeed = { ...(state.cachedSpeed || {}), ...meta.speed };
+          updateReadingStats();
+        }).catch((err) => {
+          console.warn(`[Persistence] ${reason} stats refresh failed:`, err);
+        });
+      };
       _timerSyncUnsub = EpubStorage.subscribeSync((msg) => {
         if (!msg) return;
         if (msg.type === 'backup-restored') {
-          if (_isMounted && !document.hidden && state.isBookLoaded && state.currentBookId) {
-            const bookId = state.currentBookId;
-            const expectedEpoch = state.bookEpoch || undefined;
-            const syncSeq = ++_shelfSyncSeq;
-            EpubStorage.getBookMeta(bookId).then((meta) => {
-              if (!_isMounted || syncSeq !== _shelfSyncSeq || !meta) return;
-              if (bookId !== state.currentBookId || expectedEpoch !== (state.bookEpoch || undefined)) return;
-              if (Number.isFinite(meta.time)) {
-                state.activeReadingSeconds = Math.max(
-                  Number.isFinite(state.activeReadingSeconds) ? state.activeReadingSeconds : 0,
-                  meta.time + _getPendingReadingSeconds()
-                );
-              }
-              if (meta.speed) state.cachedSpeed = { ...(state.cachedSpeed || {}), ...meta.speed };
-              updateReadingStats();
-            }).catch((err) => {
-              console.warn('[Persistence] backup-restored stats refresh failed:', err);
-            });
-          }
+          _refreshStatsFromStorage('backup-restored');
           return;
         }
         if (!msg.bookId || msg.bookId !== state.currentBookId) return;
@@ -964,26 +966,8 @@
           if (!document.hidden && _hasDocumentFocus() && !state.readingTimer && state.isBookLoaded) {
             startReadingTimer();
           }
-        } else if (msg.type === 'shelf' && _isMounted && !document.hidden && state.isBookLoaded) {
-          const bookId = state.currentBookId;
-          const expectedEpoch = state.bookEpoch || undefined;
-          const syncSeq = ++_shelfSyncSeq;
-          EpubStorage.getBookMeta(bookId).then((meta) => {
-            if (!_isMounted || syncSeq !== _shelfSyncSeq || !meta) return;
-            if (bookId !== state.currentBookId || expectedEpoch !== (state.bookEpoch || undefined)) return;
-            if (Number.isFinite(meta.time)) {
-              state.activeReadingSeconds = Math.max(
-                Number.isFinite(state.activeReadingSeconds) ? state.activeReadingSeconds : 0,
-                meta.time + _getPendingReadingSeconds()
-              );
-            }
-            if (meta.speed) {
-              state.cachedSpeed = { ...(state.cachedSpeed || {}), ...meta.speed };
-            }
-            updateReadingStats();
-          }).catch((err) => {
-            console.warn('[Persistence] shelf sync stats refresh failed:', err);
-          });
+        } else if (msg.type === 'shelf') {
+          _refreshStatsFromStorage('shelf sync');
         }
       });
     }

@@ -38,8 +38,6 @@
   let focusTimerId = null;
   let focusRequestSeq = 0;
   let _boundDocument = null;
-  let _keydownHandler = null;
-  let _isKeyDownBound = false;
   let _resultDataMap = new WeakMap();
   let _activeMatches = [];
   let _activeMatchIndex = -1;
@@ -64,12 +62,6 @@
       clearTimeout(focusTimerId);
       focusTimerId = null;
     }
-  }
-
-  function _bindGlobalEvents() {
-    if (!_keydownHandler || _isKeyDownBound) return;
-    document.addEventListener('keydown', _keydownHandler);
-    _isKeyDownBound = true;
   }
 
   function _updateNavBar() {
@@ -138,10 +130,7 @@
     navNextBtn = document.getElementById('btn-search-nav-next');
     navCloseBtn = document.getElementById('btn-search-nav-close');
 
-    if (_boundDocument === document) {
-      _bindGlobalEvents();
-      return;
-    }
+    if (_boundDocument === document) return;
     _boundDocument = document;
 
     document.getElementById('btn-search')?.addEventListener('click', togglePanel);
@@ -200,10 +189,7 @@
     book = b;
     renderer = r;
     if (resultsList) resultsList.innerHTML = '';
-    if (statusEl) {
-      statusEl.textContent = '';
-      statusEl.classList.remove('search-status-empty');
-    }
+    if (statusEl) statusEl.textContent = '';
     if (searchInput) searchInput.value = '';
   }
 
@@ -234,7 +220,6 @@
     else if (panel) panel.classList.remove('open');
     if (statusEl && (isSearching || statusEl.textContent.startsWith('搜索中') || statusEl.textContent.startsWith('准备搜索'))) {
       statusEl.textContent = '';
-      statusEl.classList.remove('search-status-empty');
     }
     if (isSearching) {
       isSearching = false;
@@ -272,10 +257,7 @@
     _hideNavBar();
     if (resultsList?.children?.length > 0) clearSearchHighlight();
     if (resultsList) resultsList.innerHTML = '';
-    if (statusEl) {
-      statusEl.textContent = '准备搜索...';
-      statusEl.classList.remove('search-status-empty');
-    }
+    if (statusEl) statusEl.textContent = '准备搜索...';
     if (searchBtn) searchBtn.disabled = true;
 
     try {
@@ -373,7 +355,6 @@
       if (searchId === currentSearchId && statusEl) {
         if (results.length === 0) {
           statusEl.textContent = '暂无结果';
-          statusEl.classList.add('search-status-empty');
         } else if (results.length >= _SEARCH_MAX_RESULTS) {
           statusEl.textContent = `找到极多结果，仅显示前 ${_SEARCH_MAX_RESULTS} 条以保护性能`;
         } else {
@@ -479,10 +460,6 @@
   }
 
   function unmount() {
-    if (_keydownHandler && _isKeyDownBound) {
-      document.removeEventListener('keydown', _keydownHandler);
-      _isKeyDownBound = false;
-    }
     reset();
   }
 

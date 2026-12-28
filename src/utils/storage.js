@@ -418,7 +418,7 @@
         _reqToPromise(tx.objectStore(STORES.bookmarks).index('by_bookId').getAll(bookId))
       ]);
       const meta = rawBook ? this._normalizeBookRecord(rawBook, bookId) : null;
-      const prefsVal = (rawPrefs && this._isRecord(rawPrefs.value)) ? rawPrefs.value : (this._isRecord(rawPrefs) ? rawPrefs : {});
+      const prefsVal = (rawPrefs && this._isRecord(rawPrefs.value)) ? rawPrefs.value : {};
       const prefs = { ...DEFAULT_PREFERENCES, ...prefsVal };
       const highlights = (Array.isArray(rawHl) ? rawHl : [])
         .map((r) => this._normalizeRecordWithKey(r, bookId))
@@ -524,24 +524,28 @@
       return next;
     },
 
+    _mergeSpeedPatch(baseSpeed, speedPatch) {
+      const s = baseSpeed || this._createDefaultSpeed();
+      const nextUnits = Array.isArray(speedPatch.chapterUnits)
+        ? speedPatch.chapterUnits
+        : (Array.isArray(s.chapterUnits) ? s.chapterUnits : undefined);
+      const nextSamples = Array.isArray(speedPatch.samples)
+        ? this._sanitizeSpeedSamples(speedPatch.samples)
+        : (Array.isArray(s.samples) ? this._sanitizeSpeedSamples(s.samples) : undefined);
+      return {
+        sampledSeconds:     speedPatch.sampledSeconds     ?? s.sampledSeconds,
+        sampledProgress:    speedPatch.sampledProgress    ?? s.sampledProgress,
+        contentUnitCount:   speedPatch.contentUnitCount   ?? s.contentUnitCount,
+        contentUnitVersion: speedPatch.contentUnitVersion ?? s.contentUnitVersion,
+        ...(nextUnits ? { chapterUnits: nextUnits } : {}),
+        ...(nextSamples && nextSamples.length > 0 ? { samples: nextSamples } : {})
+      };
+    },
+
     async saveReadingSpeed(bookId, speedPatch, expectedEpoch = undefined) {
       if (!bookId || !this._isRecord(speedPatch)) return;
       await this._mutateBookRecord(bookId, expectedEpoch, (current) => {
-        const s = current.speed || this._createDefaultSpeed();
-        const nextUnits = Array.isArray(speedPatch.chapterUnits)
-          ? speedPatch.chapterUnits
-          : (Array.isArray(s.chapterUnits) ? s.chapterUnits : undefined);
-        const nextSamples = Array.isArray(speedPatch.samples)
-          ? this._sanitizeSpeedSamples(speedPatch.samples)
-          : (Array.isArray(s.samples) ? this._sanitizeSpeedSamples(s.samples) : undefined);
-        current.speed = {
-          sampledSeconds:     speedPatch.sampledSeconds     ?? s.sampledSeconds,
-          sampledProgress:    speedPatch.sampledProgress    ?? s.sampledProgress,
-          contentUnitCount:   speedPatch.contentUnitCount   ?? s.contentUnitCount,
-          contentUnitVersion: speedPatch.contentUnitVersion ?? s.contentUnitVersion,
-          ...(nextUnits ? { chapterUnits: nextUnits } : {}),
-          ...(nextSamples && nextSamples.length > 0 ? { samples: nextSamples } : {})
-        };
+        current.speed = this._mergeSpeedPatch(current.speed, speedPatch);
         return current;
       }, false);
     },
@@ -602,21 +606,7 @@
               didMutate = true;
             }
             if (speedPatch && this._isRecord(speedPatch)) {
-              const baseSpeed = current.speed || currentSpeed;
-              const nextUnits = Array.isArray(speedPatch.chapterUnits)
-                ? speedPatch.chapterUnits
-                : (Array.isArray(baseSpeed.chapterUnits) ? baseSpeed.chapterUnits : undefined);
-              const nextSamples = Array.isArray(speedPatch.samples)
-                ? this._sanitizeSpeedSamples(speedPatch.samples)
-                : (Array.isArray(baseSpeed.samples) ? this._sanitizeSpeedSamples(baseSpeed.samples) : undefined);
-              current.speed = {
-                sampledSeconds:     speedPatch.sampledSeconds     ?? baseSpeed.sampledSeconds,
-                sampledProgress:    speedPatch.sampledProgress    ?? baseSpeed.sampledProgress,
-                contentUnitCount:   speedPatch.contentUnitCount   ?? baseSpeed.contentUnitCount,
-                contentUnitVersion: speedPatch.contentUnitVersion ?? baseSpeed.contentUnitVersion,
-                ...(nextUnits ? { chapterUnits: nextUnits } : {}),
-                ...(nextSamples && nextSamples.length > 0 ? { samples: nextSamples } : {})
-              };
+              current.speed = this._mergeSpeedPatch(current.speed || currentSpeed, speedPatch);
               itemAppliedDelta = true;
               didMutate = true;
             }
@@ -859,9 +849,8 @@
       const stores = expectedEpoch !== undefined ? [STORES.books, STORES.highlights] : [STORES.highlights];
       let cancelledExisting = null;
       return this._runReadWriteTx(stores, `updateHighlights:${bookId}`, async (tx) => {
-        if (expectedEpoch !== undefined) {
-          const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
-          if (!book || book.epoch !== expectedEpoch) return undefined;
+        if (expectedEpoch !== undefined && !(await this._matchesExpectedEpoch(tx, bookId, expectedEpoch))) {
+          return undefined;
         }
         const store = tx.objectStore(STORES.highlights);
         const existingRaw = await _reqToPromise(store.index('by_bookId').getAll(bookId));
@@ -922,9 +911,8 @@
       if (!norm) return undefined;
       const stores = expectedEpoch !== undefined ? [STORES.books, STORES.highlights] : [STORES.highlights];
       const ok = await this._runReadWriteTx(stores, `replaceChild:${STORES.highlights}:${bookId}`, async (tx) => {
-        if (expectedEpoch !== undefined) {
-          const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
-          if (!book || book.epoch !== expectedEpoch) return false;
+        if (expectedEpoch !== undefined && !(await this._matchesExpectedEpoch(tx, bookId, expectedEpoch))) {
+          return false;
         }
         const store = tx.objectStore(STORES.highlights);
         if (oldId !== norm.id) store.delete([bookId, oldId]);
@@ -980,9 +968,8 @@
       if (!bookId || !blob) return;
       const stores = expectedEpoch !== undefined ? [STORES.books, STORES.covers] : [STORES.covers];
       const saved = await this._runReadWriteTx(stores, `saveCover:${bookId}`, async (tx) => {
-        if (expectedEpoch !== undefined) {
-          const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
-          if (!book || book.epoch !== expectedEpoch) return false;
+        if (expectedEpoch !== undefined && !(await this._matchesExpectedEpoch(tx, bookId, expectedEpoch))) {
+          return false;
         }
         tx.objectStore(STORES.covers).put({ bookId, blob });
         return true;
@@ -1399,15 +1386,22 @@
       });
     },
 
+    _matchesExpectedEpoch(tx, bookId, expectedEpoch) {
+      return new Promise((resolve, reject) => {
+        const req = tx.objectStore(STORES.books).get(bookId);
+        req.onsuccess = () => resolve(Boolean(req.result && req.result.epoch === expectedEpoch));
+        req.onerror = () => reject(req.error);
+      });
+    },
+
     async _putBookChildRecord(storeName, bookId, item, expectedEpoch, eventType) {
       if (!bookId || !this._isRecord(item)) return undefined;
       const norm = this._normalizeRecordWithKey(item, bookId);
       if (!norm) return undefined;
       const stores = expectedEpoch !== undefined ? [STORES.books, storeName] : [storeName];
       const ok = await this._runReadWriteTx(stores, `putChild:${storeName}:${bookId}`, async (tx) => {
-        if (expectedEpoch !== undefined) {
-          const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
-          if (!book || book.epoch !== expectedEpoch) return false;
+        if (expectedEpoch !== undefined && !(await this._matchesExpectedEpoch(tx, bookId, expectedEpoch))) {
+          return false;
         }
         tx.objectStore(storeName).put(norm);
         return true;
@@ -1422,9 +1416,8 @@
       const keyId = id.trim();
       const stores = expectedEpoch !== undefined ? [STORES.books, storeName] : [storeName];
       const ok = await this._runReadWriteTx(stores, `delChild:${storeName}:${bookId}`, async (tx) => {
-        if (expectedEpoch !== undefined) {
-          const book = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
-          if (!book || book.epoch !== expectedEpoch) return false;
+        if (expectedEpoch !== undefined && !(await this._matchesExpectedEpoch(tx, bookId, expectedEpoch))) {
+          return false;
         }
         tx.objectStore(storeName).delete([bookId, keyId]);
         return true;
@@ -1434,19 +1427,14 @@
       return true;
     },
 
-    _deleteByBookIdIndex(store, bookId, onDone = null) {
+    _deleteByBookIdIndex(store, bookId) {
       return new Promise((resolve, reject) => {
         const idx = store.index('by_bookId');
         const req = idx.openCursor(bookId);
         req.onsuccess = (e) => {
           const cursor = e.target.result;
           if (!cursor) {
-            try {
-              const res = typeof onDone === 'function' ? onDone() : undefined;
-              resolve(res);
-            } catch (err) {
-              reject(err);
-            }
+            resolve();
             return;
           }
           cursor.delete();
@@ -1830,6 +1818,7 @@
       const safeTitle = typeof raw.title === 'string' && raw.title ? this._clipString(raw.title, 1024) : '未知书名';
       const safeAuthor = typeof raw.author === 'string' ? this._clipString(raw.author, 1024) : '';
       const safeFilename = typeof raw.filename === 'string' ? this._clipString(raw.filename, 1024) : '';
+      const safeSamples = Array.isArray(speed.samples) ? this._sanitizeSpeedSamples(speed.samples) : [];
       return {
         id: this._clipString(String(raw.id || bookId), 256),
         title: safeTitle,
@@ -1859,9 +1848,7 @@
           ...(Array.isArray(speed.chapterUnits)
             ? { chapterUnits: speed.chapterUnits.map((n) => (Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0)) }
             : {}),
-          ...(Array.isArray(speed.samples) && this._sanitizeSpeedSamples(speed.samples).length > 0
-            ? { samples: this._sanitizeSpeedSamples(speed.samples) }
-            : {})
+          ...(safeSamples.length > 0 ? { samples: safeSamples } : {})
         }
       };
     }

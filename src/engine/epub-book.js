@@ -587,6 +587,7 @@
       const rawCssPrefetchMap = new Map();
       const blobUrls = new Map();
       const blobUrlMeta = new Map();
+      const urlToMeta = new Map();
       let blobAccessSeq = 0;
       const pendingBlobUrls = new Map();
       const PINNED_ASSET_RE = /\.(?:css|woff2?|ttf|otf|eot)$/i;
@@ -642,16 +643,20 @@
         return text;
       }
 
-      async function getSectionRawHtml(s) {
+      async function getSectionRawHtml(s, options = null) {
         if (destroyed || s < 0 || s >= spine.length) return '';
         const item = spine[s];
+        const noCache = Boolean(options && options.noCache);
         if (sectionHtmlCache.has(s)) {
           const cached = sectionHtmlCache.get(s);
-          sectionHtmlCache.delete(s);
-          sectionHtmlCache.set(s, cached);
+          if (!noCache) {
+            sectionHtmlCache.delete(s);
+            sectionHtmlCache.set(s, cached);
+          }
           return cached;
         }
         const text = await zip.readText(item.zipPath);
+        if (destroyed || noCache) return text;
         if (sectionHtmlCache.size >= SECTION_CACHE_LIMIT) {
           const oldestKey = sectionHtmlCache.keys().next().value;
           sectionHtmlCache.delete(oldestKey);
@@ -746,15 +751,17 @@
           }
           const width = dims ? dims.width : 0;
           const height = dims ? dims.height : 0;
-          blobUrls.set(norm, url);
-          blobUrlMeta.set(norm, {
+          const meta = {
             url,
             width,
             height,
             bytes: Number.isFinite(blob.size) ? blob.size : 0,
             pinned: shouldPin || PINNED_ASSET_RE.test(norm) || /^font\//i.test(mime) || mime === 'text/css',
             lastUsed: ++blobAccessSeq
-          });
+          };
+          blobUrls.set(norm, url);
+          blobUrlMeta.set(norm, meta);
+          urlToMeta.set(url, meta);
           return { url, width, height };
         })().finally(() => {
           if (pendingBlobUrls.get(norm) === task) pendingBlobUrls.delete(norm);
@@ -910,7 +917,7 @@
             resolveUrl: resolveCssUrl,
             emitBothRoots: false,
             hoist: false,
-            mapRoot: false,
+            mapRootSelectors: false,
             keepComments: true
           });
           return single.body;
@@ -926,10 +933,9 @@
 
       function _touchCssAssetUrls(assetUrls) {
         if (!assetUrls || !assetUrls.size) return;
-        for (const meta of blobUrlMeta.values()) {
-          if (assetUrls.has(meta.url)) {
-            meta.lastUsed = ++blobAccessSeq;
-          }
+        for (const u of assetUrls) {
+          const meta = urlToMeta.get(u);
+          if (meta) meta.lastUsed = ++blobAccessSeq;
         }
       }
 
@@ -1285,6 +1291,7 @@
               console.warn('[EpubBook] revokeObjectURL LRU failed:', err);
             }
             revokedUrls.add(item.meta.url);
+            if (urlToMeta.get(item.meta.url) === item.meta) urlToMeta.delete(item.meta.url);
             blobUrls.delete(item.norm);
             blobUrlMeta.delete(item.norm);
             totalBytes -= item.meta.bytes;
@@ -1327,6 +1334,7 @@
           }
           blobUrls.clear();
           blobUrlMeta.clear();
+          urlToMeta.clear();
           rewrittenCssCache.clear();
           pendingCssMap.clear();
           rawCssPrefetchMap.clear();

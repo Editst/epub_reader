@@ -339,72 +339,9 @@
 
     // 1. 单遍词法净化：丢弃 /*...*/ 注释与 <![CDATA[ ]]>、配平 {}、剥离 !important、规范未闭合字符串
     const raw = cssText.replace(/<!\[CDATA\[|\]\]>/g, '');
-    const len = raw.length;
-    const cleanBuf = [];
-    let depth = 0;
-    let inStr = '';
-    let i = 0;
-    while (i < len) {
-      const ch = raw[i];
-      const next = raw[i + 1];
-      if (inStr) {
-        if (ch === '\n' || ch === '\r') {
-          inStr = '';
-          cleanBuf.push(ch);
-          i++;
-          continue;
-        }
-        if (ch === '\\') {
-          if (next === '\r' && raw[i + 2] === '\n') { cleanBuf.push('\\\r\n'); i += 3; }
-          else if (next !== undefined) { cleanBuf.push('\\', next); i += 2; }
-          else { cleanBuf.push(ch); i++; }
-          continue;
-        }
-        cleanBuf.push(ch);
-        if (ch === inStr) inStr = '';
-        i++;
-        continue;
-      }
-      if (ch === '/' && next === '*') {
-        const cStart = i;
-        i += 2;
-        while (i < len && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
-        i = Math.min(len, i + 2);
-        if (keepComments) cleanBuf.push(raw.slice(cStart, i));
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        inStr = ch;
-        cleanBuf.push(ch);
-        i++;
-        continue;
-      }
-      if (stripImportant && ch === '!') {
-        let j = i + 1;
-        while (j < len && (raw[j] === ' ' || raw[j] === '\t' || raw[j] === '\r' || raw[j] === '\n' || raw[j] === '\f')) j++;
-        if (raw.slice(j, j + 9).toLowerCase() === 'important' && !_isIdentChar(raw[j + 9])) {
-          while (cleanBuf.length > 0 && /^[ \t\r\n\f]+$/.test(cleanBuf[cleanBuf.length - 1])) cleanBuf.pop();
-          i = j + 9;
-          continue;
-        }
-      }
-      if (ch === '{') {
-        depth++;
-        cleanBuf.push(ch);
-      } else if (ch === '}') {
-        if (depth > 0) {
-          depth--;
-          cleanBuf.push(ch);
-        }
-      } else {
-        cleanBuf.push(ch);
-      }
-      i++;
-    }
-    if (depth > 0) cleanBuf.push('}'.repeat(depth));
+    const s = _lexBalanceCss(raw, { stripImportant, keepComments });
 
     // 2. 结构块扫描：@charset/@import 剥离、@namespace/@font-face/@keyframes 提层、URL 改写与根选择器折叠
-    const s = cleanBuf.join('');
     const sLen = s.length;
     const namespaces = [];
     const fontFaces = [];
@@ -417,7 +354,7 @@
     const blockStack = []; // 'group' | 'decl' | 'leaf'
     let pos = 0;
     let segStart = 0;
-    inStr = '';
+    let inStr = '';
 
     const pushBoth = (text) => {
       bodyParts.push(text);
@@ -588,6 +525,73 @@
     };
   }
 
+  function _lexBalanceCss(raw, { stripImportant = false, keepComments = true } = {}) {
+    const len = raw.length;
+    const cleanBuf = [];
+    let depth = 0;
+    let inStr = '';
+    let i = 0;
+    while (i < len) {
+      const ch = raw[i];
+      const next = raw[i + 1];
+      if (inStr) {
+        if (ch === '\n' || ch === '\r') {
+          inStr = '';
+          cleanBuf.push(ch);
+          i++;
+          continue;
+        }
+        if (ch === '\\') {
+          if (next === '\r' && raw[i + 2] === '\n') { cleanBuf.push('\\\r\n'); i += 3; }
+          else if (next !== undefined) { cleanBuf.push('\\', next); i += 2; }
+          else { cleanBuf.push(ch); i++; }
+          continue;
+        }
+        cleanBuf.push(ch);
+        if (ch === inStr) inStr = '';
+        i++;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        const cStart = i;
+        i += 2;
+        while (i < len && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
+        i = Math.min(len, i + 2);
+        if (keepComments) cleanBuf.push(raw.slice(cStart, i));
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inStr = ch;
+        cleanBuf.push(ch);
+        i++;
+        continue;
+      }
+      if (stripImportant && ch === '!') {
+        let j = i + 1;
+        while (j < len && (raw[j] === ' ' || raw[j] === '\t' || raw[j] === '\r' || raw[j] === '\n' || raw[j] === '\f')) j++;
+        if (raw.slice(j, j + 9).toLowerCase() === 'important' && !_isIdentChar(raw[j + 9])) {
+          while (cleanBuf.length > 0 && /^[ \t\r\n\f]+$/.test(cleanBuf[cleanBuf.length - 1])) cleanBuf.pop();
+          i = j + 9;
+          continue;
+        }
+      }
+      if (ch === '{') {
+        depth++;
+        cleanBuf.push(ch);
+      } else if (ch === '}') {
+        if (depth > 0) {
+          depth--;
+          cleanBuf.push(ch);
+        }
+      } else {
+        cleanBuf.push(ch);
+      }
+      i++;
+    }
+    if (depth > 0) cleanBuf.push('}'.repeat(depth));
+    return cleanBuf.join('');
+  }
+
   const EpubSanitizer = {
     expandSelfClosingNonVoidTags(raw) {
       if (!raw || typeof raw !== 'string' || !raw.includes('/>')) return String(raw || '');
@@ -663,35 +667,7 @@
     },
 
     balanceCssBraces(cssText) {
-      const s = String(cssText || '');
-      let out = '';
-      let depth = 0;
-      let inStr = '';
-      let inCmt = false;
-      for (let i = 0; i < s.length; i++) {
-        const ch = s[i];
-        const nx = s[i + 1];
-        if (inCmt) {
-          out += ch;
-          if (ch === '*' && nx === '/') { out += nx; i++; inCmt = false; }
-          continue;
-        }
-        if (inStr) {
-          out += ch;
-          if (ch === '\n' || ch === '\r') inStr = '';
-          else if (ch === '\\') {
-            if (nx === '\r' && s[i + 2] === '\n') { out += '\r\n'; i += 2; }
-            else if (nx !== undefined) { out += nx; i++; }
-          } else if (ch === inStr) inStr = '';
-          continue;
-        }
-        if (ch === '/' && nx === '*') { out += '/*'; i++; inCmt = true; continue; }
-        if (ch === '"' || ch === "'") { inStr = ch; out += ch; continue; }
-        if (ch === '{') { depth++; out += ch; }
-        else if (ch === '}') { if (depth > 0) { depth--; out += ch; } }
-        else out += ch;
-      }
-      return depth > 0 ? out + '}'.repeat(depth) : out;
+      return _lexBalanceCss(String(cssText || ''), { stripImportant: false, keepComments: true });
     },
 
     stripRemoteCssResources(cssText) {

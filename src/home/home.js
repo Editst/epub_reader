@@ -212,7 +212,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       const item = deleteBtn.closest('.annotation-item');
       const bookId = item?.dataset?.bookId;
       const hlKey = item?.dataset?.hlId;
-      const rawTs = item?.dataset?.timestamp || '';
       const lockKey = `${bookId}\0${hlKey}`;
       if (!bookId || !hlKey || _removingAnnotationKeys.has(lockKey)) return;
       if (typeof confirm === 'function' && !confirm('确定要删除这条标注吗？')) return;
@@ -275,7 +274,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     btnUpload.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> 导入中...';
     btnUpload.classList.add('is-importing');
 
-    const isQuotaError = (err) => Boolean(err && (err.name === 'QuotaExceededError' || /quota/i.test(String(err.message || ''))));
+    const isQuotaError = Utils.isQuotaError;
     try {
       const { imported, failed } = await EpubStorage.importEpubFiles(epubFiles);
       const successCount = imported.length;
@@ -322,26 +321,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     await importEpubFiles(rawFiles, 'file input');
   });
 
-  document.addEventListener('dragover', (e) => {
-    const types = e.dataTransfer?.types;
-    if (types && types.length > 0 && !Array.from(types).includes('Files')) return;
-    e.preventDefault();
-    e.stopPropagation();
-    dragOverlay?.classList.remove('is-hidden');
-  });
-
-  document.addEventListener('dragleave', (e) => {
-    if (e.relatedTarget === null || e.relatedTarget === document.documentElement) {
-      dragOverlay?.classList.add('is-hidden');
-    }
-  });
-
-  document.addEventListener('drop', async (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    dragOverlay?.classList.add('is-hidden');
-    await importEpubFiles(e.dataTransfer?.files, 'drag and drop');
-  });
+  Utils.bindFileDropOverlay(dragOverlay, (files) => importEpubFiles(files, 'drag and drop'), { target: document });
 
   // ── Bookshelf (1 IDB Read Tx + Visible Covers) ───────────────────────────
 

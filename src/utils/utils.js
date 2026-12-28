@@ -845,6 +845,62 @@ const Utils = {
         try { bitmap.close(); } catch (closeErr) { console.warn('[Utils] bitmap.close failed:', closeErr); }
       }
     }
+  },
+
+  /**
+   * WCAG 2.x 相对亮度（输入 #RRGGBB 或 RRGGBB，非法返回 null）。
+   * @param {string} hexColor
+   * @returns {number|null}
+   */
+  relativeLuminance(hexColor) {
+    const s = String(hexColor || '').trim().replace(/^#/, '');
+    if (!/^[0-9a-f]{6}$/i.test(s)) return null;
+    const [r, g, b] = [0, 2, 4]
+      .map((idx) => Number.parseInt(s.slice(idx, idx + 2), 16) / 255)
+      .map((v) => (v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  },
+
+  /**
+   * 判断异常是否由存储配额耗尽引起。
+   * @param {*} err
+   * @returns {boolean}
+   */
+  isQuotaError(err) {
+    return Boolean(err && (err.name === 'QuotaExceededError' || /quota/i.test(String(err.message || ''))));
+  },
+
+  /**
+   * 绑定全页文件拖放遮罩（支持传入自定义 listen 托管生命周期）。
+   * @param {Element|null} overlayEl
+   * @param {(files: FileList|Array) => (void|Promise<void>)} onDropFiles
+   * @param {{ listen?: Function, target?: EventTarget }} [options]
+   */
+  bindFileDropOverlay(overlayEl, onDropFiles, options = {}) {
+    const target = options.target || document;
+    const listen = typeof options.listen === 'function'
+      ? options.listen
+      : (el, type, fn) => el && typeof el.addEventListener === 'function' && el.addEventListener(type, fn);
+    listen(target, 'dragover', (e) => {
+      const types = e.dataTransfer?.types;
+      if (types && types.length > 0 && !Array.from(types).includes('Files')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      overlayEl?.classList.remove('is-hidden');
+    });
+    listen(target, 'dragleave', (e) => {
+      if (e.relatedTarget === null || e.relatedTarget === target.documentElement) {
+        overlayEl?.classList.add('is-hidden');
+      }
+    });
+    listen(target, 'drop', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      overlayEl?.classList.add('is-hidden');
+      if (typeof onDropFiles === 'function') {
+        await onDropFiles(e.dataTransfer?.files);
+      }
+    });
   }
 };
 
