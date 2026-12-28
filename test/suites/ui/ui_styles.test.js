@@ -167,5 +167,12 @@ test.describe('统一 themes.css 设计系统与 WCAG AA 对比度校验', () =>
     assert.ok(readerCss.includes('transform: translateX(100%)'), 'reader.css 右侧抽屉应使用 GPU transform: translateX');
     assert.match(readerCss, /\.drawer-panel-right[\s\S]*?transform:\s*translateX\(100%\)/);
     assert.match(readerCss, /\.floating-popover[\s\S]*?position:\s*fixed;/);
+
+    // v3.10.0 回归：home.css 零未定义变量，themes.css 声明 color-scheme，reader.css 下拉 option 配色
+    assert.equal(/var\(--(?:panel-bg|hover-bg|accent-color)\)/.test(homeCss), false, 'home.css 不得引用未定义的 CSS 变量');
+    const themesCss = fs.readFileSync('src/styles/themes.css', 'utf8');
+    assert.match(themesCss, /\[data-theme="dark"\]\s*\{[^}]*color-scheme:\s*dark;/);
+    assert.match(themesCss, /\[data-theme="sepia"\]\s*\{[^}]*color-scheme:\s*light;/);
+    assert.ok(readerCss.includes('.settings-select option'), 'reader.css 应定义 .settings-select option 颜色');
   });
 });

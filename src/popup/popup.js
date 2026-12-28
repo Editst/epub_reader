@@ -91,7 +91,9 @@ document.addEventListener('DOMContentLoaded', () => {
   function openRecentItem(item) {
     if (!item?.dataset?.bookId) return;
     if (item.dataset.evicted === 'true') {
-      chrome.tabs.create({ url: chrome.runtime.getURL('home/home.html') });
+      const evictedTitle = item.dataset.bookTitle || '';
+      const q = evictedTitle ? `?evictedBook=${encodeURIComponent(evictedTitle)}` : '';
+      chrome.tabs.create({ url: chrome.runtime.getURL('home/home.html') + q });
       window.close();
       return;
     }

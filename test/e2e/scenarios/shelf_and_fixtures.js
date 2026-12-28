@@ -311,12 +311,13 @@ async function runShelfAndFixturesScenario(ctx) {
         const beforeBounds = checkVisibleCharsInBounds();
         const beforeScroll = stage ? stage.scrollTop : 0;
         const beforePct = parseFloat(document.getElementById('progress-slider')?.value || '0');
-        document.getElementById('btn-next').click();
+        // 竖排 vertical-rl 阅读流自右向左：左箭头 (#btn-prev) 前进下一页，右箭头 (#btn-next) 回退上一页
+        document.getElementById('btn-prev').click();
         await new Promise((r) => setTimeout(r, 240));
         const afterNextBounds = checkVisibleCharsInBounds();
         const afterNextScroll = stage ? stage.scrollTop : 0;
         const afterNextPct = parseFloat(document.getElementById('progress-slider')?.value || '0');
-        document.getElementById('btn-prev').click();
+        document.getElementById('btn-next').click();
         await new Promise((r) => setTimeout(r, 240));
         const afterPrevScroll = stage ? stage.scrollTop : 0;
         return { wm, stagePad, beforeBounds, afterNextBounds, beforeScroll, afterNextScroll, afterPrevScroll, beforePct, afterNextPct };

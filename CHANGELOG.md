@@ -4,6 +4,32 @@
 
 ---
 
+## [3.10.0] - 2026-12-28
+
+### Fixed & Improved — 四轮 PDCA 全链路阅读体验深度优化
+- **PDCA Cycle 1 — 排版、字体与主题对比度根基 (`src/engine/epub-renderer.js`, `src/reader/reader.css`)**：
+  - 修复“默认（跟随书籍）”字体实际未跟随书籍的问题：`fontFamily === ""` 时将跨平台中西文回退栈迁入 `@layer reader-defaults`，放行书内 `@font-face` 与标题/引用/诗歌字体层次，仅在用户主动指定字体时 unlayered 覆写。
+  - 修复作者 `html/body` 映射到 `.epub-chapter` 后 `font-size`/`height: 100%`/`overflow: hidden` 锁死字号滑块或导致滚屏叠字/整章裁切的问题。
+  - 修复暗色与护眼主题对比度及语义覆盖缺口：4 色 `::highlight` 与笔记波浪线变量化按深浅/护眼主题自适应（暗色对比度 `> 6.5:1`，护眼绿高亮清晰可辨），补全非浅色主题标签白名单与 `[style*="color" i]:not(a)`，将 `pre`/`code` 背景迁入 `@layer reader-defaults` 保护浅色作者代码块样式，新增主题化 `::selection` 与暗色图片轻度柔光（`brightness(0.88)`，悬停还原），统一 WCAG 亮度判据 `_isDarkBackground`。
+  - 修复段距 `margin-block-end: 0.5em` 被 UA `margin-block-start: 1em` 折叠失效的问题；基准层补齐两端对齐 `p:not([align]) { text-align: justify; hyphens: auto; }`、`text-autospace`、`sup/sub { line-height: 0 }`、`li p / td p / th p` 及居中容器去缩进、无样式 `table/blockquote/pre/code` 出版级默认样式。
+  - 让 `readingWidth` 在默认双栏下同步生效（单栏上限 `460/560/660px`），栏距增至 `64px` 并补充极淡 `column-rule` 书脊中缝线；`.nav-arrow` 收窄至 `36px`（`2px–38px`）彻底消除中等窗口下对正文边缘的物理遮挡。
+- **PDCA Cycle 2 — 定位精度、跨端同步与翻页/滚动手感 (`src/engine/epub-anchor.js`, `src/engine/epub-renderer.js`, `src/reader/reader-runtime.js`, `src/reader/reader-ui.js`, `src/reader/reader-persistence.js`, `src/utils/utils.js`, `src/reader/toc.js`)**：
+  - `EpubAnchor._makeNodeProber` 过滤 `0×0` 隐藏节点盒，修复 `display: none` 破坏二分查找单调性导致跳尾；横排分页页码换算补 `+2px` HiDPI 容差。
+  - `ReaderUi.bindResize()` 在首次 resize 时冻结预存 `state.currentStableAnchor` 并传入 `renderer.resize(anchor)`，消除窗口缩放延迟读漂移 DOM 引起的跳页。
+  - 修复 `ReaderRuntime.cancelPendingLoad()` 中止 `lifecycleAbort` 后漏重绑 `_bindVisibilityReconcile()` 导致本地开书后跨标签同步永久失效的缺陷。
+  - 修复长按翻页键节流帧漏调 `preventDefault()` 引发双倍跳滚；放行 `Ctrl/Meta+Wheel` 捏合缩放并增加触控板惯性尾波抑制与 delta 累积阈值。
+  - 滚动模式优化：仅向顶滚动时触发前章预加载，`prepend` 后立即同步补偿位移再按图片解码增量微调消除 400ms 闪跳；底栏清空滚动模式假页码；接入 `↑`/`↓`/`Home`/`End` 键盘滚屏；iframe 内置 6px 主题细滚动条。
+  - `Utils.findTocItem` 与 `TOC.setActive` 支持按 spine 顺序回退最近前驱章节，修复 Calibre 拆分未入目文件的章节标题空白与“未知章节”书签问题。
+- **PDCA Cycle 3 — 搜索、笔记、脚注与 EPUB 规范兼容 (`src/engine/epub-renderer.js`, `src/reader/search.js`, `src/reader/reader-ui.js`, `src/reader/highlights.js`, `src/reader/annotations.js`, `src/reader/reader.css`)**：
+  - 修复滚动滑窗快路径搜索跳转遗漏 `_reapplySearchHighlight()`；修复重开搜索面板残余不可点击僵尸结果及 `closeAllPanels()` 在搜索抽屉未打开时误毁活跃 `#search-nav-bar` 的问题。
+  - 修复点击带笔记高亮时 `#note-popup` 遮挡高亮正文或留 70px 空白的定位缺陷。
+  - 修复脚注弹窗被全局 Reset 裁切 `ul/ol`、压扁 `blockquote` 与死锁 15px 灰字的问题（联动 `--reader-font-size` 缩放）；修复跨文件回链（`ch01.xhtml#fnref1`）、`DocumentFragment` 首行回链与 `↩︎` 变体符清理。
+  - 过滤 `<link rel="alternate stylesheet">` 与非屏幕 `media`（`print`/`amzn-mobi`），保留并包装条件 `media` 样式表；固定版式补 `flex-shrink: 0` 与滚动居中防裁切。
+- **PDCA Cycle 4 — 启动闪屏、主题一致性、图片灯箱与书架闭环 (`src/styles/themes.css`, `src/reader/reader.css`, `src/reader/reader-ui.js`, `src/reader/reader.js`, `src/reader/image-viewer.js`, `src/home/home.css`, `src/home/home.js`, `src/popup/popup.js`)**：
+  - 为 `themes.css` 各主题声明 `color-scheme` 并补齐 `.settings-select option` 配色；自定义主题顶/底栏以 `color-mix` 融色；滑块阴影跟随 `--text-accent`；顶栏标题自适应 `min(480px, 38vw)`；竖排/RTL 书籍同步翻转左右悬浮翻页按钮与横向滚轮方向；`?bookId=` 启动同步隐藏欢迎页消除闪屏。
+  - 图片灯箱为透明图表/公式提供浅色底托防黑底黑字，并在 `_stopDragging` 安全清理 `_suppressNextClick` 防止拖出窗外后需二次点击关闭。
+  - 修复 `home.css` 三处未定义 CSS 变量（`--panel-bg`/`--hover-bg`/`--accent-color`）与多行笔记换行折叠；修复 `home.js` 合并 `shelf`+`cover` 广播丢封面更新；将淘汰徽章移至左上角并适配列表视图防重叠裁切；Popup 点击已淘汰书携带 `?evictedBook=` 跳转并弹出引导提示。
+
 ## [3.9.1] - 2026-12-28
 
 ### Fixed — 小节装饰图/行内 SVG 尺寸保真、Kindle KF8 媒体查询兼容与排版基准层打磨

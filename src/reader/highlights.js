@@ -16,6 +16,7 @@
   let _currentSelection = null;
   let _activeHighlightId = null;
   let _pendingSelection = null;
+  let _lastAnchorRect = null;
   let _boundDocument = null;
   let _isMouseDownBound = false;
   let _contextSeq = 0;
@@ -256,6 +257,7 @@
     _currentSelection = sel;
     _pendingSelection = sel;
     _activeHighlightId = null;
+    _lastAnchorRect = sel.rect;
     colorBtns.forEach((b) => b.classList.remove('active'));
     btnClearHl?.classList.add('is-hidden');
     _positionToolbarForRect(sel.rect, false);
@@ -269,12 +271,17 @@
 
     _activeHighlightId = id;
     _currentSelection = null;
+    _lastAnchorRect = payload.rect;
     colorBtns.forEach((b) => b.classList.toggle('active', b.dataset.color === hl.color));
     btnClearHl?.classList.remove('is-hidden');
 
-    const anchorRect = _positionToolbarForRect(payload.rect, true);
+    _positionToolbarForRect(payload.rect, true);
     if (hl.note) {
-      showNotePopup(hl, anchorRect);
+      showNotePopup(hl, {
+        top: payload.rect.top,
+        bottom: payload.rect.bottom,
+        left: payload.rect.left + (payload.rect.width || 0) / 2
+      });
     }
   }
 
@@ -412,12 +419,17 @@
     const targetId = _activeHighlightId || _currentSelection?.anchor;
     if (!targetId) return;
     const hl = highlights.find((h) => h.id === targetId);
-    const tbRect = toolbar.getBoundingClientRect();
-    showNotePopup(hl || { note: '' }, {
-      top: tbRect.top,
-      bottom: tbRect.bottom,
-      left: tbRect.left + tbRect.width / 2
-    });
+    const anchor = _lastAnchorRect
+      ? {
+        top: _lastAnchorRect.top,
+        bottom: _lastAnchorRect.bottom,
+        left: _lastAnchorRect.left + (_lastAnchorRect.width || 0) / 2
+      }
+      : (() => {
+        const tbRect = toolbar.getBoundingClientRect();
+        return { top: tbRect.top, bottom: tbRect.bottom, left: tbRect.left + tbRect.width / 2 };
+      })();
+    showNotePopup(hl || { note: '' }, anchor);
   }
 
   async function handleSaveNote() {
@@ -484,6 +496,7 @@
     closeNotePopup();
     _pendingSelection = null;
     _activeHighlightId = null;
+    _lastAnchorRect = null;
   }
 
   function _persistRepairedHighlights(bookId, repairs) {

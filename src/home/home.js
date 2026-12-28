@@ -43,6 +43,12 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   setTheme(currentTheme);
   setView(currentView);
+  const evictedNoticeTitle = (typeof window !== 'undefined' && window.location && typeof URLSearchParams === 'function')
+    ? new URLSearchParams(window.location.search || '').get('evictedBook')
+    : '';
+  if (evictedNoticeTitle) {
+    Utils.showToast(`《${evictedNoticeTitle}》本地缓存已自动清理，请点击“导入书籍”或拖拽原 EPUB 重新导入即可恢复进度与笔记。`, 'info', 6000);
+  }
 
   function setTheme(theme) {
     document.documentElement.setAttribute('data-theme', theme);
@@ -930,7 +936,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         await refreshSingleBookCard(bid);
       }
       for (const bid of coverCardIds) {
-        if (shelfCardIds.includes(bid)) continue;
         const card = _findCardByBookId(bid);
         if (card) {
           delete card.dataset.coverLoaded;

@@ -649,28 +649,52 @@ const Utils = {
     return normItem === normCur || normCur.endsWith('/' + normItem) || normItem.endsWith('/' + normCur);
   },
 
-  findTocItem(toc, currentHref) {
+  findTocItem(toc, currentHref, spine = null) {
     if (!Array.isArray(toc) || !currentHref) return null;
-    const curStr = String(currentHref);
-    const hashIdx = curStr.indexOf('#');
-    const curFrag = hashIdx >= 0 ? curStr.slice(hashIdx + 1) : '';
-    let baseMatch = null;
-    const walk = (items) => {
-      for (const item of (items || [])) {
-        if (item && item.href && Utils.isTocHrefMatch(item.href, curStr)) {
-          const itemHash = String(item.href).indexOf('#');
-          const itemFrag = itemHash >= 0 ? String(item.href).slice(itemHash + 1) : '';
-          if (curFrag && itemFrag === curFrag) return item;
-          if (!baseMatch) baseMatch = item;
+    const findExact = (hrefStr) => {
+      const curStr = String(hrefStr || '');
+      const hashIdx = curStr.indexOf('#');
+      const curFrag = hashIdx >= 0 ? curStr.slice(hashIdx + 1) : '';
+      let baseMatch = null;
+      const walk = (items) => {
+        for (const item of (items || [])) {
+          if (item && item.href && Utils.isTocHrefMatch(item.href, curStr)) {
+            const itemHash = String(item.href).indexOf('#');
+            const itemFrag = itemHash >= 0 ? String(item.href).slice(itemHash + 1) : '';
+            if (curFrag && itemFrag === curFrag) return item;
+            if (!baseMatch) baseMatch = item;
+          }
+          if (item && Array.isArray(item.subitems) && item.subitems.length > 0) {
+            const found = walk(item.subitems);
+            if (found) return found;
+          }
         }
-        if (item && Array.isArray(item.subitems) && item.subitems.length > 0) {
-          const found = walk(item.subitems);
-          if (found) return found;
-        }
-      }
-      return null;
+        return null;
+      };
+      return walk(toc) || baseMatch;
     };
-    return walk(toc) || baseMatch;
+
+    const direct = findExact(currentHref);
+    if (direct || !Array.isArray(spine) || spine.length === 0) return direct;
+
+    const normCur = Utils.normalizePath(currentHref);
+    if (!normCur) return null;
+    let curIdx = -1;
+    for (let i = 0; i < spine.length; i++) {
+      const spHref = spine[i]?.zipPath || spine[i]?.href || '';
+      if (spHref && Utils.isTocHrefMatch(spHref, normCur)) {
+        curIdx = i;
+        break;
+      }
+    }
+    if (curIdx <= 0) return null;
+    for (let i = curIdx - 1; i >= 0; i--) {
+      const prevHref = spine[i]?.zipPath || spine[i]?.href || '';
+      if (!prevHref) continue;
+      const hit = findExact(prevHref);
+      if (hit) return hit;
+    }
+    return null;
   },
 
   getTocItemLabel(item) {

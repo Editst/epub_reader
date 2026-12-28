@@ -480,7 +480,8 @@
         const nr = doc.createRange();
         nr.selectNodeContents(node);
         const nRect = nr.getBoundingClientRect();
-        return nRect ? classifyRect(nRect) : null;
+        if (!nRect || (nRect.width === 0 && nRect.height === 0)) return null;
+        return classifyRect(nRect);
       } catch (err) {
         console.warn('[EpubAnchor] node rect probe failed:', err);
         return null;

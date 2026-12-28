@@ -770,6 +770,10 @@
     function cancelPendingLoad() {
       openSessionSeq++;
       _bumpLifecycle();
+      if (isMounted) {
+        _visBoundSignal = null;
+        _bindVisibilityReconcile();
+      }
     }
 
     async function loadFileByBookId(bookId, options = {}) {
@@ -1218,6 +1222,19 @@
       _clearActiveBookState();
     }
 
+    function scrollByStep(deltaPx) {
+      if (!state.renderer || !state.isBookLoaded || typeof state.renderer.scrollByStep !== 'function') return Promise.resolve(false);
+      return Promise.resolve(state.renderer.scrollByStep(deltaPx)).catch((err) => {
+        console.warn('[Runtime] scrollByStep failed:', err);
+        return false;
+      });
+    }
+
+    function scrollToEdge(edge) {
+      if (!state.renderer || !state.isBookLoaded || typeof state.renderer.scrollToEdge !== 'function') return false;
+      return state.renderer.scrollToEdge(edge);
+    }
+
     return {
       mount,
       unmount,
@@ -1230,6 +1247,8 @@
       navigateTo,
       next,
       prev,
+      scrollByStep,
+      scrollToEdge,
       goBack,
       goForward,
       getHistoryState,

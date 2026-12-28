@@ -209,7 +209,7 @@ html:not(.home-preload) body {
 }
 
 .book-card {
-  background: var(--panel-bg);
+  background: var(--bg-sidebar);
   border-radius: 16px;
   overflow: hidden;
   box-shadow: var(--card-shadow);
@@ -436,7 +436,7 @@ html:not(.home-preload) body {
 }
 
 .annotation-item {
-  background: var(--panel-bg);
+  background: var(--bg-sidebar);
   border: 1px solid var(--border-color);
   border-radius: 12px;
   padding: 20px;
@@ -465,16 +465,18 @@ html:not(.home-preload) body {
   color: var(--text-primary);
   margin-bottom: 12px;
   padding-left: 14px;
-  border-left: 4px solid var(--accent-color);
+  border-left: 4px solid var(--text-accent);
 }
 
 .annotation-note {
   font-size: 14px;
   color: var(--text-secondary);
-  background: var(--hover-bg);
+  background: var(--btn-hover-bg);
   padding: 12px 16px;
   border-radius: 8px;
   margin-bottom: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .annotation-meta {
@@ -526,7 +528,7 @@ html:not(.home-preload) body {
 .annotation-filters {
   display: flex;
   gap: 8px;
-  background: var(--hover-bg);
+  background: var(--btn-hover-bg);
   padding: 4px;
   border-radius: 10px;
 }
@@ -548,8 +550,8 @@ html:not(.home-preload) body {
 }
 
 .filter-btn.active {
-  background: var(--panel-bg);
-  color: var(--accent-color);
+  background: var(--bg-sidebar);
+  color: var(--text-accent);
   box-shadow: 0 2px 4px rgba(0,0,0,0.05);
 }
 
@@ -647,7 +649,7 @@ html:not(.home-preload) body {
 .book-badge.evicted-badge {
   position: absolute;
   top: 8px;
-  right: 8px;
+  left: 8px;
   background: rgba(185, 28, 28, 0.94);
   color: #ffffff;
   font-size: 11px;
@@ -656,6 +658,13 @@ html:not(.home-preload) body {
   border-radius: 4px;
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
   z-index: 2;
+}
+
+.books-grid.list-view .book-badge.evicted-badge {
+  top: 4px;
+  left: 4px;
+  font-size: 9px;
+  padding: 1px 4px;
 }
 
 @media (max-width: 760px) {

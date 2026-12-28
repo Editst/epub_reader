@@ -17,11 +17,25 @@
     'transparent': 'hl-note'
   });
   const TWO_COLUMN_MIN_WIDTH = 900;
-  const TWO_COLUMN_MAX_COL_WIDTH = 680;
+  const TWO_COLUMN_WIDTH_MAX_PX = Object.freeze({ narrow: 460, medium: 560, wide: 660 });
   const READING_WIDTH_MAX_PX = Object.freeze({ narrow: 640, medium: 760, wide: 920 });
   const COLUMN_GAP_PX = 48;
+  const TWO_COLUMN_GAP_PX = 64;
   const STAGE_PADDING_X = 40;
   const STAGE_PADDING_Y = 24;
+  const FONT_STACK_MAP = Object.freeze({
+    '': "Georgia, 'Noto Serif SC', 'Source Han Serif CN', 'Songti SC', 'STSong', 'PingFang SC', 'Microsoft YaHei', serif",
+    "'Noto Serif SC', 'Source Han Serif CN', serif": "Georgia, 'Noto Serif SC', 'Source Han Serif CN', 'Songti SC', 'STSong', 'SimSun', serif",
+    "'Noto Sans SC', 'Source Han Sans CN', sans-serif": "'Inter', 'Segoe UI', 'Noto Sans SC', 'Source Han Sans CN', 'PingFang SC', 'Microsoft YaHei', sans-serif",
+    "'LXGW WenKai', '楷体', KaiTi, serif": "Georgia, 'LXGW WenKai', 'Kaiti SC', 'STKaiti', '楷体', 'KaiTi', serif",
+    serif: "Georgia, 'Songti SC', 'STSong', serif",
+    'sans-serif': "system-ui, 'PingFang SC', 'Microsoft YaHei', sans-serif"
+  });
+
+  function _resolveFontStack(rawFont) {
+    const key = String(rawFont || '').trim();
+    return FONT_STACK_MAP[key] || key || FONT_STACK_MAP[''];
+  }
   const SCROLL_PREFETCH_THRESHOLD_PX = 360;
   const MAX_SCROLLED_CHAPTERS = 3;
   const RELOCATED_DEBOUNCE_MS = 90;
@@ -102,10 +116,10 @@
   function _isDarkBackground(hex) {
     const s = String(hex || '').trim().replace(/^#/, '');
     if (!/^[0-9a-f]{6}$/i.test(s)) return false;
-    const r = Number.parseInt(s.slice(0, 2), 16);
-    const g = Number.parseInt(s.slice(2, 4), 16);
-    const b = Number.parseInt(s.slice(4, 6), 16);
-    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 < 0.25;
+    const [r, g, b] = [0, 2, 4]
+      .map((idx) => Number.parseInt(s.slice(idx, idx + 2), 16) / 255)
+      .map((v) => (v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)));
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) < 0.25;
   }
 
   const CSS_UNIT_DIM_ATTR_RE = /^\d+(?:\.\d+)?(?:em|rem|ex|ch|pt|pc|cm|mm|in)$/i;
@@ -248,23 +262,42 @@
     const urlTasks = [];
     const usedBlobUrls = new Set();
 
+    const _NON_SCREEN_MEDIA_RE = /^(?:print|speech|braille|embossed|tty|projection|aural|handheld|amzn-mobi)$/i;
+    const _normalizeMediaAttr = (rawMedia) => {
+      const m = String(rawMedia || '').trim();
+      if (!m) return '';
+      if (_NON_SCREEN_MEDIA_RE.test(m)) return null;
+      const norm = m.replace(/\bamzn-kf8\b/gi, 'all');
+      if (/^(?:all|screen|only\s+screen|only\s+all)$/i.test(norm)) return '';
+      return norm;
+    };
+
     const cssUrls = [];
     for (const link of Array.from(srcDoc.querySelectorAll('link'))) {
-      const rel = String(link.getAttribute('rel') || '').toLowerCase();
+      const relRaw = String(link.getAttribute('rel') || '').toLowerCase().trim();
+      const relTokens = relRaw ? relRaw.split(/\s+/) : [];
       const href = link.getAttribute('href');
+      const isAlternate = relTokens.includes('alternate');
+      const isStylesheet = relTokens.includes('stylesheet') || (!relRaw && Boolean(href && /\.css(?:$|[?#])/i.test(href)));
+      const mediaCond = _normalizeMediaAttr(link.getAttribute('media'));
       if (
         href &&
-        (rel === 'stylesheet' || /\.css(?:$|[?#])/i.test(href)) &&
+        isStylesheet &&
+        !isAlternate &&
+        mediaCond !== null &&
         !_isRemoteUrl(href) &&
         !/^(data:|blob:)/i.test(href)
       ) {
-        cssUrls.push(book.resolveHref(chapterZipPath, href).zipPath);
+        cssUrls.push({ zipPath: book.resolveHref(chapterZipPath, href).zipPath, media: mediaCond });
       }
       link.remove();
     }
     const inlineStyles = [];
     for (const st of Array.from(srcDoc.querySelectorAll('style'))) {
-      if (st.textContent) inlineStyles.push(st.textContent);
+      const mediaCond = _normalizeMediaAttr(st.getAttribute('media'));
+      if (st.textContent && mediaCond !== null) {
+        inlineStyles.push(mediaCond ? `@media ${mediaCond} {\n${st.textContent}\n}` : st.textContent);
+      }
       st.remove();
     }
 
@@ -357,6 +390,7 @@
       let currentPage = 1;
       let totalPages = 1;
       let columnStepPx = 800;
+      let activeColumnGapPx = COLUMN_GAP_PX;
       let columnsPerView = 1;
       let chapterIndices = new Map(); // spineIndex -> { sectionEl, textIndex }
       let activeHighlights = [];
@@ -421,16 +455,21 @@
         const innerWidth = Math.max(240, vw - STAGE_PADDING_X * 2);
         const innerHeight = Math.max(180, vh - STAGE_PADDING_Y * 2);
         const maxReadingPx = READING_WIDTH_MAX_PX[typography.readingWidth] || READING_WIDTH_MAX_PX.medium;
+        const maxTwoColPx = TWO_COLUMN_WIDTH_MAX_PX[typography.readingWidth] || TWO_COLUMN_WIDTH_MAX_PX.medium;
+        activeColumnGapPx = columnsPerView === 2 ? TWO_COLUMN_GAP_PX : COLUMN_GAP_PX;
         const colWidth = columnsPerView === 2
-          ? Math.min(TWO_COLUMN_MAX_COL_WIDTH, Math.floor((innerWidth - COLUMN_GAP_PX) / 2))
+          ? Math.min(maxTwoColPx, Math.floor((innerWidth - activeColumnGapPx) / 2))
           : ((!isFixed && !isVertical) ? Math.min(maxReadingPx, innerWidth) : innerWidth);
-        const stageContentWidth = columnsPerView === 2 ? (colWidth * 2 + COLUMN_GAP_PX) : colWidth;
-        columnStepPx = columnsPerView === 2 ? (colWidth * 2 + COLUMN_GAP_PX * 2) : (colWidth + COLUMN_GAP_PX);
+        const stageContentWidth = columnsPerView === 2 ? (colWidth * 2 + activeColumnGapPx) : colWidth;
+        columnStepPx = columnsPerView === 2 ? (colWidth * 2 + activeColumnGapPx * 2) : (colWidth + activeColumnGapPx);
 
         const bodyPadCss = isPaginated && !isFixed
           ? `padding: ${STAGE_PADDING_Y}px ${STAGE_PADDING_X}px; box-sizing: border-box;`
           : 'padding: 0;';
 
+        const twoColRuleCss = columnsPerView === 2
+          ? 'column-rule:1px solid color-mix(in srgb, var(--r-color) 8%, transparent);'
+          : '';
         const stageLayoutCss = isPaginated
           ? (isFixed
             ? `display:flex;align-items:center;justify-content:center;overflow:hidden;width:100%;height:100%;padding:0;`
@@ -438,7 +477,7 @@
               ? `width:${innerWidth}px;height:${innerHeight}px;margin:0 auto;box-sizing:border-box;padding:0;overflow:hidden;` +
                 `column-width:${innerHeight}px;column-gap:${COLUMN_GAP_PX}px;column-fill:auto;`
               : `width:${stageContentWidth}px;margin:0 auto;height:100%;box-sizing:border-box;padding:0;` +
-                `overflow:hidden;column-width:${colWidth}px;column-gap:${COLUMN_GAP_PX}px;column-fill:auto;`))
+                `overflow:hidden;column-width:${colWidth}px;column-gap:${activeColumnGapPx}px;column-fill:auto;${twoColRuleCss}`))
           : `width:100%;height:100%;box-sizing:border-box;padding:${STAGE_PADDING_Y}px ${STAGE_PADDING_X}px;` +
             `overflow-x:${isVertical ? 'auto' : 'hidden'};overflow-y:${isVertical ? 'hidden' : 'auto'};overflow-anchor:none;`;
 
@@ -449,37 +488,52 @@
         const reflowMediaCss = isFixed
           ? ''
           : `@layer reader-defaults { img, svg, video { max-inline-size: 100%; max-block-size: ${innerBlockMax}px; object-fit: contain; break-inside: avoid; } img[data-epub-intrinsic-dims] { inline-size: auto; block-size: auto; } img[width][height]:not([data-epub-intrinsic-dims]):not([width$="%"]):not([height$="%"]), svg[width][height][viewBox]:not([width$="%"]):not([height$="%"]) { block-size: auto; } img[data-epub-attr-w] { width: var(--epub-attr-w); } img[data-epub-attr-h] { height: var(--epub-attr-h); } }\n          img, svg, video { max-width: 100%; max-height: ${innerHeight}px; break-inside: avoid; }`;
+        const chapterRootGuardCss = isFixed
+          ? ''
+          : 'block-size: auto; max-block-size: none; overflow: visible;';
         return `
           @layer reader-defaults, epub-author;
           html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
           body { margin: 0; ${bodyPadCss} width: 100%; height: 100%; overflow: hidden; }
-          #epub-stage { ${stageLayoutCss} ${isVertical ? 'writing-mode: vertical-rl;' : ''} }
-          .epub-chapter { margin-block-end: ${isPaginated ? '0' : '48px'}; ${scrolledWidthCss} }
+          #epub-stage { ${stageLayoutCss} ${isVertical ? 'writing-mode: vertical-rl;' : ''} scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--r-color) 22%, transparent) transparent; }
+          #epub-stage::-webkit-scrollbar { width: 6px; height: 6px; }
+          #epub-stage::-webkit-scrollbar-track { background: transparent; }
+          #epub-stage::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--r-color) 22%, transparent); border-radius: 3px; }
+          #epub-stage::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--r-color) 38%, transparent); }
+          .epub-chapter { margin-block-end: ${isPaginated ? '0' : '48px'}; ${scrolledWidthCss} ${chapterRootGuardCss} }
           #epub-stage.has-odd-tail::after { content: ''; display: block; break-before: column; height: 1px; width: 1px; visibility: hidden; }
           #epub-stage.is-positioning { visibility: hidden; }
           ${reflowMediaCss}
           a.__epub-fn-ref, a[role="doc-noteref"], a[epub\\:type~="noteref"] { cursor: pointer; text-decoration: none; border-bottom: 1px dotted currentColor; }
-          ::highlight(hl-yellow) { background-color: rgba(255, 235, 59, 0.45); }
-          ::highlight(hl-green) { background-color: rgba(165, 214, 167, 0.45); }
-          ::highlight(hl-blue) { background-color: rgba(144, 202, 249, 0.45); }
-          ::highlight(hl-red) { background-color: rgba(239, 154, 154, 0.45); }
-          ::highlight(hl-note) { text-decoration: underline wavy #64748b 2px; background-color: rgba(148, 163, 184, 0.14); }
+          a.__epub-fn-ref:has(> img), a[role="doc-noteref"]:has(> img), a[epub\\:type~="noteref"]:has(> img) { border-bottom: none; }
+          ::highlight(hl-yellow) { background-color: var(--r-hl-yellow, rgba(255, 235, 59, 0.45)); }
+          ::highlight(hl-green) { background-color: var(--r-hl-green, rgba(165, 214, 167, 0.45)); }
+          ::highlight(hl-blue) { background-color: var(--r-hl-blue, rgba(144, 202, 249, 0.45)); }
+          ::highlight(hl-red) { background-color: var(--r-hl-red, rgba(239, 154, 154, 0.45)); }
+          ::highlight(hl-note) { text-decoration: underline wavy var(--r-hl-note-line, #64748b) 2px; background-color: var(--r-hl-note-bg, rgba(148, 163, 184, 0.14)); }
           ::highlight(search-hit) { background-color: rgba(255, 193, 7, 0.85); color: #111827; }
         `;
       }
 
-      function _buildUserCss(isFixed, indentEnabled = true, themeName = 'light') {
+      function _buildUserCss(isFixed, indentEnabled = true, themeName = 'light', hasCustomFont = false, isDarkBg = false) {
         if (isFixed) {
           return `html, body { background-color: var(--r-bg); color: var(--r-color); }`;
         }
         const isLightTheme = !themeName || themeName === 'light';
-        // 分级控制：字号仅设于 html,body 使作者标题/小字按比例缩放；paragraphIndent=true 入 reader-defaults 尊重扉页居中，false 时强行清零压制 Calibre
+        // 分级控制：字号设于 html,body,.epub-chapter 防止作者 body{font-size:12pt} 锁死滑块同时保持标题/小字按比例缩放；
+        // paragraphIndent=true 入 reader-defaults 尊重扉页/列表/单元格居中，false 时强行清零压制 Calibre
         const indentCss = indentEnabled
-          ? `@layer reader-defaults { p { text-indent: 2em; margin-block-end: 0.5em; } p[align="center"], p[align="right"], p[style*="text-align: center"], p[style*="text-align:center"], figcaption, figcaption p { text-indent: 0; } }`
-          : `@layer reader-defaults { p { margin-block-end: 0.5em; } }\n          p { text-indent: 0; }`;
+          ? `@layer reader-defaults { p { text-indent: 2em; margin-block: 0 0.6em; } p[align="center"], p[align="right"], p[style*="text-align: center"], p[style*="text-align:center"], [align="center"] p, [style*="text-align: center"] p, [style*="text-align:center"] p, li p, td p, th p, figcaption, figcaption p { text-indent: 0; } }`
+          : `@layer reader-defaults { p { margin-block: 0 0.6em; } }\n          p { text-indent: 0; }`;
         const semanticBgCss = isLightTheme
           ? `@layer reader-defaults { td, th, blockquote, aside, pre, code { background-color: transparent; } }\n          body, p, div, span, li, dd, dt, section, article, figcaption, kbd, samp, table, tr { color: var(--r-color); background-color: transparent; }\n          td, th, blockquote, aside, pre, code { color: var(--r-color); }`
-          : `body, p, div, span, li, td, th, dd, dt, blockquote, section, article, aside, figcaption, pre, code, kbd, samp, table, tr { color: var(--r-color); background-color: transparent; }\n          .epub-chapter [style*="color"] { color: var(--r-color) !important; }\n          .epub-chapter [style*="background"] { background-color: transparent !important; }`;
+          : `body, p, div, span, li, ul, ol, dd, dt, blockquote, section, article, aside, figure, figcaption, caption, header, footer, table, thead, tbody, tr, td, th, strong, em, b, i, small, sub, sup, ruby, rt, pre, code, kbd, samp, h1, h2, h3, h4, h5, h6 { color: var(--r-color); background-color: transparent; }\n          .epub-chapter [style*="color" i]:not(a) { color: var(--r-color) !important; }\n          .epub-chapter [style*="background" i] { background-color: transparent !important; }`;
+        const fontOverrideCss = hasCustomFont
+          ? `html, body, p, div, li, blockquote, dd, dt, h1, h2, h3, h4, h5, h6 { font-family: var(--r-font-family); }`
+          : `@layer reader-defaults { html, body { font-family: var(--r-font-family); } }`;
+        const darkImgDimCss = isDarkBg
+          ? `@layer reader-defaults { img { filter: brightness(0.88); transition: filter 0.15s ease; } img:hover { filter: brightness(1); } }`
+          : '';
         return `
           html, body {
             color-scheme: var(--r-color-scheme);
@@ -487,12 +541,17 @@
             color: var(--r-color);
             font-size: var(--r-font-size);
             line-height: var(--r-line-height);
-            font-family: var(--r-font-family);
             -webkit-font-smoothing: antialiased;
           }
+          .epub-chapter {
+            font-size: var(--r-font-size);
+          }
+          ::selection {
+            background-color: color-mix(in srgb, var(--r-accent) 26%, transparent);
+          }
           ${semanticBgCss}
+          ${fontOverrideCss}
           pre, code, kbd, samp {
-            background-color: var(--r-code-bg);
             max-width: 100%;
             max-inline-size: 100%;
             box-sizing: border-box;
@@ -508,13 +567,17 @@
           }
           body, p, div, li, blockquote, dd, dt {
             line-height: var(--r-line-height);
-            font-family: var(--r-font-family);
           }
           @layer reader-defaults {
             body, p, div, li, blockquote, dd, dt {
               line-break: strict;
               hanging-punctuation: allow-end;
               overflow-wrap: break-word;
+              text-autospace: normal;
+            }
+            p:not([align]) {
+              text-align: justify;
+              hyphens: auto;
             }
             .epub-chapter div, .epub-chapter p, .epub-chapter h1, .epub-chapter h2, .epub-chapter h3, .epub-chapter h4, .epub-chapter h5, .epub-chapter h6, .epub-chapter figure, .epub-chapter blockquote, .epub-chapter section, .epub-chapter article, .epub-chapter aside, .epub-chapter pre, .epub-chapter table, .epub-chapter td, .epub-chapter th {
               box-sizing: border-box;
@@ -523,8 +586,47 @@
               line-height: 1.35;
               break-after: avoid;
             }
+            pre, code, kbd, samp {
+              background-color: var(--r-code-bg);
+            }
             pre {
               line-height: 1.45;
+              padding: 0.75em 1em;
+              border-radius: 6px;
+            }
+            code {
+              padding: 0.1em 0.3em;
+              border-radius: 3px;
+            }
+            pre code {
+              padding: 0;
+              background-color: transparent;
+            }
+            table {
+              border-collapse: collapse;
+              margin-block: 1em;
+            }
+            td, th {
+              padding: 0.35em 0.55em;
+              overflow-wrap: anywhere;
+            }
+            blockquote {
+              margin-block: 0.9em;
+              margin-inline: 1.2em;
+              padding-inline-start: 0.9em;
+              border-inline-start: 3px solid color-mix(in srgb, var(--r-color) 20%, transparent);
+            }
+            sup, sub {
+              line-height: 0;
+              font-size: 0.75em;
+            }
+            a {
+              text-underline-offset: 0.18em;
+              text-decoration-thickness: 1px;
+            }
+            a:has(> img) {
+              border-bottom: none;
+              text-decoration: none;
             }
             figcaption {
               break-before: avoid;
@@ -540,9 +642,9 @@
               fill: currentColor;
             }
           }
+          ${darkImgDimCss}
           h1, h2, h3, h4, h5, h6 {
             color: var(--r-color);
-            font-family: var(--r-font-family);
           }
           ${indentCss}
           svg { color: var(--r-color); }
@@ -553,16 +655,23 @@
       function _syncUserCssVars() {
         const rootStyle = doc?.documentElement?.style;
         if (!rootStyle || typeof rootStyle.setProperty !== 'function') return;
-        const font = typography.fontFamily || "'Noto Serif SC', 'Source Han Serif CN', 'SimSun', serif";
+        const font = _resolveFontStack(typography.fontFamily);
         const isDark = _isDarkBackground(themeVars.bg);
+        const isGreenTheme = themeVars.theme === 'green';
         rootStyle.setProperty('--r-bg', themeVars.bg || '#ffffff');
         rootStyle.setProperty('--r-color', themeVars.color || '#222222');
         rootStyle.setProperty('--r-accent', themeVars.accent || '#c82342');
         rootStyle.setProperty('--r-font-size', `${typography.fontSize}px`);
         rootStyle.setProperty('--r-line-height', String(typography.lineHeight));
         rootStyle.setProperty('--r-font-family', font);
-        rootStyle.setProperty('--r-code-bg', isDark ? 'rgba(255, 255, 255, 0.06)' : 'transparent');
+        rootStyle.setProperty('--r-code-bg', isDark ? 'rgba(255, 255, 255, 0.06)' : 'color-mix(in srgb, var(--r-color) 5%, transparent)');
         rootStyle.setProperty('--r-color-scheme', isDark ? 'dark' : 'light');
+        rootStyle.setProperty('--r-hl-yellow', isDark ? 'rgba(250, 204, 21, 0.24)' : 'rgba(255, 235, 59, 0.45)');
+        rootStyle.setProperty('--r-hl-green', isDark ? 'rgba(74, 222, 128, 0.22)' : (isGreenTheme ? 'rgba(46, 139, 87, 0.34)' : 'rgba(165, 214, 167, 0.45)'));
+        rootStyle.setProperty('--r-hl-blue', isDark ? 'rgba(96, 165, 250, 0.25)' : 'rgba(144, 202, 249, 0.45)');
+        rootStyle.setProperty('--r-hl-red', isDark ? 'rgba(248, 113, 113, 0.25)' : 'rgba(239, 154, 154, 0.45)');
+        rootStyle.setProperty('--r-hl-note-line', isDark ? '#94a3b8' : '#64748b');
+        rootStyle.setProperty('--r-hl-note-bg', isDark ? 'rgba(148, 163, 184, 0.18)' : 'rgba(148, 163, 184, 0.14)');
       }
 
       function _refreshBaseAndUserSheets() {
@@ -574,10 +683,12 @@
         }
         const isFixed = book?.metadata?.layout === 'pre-paginated';
         const indentEnabled = typography.paragraphIndent !== false;
-        const themeName = themeVars.theme || (_isDarkBackground(themeVars.bg) ? 'dark' : 'light');
-        const nextUserKey = `${isFixed}:${indentEnabled}:${themeName}`;
+        const isDarkBg = _isDarkBackground(themeVars.bg);
+        const themeName = themeVars.theme || (isDarkBg ? 'dark' : 'light');
+        const hasCustomFont = Boolean(String(typography.fontFamily || '').trim());
+        const nextUserKey = `${isFixed}:${indentEnabled}:${themeName}:${hasCustomFont}:${isDarkBg}`;
         if (lastUserSheetKey !== nextUserKey) {
-          userSheet.replaceSync(_buildUserCss(isFixed, indentEnabled, themeName));
+          userSheet.replaceSync(_buildUserCss(isFixed, indentEnabled, themeName, hasCustomFont, isDarkBg));
           lastUserSheetKey = nextUserKey;
         }
         _syncUserCssVars();
@@ -708,14 +819,14 @@
         }
         const colStride = Math.max(1, ax.step / columnsPerView);
         const contentScrollWidth = Math.max(0, stage.scrollWidth || 0);
-        let rawTotalCols = Math.max(1, Math.round((contentScrollWidth + COLUMN_GAP_PX) / colStride));
+        let rawTotalCols = Math.max(1, Math.round((contentScrollWidth + activeColumnGapPx) / colStride));
         const needsOddTail = columnsPerView === 2 && rawTotalCols % 2 === 1;
         if (needsOddTail) {
           if (!deferTailWrite) stage.classList?.add?.('has-odd-tail');
           rawTotalCols++;
         }
         totalPages = Math.max(1, Math.ceil(rawTotalCols / columnsPerView));
-        currentPage = Math.max(1, Math.min(totalPages, Math.floor(stage.scrollLeft / ax.step) + 1));
+        currentPage = Math.max(1, Math.min(totalPages, Math.floor((stage.scrollLeft + 2) / ax.step) + 1));
         return { needsOddTail };
       }
 
@@ -731,7 +842,7 @@
         const rel = ax.isVertical
           ? Math.max(0, (rect.top - stageRect.top) + stage.scrollTop)
           : Math.max(0, (rect.left - stageRect.left) + stage.scrollLeft);
-        const targetPageIdx = Math.max(0, Math.min(Math.max(0, totalPages - 1), Math.floor(rel / ax.step)));
+        const targetPageIdx = Math.max(0, Math.min(Math.max(0, totalPages - 1), Math.floor((rel + 2) / ax.step)));
         return Math.min(totalPages, targetPageIdx + 1);
       }
 
@@ -878,14 +989,15 @@
             if (bestFrag) href = `${href}#${bestFrag}`;
           }
         }
+        const isScrolledLayout = layout === 'scrolled';
         return {
           anchor: EpubAnchor.encodePoint(activeSpine, offset),
           spineIndex: activeSpine,
           offset,
           href,
           percentage: Math.round(progress * 1000) / 10,
-          page: currentPage,
-          total: totalPages
+          page: isScrolledLayout ? null : currentPage,
+          total: isScrolledLayout ? null : totalPages
         };
       }
 
@@ -915,18 +1027,24 @@
         if (!sectionEl || !vpWidth || !vpHeight) return;
         const cw = Math.max(320, containerEl.clientWidth || 800);
         const ch = Math.max(240, containerEl.clientHeight || 600);
-        const scale = Math.min(cw / vpWidth, ch / vpHeight, 1.5);
+        const availW = layout === 'scrolled' ? Math.max(240, cw - STAGE_PADDING_X * 2) : cw;
+        const scale = Math.min(availW / vpWidth, ch / vpHeight, 1.5);
         sectionEl.style.width = `${vpWidth}px`;
         sectionEl.style.height = `${vpHeight}px`;
+        sectionEl.style.flexShrink = '0';
         if (layout === 'scrolled') {
-          sectionEl.style.transformOrigin = 'top center';
+          const scaledW = vpWidth * scale;
+          const leftOffset = Math.max(0, Math.round((availW - scaledW) / 2));
+          sectionEl.style.transformOrigin = 'top left';
           sectionEl.style.transform = `scale(${scale.toFixed(4)})`;
-          sectionEl.style.marginInline = 'auto';
+          sectionEl.style.marginInline = '';
+          sectionEl.style.marginLeft = `${leftOffset}px`;
           const excessH = Math.round(vpHeight * (1 - scale));
           sectionEl.style.marginBlockEnd = `${Math.max(-vpHeight + 48, 48 - excessH)}px`;
         } else {
           sectionEl.style.transformOrigin = 'center center';
           sectionEl.style.transform = `scale(${scale.toFixed(4)})`;
+          sectionEl.style.marginLeft = '';
           sectionEl.style.marginBlockEnd = '';
         }
       }
@@ -974,21 +1092,34 @@
           }
         };
 
-        for (const cssPath of cssUrls) {
-          sigParts.push(cssPath);
+        const wrapCompiledWithMedia = (part, mediaCond) => {
+          if (!part || !mediaCond) return part;
+          return {
+            namespaces: part.namespaces || [],
+            fontFaces: part.fontFaces || [],
+            keyframes: part.keyframes || [],
+            paginatedBody: part.paginatedBody ? `@media ${mediaCond} {\n${part.paginatedBody}\n}` : '',
+            scopedBody: part.scopedBody ? `@media ${mediaCond} {\n${part.scopedBody}\n}` : ''
+          };
+        };
+
+        for (const cssRef of cssUrls) {
+          const cssPath = typeof cssRef === 'string' ? cssRef : cssRef.zipPath;
+          const mediaCond = typeof cssRef === 'string' ? '' : (cssRef.media || '');
+          sigParts.push(mediaCond ? `${cssPath}@${mediaCond}` : cssPath);
           if (typeof book.getRewrittenCssResult === 'function') {
             const res = await book.getRewrittenCssResult(cssPath);
             if (res?.assetUrls) {
               for (const u of res.assetUrls) usedBlobUrls.add(u);
             }
             if (res?.compiled) {
-              compiledParts.push(res);
+              compiledParts.push(wrapCompiledWithMedia(res, mediaCond));
             } else if (res?.css) {
-              pushRawCss(res.css);
+              pushRawCss(mediaCond ? `@media ${mediaCond} {\n${res.css}\n}` : res.css);
             }
           } else {
             const txt = await book.getRewrittenCss(cssPath);
-            pushRawCss(txt);
+            pushRawCss(mediaCond ? `@media ${mediaCond} {\n${txt}\n}` : txt);
           }
         }
         for (const st of inlineStyles) {
@@ -1536,32 +1667,46 @@
               chapterIndices.delete(tailS);
               scrolledCssMap.delete(tailS);
             }
-            // 先注入新章 @scope CSS 并等待图片解码后再按原首章锚点坐标差补偿，避免删尾章扣减差值引起剧烈跳动
+            // 先注入新章 @scope CSS 并立即同步补偿首轮位移（消除 400ms 闪跳至章首），待图片解码后再按增量微调
             _rebuildScrolledAuthorSheet(scrolledCssMap);
+            const anchorMidRect = (anchorEl && typeof anchorEl.getBoundingClientRect === 'function')
+              ? anchorEl.getBoundingClientRect()
+              : null;
+            const scrollMid = isVert ? stage.scrollLeft : stage.scrollTop;
+            const browserAutoShifted = Math.abs(scrollMid - scrollBefore) > 1;
+            let initialShift = 0;
+            if (anchorBeforeRect && anchorMidRect) {
+              initialShift = isVert
+                ? (anchorBeforeRect.right - anchorMidRect.right)
+                : (anchorMidRect.top - anchorBeforeRect.top);
+            }
+            if (!(initialShift > 0) && !browserAutoShifted) {
+              const deltaSpan = (isVert ? stage.scrollWidth : stage.scrollHeight) - prevSpan;
+              if (deltaSpan > 0) initialShift = deltaSpan;
+              else if (isVert && sectionEl.offsetWidth > 0) initialShift = sectionEl.offsetWidth;
+              else if (!isVert && sectionEl.offsetHeight > 0) initialShift = sectionEl.offsetHeight;
+            }
+            if (initialShift > 0) {
+              if (isVert) stage.scrollLeft -= initialShift;
+              else stage.scrollTop += initialShift;
+            }
+            const anchorAfterSyncRect = (anchorEl && typeof anchorEl.getBoundingClientRect === 'function')
+              ? anchorEl.getBoundingClientRect()
+              : null;
             await _waitForChapterImages(sectionEl, seq);
             if (destroyed || seq !== renderSeq) return false;
             emit('chapter-rendered', { spineIndex: prevS, doc, sectionEl, window: win });
-            const anchorAfterRect = (anchorEl && typeof anchorEl.getBoundingClientRect === 'function')
+            const anchorAfterImgRect = (anchorEl && typeof anchorEl.getBoundingClientRect === 'function')
               ? anchorEl.getBoundingClientRect()
               : null;
-            const scrollAfter = isVert ? stage.scrollLeft : stage.scrollTop;
-            const browserAutoShifted = Math.abs(scrollAfter - scrollBefore) > 1;
-            let shift = 0;
-            if (anchorBeforeRect && anchorAfterRect) {
-              shift = isVert
-                ? (anchorBeforeRect.right - anchorAfterRect.right)
-                : (anchorAfterRect.top - anchorBeforeRect.top);
-            }
-            // 若浏览器原生 Scroll Anchoring 已自动补偿且锚点未漂移，禁止再次叠加高度回退导致双倍跳章
-            if (!(shift > 0) && !browserAutoShifted) {
-              const deltaSpan = (isVert ? stage.scrollWidth : stage.scrollHeight) - prevSpan;
-              if (deltaSpan > 0) shift = deltaSpan;
-              else if (isVert && sectionEl.offsetWidth > 0) shift = sectionEl.offsetWidth;
-              else if (!isVert && sectionEl.offsetHeight > 0) shift = sectionEl.offsetHeight;
-            }
-            if (shift > 0) {
-              if (isVert) stage.scrollLeft -= shift;
-              else stage.scrollTop += shift;
+            if (anchorAfterSyncRect && anchorAfterImgRect) {
+              const imgDelta = isVert
+                ? (anchorAfterSyncRect.right - anchorAfterImgRect.right)
+                : (anchorAfterImgRect.top - anchorAfterSyncRect.top);
+              if (Math.abs(imgDelta) > 0.5) {
+                if (isVert) stage.scrollLeft -= imgDelta;
+                else stage.scrollTop += imgDelta;
+              }
             }
             _pruneChapterAssets();
           }
@@ -1745,6 +1890,7 @@
         }
         doc.addEventListener('selectionchange', checkSelection, sigOpt);
         doc.addEventListener('wheel', (e) => {
+          if (e.ctrlKey || e.metaKey) return;
           if (layout === 'scrolled') {
             if (!stage) return;
             const isVert = _isVerticalMode();
@@ -1761,18 +1907,22 @@
             return;
           }
           e.preventDefault();
-          emit('wheel', { deltaX: e.deltaX, deltaY: e.deltaY });
+          emit('wheel', { deltaX: e.deltaX, deltaY: e.deltaY, deltaMode: e.deltaMode || 0, ctrlKey: false, metaKey: false });
         }, iframeAbort ? { passive: false, signal: iframeAbort.signal } : { passive: false });
       }
 
       function _bindStageScroll() {
+        let lastScrollDist = null;
         const safeExtend = (dir) => {
           _extendScrolledWindow(dir).catch((err) => {
             console.warn(`[EpubRenderer] extend scrolled ${dir} failed:`, err);
           });
         };
         stage.addEventListener('scroll', () => {
-          if (layout !== 'scrolled' || scrollAdjusting) return;
+          if (layout !== 'scrolled' || scrollAdjusting) {
+            lastScrollDist = null;
+            return;
+          }
           if (activeChapterTarget && Date.now() - lastProgrammaticScrollAt > 120) {
             activeChapterTarget.userNavigated = true;
           }
@@ -1782,16 +1932,21 @@
           const hasPrev = loaded.length > 0 && _findNextLinearSpine(loaded[0], -1) >= 0;
           if (_isVerticalMode()) {
             const scrolledDist = Math.abs(stage.scrollLeft);
+            const movingTowardStart = lastScrollDist !== null && scrolledDist < lastScrollDist - 1;
+            lastScrollDist = scrolledDist;
             const maxDist = Math.max(0, stage.scrollWidth - stage.clientWidth);
             if (hasNext && scrolledDist >= maxDist - SCROLL_PREFETCH_THRESHOLD_PX) {
               safeExtend('next');
-            } else if (hasPrev && scrolledDist <= SCROLL_PREFETCH_THRESHOLD_PX) {
+            } else if (hasPrev && movingTowardStart && scrolledDist <= SCROLL_PREFETCH_THRESHOLD_PX) {
               safeExtend('prev');
             }
           } else {
-            if (hasNext && stage.scrollTop + stage.clientHeight >= stage.scrollHeight - SCROLL_PREFETCH_THRESHOLD_PX) {
+            const curTop = stage.scrollTop;
+            const movingUp = lastScrollDist !== null && curTop < lastScrollDist - 1;
+            lastScrollDist = curTop;
+            if (hasNext && curTop + stage.clientHeight >= stage.scrollHeight - SCROLL_PREFETCH_THRESHOLD_PX) {
               safeExtend('next');
-            } else if (hasPrev && stage.scrollTop <= SCROLL_PREFETCH_THRESHOLD_PX) {
+            } else if (hasPrev && movingUp && curTop <= SCROLL_PREFETCH_THRESHOLD_PX) {
               safeExtend('prev');
             }
           }
@@ -1938,6 +2093,7 @@
               stableOffset: 0
             };
             _applyChapterTarget(s, entry.sectionEl, entry.textIndex, offset, fragment, searchSpec, ratio);
+            if (searchSpec) _reapplySearchHighlight();
             _emitRelocated(null, { turnType: 'jump' });
             return true;
           }
@@ -2070,9 +2226,18 @@
         _refreshBaseAndUserSheets();
       }
 
-      function resize() {
+      function resize(preferredAnchor = null) {
         const isPositioning = Boolean(stage?.classList?.contains?.('is-positioning'));
-        const loc = isPositioning ? null : getCurrentLocation();
+        let loc = null;
+        if (!isPositioning && preferredAnchor && typeof preferredAnchor === 'string') {
+          const parsed = EpubAnchor.parse(preferredAnchor);
+          if (parsed && chapterIndices.has(parsed.s)) {
+            loc = { spineIndex: parsed.s, offset: parsed.o };
+          }
+        }
+        if (!isPositioning && !loc) {
+          loc = getCurrentLocation();
+        }
         _refreshBaseAndUserSheets();
         if (book) {
           if (book.metadata?.layout === 'pre-paginated' && stage) {
@@ -2089,6 +2254,42 @@
             _emitRelocated(null, { turnType: 'reflow' });
           }
         }
+      }
+
+      async function scrollByStep(deltaPx) {
+        if (!book || !stage || layout !== 'scrolled') return false;
+        const step = Number(deltaPx) || 0;
+        if (!step) return false;
+        const ax = _getAxis();
+        if (step > 0) {
+          const atEnd = Math.abs(stage[ax.scrollProp]) + stage[ax.clientProp] >= stage[ax.sizeProp] - 8;
+          if (atEnd) await _extendScrolledWindow('next');
+        } else {
+          const atStart = Math.abs(stage[ax.scrollProp]) <= 8;
+          if (atStart) await _extendScrolledWindow('prev');
+        }
+        if (typeof stage.scrollBy === 'function') {
+          stage.scrollBy(ax.isVertical ? { left: -step, behavior: 'auto' } : { top: step, behavior: 'auto' });
+        } else {
+          stage[ax.scrollProp] += ax.isVertical ? -step : step;
+        }
+        _emitRelocated(null, { turnType: 'sequential' });
+        return true;
+      }
+
+      function scrollToEdge(edge) {
+        if (!book || !stage || layout !== 'scrolled') return false;
+        const ax = _getAxis();
+        if (edge === 'start') {
+          stage[ax.scrollProp] = 0;
+        } else if (edge === 'end') {
+          const maxScroll = Math.max(0, stage[ax.sizeProp] - stage[ax.clientProp]);
+          stage[ax.scrollProp] = ax.isVertical ? -maxScroll : maxScroll;
+        } else {
+          return false;
+        }
+        _emitRelocated(null, { turnType: 'jump' });
+        return true;
       }
 
       function setHighlights(list) {
@@ -2186,6 +2387,8 @@
         display,
         next,
         prev,
+        scrollByStep,
+        scrollToEdge,
         setLayout,
         setSpread,
         setTypography,

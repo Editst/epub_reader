@@ -146,6 +146,9 @@
       const bookTitle = title || state.currentFileName;
       if (dom.bookTitleEl) dom.bookTitleEl.textContent = bookTitle;
       document.title = bookTitle + ' - EPUB Reader';
+      const rtl = _isRtlBook();
+      if (dom.btnPrev) dom.btnPrev.title = rtl ? '下一页 (←)' : '上一页 (←)';
+      if (dom.btnNext) dom.btnNext.title = rtl ? '上一页 (→)' : '下一页 (→)';
     }
 
     /**
@@ -341,6 +344,7 @@
       const rootStyle = document.documentElement?.style;
       if (!rootStyle) return;
       const hostKeys = [
+        'color-scheme',
         '--bg-primary', '--bg-secondary', '--bg-toolbar', '--bg-sidebar', '--bg-tooltip',
         '--text-primary', '--text-secondary', '--text-muted', '--text-accent', '--accent-btn-bg',
         '--border-color', '--btn-hover-bg', '--progress-bg', '--toc-active-bg', '--toc-hover-bg',
@@ -349,11 +353,12 @@
       if (theme === 'custom') {
         const t = getActiveThemeColors('custom');
         const isDark = luminance(t.bg) < 0.25;
+        rootStyle.setProperty?.('color-scheme', isDark ? 'dark' : 'light');
         rootStyle.setProperty?.('--reader-bg', t.bg);
         rootStyle.setProperty?.('--reader-text', t.color);
         rootStyle.setProperty?.('--bg-primary', isDark ? '#141414' : '#fafaf9');
         rootStyle.setProperty?.('--bg-secondary', isDark ? '#1f1f1f' : '#f4f4f5');
-        rootStyle.setProperty?.('--bg-toolbar', isDark ? 'rgba(26, 26, 26, 0.92)' : 'rgba(255, 255, 255, 0.92)');
+        rootStyle.setProperty?.('--bg-toolbar', `color-mix(in srgb, ${t.bg} 92%, ${isDark ? '#000000' : '#ffffff'})`);
         rootStyle.setProperty?.('--bg-sidebar', isDark ? '#1a1a1a' : '#ffffff');
         rootStyle.setProperty?.('--bg-tooltip', isDark ? '#262626' : '#ffffff');
         rootStyle.setProperty?.('--text-primary', isDark ? '#e8e6e3' : '#1c1917');
@@ -397,9 +402,14 @@
       if (save) _savePreferencesSafely({ theme: normalizedTheme });
     }
 
+    function _syncReaderFontSizeVar(fontSize) {
+      document.documentElement?.style?.setProperty?.('--reader-font-size', `${fontSize}px`);
+    }
+
     function _applyTypographyToRenderer() {
-      if (!state.renderer || typeof state.renderer.setTypography !== 'function' || !state.isBookLoaded) return;
       const prefs = Utils.normalizePreferences(state.prefs);
+      _syncReaderFontSizeVar(prefs.fontSize);
+      if (!state.renderer || typeof state.renderer.setTypography !== 'function' || !state.isBookLoaded) return;
       state.renderer.setTypography({
         fontSize: prefs.fontSize,
         lineHeight: prefs.lineHeight,
@@ -485,7 +495,9 @@
       closeSettings();
       _hooks.closeToc?.();
       _hooks.closeBookmarks?.();
-      _hooks.closeSearch?.();
+      if (dom.searchPanel?.classList.contains('open')) {
+        _hooks.closeSearch?.();
+      }
       _hooks.closeFloatingPanels?.();
       dom.sidebarOverlay?.classList.remove('visible');
     }
@@ -531,12 +543,12 @@
           e.preventDefault(); closeAllPanels(); break;
         case 'arrowleft': case 'pageup':
           if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+          e.preventDefault(); e.stopImmediatePropagation();
           if (e.repeat) {
             const now = Date.now();
             if (now - _lastRepeatNavAt < 120) return;
             _lastRepeatNavAt = now;
           }
-          e.preventDefault(); e.stopImmediatePropagation();
           if (runtime) {
             if (keyLower === 'arrowleft' && isRtlTurn) runtime.next();
             else runtime.prev();
@@ -544,15 +556,29 @@
           break;
         case 'arrowright': case 'pagedown': case ' ':
           if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+          e.preventDefault(); e.stopImmediatePropagation();
           if (e.repeat) {
             const now = Date.now();
             if (now - _lastRepeatNavAt < 120) return;
             _lastRepeatNavAt = now;
           }
-          e.preventDefault(); e.stopImmediatePropagation();
           if (runtime) {
             if (keyLower === 'arrowright' && isRtlTurn) runtime.prev();
             else runtime.next();
+          }
+          break;
+        case 'arrowdown': case 'arrowup':
+          if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+          if (state.prefs.layout === 'scrolled' && runtime && typeof runtime.scrollByStep === 'function') {
+            e.preventDefault(); e.stopImmediatePropagation();
+            runtime.scrollByStep(keyLower === 'arrowdown' ? 96 : -96);
+          }
+          break;
+        case 'home': case 'end':
+          if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+          if (state.prefs.layout === 'scrolled' && runtime && typeof runtime.scrollToEdge === 'function') {
+            e.preventDefault(); e.stopImmediatePropagation();
+            runtime.scrollToEdge(keyLower === 'home' ? 'start' : 'end');
           }
           break;
         case 't':
@@ -594,7 +620,7 @@
         if (!state.renderer || !state.isBookLoaded) return;
         const loc = state.renderer.getCurrentLocation?.();
         if (!loc || !loc.anchor) return;
-        const tocItem = Utils.findTocItem(state.book?.toc || [], loc.href || '');
+        const tocItem = Utils.findTocItem(state.book?.toc || [], loc.href || '', state.book?.spine);
         const chapterName = tocItem ? Utils.getTocItemLabel(tocItem) : '';
         const progress = Number.isFinite(loc.percentage) ? Math.min(1, Math.max(0, loc.percentage / 100)) : 0;
         await _hooks.toggleBookmark?.(loc.anchor, chapterName, progress, loc.spineIndex);
@@ -612,6 +638,7 @@
      */
     function syncPrefsToControls() {
       state.prefs = Utils.normalizePreferences(state.prefs);
+      _syncReaderFontSizeVar(state.prefs.fontSize);
       if (dom.customBgColor)   dom.customBgColor.value   = state.prefs.customBg;
       if (dom.customTextColor) dom.customTextColor.value = state.prefs.customText;
       if (dom.fontSizeSlider) {
@@ -645,32 +672,84 @@
     // ── Event Binding ─────────────────────────────────────────────────────────
 
     let _lastWheelNavAt = 0;
+    let _lastWheelEventAt = 0;
+    let _lastWheelAbs = 0;
+    let _wheelAccum = 0;
+    let _wheelDir = 0;
     function _handleWheelNav(e) {
       if (!state.isBookLoaded || !state.renderer) return false;
       if (state.prefs.layout === 'scrolled') return false;
+      if (e?.ctrlKey || e?.metaKey) return false;
       e?.preventDefault?.();
       if (!_runtime) return false;
-      const deltaX = Number(e?.deltaX) || 0;
-      const deltaY = Number(e?.deltaY) || 0;
+      const rawDeltaX = Number(e?.deltaX) || 0;
+      const rawDeltaY = Number(e?.deltaY) || 0;
+      const scale = e?.deltaMode === 1 ? 40 : (e?.deltaMode === 2 ? 400 : 1);
+      const deltaX = rawDeltaX * scale;
+      const deltaY = rawDeltaY * scale;
       const absX = Math.abs(deltaX);
       const absY = Math.abs(deltaY);
-      if (Math.max(absX, absY) < 8) return false;
-      const now = Date.now();
-      if (now - _lastWheelNavAt < 180) return false;
-      _lastWheelNavAt = now;
-      const isVert = state.book?.metadata?.writingMode === 'vertical-rl' ||
-        state.book?.writingMode === 'vertical-rl';
+      const primaryAbs = Math.max(absX, absY);
+      if (primaryAbs < 1) return false;
+
+      const isRtlTurn = state.book?.metadata?.writingMode === 'vertical-rl' ||
+        state.book?.metadata?.direction === 'rtl' ||
+        state.book?.writingMode === 'vertical-rl' ||
+        state.book?.direction === 'rtl';
       const forward = absY >= absX
         ? deltaY > 0
-        : (isVert ? deltaX < 0 : deltaX > 0);
+        : (isRtlTurn ? deltaX < 0 : deltaX > 0);
+      const dir = forward ? 1 : -1;
+      const now = Date.now();
+      const gap = now - _lastWheelEventAt;
+      const prevAbs = _lastWheelAbs;
+      _lastWheelEventAt = now;
+      _lastWheelAbs = primaryAbs;
+
+      // 触控板惯性尾波抑制：翻页后 550ms 内持续衰减的同向连续流忽略，新起手势（间隔 > 140ms 或幅值显著反弹）立即放行
+      const inCooldown = (now - _lastWheelNavAt) < 180;
+      const isInertiaTail = dir === _wheelDir &&
+        (now - _lastWheelNavAt) < 550 &&
+        gap < 140 &&
+        primaryAbs <= prevAbs + 2 &&
+        primaryAbs < 80;
+      if (inCooldown || isInertiaTail) {
+        _wheelAccum = 0;
+        return false;
+      }
+
+      if (gap > 160 || dir !== _wheelDir) {
+        _wheelAccum = 0;
+      }
+      _wheelDir = dir;
+      _wheelAccum += primaryAbs;
+      if (_wheelAccum < 24) return false;
+
+      _wheelAccum = 0;
+      _lastWheelNavAt = now;
       if (forward) _runtime.next();
       else _runtime.prev();
       return true;
     }
 
+    function _isRtlBook() {
+      return state.book?.metadata?.writingMode === 'vertical-rl' ||
+        state.book?.metadata?.direction === 'rtl' ||
+        state.book?.writingMode === 'vertical-rl' ||
+        state.book?.direction === 'rtl';
+    }
+
     function bindNavigation() {
-      _listen(dom.btnPrev, 'click', () => _runtime && _runtime.prev());
-      _listen(dom.btnNext, 'click', () => _runtime && _runtime.next());
+      _listen(dom.btnPrev, 'click', () => {
+        if (!_runtime) return;
+        if (_isRtlBook()) _runtime.next();
+        else _runtime.prev();
+      });
+      _listen(dom.btnNext, 'click', () => {
+        if (!_runtime) return;
+        if (_isRtlBook()) _runtime.prev();
+        else _runtime.next();
+      });
       _listen(dom.btnNavBack, 'click', () => _runtime && _runtime.goBack?.());
       _listen(dom.btnNavForward, 'click', () => _runtime && _runtime.goForward?.());
 
@@ -888,11 +967,15 @@
     }
 
     let _resizeBound = false;
+    let _preResizeAnchor = null;
     function bindResize() {
       if (_resizeBound) return;
       _resizeBound = true;
       _listen(window, 'resize', () => {
         if (!state.renderer || !state.isBookLoaded) return;
+        if (!state.isResizing) {
+          _preResizeAnchor = state.currentStableAnchor || null;
+        }
         state.isResizing = true;
         if (!state.resizePromise) {
           state.resizePromise = new Promise((resolve) => {
@@ -902,10 +985,12 @@
         if (_resizeTimer !== null) _clearTimer(_resizeTimer);
         const resizeTimer = _setTimer(() => {
           if (_resizeTimer === resizeTimer) _resizeTimer = null;
+          const anchorToRestore = _preResizeAnchor;
+          _preResizeAnchor = null;
           state.isResizing = false;
           try {
             if (state.renderer && state.isBookLoaded && typeof state.renderer.resize === 'function') {
-              state.renderer.resize();
+              state.renderer.resize(anchorToRestore);
             }
           } catch (e) {
             console.warn('[Ui] bindResize failed:', e);

@@ -892,7 +892,7 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       assert.ok(lightUserCss.includes('@layer reader-defaults { td, th, blockquote, aside, pre, code { background-color: transparent; } }'));
       renderer.setThemeVars({ bg: '#1a1a1a', color: '#d4d0c8', accent: '#ff6b81', theme: 'dark' });
       const darkUserCss = sb.iframeDoc.adoptedStyleSheets[2]?.text || '';
-      assert.ok(darkUserCss.includes('.epub-chapter [style*="background"]'));
+      assert.ok(darkUserCss.includes('.epub-chapter [style*="background" i]'));
       renderer.destroy();
     });
   });
@@ -983,7 +983,14 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
 
       await renderer.setSpread('auto');
       baseCss = sb.iframeDoc.adoptedStyleSheets[0]?.text || '';
-      assert.ok(baseCss.includes('column-width:680px'), `双栏宽屏单栏上限应锁定 680px: ${baseCss}`);
+      assert.ok(baseCss.includes('column-width:460px'), `双栏 narrow 单栏上限应锁定 460px: ${baseCss}`);
+      assert.ok(baseCss.includes('column-gap:64px') && baseCss.includes('column-rule:1px solid'), `双栏应有 64px 栏距与中缝线: ${baseCss}`);
+      renderer.setTypography({ readingWidth: 'medium' });
+      baseCss = sb.iframeDoc.adoptedStyleSheets[0]?.text || '';
+      assert.ok(baseCss.includes('column-width:560px'), `双栏 medium 单栏上限应锁定 560px: ${baseCss}`);
+      renderer.setTypography({ readingWidth: 'wide' });
+      baseCss = sb.iframeDoc.adoptedStyleSheets[0]?.text || '';
+      assert.ok(baseCss.includes('column-width:660px'), `双栏 wide 单栏上限应锁定 660px: ${baseCss}`);
 
       await renderer.setLayout('scrolled');
       renderer.setTypography({ readingWidth: 'wide' });
@@ -1045,14 +1052,27 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       assert.ok(baseCss.includes('img[width][height]:not([data-epub-intrinsic-dims])'));
       assert.ok(baseCss.includes('img[data-epub-attr-w] { width: var(--epub-attr-w); }'));
 
-      // 排版基准层：暗色 SVG 继承色、hr 柔和分割线、分页防断裂、居中段去缩进、块容器 border-box 与不强覆标题行距
+      // 排版基准层：暗色 SVG 继承色、hr 柔和分割线、分页防断裂、居中段/列表/单元格去缩进、块容器 border-box 与不强覆标题行距
       assert.ok(userCss.includes('svg:not([fill])'));
       assert.ok(userCss.includes('break-after: avoid;'));
       assert.ok(userCss.includes('break-before: avoid;'));
       assert.ok(userCss.includes('break-inside: avoid;'));
-      assert.ok(userCss.includes('p[align="center"]'));
+      assert.ok(userCss.includes('p[align="center"]') && userCss.includes('li p, td p, th p'));
       assert.ok(userCss.includes('box-sizing: border-box;'));
+      assert.ok(userCss.includes('text-align: justify;') && userCss.includes('sup, sub'));
+      assert.ok(userCss.includes('@layer reader-defaults { html, body { font-family: var(--r-font-family); } }'), '默认字体空值时应置于 reader-defaults 真正跟随书籍');
+      assert.ok(baseCss.includes('block-size: auto; max-block-size: none; overflow: visible;'), '流式章节根容器应防护作者 body height/overflow 裁切');
       assert.equal(userCss.includes('line-height: inherit;'), false, 'unlayered 标题规则不得覆盖作者行距');
+
+      // 显式切换字体后才 unlayered 覆写；切换深色主题自动切换暗色高亮变量与柔和亮度
+      renderer.setTypography({ fontFamily: 'sans-serif' });
+      const customFontUserCss = sb.iframeDoc.adoptedStyleSheets[2]?.text || '';
+      assert.ok(customFontUserCss.includes('html, body, p, div, li, blockquote, dd, dt, h1, h2, h3, h4, h5, h6 { font-family: var(--r-font-family); }'));
+      renderer.setThemeVars({ bg: '#1a1a1a', color: '#d4d0c8', accent: '#ff6b81', theme: 'dark' });
+      assert.equal(sb.iframeDoc.documentElement.style.getPropertyValue('--r-hl-yellow'), 'rgba(250, 204, 21, 0.24)');
+      assert.ok(sb.iframeDoc.adoptedStyleSheets[2].text.includes('filter: brightness(0.88)'));
+      renderer.setThemeVars({ bg: '#c7e6c1', color: '#2b3a2b', accent: '#235e2c', theme: 'green' });
+      assert.equal(sb.iframeDoc.documentElement.style.getPropertyValue('--r-hl-green'), 'rgba(46, 139, 87, 0.34)');
 
       const authorPx = sb.iframeDoc.querySelector('#author-px');
       assert.equal(authorPx.getAttribute('width'), '32');
@@ -1073,6 +1093,73 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       assert.equal(probedOnly.getAttribute('data-epub-intrinsic-dims'), '1');
 
       renderer.destroy();
+    });
+  });
+
+  test.it('v3.10.0 回归：rel="alternate stylesheet"/media="print" 过滤、滚动快路径搜索高亮与无假页码、resize 复用预存锚点及固定版式 flexShrink', async () => {
+    const sb = createDomSandbox({ width: 1000, height: 600 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const book = createFakeBook([
+        {
+          href: 'ch0.xhtml',
+          html: '<html><head>' +
+            '<link rel="stylesheet" href="main.css"/>' +
+            '<link rel="alternate stylesheet" href="alt.css"/>' +
+            '<link rel="stylesheet" media="print" href="print.css"/>' +
+            '<link rel="stylesheet" media="(min-width: 1px)" href="cond.css"/>' +
+            '<style media="print">.only-print { display: none; }</style>' +
+            '</head><body><p>Alpha target keyword here</p></body></html>'
+        }
+      ], {
+        cssByPath: {
+          'OEBPS/main.css': '.main-ok { color: green; }',
+          'OEBPS/alt.css': '.alt-bad { color: red; }',
+          'OEBPS/print.css': '.print-bad { color: blue; }',
+          'OEBPS/cond.css': '.cond-ok { color: purple; }'
+        }
+      });
+
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, { layout: 'scrolled', spread: 'none' });
+      await renderer.display(0);
+
+      const authorCss = sb.iframeDoc.adoptedStyleSheets[1]?.text || '';
+      assert.ok(authorCss.includes('.main-ok'), '主样式表应加载');
+      assert.equal(authorCss.includes('.alt-bad'), false, 'alternate stylesheet 不得加载');
+      assert.equal(authorCss.includes('.print-bad') || authorCss.includes('.only-print'), false, 'media="print" 样式不得加载');
+      assert.ok(authorCss.includes('@media (min-width: 1px)') && authorCss.includes('.cond-ok'), '条件 media 样式表应包入 @media');
+
+      const locScrolled = renderer.getCurrentLocation();
+      assert.equal(locScrolled.page, null, '滚动模式不应输出假页码');
+      assert.equal(locScrolled.total, null, '滚动模式不应输出假总页数');
+
+      // 滚动模式快路径搜索跳转必须同步刷新 CSS.highlights search-hit
+      await renderer.display({ spineIndex: 0, searchQuery: 'keyword', occurrenceIndex: 0 });
+      assert.equal(sb.win.CSS.highlights.get('search-hit')?.size, 1, '滚动滑窗快路径搜索跳转必须渲染 search-hit 高亮');
+
+      // resize 传入 pre-resize 锚点时应优先复用该锚点
+      const relocatedEvents = [];
+      renderer.on('relocated', (p) => relocatedEvents.push(p));
+      renderer.resize('p:0:6');
+      assert.equal(relocatedEvents.at(-1)?.turnType, 'reflow');
+      renderer.destroy();
+
+      // 固定版式分页 flexShrink=0 防压扁，滚动 transformOrigin="top left" 防向右裁切
+      const fixedBook = createFakeBook([
+        { href: 'p0.xhtml', html: '<html><head><meta name="viewport" content="width=1600, height=2400"/></head><body><p>Page</p></body></html>' }
+      ], { layout: 'pre-paginated' });
+      const sbF = createDomSandbox({ width: 800, height: 600 });
+      await withPatchedGlobals({ document: sbF.hostDoc, DOMParser: sbF.MockDOMParser }, async () => {
+        const rF = EpubRenderer.create(sbF.container);
+        await rF.loadBook(fixedBook, { layout: 'paginated' });
+        await rF.display(0);
+        const secPag = sbF.iframeDoc.getElementById('epub-stage').childNodes[0];
+        assert.equal(secPag.style.flexShrink, '0');
+        await rF.setLayout('scrolled');
+        const secScr = sbF.iframeDoc.getElementById('epub-stage').childNodes[0];
+        assert.equal(secScr.style.transformOrigin, 'top left');
+        rF.destroy();
+      });
     });
   });
 });

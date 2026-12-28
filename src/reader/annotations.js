@@ -53,8 +53,8 @@ const _RE = Object.freeze({
   // ── Negative: back-link signals ───────────────────────────────────────────
   backlinkSemantic: /\bbacklink\b|\bdoc-backlink\b/i,
   backlinkCls     : /\b(backlink|footnote-backref|back[-_]?ref|noteref[-_]?back|fn[-_]?back|return[-_]?link)\b/i,
-  backlinkFrag    : /^#(backref|back_ref|fnref|noteref|src_|return)/i,
-  backlinkGlyph   : /^[↩←⏎↲↑\u21A9\u2190^]$/,
+  backlinkFrag    : /#(backref|back_ref|fnref|noteref|src_|return)/i,
+  backlinkGlyph   : /^[↩←⏎↲↑\u21A9\u2190^][\uFE0E\uFE0F]?$/,
   backlinkWord    : /^(\[back\]|返回|回到正文|跳回|back|return)$/i
 });
 
@@ -351,10 +351,20 @@ function _sanitizePopupHtml(html) {
   const root = template.content;
   // 直接基于解析后的 DOM 复用 isBackLink 语义与属性识别剥除跨文件/同文件回链
   if (typeof root.querySelectorAll === 'function') {
+    const rootText = String(root.textContent || '').trim();
     for (const a of Array.from(root.querySelectorAll('a'))) {
       const cls = a.getAttribute?.('class') || a.className || '';
       const href = a.getAttribute?.('href') || '';
-      if (/\bfootnote-backref\b/i.test(cls) || /^#(fnref|noteref|backref)/i.test(href) || Annotations.isBackLink(a, {})) {
+      const aText = String(a.textContent || '').trim();
+      const isFragLeadingBacklink = Boolean(
+        a.parentNode === root &&
+        aText &&
+        _RE.noteTextMarker.test(aText) &&
+        !_hasSup(a) &&
+        rootText.startsWith(aText) &&
+        rootText.length > aText.length + 3
+      );
+      if (/\bfootnote-backref\b/i.test(cls) || /#(fnref|noteref|backref)/i.test(href) || isFragLeadingBacklink || Annotations.isBackLink(a, {})) {
         a.remove?.();
       }
     }

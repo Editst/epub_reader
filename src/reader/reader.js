@@ -140,6 +140,14 @@
     }
   }
 
+  if (typeof window !== 'undefined' && typeof document !== 'undefined' && typeof URLSearchParams === 'function') {
+    const bootBookId = new URLSearchParams(window.location.search || '').get('bookId');
+    if (bootBookId) {
+      document.getElementById('welcome-screen')?.classList.add('is-hidden');
+      document.getElementById('loading-overlay')?.classList.remove('is-hidden');
+    }
+  }
+
   document.addEventListener('DOMContentLoaded', () => {
     bootstrap().catch((err) => {
       console.error('[Reader] bootstrap failed:', err);

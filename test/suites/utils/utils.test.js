@@ -685,6 +685,18 @@ test.describe('安全与注入防护 (Utils)', () => {
     assert.equal(Utils.normalizePreferences({ readingWidth: 'wide' }).readingWidth, 'wide');
     assert.equal(Utils.normalizePreferences({ readingWidth: 'invalid' }).readingWidth, 'medium');
 
+    // v3.10.0: findTocItem 对未入目拆分 spine 文件按顺序回退至最近前驱章节
+    const splitToc = [
+      { label: '第一章', href: 'text/part0001.html' },
+      { label: '第二章', href: 'text/part0002.html' }
+    ];
+    const splitSpine = [
+      { zipPath: 'text/part0001.html' },
+      { zipPath: 'text/part0001_split_001.html' },
+      { zipPath: 'text/part0002.html' }
+    ];
+    assert.equal(Utils.findTocItem(splitToc, 'text/part0001_split_001.html', splitSpine)?.label, '第一章');
+
     // 小图或 SVG 封面透传原 Blob
     const smallPng = new Blob([new Uint8Array(1024)], { type: 'image/png' });
     assert.equal(await Utils.compressCoverBlob(smallPng), smallPng);

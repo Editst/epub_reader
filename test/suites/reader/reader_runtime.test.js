@@ -1007,4 +1007,40 @@ test.describe('ReaderRuntime', () => {
       EpubStorage.getPreferences = origGetPrefs;
     }
   });
+
+  test.it('v3.10.0 回归：cancelPendingLoad 之后 visibilitychange 监听仍保持有效', async () => {
+    const visListeners = [];
+    const origDoc = global.document;
+    global.document = {
+      visibilityState: 'visible',
+      hidden: false,
+      addEventListener(type, fn, opts) {
+        if (type === 'visibilitychange') visListeners.push({ fn, signal: opts?.signal });
+      }
+    };
+    const origGetMeta = EpubStorage.getBookMeta;
+    const origGetPrefs = EpubStorage.getPreferences;
+    let metaCalls = 0;
+    try {
+      EpubStorage.getBookMeta = async () => { metaCalls++; return { id: 'b-keep', epoch: 'e1' }; };
+      EpubStorage.getPreferences = async () => ({});
+      const { runtime, state } = createHarness();
+      await runtime.mount();
+      runtime.cancelPendingLoad();
+      state.currentBookId = 'b-keep';
+      state.bookEpoch = 'e1';
+      state.phase = 'ready';
+
+      const active = visListeners.filter((l) => !l.signal?.aborted);
+      assert.equal(active.length, 1, 'cancelPendingLoad 后应重绑唯一活跃的 visibilitychange 监听');
+      await active[0].fn();
+      await flushAsync();
+      assert.equal(metaCalls, 1, '触发 visibilitychange 应正常执行 reconcileOnVisible');
+      runtime.unmount();
+    } finally {
+      global.document = origDoc;
+      EpubStorage.getBookMeta = origGetMeta;
+      EpubStorage.getPreferences = origGetPrefs;
+    }
+  });
 });

@@ -408,7 +408,8 @@
       updateReadingStats(location);
 
       if (typeof ui.updateProgressLocation === 'function') {
-        if (Number.isInteger(location.page) && Number.isInteger(location.total) && location.total > 0) {
+        const isScrolled = state.prefs?.layout === 'scrolled';
+        if (!isScrolled && Number.isInteger(location.page) && Number.isInteger(location.total) && location.total > 0) {
           ui.updateProgressLocation(`${location.page} / ${location.total}`);
         } else {
           ui.updateProgressLocation('');
@@ -422,7 +423,7 @@
         _lastTocBookId = currentBookId;
         _lastTocHref = currentHref;
         const tocList = state.book?.toc || [];
-        const tocItem = Utils.findTocItem(tocList, currentHref);
+        const tocItem = Utils.findTocItem(tocList, currentHref, state.book?.spine);
         const chapterLabel = tocItem ? Utils.getTocItemLabel(tocItem) : '';
         ui.updateChapterTitle(chapterLabel);
         _hooks.onChapterChange?.(currentHref);

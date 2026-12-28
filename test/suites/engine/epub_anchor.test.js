@@ -379,4 +379,17 @@ test.describe('EpubAnchor DOM 唯一坐标与 W3C 自愈契约', () => {
       assert.equal(EpubAnchor.capturePageEnd(dE, container, idxE, tc.mode, { isVertical: tc.isVertical }), tc.expected, `${tc.mode} vertical=${tc.isVertical} 末可见字符偏移`);
     }
   });
+
+  test.it('v3.10.0 回归：display:none 退化 0x0 节点不得破坏 capturePageStart 二分单调性', () => {
+    const container = { getBoundingClientRect: () => ({ left: 40, top: 24, right: 800, bottom: 600, width: 760, height: 576 }) };
+    const { root, doc, textNodes } = makeTextTree(['visible-page-text', 'hidden-tail-text', 'after-page-text'], {
+      getRect(range) {
+        if (range._node === textNodes[0]) return { left: 50, top: 40, right: 300, bottom: 64, width: 250, height: 24 };
+        if (range._node === textNodes[1]) return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+        return { left: 900, top: 40, right: 1100, bottom: 64, width: 200, height: 24 };
+      }
+    });
+    const idx = EpubAnchor.buildTextIndex(root);
+    assert.equal(EpubAnchor.capturePageStart(doc, container, idx, 'paginated'), 0, '0x0 隐藏节点应被跳过，不得误判为视口之前跳至章尾');
+  });
 });

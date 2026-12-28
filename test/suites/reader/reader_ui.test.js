@@ -727,4 +727,66 @@ test.describe('ReaderUi 界面与交互模块', () => {
     assert.equal(state.resizePromise, null);
     await gate;
   });
+
+  test.it('v3.10.0 回归：长按节流帧必调 preventDefault、Ctrl+Wheel 放行、触控板惯性不连翻、滚动 ArrowDown 与 closeAllPanels 不误杀搜索导航', () => {
+    const { ReaderUi, document } = createReaderUiHarness();
+    const state = {
+      prefs: { theme: 'light', fontSize: 18, lineHeight: 1.8, fontFamily: '', layout: 'paginated', spread: 'auto' },
+      isBookLoaded: true,
+      isResizing: false,
+      resizePromise: null,
+      renderer: createMockRenderer(),
+      book: { toc: [], metadata: {} }
+    };
+    let nextCalls = 0;
+    let scrollSteps = [];
+    let closeSearchCalls = 0;
+    const runtime = {
+      next() { nextCalls++; },
+      prev() {},
+      scrollByStep(d) { scrollSteps.push(d); },
+      scrollToEdge() {}
+    };
+    const ui = ReaderUi.createReaderUi({
+      state,
+      featureHooks: { closeSearch: () => { closeSearchCalls++; } }
+    });
+    ui.bindRuntime(runtime, {});
+    ui.mount();
+
+    // 1) 长按重复键在 120ms 节流帧也必须调用 preventDefault
+    let prevented = 0;
+    const mkRepeat = () => ({ key: 'PageDown', repeat: true, preventDefault() { prevented++; }, stopImmediatePropagation() {} });
+    ui.handleKeyNav(mkRepeat());
+    ui.handleKeyNav(mkRepeat());
+    assert.equal(prevented, 2, '节流早退帧也必须调用 preventDefault 防止双倍跳滚');
+
+    // 2) Ctrl+Wheel 捏合缩放不拦截翻页
+    let ctrlPrevented = false;
+    const ctrlHandled = ui.handleWheelNav({ deltaY: 120, ctrlKey: true, preventDefault() { ctrlPrevented = true; } });
+    assert.equal(ctrlHandled, false);
+    assert.equal(ctrlPrevented, false, 'Ctrl+Wheel 不得被翻页拦截');
+
+    // 3) 触控板衰减惯性尾波不连翻多页
+    const prevNext = nextCalls;
+    ui.handleWheelNav({ deltaY: 50, deltaMode: 0, preventDefault() {} });
+    ui.handleWheelNav({ deltaY: 40, deltaMode: 0, preventDefault() {} });
+    ui.handleWheelNav({ deltaY: 30, deltaMode: 0, preventDefault() {} });
+    assert.equal(nextCalls - prevNext, 1, '连续衰减惯性流仅翻 1 页');
+
+    // 4) 滚动模式 ArrowDown/ArrowUp 走 runtime.scrollByStep
+    state.prefs.layout = 'scrolled';
+    ui.handleKeyNav({ key: 'ArrowDown', repeat: false, preventDefault() {}, stopImmediatePropagation() {} });
+    ui.handleKeyNav({ key: 'ArrowUp', repeat: false, preventDefault() {}, stopImmediatePropagation() {} });
+    assert.deepEqual(scrollSteps, [96, -96]);
+
+    // 5) 搜索抽屉未打开时 closeAllPanels 不得误调 closeSearch 销毁浮动导航条
+    ui.closeAllPanels();
+    assert.equal(closeSearchCalls, 0);
+    document.getElementById('search-panel').classList.add('open');
+    ui.closeAllPanels();
+    assert.equal(closeSearchCalls, 1);
+
+    ui.unmount();
+  });
 });

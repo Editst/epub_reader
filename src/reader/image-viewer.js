@@ -152,6 +152,9 @@
         this.isDragging = false;
         if (this.img) this.img.style.transition = 'transform 0.2s ease';
       }
+      if (this._suppressNextClick) {
+        setTimeout(() => { this._suppressNextClick = false; }, 0);
+      }
       if (this._onMouseMove) {
         document.removeEventListener('pointermove', this._onMouseMove);
         document.removeEventListener('mousemove', this._onMouseMove);

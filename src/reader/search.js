@@ -93,7 +93,7 @@
   }
 
   function _selectMatchAt(idx, closeDrawer = false) {
-    if (!_activeMatches.length || _activeMatchSearchId !== currentSearchId) return false;
+    if (!_activeMatches.length || _activeMatchSearchId <= 0) return false;
     const total = _activeMatches.length;
     const wrapped = ((idx % total) + total) % total;
     const entry = _activeMatches[wrapped];
@@ -111,12 +111,12 @@
   }
 
   function nextMatch() {
-    if (!_activeMatches.length || _activeMatchSearchId !== currentSearchId) return false;
+    if (!_activeMatches.length || _activeMatchSearchId <= 0) return false;
     return _selectMatchAt(_activeMatchIndex < 0 ? 0 : _activeMatchIndex + 1, false);
   }
 
   function prevMatch() {
-    if (!_activeMatches.length || _activeMatchSearchId !== currentSearchId) return false;
+    if (!_activeMatches.length || _activeMatchSearchId <= 0) return false;
     return _selectMatchAt(_activeMatchIndex < 0 ? _activeMatches.length - 1 : _activeMatchIndex - 1, false);
   }
 
@@ -152,7 +152,7 @@
 
     const activateDelegated = (itemEl) => {
       const payload = _resultDataMap.get(itemEl);
-      if (!payload || payload.searchId !== currentSearchId || payload.activeBook !== book) return;
+      if (!payload || payload.searchId !== _activeMatchSearchId || payload.activeBook !== book) return;
       _selectMatchAt(payload.matchIndex, true);
     };
     Utils.delegate(resultsList, 'click', '.search-result-item', (_e, itemEl) => activateDelegated(itemEl));
@@ -236,10 +236,10 @@
       statusEl.textContent = '';
       statusEl.classList.remove('search-status-empty');
     }
-    isSearching = false;
-    currentSearchId++;
-    _activeMatches = [];
-    _activeMatchSearchId = 0;
+    if (isSearching) {
+      isSearching = false;
+      currentSearchId++;
+    }
     _hideNavBar();
     if (searchBtn) searchBtn.disabled = false;
     clearSearchHighlight();
@@ -247,6 +247,9 @@
 
   function reset() {
     closePanel();
+    currentSearchId++;
+    _activeMatches = [];
+    _activeMatchSearchId = 0;
     if (resultsList) resultsList.innerHTML = '';
     if (statusEl) statusEl.textContent = '';
     if (searchInput) searchInput.value = '';

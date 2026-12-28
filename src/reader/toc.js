@@ -144,6 +144,14 @@
           }
         }
       }
+      if (!activeItem && this.book?.spine && typeof Utils !== 'undefined' && typeof Utils.findTocItem === 'function') {
+        const fallbackToc = Utils.findTocItem(this.book.toc || [], href, this.book.spine);
+        if (fallbackToc?.href) {
+          const fbNorm = Utils.normalizePath(fallbackToc.href);
+          const fbCands = fbNorm ? this._zipPathItemMap.get(fbNorm) : null;
+          if (Array.isArray(fbCands) && fbCands.length > 0) activeItem = fbCands[0].el;
+        }
+      }
       if (this._activeEl && this._activeEl !== activeItem) {
         this._activeEl.classList.remove('active');
       } else if (!this._activeEl) {
