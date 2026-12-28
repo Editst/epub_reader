@@ -3,8 +3,6 @@
 const assert = require('node:assert/strict');
 const childProcess = require('node:child_process');
 const fs = require('node:fs');
-const crypto = require('node:crypto');
-const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 
@@ -42,159 +40,13 @@ async function waitUntil(fn, timeoutMs = 45000, pollMs = 40) {
 }
 
 
-class MinimalNodeWebSocket {
-  constructor(wsUrl) {
-    this._listeners = new Map();
-    this._buf = Buffer.alloc(0);
-    this._upgraded = false;
-    this._fragments = [];
-    this.onopen = null;
-    this.onerror = null;
-
-    const u = new URL(wsUrl);
-    const port = Number(u.port || 80);
-    const host = u.hostname || '127.0.0.1';
-    const key = crypto.randomBytes(16).toString('base64');
-
-    this._socket = net.createConnection({ host, port }, () => {
-      const req = [
-        `GET ${u.pathname}${u.search} HTTP/1.1`,
-        `Host: ${host}:${port}`,
-        'Upgrade: websocket',
-        'Connection: Upgrade',
-        `Sec-WebSocket-Key: ${key}`,
-        'Sec-WebSocket-Version: 13',
-        '',
-        ''
-      ].join('\r\n');
-      this._socket.write(req);
-    });
-
-    this._socket.on('error', (err) => {
-      if (typeof this.onerror === 'function') this.onerror(err);
-    });
-
-    this._socket.on('data', (chunk) => {
-      this._buf = Buffer.concat([this._buf, chunk]);
-      if (!this._upgraded) {
-        const idx = this._buf.indexOf('\r\n\r\n');
-        if (idx === -1) return;
-        const header = this._buf.subarray(0, idx).toString('utf8');
-        this._buf = this._buf.subarray(idx + 4);
-        if (!/^HTTP\/1\.1 101\b/i.test(header)) {
-          if (typeof this.onerror === 'function') this.onerror(new Error('WebSocket handshake failed'));
-          this._socket.destroy();
-          return;
-        }
-        this._upgraded = true;
-        if (typeof this.onopen === 'function') this.onopen();
-      }
-      this._drainFrames();
-    });
-  }
-
-  addEventListener(type, fn) {
-    const list = this._listeners.get(type) || [];
-    list.push(fn);
-    this._listeners.set(type, list);
-  }
-
-  _emit(type, ev) {
-    for (const fn of this._listeners.get(type) || []) fn(ev);
-  }
-
-  _drainFrames() {
-    while (this._buf.length >= 2) {
-      const b0 = this._buf[0];
-      const b1 = this._buf[1];
-      const fin = (b0 & 0x80) !== 0;
-      const opcode = b0 & 0x0f;
-      const masked = (b1 & 0x80) !== 0;
-      let len = b1 & 0x7f;
-      let offset = 2;
-      if (len === 126) {
-        if (this._buf.length < 4) return;
-        len = this._buf.readUInt16BE(2);
-        offset = 4;
-      } else if (len === 127) {
-        if (this._buf.length < 10) return;
-        len = Number(this._buf.readBigUInt64BE(2));
-        offset = 10;
-      }
-      const maskLen = masked ? 4 : 0;
-      if (this._buf.length < offset + maskLen + len) return;
-      let payload = this._buf.subarray(offset + maskLen, offset + maskLen + len);
-      if (masked) {
-        const mask = this._buf.subarray(offset, offset + 4);
-        payload = Buffer.from(payload);
-        for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
-      }
-      this._buf = this._buf.subarray(offset + maskLen + len);
-
-      if (opcode === 0x8) { // close
-        this.close();
-        return;
-      }
-      if (opcode === 0x9) { // ping -> pong
-        this._sendFrame(0x0a, payload);
-        continue;
-      }
-      if (opcode === 0x0a) continue; // pong
-      if (opcode === 0x1 || opcode === 0x2) {
-        this._fragments = [payload];
-      } else if (opcode === 0x0) {
-        this._fragments.push(payload);
-      }
-      if (fin && this._fragments.length > 0) {
-        const full = Buffer.concat(this._fragments);
-        this._fragments = [];
-        this._emit('message', { data: full.toString('utf8') });
-      }
-    }
-  }
-
-  _sendFrame(opcode, payloadBuf) {
-    const len = payloadBuf.length;
-    const mask = crypto.randomBytes(4);
-    let header;
-    if (len < 126) {
-      header = Buffer.alloc(2);
-      header[0] = 0x80 | opcode;
-      header[1] = 0x80 | len;
-    } else if (len < 65536) {
-      header = Buffer.alloc(4);
-      header[0] = 0x80 | opcode;
-      header[1] = 0x80 | 126;
-      header.writeUInt16BE(len, 2);
-    } else {
-      header = Buffer.alloc(10);
-      header[0] = 0x80 | opcode;
-      header[1] = 0x80 | 127;
-      header.writeBigUInt64BE(BigInt(len), 2);
-    }
-    const masked = Buffer.allocUnsafe(len);
-    for (let i = 0; i < len; i++) masked[i] = payloadBuf[i] ^ mask[i & 3];
-    this._socket.write(Buffer.concat([header, mask, masked]));
-  }
-
-  send(text) {
-    this._sendFrame(0x01, Buffer.from(String(text), 'utf8'));
-  }
-
-  close() {
-    try { this._socket.end(); } catch (_) { /* ignore */ }
-    try { this._socket.destroy(); } catch (_) { /* ignore */ }
-  }
-}
-
-const WebSocketCtor = typeof globalThis.WebSocket === 'function' ? globalThis.WebSocket : MinimalNodeWebSocket;
-
 class CDPClient {
   constructor(ws) {
     this.ws = ws;
     this.seq = 1;
     this.pending = new Map();
     this.events = [];
+    this.eventListeners = new Map();
     ws.addEventListener('message', (ev) => {
       const msg = JSON.parse(ev.data.toString());
       if (msg.id && this.pending.has(msg.id)) {
@@ -204,15 +56,32 @@ class CDPClient {
         else p.resolve(msg.result);
       } else if (msg.method) {
         this.events.push(msg);
+        const listeners = this.eventListeners.get(msg.method);
+        if (listeners && listeners.size > 0) {
+          for (const fn of [...listeners]) fn(msg.params, msg);
+        }
       }
     });
   }
 
+  on(method, fn) {
+    let set = this.eventListeners.get(method);
+    if (!set) {
+      set = new Set();
+      this.eventListeners.set(method, set);
+    }
+    set.add(fn);
+    return () => set.delete(fn);
+  }
+
   static async connect(wsUrl) {
-    const ws = new WebSocketCtor(wsUrl);
+    if (typeof globalThis.WebSocket !== 'function') {
+      throw new Error('CDPClient requires Node >= 22 with globalThis.WebSocket');
+    }
+    const ws = new globalThis.WebSocket(wsUrl);
     await new Promise((resolve, reject) => {
       ws.onopen = resolve;
-      ws.onerror = (e) => reject(new Error('CDP error: ' + (e.message || 'unknown')));
+      ws.onerror = (e) => reject(new Error('CDP error: ' + (e?.error?.message || e?.message || 'WebSocket connection error')));
     });
     return new CDPClient(ws);
   }
@@ -296,7 +165,6 @@ async function launchExtensionSession(options = {}) {
   const prefix = options.prefix || 'epub-cdp-';
   const windowSize = options.windowSize || '1280,900';
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  const cdpPort = 19600 + Math.floor(Math.random() * 350);
   const proc = childProcess.spawn(chromeBin, [
     '--headless=new',
     '--no-sandbox',
@@ -305,7 +173,7 @@ async function launchExtensionSession(options = {}) {
     '--no-first-run',
     `--window-size=${windowSize}`,
     '--enable-unsafe-extension-debugging',
-    `--remote-debugging-port=${cdpPort}`,
+    '--remote-debugging-port=0',
     `--user-data-dir=${profileDir}`,
     'about:blank'
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -313,9 +181,16 @@ async function launchExtensionSession(options = {}) {
   let bClient = null;
   let pClient = null;
   try {
+    let cdpPort = 0;
     let browserWsUrl = null;
+    const portFile = path.join(profileDir, 'DevToolsActivePort');
     await waitUntil(async () => {
       try {
+        if (!fs.existsSync(portFile)) return false;
+        const lines = fs.readFileSync(portFile, 'utf8').trim().split(/\r?\n/);
+        const parsedPort = Number(lines[0]);
+        if (!Number.isInteger(parsedPort) || parsedPort <= 0) return false;
+        cdpPort = parsedPort;
         const r = await fetch(`http://127.0.0.1:${cdpPort}/json/version`);
         if (r.ok) {
           browserWsUrl = (await r.json()).webSocketDebuggerUrl;
@@ -323,7 +198,7 @@ async function launchExtensionSession(options = {}) {
         }
       } catch (err) { void err; }
       return false;
-    }, 15000, 100);
+    }, 15000, 50);
 
     bClient = await CDPClient.connect(browserWsUrl);
     const { id: extId } = await bClient.send('Extensions.loadUnpacked', { path: SRC_DIR });

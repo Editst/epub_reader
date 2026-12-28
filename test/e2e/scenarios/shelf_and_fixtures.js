@@ -177,7 +177,20 @@ async function runShelfAndFixturesScenario(ctx) {
   assert.equal(xssCheck.scriptCount, 0);
   assert.notEqual(xssCheck.bodyBg, 'rgb(255, 0, 0)');
   assert.ok(xssCheck.bodyText.includes('安全正文内容'));
-  pClient.resetEvents(); // 清除恶意 XSS 夹具在 DOMParser 阶段触发的预期 CSP 拦截日志
+  // 严格断言 XSS 阶段零 Runtime.exceptionThrown 与 console.error，仅清理预期 CSP/missing.png 日志
+  const xssExceptions = pClient.events.filter((e) => e.method === 'Runtime.exceptionThrown');
+  assert.deepEqual(xssExceptions, [], `XSS 夹具不得触发未捕获异常: ${JSON.stringify(xssExceptions)}`);
+  const xssConsoleErrors = pClient.events.filter((e) => e.method === 'Runtime.consoleAPICalled' && e.params?.type === 'error');
+  assert.deepEqual(xssConsoleErrors, [], `XSS 夹具不得触发 console.error: ${JSON.stringify(xssConsoleErrors)}`);
+  const unexpectedLogs = pClient.events.filter((e) => {
+    if (e.method !== 'Log.entryAdded') return false;
+    const entry = e.params?.entry || {};
+    const isExpected404 = entry.source === 'network' && /\/missing\.png$/.test(entry.url || '');
+    const isExpectedCsp = entry.source === 'security' || /Content Security Policy/i.test(entry.text || '');
+    return !isExpected404 && !isExpectedCsp && (entry.level === 'error' || entry.source === 'security');
+  });
+  assert.deepEqual(unexpectedLogs, [], `XSS 夹具出现非预期错误日志: ${JSON.stringify(unexpectedLogs)}`);
+  pClient.events = pClient.events.filter((e) => e.method !== 'Log.entryAdded');
 
   // ── 4. PDCA2 回归：脚注弹窗、窄视口 420x800 约束 & NBSP 搜索 ────────────────
   await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(importAndBackup.ids.pdca2)}` });

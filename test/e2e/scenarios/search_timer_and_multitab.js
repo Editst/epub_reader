@@ -10,6 +10,10 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
   const { session, pClient, urls, ids, hasLocalNine } = ctx;
   const nineId = ids.nine;
 
+  // 确保入口独立定位到目标书，避免耦合前一场景停靠页面
+  await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(nineId)}` });
+  await waitReaderSettled(pClient);
+
   // ── 9. 搜索、面板互斥、<dialog open> 拦截与书签+高亮刷新恢复 ───────────────
   await pClient.eval(`document.getElementById('btn-search').click()`);
   const xmlHits = await pClient.eval(`(async () => {

@@ -15,6 +15,7 @@ const zlib = require('node:zlib');
 
 const { loadWindowScript } = require('../helpers/browser_env');
 const { createDomSandbox } = require('../helpers/renderer_dom_sandbox');
+const { buildBenchmarkEpub } = require('../fixtures/epub_fixtures');
 const { SRC_DIR, delay, waitUntil, launchExtensionSession } = require('../e2e/cdp_harness');
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -206,45 +207,28 @@ function measureStaticMetrics() {
   };
 }
 
-function extractBookPlainTextFromZip(epubPath) {
-  const chapters = extractBookChaptersFromZip(epubPath);
+async function extractBookPlainTextFromZip(epubPath, EpubZip) {
+  const buf = fs.readFileSync(epubPath);
+  const zip = await EpubZip.open(new Uint8Array(buf));
+  const chapters = [];
+  try {
+    for (const name of zip.entries.keys()) {
+      if (/\.(xhtml|html|htm)$/i.test(name) && !/nav\.xhtml$/i.test(name)) {
+        const raw = await zip.readText(name);
+        const stripped = raw
+          .replace(/<(head|script|style|noscript|template|rt|rp)\b[\s\S]*?<\/\1>/gi, ' ')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ');
+        chapters.push(stripped);
+      }
+    }
+  } finally {
+    zip.close();
+  }
   return {
     chapters,
     fullText: chapters.join('\n')
   };
-}
-
-function extractBookChaptersFromZip(epubPath) {
-  const buf = fs.readFileSync(epubPath);
-  let eocd = -1;
-  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
-    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
-  }
-  if (eocd < 0) throw new Error('EOCD not found in ' + epubPath);
-  const cdSize = buf.readUInt32LE(eocd + 12);
-  const cdOff = buf.readUInt32LE(eocd + 16);
-  const texts = [];
-  for (let p = cdOff; p < cdOff + cdSize;) {
-    const method = buf.readUInt16LE(p + 10);
-    const compSize = buf.readUInt32LE(p + 20);
-    const nLen = buf.readUInt16LE(p + 28);
-    const exLen = buf.readUInt16LE(p + 30);
-    const cLen = buf.readUInt16LE(p + 32);
-    const lfhOff = buf.readUInt32LE(p + 42);
-    const name = buf.subarray(p + 46, p + 46 + nLen).toString('utf8');
-    if (/\.(xhtml|html|htm)$/i.test(name) && !/nav\.xhtml$/i.test(name)) {
-      const start = lfhOff + 30 + buf.readUInt16LE(lfhOff + 26) + buf.readUInt16LE(lfhOff + 28);
-      const slice = buf.subarray(start, start + compSize);
-      const raw = (method === 0 ? slice : zlib.inflateRawSync(slice)).toString('utf8');
-      const stripped = raw
-        .replace(/<(head|script|style|noscript|template|rt|rp)\b[\s\S]*?<\/\1>/gi, ' ')
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/\s+/g, ' ');
-      texts.push(stripped);
-    }
-    p += 46 + nLen + exLen + cLen;
-  }
-  return texts;
 }
 
 function stats(arr) {
@@ -294,7 +278,7 @@ async function runNodeMicrobenchmarks() {
 
   for (const book of BOOKS) {
     if (!fs.existsSync(book.path)) continue;
-    const { chapters, fullText } = extractBookPlainTextFromZip(book.path);
+    const { chapters, fullText } = await extractBookPlainTextFromZip(book.path, EpubZip);
 
     let units = 0;
     for (let i = 0; i < 3; i++) {
@@ -311,12 +295,11 @@ async function runNodeMicrobenchmarks() {
     }
     const heapAfter = process.memoryUsage().heapUsed;
 
-    const escaped = book.hitQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     let searchHits = 0;
     const searchTimes = [];
     for (let i = 0; i < 15; i++) {
       const t0 = performance.now();
-      const re = new RegExp(escaped, 'giu');
+      const re = EpubAnchor.buildSearchRegex(book.hitQuery, 'giu');
       let hits = 0;
       for (const chText of chapters) {
         re.lastIndex = 0;
@@ -409,15 +392,20 @@ async function runNodeMicrobenchmarks() {
     EpubSanitizer.processAuthorCss(cssSample, { rootSelector: '.epub-chapter' });
   });
 
+  // 预先解析 18 份独立脏树（3 次预热 + 15 次采样），只度量 sanitizeSubtree 本体，排除解析噪音与原地变异偏差
+  const SANITIZE_RUNS = 15;
+  const SANITIZE_WARMUP = 3;
+  const chapterDocs = Array.from({ length: SANITIZE_WARMUP + SANITIZE_RUNS }, () => sandbox.parseHtmlIntoDoc(xhtmlSample));
+  let chDocIdx = 0;
   const sanitizeChapterMs = benchSync(() => {
-    const doc = sandbox.parseHtmlIntoDoc(xhtmlSample);
-    EpubSanitizer.sanitizeSubtree(doc.body, 'chapter');
-  });
+    EpubSanitizer.sanitizeSubtree(chapterDocs[chDocIdx++].body, 'chapter');
+  }, SANITIZE_RUNS, SANITIZE_WARMUP);
 
+  const footnoteDocs = Array.from({ length: SANITIZE_WARMUP + SANITIZE_RUNS }, () => sandbox.parseHtmlIntoDoc(xhtmlSample));
+  let fnDocIdx = 0;
   const sanitizeFootnoteMs = benchSync(() => {
-    const doc = sandbox.parseHtmlIntoDoc(xhtmlSample);
-    EpubSanitizer.sanitizeSubtree(doc.body, 'footnote');
-  });
+    EpubSanitizer.sanitizeSubtree(footnoteDocs[fnDocIdx++].body, 'footnote');
+  }, SANITIZE_RUNS, SANITIZE_WARMUP);
 
   const parsedForIndex = sandbox.parseHtmlIntoDoc(xhtmlSample);
   let textIndexLen = 0;
@@ -862,9 +850,27 @@ async function main() {
 
   if (withChrome) {
     report.chromeExtensionE2E = [];
-    for (const book of BOOKS) {
-      if (fs.existsSync(book.path)) {
+    const availableBooks = BOOKS.filter((b) => fs.existsSync(b.path));
+    if (availableBooks.length > 0) {
+      for (const book of availableBooks) {
         report.chromeExtensionE2E.push(await benchExtensionInChrome(book));
+      }
+    } else {
+      const os = require('node:os');
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'epub-bench-syn-'));
+      const synPath = path.join(tmpDir, 'synthetic_bench.epub');
+      fs.writeFileSync(synPath, buildBenchmarkEpub({ chapterCount: 20, paragraphsPerChapter: 30 }));
+      try {
+        report.chromeExtensionE2E.push(await benchExtensionInChrome({
+          key: 'synthetic_bench',
+          label: 'synthetic_bench.epub',
+          path: synPath,
+          hitQuery: '眼睛',
+          expectedHits: null,
+          missQuery: '不存在的测试关键词xyz999'
+        }));
+      } finally {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
       }
     }
   }

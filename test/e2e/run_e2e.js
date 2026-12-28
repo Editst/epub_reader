@@ -17,6 +17,7 @@ const {
 const { REPO_ROOT, launchExtensionSession } = require('./cdp_harness');
 const { runShelfAndFixturesScenario } = require('./scenarios/shelf_and_fixtures');
 const { runLayoutAndHighlightsScenario } = require('./scenarios/reader_layout_and_highlights');
+const { runUiWorkflowsAndRecoveryScenario } = require('./scenarios/ui_workflows_and_recovery');
 const { runSearchTimerAndMultiTabScenario } = require('./scenarios/search_timer_and_multitab');
 
 const NINE_BOOK_PATH = path.join(REPO_ROOT, '九故事 - J.D.塞林格.epub');
@@ -59,6 +60,12 @@ async function run() {
       ids: shelfRes.ids
     });
 
+    const workflowRes = await runUiWorkflowsAndRecoveryScenario({
+      session,
+      pClient,
+      urls
+    });
+
     const syncRes = await runSearchTimerAndMultiTabScenario({
       session,
       pClient,
@@ -83,6 +90,7 @@ async function run() {
       scrolledCheck: layoutRes.scrolledCheck,
       reflowBefore: layoutRes.reflowBefore,
       reflowAfter: layoutRes.reflowAfter,
+      workflowRes,
       seymourHits: syncRes.seymourHits,
       reloadCheck: syncRes.reloadCheck,
       timerCheck: syncRes.timerCheck,
