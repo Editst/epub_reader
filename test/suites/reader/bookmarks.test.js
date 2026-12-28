@@ -1,5 +1,6 @@
 'use strict';
 
+require('../../helpers/test_bootstrap');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
@@ -162,12 +163,7 @@ test.describe('Bookmarks 书签模块', () => {
   });
 
   test.it('subscribeSync 跨标签页同步重载书签列表并联动更新工具栏按钮，unmount 退订', async () => {
-    const { Bookmarks, EpubStorage, panelController, emitSync, syncListenerCount } = createBookmarksHarness({
-      ReaderRuntime: {
-        findTocItem: (toc, href) => (toc || []).find((t) => t.href === href) || null,
-        getTocItemLabel: (it) => it?.label || ''
-      }
-    });
+    const { Bookmarks, EpubStorage, panelController, emitSync, syncListenerCount } = createBookmarksHarness();
     const renderer = createMockRenderer({
       currentLocation: { anchor: 'p:0:99', href: 'ch1.xhtml', percentage: 10.2 }
     });
@@ -198,13 +194,7 @@ test.describe('Bookmarks 书签模块', () => {
 
   test.it('点击书签项通过 navigate 跳转并关闭面板，侧栏删书签同步按钮状态', async () => {
     const navigated = [];
-    const { Bookmarks, document, EpubStorage, panelController } = createBookmarksHarness({
-      ReaderRuntime: {
-        findTocItem: () => ({ label: '第一章', href: 'ch1.xhtml' }),
-        getTocItemLabel: (it) => it?.label || '',
-        safeNavigate: async (nav, _r, target) => nav(target)
-      }
-    });
+    const { Bookmarks, document, EpubStorage, panelController } = createBookmarksHarness();
     EpubStorage._items = [
       { id: 'p:0:10', chapter: '第一章', progress: 10.0, timestamp: 1 },
       { id: 'p:0:20', chapter: '第一章', progress: 10.2, timestamp: 2 }
@@ -310,5 +300,29 @@ test.describe('Bookmarks 书签模块', () => {
     // toggle 同页应精准移除位于 320 的同页书签而不是重复新增
     await Bookmarks.toggle('p:2:100', '第三章', 0.41, 2);
     assert.equal(EpubStorage._items.length, 0, '同页 toggle 应命中并移除页内已有书签');
+  });
+
+  test.it('未直连目录的拆分 spine 子章节同步刷新时按 spine 回退父级章名点亮书签按钮', async () => {
+    const { Bookmarks, EpubStorage, panelController, emitSync } = createBookmarksHarness();
+    const book = {
+      toc: [{ href: 'text/part01.xhtml', label: '第一部' }],
+      spine: [
+        { index: 0, zipPath: 'text/part01.xhtml', href: 'text/part01.xhtml' },
+        { index: 1, zipPath: 'text/part01_split_001.xhtml', href: 'text/part01_split_001.xhtml' }
+      ]
+    };
+    const renderer = createMockRenderer({
+      currentLocation: { anchor: 'p:1:50', spineIndex: 1, href: 'text/part01_split_001.xhtml', percentage: 18.0 }
+    });
+    Bookmarks.init();
+    Bookmarks.mount({ bookId: 'b-split', book, renderer, panelController });
+    await flushAsync();
+
+    // 遗留无坐标旧书签仅靠 chapterName + ±0.5% 进度匹配，验证 spine 补传后可命中父章名“第一部”
+    EpubStorage._items = [{ id: 'legacy-bm', chapter: '第一部', progress: 18.1, timestamp: 1 }];
+    emitSync({ type: 'bookmarks', bookId: 'b-split' });
+    await flushAsync();
+    assert.equal(panelController.bookmarkButtonStates.at(-1), true, '拆分章节应经 spine 匹配父级章名并点亮书签按钮');
+    Bookmarks.unmount();
   });
 });

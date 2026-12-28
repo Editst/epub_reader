@@ -1,12 +1,11 @@
 'use strict';
 
+require('../../helpers/test_bootstrap');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { createFakeClock, flushAsync, loadWindowScript } = require('../../helpers/browser_env');
+const { createFakeClock, flushAsync, withMutedConsole } = require('../../helpers/browser_env');
 const { createSearchHarness, createMockRenderer } = require('../../helpers/reader_mocks');
-
-loadWindowScript('src/engine/epub-anchor.js');
 
 function createStreamBook(chapters, extra = {}) {
   return {
@@ -200,13 +199,7 @@ test.describe('Search 全文搜索模块', () => {
   test.it('点击搜索结果传结构化 occurrenceIndex 并关闭抽屉保留高亮，closePanel 清除高亮，支持 72 列折行与 İ', async () => {
     const navigatedTargets = [];
     const searchSlotCalls = [];
-    const { Search, document, panelController } = createSearchHarness({
-      ReaderRuntime: {
-        findTocItem: () => ({ label: '第一章 起源' }),
-        getTocItemLabel: (it) => it?.label || '',
-        safeNavigate: async (nav, _r, target) => nav(target)
-      }
-    });
+    const { Search, document, panelController } = createSearchHarness();
     const renderer = createMockRenderer();
     renderer.setSearchHighlight = (val) => searchSlotCalls.push(val);
 
@@ -272,7 +265,10 @@ test.describe('Search 全文搜索模块', () => {
     await Search.doSearch('   ');
     assert.equal(corpusCalls, 0);
 
-    await Search.doSearch('keyword');
+    await withMutedConsole(async (logs) => {
+      await Search.doSearch('keyword');
+      assert.ok(logs.error.some((m) => /\[Search\] error/.test(m)));
+    });
     assert.equal(document.getElementById('search-status').textContent, '搜索出错');
     assert.equal(document.getElementById('btn-do-search').disabled, false);
 

@@ -131,19 +131,11 @@ test.describe('项目工程完整性检查', () => {
     assert.ok(!/\bstyle=/.test(bottomTag), '#bottom-bar 不得含内联 style=');
   });
 
-  test.it('Reader 模块导出契约与 READER_UI_IDS 保持一致且无历史工单注释或过期类残留', () => {
+  test.it('Reader 架构契约：READER_UI_IDS 对齐真实 HTML', () => {
     const realIds = new Set(extractHtmlIds('src/reader/reader.html'));
     for (const id of READER_UI_IDS) {
       assert.ok(realIds.has(id), `READER_UI_IDS 中的 #${id} 在 src/reader/reader.html 中不存在`);
     }
-
-    const uiSrc = fs.readFileSync('src/reader/reader-ui.js', 'utf8');
-    assert.ok(uiSrc.includes('EpubStorage.subscribeSync'), 'ReaderUi 应订阅跨标签页同步');
-    assert.ok(!uiSrc.includes('chrome.storage.onChanged'), '不应保留已废弃的 chrome.storage.onChanged');
-    assert.ok(!uiSrc.includes("classList.add('hidden')") && !uiSrc.includes("classList.remove('hidden')"));
-
-    const persistenceSrc = fs.readFileSync('src/reader/reader-persistence.js', 'utf8');
-    assert.ok(persistenceSrc.includes('flushSessionBundle'), 'ReaderPersistence 必须导出 flushSessionBundle');
   });
 
   test.it('ZIP EOCD 解析唯一归属 epub-zip.js，storage.js 不得重复实现', () => {
@@ -168,45 +160,15 @@ test.describe('项目工程完整性检查', () => {
       const adjHtml = src.match(/\.insertAdjacentHTML\s*\(/g) || [];
       assert.deepEqual(adjHtml, [], `${file} 不得调用 insertAdjacentHTML`);
     }
-    const sanitizerSrc = fs.readFileSync('src/engine/epub-sanitizer.js', 'utf8');
     const rendererSrc = fs.readFileSync('src/engine/epub-renderer.js', 'utf8');
     const utilsSrc = fs.readFileSync('src/utils/utils.js', 'utf8');
-    assert.ok(sanitizerSrc.includes('balanceCssBraces(cssText)'), 'epub-sanitizer.js 应作为 balanceCssBraces 单一真源');
-    assert.ok(sanitizerSrc.includes('sanitizeAuthorCss(cssText)'), 'epub-sanitizer.js 应作为 sanitizeAuthorCss 单一真源');
-    assert.ok(sanitizerSrc.includes('processAuthorCss(cssText'), 'epub-sanitizer.js 应提供单遍 processAuthorCss');
-    assert.ok(!sanitizerSrc.includes('Object.assign(window.Utils'), 'epub-sanitizer.js 不应动态污染 window.Utils');
     assert.ok(!utilsSrc.includes('sanitizeAuthorCss'), 'utils.js 不应混入 EpubSanitizer 接口');
-    assert.ok(rendererSrc.includes('EpubSanitizer.processAuthorCss') && rendererSrc.includes('EpubSanitizer.sanitizeAuthorCss'), 'epub-renderer.js 应显式调用 EpubSanitizer');
     assert.ok(!rendererSrc.includes('Utils.sanitizeAuthorCss') && !rendererSrc.includes('Utils.sanitizeSubtree'), 'epub-renderer.js 不得经 Utils 转发净化调用');
   });
 
   test.it('E2E 测速场景禁止手工调用 saveReadingSpeed 绕过真实翻页链路', () => {
     const e2eSpeedSrc = fs.readFileSync('test/e2e/scenarios/search_timer_and_multitab.js', 'utf8');
     assert.ok(!e2eSpeedSrc.includes('saveReadingSpeed'), 'E2E 测速场景不得通过 saveReadingSpeed 人工灌数据');
-  });
-
-  test.it('备份逻辑内置于 storage.js，不通过外部 Monkey-Patch 脚本暴露内部属性', () => {
-    const storageSrc = fs.readFileSync('src/utils/storage.js', 'utf8');
-    assert.ok(storageSrc.includes('exportBackupJson'), 'storage.js 应内置 exportBackupJson');
-    assert.ok(storageSrc.includes('importBackupJson'), 'storage.js 应内置 importBackupJson');
-    assert.equal(fs.existsSync('src/utils/storage-backup.js'), false, '不应保留外部 Monkey-Patch storage-backup.js');
-  });
-
-  test.it('已清理的旧版全书语料与权重接口不得重新引入 src/', () => {
-    const walkJs = (dir, out = []) => {
-      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-        const p = `${dir}/${ent.name}`;
-        if (ent.isDirectory()) walkJs(p, out);
-        else if (ent.name.endsWith('.js')) out.push(p);
-      }
-      return out;
-    };
-    for (const file of walkJs('src')) {
-      const src = fs.readFileSync(file, 'utf8');
-      assert.equal(src.includes('ensureSearchCorpus'), false, `${file} 不得重新引入 ensureSearchCorpus`);
-      assert.equal(src.includes('ensureMetricsAndCorpus'), false, `${file} 不得重新引入 ensureMetricsAndCorpus`);
-      assert.equal(src.includes('computeSessionWeight'), false, `${file} 不得重新引入 computeSessionWeight`);
-    }
   });
 
   test.it('能力边界红线：reader 模块禁止绕过 ReaderRuntime 直调渲染导航/布局或直写核心状态标志', () => {

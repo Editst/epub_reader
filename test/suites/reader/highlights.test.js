@@ -1,5 +1,6 @@
 'use strict';
 
+require('../../helpers/test_bootstrap');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
@@ -57,7 +58,6 @@ test.describe('Highlights 高亮与笔记模块', () => {
             if (bookId === 'book-fail') return Promise.reject(new Error('storage down'));
             return Promise.resolve([{ id: 'r:0:10:20', s: 0, o: 10, e: 20, color: '#ffeb3b' }]);
           },
-          saveHighlights: async () => {},
           subscribeSync: () => () => {}
         }
       });

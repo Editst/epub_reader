@@ -157,7 +157,7 @@ test.describe('统一 themes.css 设计系统与 WCAG AA 对比度校验', () =>
       assert.ok(html.includes('../styles/themes.css'), `${htmlFile} 必须引入 ../styles/themes.css`);
     }
     const homeCss = fs.readFileSync('src/home/home.css', 'utf8');
-    assert.ok(!homeCss.includes('#0f172a') && !homeCss.includes('.badge-yellow {\n  background: #fef3c7'), 'home.css 不得保留割裂双套色板或硬编码 badge 色值');
+    assert.ok(!homeCss.includes('#0f172a') && !/\.badge-yellow\s*\{\s*background:\s*#fef3c7/i.test(homeCss), 'home.css 不得保留割裂双套色板或硬编码 badge 色值');
 
     const readerHtml = fs.readFileSync('src/reader/reader.html', 'utf8');
     assert.ok(readerHtml.includes('drawer-panel-right') && readerHtml.includes('floating-popover'), 'reader.html 应复用共享抽屉与浮窗基类');

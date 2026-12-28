@@ -318,12 +318,19 @@ function createMockStorage(overrides = {}) {
 }
 
 function createReaderUiHarness(overrides = {}) {
-  const { document, elements, ensureElement } = createMockDocument(
-    overrides.elementIds || READER_UI_IDS,
-    overrides.docOptions || {}
-  );
-  if (!overrides.docOptions?.strictGetElementById) {
-    ensureElement('loading-text');
+  const strict = overrides.docOptions?.strictGetElementById !== undefined
+    ? overrides.docOptions.strictGetElementById
+    : !overrides.elementIds;
+  const ids = overrides.elementIds || extractHtmlIds('src/reader/reader.html');
+  const { document, elements, ensureElement } = createMockDocument(ids, {
+    ...(overrides.docOptions || {}),
+    strictGetElementById: strict
+  });
+  const loadingOverlay = elements.get('loading-overlay');
+  if (loadingOverlay && !loadingOverlay.querySelector('.loading-text')) {
+    const loadingText = document.createElement('p');
+    loadingText.className = 'loading-text';
+    loadingOverlay.appendChild(loadingText);
   }
   const clock = overrides.clock || null;
   const win = overrides.window || createWindowMock(clock);
@@ -361,7 +368,6 @@ function createReaderUiHarness(overrides = {}) {
     TOC: overrides.TOC,
     Search: overrides.Search,
     ImageViewer: overrides.ImageViewer,
-    ReaderRuntime: overrides.ReaderRuntime,
     requestAnimationFrame: overrides.requestAnimationFrame || (clock ? (fn) => clock.setTimeout(fn, 0) : (fn) => setTimeout(fn, 0)),
     cancelAnimationFrame: overrides.cancelAnimationFrame || (clock ? clock.clearTimeout : clearTimeout)
   };
@@ -401,7 +407,6 @@ function createSearchHarness(overrides = {}) {
     document,
     window: win,
     EpubAnchor: overrides.EpubAnchor || global.EpubAnchor,
-    ReaderRuntime: overrides.ReaderRuntime,
     Utils: overrides.Utils || global.Utils
   };
   if (overrides.clock) {
@@ -448,7 +453,6 @@ function createBookmarksHarness(overrides = {}) {
     alert: overrides.alert || ((m) => alerts.push(String(m))),
     EpubStorage: storage,
     EpubAnchor: overrides.EpubAnchor || global.EpubAnchor,
-    ReaderRuntime: overrides.ReaderRuntime,
     Utils: overrides.Utils || global.Utils
   });
   return {
@@ -474,7 +478,6 @@ function createTocHarness(overrides = {}) {
   const TOC = loadIsolatedWindowExport('src/reader/toc.js', 'TOC', {
     document,
     window: win,
-    ReaderRuntime: overrides.ReaderRuntime,
     Utils: overrides.Utils || global.Utils
   });
   return { TOC, document, elements, ensureElement, window: win, panelController };
@@ -504,7 +507,6 @@ function createImageViewerHarness(overrides = {}) {
     document,
     window: win,
     PointerEvent: overrides.PointerEvent !== undefined ? overrides.PointerEvent : global.PointerEvent,
-    ReaderRuntime: overrides.ReaderRuntime,
     Utils: overrides.Utils || global.Utils
   });
   return { ImageViewer, document, elements, ensureElement, window: win };

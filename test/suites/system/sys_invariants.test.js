@@ -7,12 +7,14 @@
  */
 'use strict';
 
+require('../../helpers/test_bootstrap');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   loadIsolatedWindowExport,
   createMockDocument,
   createFakeClock,
+  createLocalStorageMock,
   createFidelityDOMParser,
   flushAsync,
   withMutedConsole
@@ -29,24 +31,6 @@ function createPrng(seed) {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-}
-
-function createLocalStorageMock() {
-  const map = new Map();
-  return new Proxy({
-    getItem: (k) => (map.has(String(k)) ? map.get(String(k)) : null),
-    setItem: (k, v) => { map.set(String(k), String(v)); },
-    removeItem: (k) => { map.delete(String(k)); },
-    clear: () => { map.clear(); },
-    key: (i) => Array.from(map.keys())[i] ?? null,
-    get length() { return map.size; }
-  }, {
-    ownKeys: () => Array.from(map.keys()),
-    getOwnPropertyDescriptor: (t, prop) => (map.has(String(prop))
-      ? { enumerable: true, configurable: true, value: map.get(String(prop)) }
-      : Object.getOwnPropertyDescriptor(t, prop)),
-    get: (t, prop) => (prop in t ? t[prop] : map.get(String(prop)))
-  });
 }
 
 test.describe('全局不变量与混沌模糊套件', () => {

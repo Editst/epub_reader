@@ -1,5 +1,6 @@
 'use strict';
 
+require('../../helpers/test_bootstrap');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
@@ -73,20 +74,7 @@ test.describe('TOC 目录模块', () => {
   });
 
   test.it('setActive 精确匹配 href（不把 ch1 误标 ch10）且同章多 #fragment 分别高亮', () => {
-    const { TOC, document } = createTocHarness({
-      ReaderRuntime: {
-        getTocItemLabel(item) { return item && item.label != null ? String(item.label).trim() : ''; },
-        isTocHrefMatch(itemHref, currentHref) {
-          const currentBase = String(currentHref || '').split('#')[0];
-          const itemBase = String(itemHref || '').split('#')[0];
-          return !!currentBase && !!itemBase && (
-            currentBase === itemBase ||
-            currentBase.endsWith('/' + itemBase) ||
-            itemBase.endsWith('/' + currentBase)
-          );
-        }
-      }
-    });
+    const { TOC, document } = createTocHarness();
 
     TOC.init();
     TOC.mount({
@@ -117,12 +105,7 @@ test.describe('TOC 目录模块', () => {
   });
 
   test.it('setActive 与 open 在侧栏打开时调用 activeItem.scrollIntoView', () => {
-    const { TOC, document } = createTocHarness({
-      ReaderRuntime: {
-        getTocItemLabel(item) { return item?.label || ''; },
-        isTocHrefMatch(cur, target) { return cur === target; }
-      }
-    });
+    const { TOC, document } = createTocHarness();
     const sidebar = document.getElementById('sidebar');
     const scrollCalls = [];
 
@@ -156,12 +139,7 @@ test.describe('TOC 目录模块', () => {
   test.it('点击目录项统一通过 navigate 回调导航并委托 panelController 维护互斥', () => {
     const navigated = [];
     const directDisplays = [];
-    const { TOC, document, panelController } = createTocHarness({
-      ReaderRuntime: {
-        getTocItemLabel: (item) => item?.label || '',
-        safeNavigate: async (nav, _r, target) => nav(target)
-      }
-    });
+    const { TOC, document, panelController } = createTocHarness();
     const renderer = createMockRenderer({
       display(target) { directDisplays.push(target); }
     });

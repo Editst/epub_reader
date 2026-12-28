@@ -1,15 +1,13 @@
 'use strict';
 
+require('../../helpers/test_bootstrap');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 
-const { loadWindowScript, createFakeClock, flushAsync, withPatchedGlobals } = require('../../helpers/browser_env');
+const { loadWindowScript, createFakeClock, flushAsync, withPatchedGlobals, withMutedConsole } = require('../../helpers/browser_env');
 const { createDomSandbox, createFakeBook } = require('../../helpers/renderer_dom_sandbox');
 
-loadWindowScript('src/utils/utils.js');
-loadWindowScript('src/engine/epub-sanitizer.js');
-loadWindowScript('src/engine/epub-anchor.js');
 loadWindowScript('src/engine/epub-renderer.js');
 
 test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
@@ -499,7 +497,10 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
           { href: 'ch1.xhtml', html: '<body><p>Ch1</p><img id="c1-1" src="c.png"/><img id="c1-2" src="d.png"/><h2 id="sec006">Target</h2></body>' }
         ]);
         await renderer.loadBook(book, { layout: 'paginated', spread: 'auto' });
-        assert.equal(await renderer.display('missing.xhtml'), false);
+        await withMutedConsole(async (logs) => {
+          assert.equal(await renderer.display('missing.xhtml'), false);
+          assert.ok(logs.warn.some((m) => /unresolved display target/.test(m)));
+        });
 
         // 1. 跨章带 #sec006 跳转：窗口内 img1 解码 + 超时后 img2 晚到重排
         const jumpPromise = renderer.display('ch1.xhtml#sec006');
@@ -1160,6 +1161,41 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
         assert.equal(secScr.style.transformOrigin, 'top left');
         rF.destroy();
       });
+    });
+  });
+
+  test.it('滚动模式行内 <style> 与 <style media> 单遍编译映射 :scope 并提层 @namespace', async () => {
+    const sb = createDomSandbox({ width: 900, height: 600 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const book = createFakeBook([
+        {
+          href: 'ch0.xhtml',
+          html: [
+            '<html><head>',
+            '<style>body { color: crimson; }</style>',
+            '<style media="(min-width: 100px)">@namespace epub "http://www.idpf.org/2007/ops"; html { letter-spacing: 0.02em; }</style>',
+            '</head><body><p>Scoped inline style text</p></body></html>'
+          ].join('')
+        }
+      ]);
+      // 模拟真实 EpubBook.rewriteCssText 支持 compileBothRoots 返回编译对象
+      book.rewriteCssText = async (cssText, _base, _seen, _urls, opts) => {
+        if (opts && opts.compileBothRoots) {
+          return EpubSanitizer.compileAuthorCss(cssText, { emitBothRoots: true });
+        }
+        return EpubSanitizer.compileAuthorCss(cssText, { emitBothRoots: false, hoist: false, mapRootSelectors: false, keepComments: true }).body;
+      };
+
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, { layout: 'scrolled' });
+      await renderer.display(0);
+
+      const authorCss = sb.iframeDoc.adoptedStyleSheets[1].text;
+      assert.ok(authorCss.includes('@scope (.epub-chapter[data-spine-index="0"])'), '滚动模式应生成章节 @scope 规则');
+      assert.ok(authorCss.includes(':scope { color: crimson; }'), '行内 <style> 的 body 必须映射为 :scope 而非 .epub-chapter');
+      assert.ok(authorCss.startsWith('@namespace epub '), '<style media> 中的 @namespace 必须提层至样式表顶层而非留在 @media 内部');
+      assert.ok(authorCss.includes('@media (min-width: 100px) {\n:scope { letter-spacing: 0.02em; }\n}'), '<style media> 规则应经 wrapCompiledWithMedia 包装');
+      renderer.destroy();
     });
   });
 });

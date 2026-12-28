@@ -4,11 +4,12 @@
  */
 'use strict';
 
+require('../../helpers/test_bootstrap');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const { createMockDocument, createMockElement, createFakeClock, flushAsync } = require('../../helpers/browser_env');
+const { createMockDocument, createMockElement, createFakeClock, flushAsync, withMutedConsole } = require('../../helpers/browser_env');
 const { createMockStorage, extractHtmlIds } = require('../../helpers/reader_mocks');
 
 function loadHomeInSandbox({
@@ -18,13 +19,8 @@ function loadHomeInSandbox({
   withIntersectionObserver = false
 } = {}) {
   const clock = createFakeClock();
-  const elementIds = [
-    'btn-theme', 'btn-view', 'btn-upload', 'file-input', 'btn-clear-all',
-    'btn-export-all', 'btn-export-backup', 'btn-import-backup', 'backup-file-input',
-    'books-container', 'shelf-empty', 'book-count',
-    'annotations-container', 'annotations-empty', 'drag-overlay', 'btn-sort-time'
-  ];
-  const { document, elements } = createMockDocument(elementIds);
+  const elementIds = extractHtmlIds('src/home/home.html');
+  const { document, elements } = createMockDocument(elementIds, { strictGetElementById: true });
 
   const btnTheme = elements.get('btn-theme');
   const btnView = elements.get('btn-view');
@@ -47,9 +43,9 @@ function loadHomeInSandbox({
   tabAnnotations.classList.add('nav-btn');
   tabAnnotations.setAttribute('data-tab', 'annotations');
 
-  const paneBooks = createMockElement('pane-shelf', 'DIV');
+  const paneBooks = elements.get('pane-shelf');
   paneBooks.classList.add('tab-pane', 'active');
-  const paneAnnotations = createMockElement('pane-annotations', 'DIV');
+  const paneAnnotations = elements.get('pane-annotations');
   paneAnnotations.classList.add('tab-pane');
 
   const filterAll = createMockElement('filter-all', 'BUTTON');
@@ -617,8 +613,11 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
 
     // 清空书架失败提示 Toast，成功后展示空态并隐藏清空按钮
     shouldFailClear = true;
-    btnClearAll.click();
-    await flushAsync();
+    await withMutedConsole(async (logs) => {
+      btnClearAll.click();
+      await flushAsync();
+      assert.ok(logs.warn.some((m) => /clear bookshelf failed/.test(m)));
+    });
     assert.ok(document.getElementById('app-toast-container').textContent.includes('部分书籍删除失败'));
 
     shouldFailClear = false;
@@ -774,10 +773,13 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
     assert.equal(document.documentElement.attrs['data-theme'], 'dark');
     assert.equal(elements.get('books-container').classList.contains('list-view'), true);
 
-    backupInput.dispatch('change', {
-      target: { files: [{ text: async () => '{"fail":true}' }], value: 'bad.json' }
+    await withMutedConsole(async (logs) => {
+      backupInput.dispatch('change', {
+        target: { files: [{ text: async () => '{"fail":true}' }], value: 'bad.json' }
+      });
+      await flushAsync();
+      assert.ok(logs.warn.some((m) => /import backup failed/.test(m)));
     });
-    await flushAsync();
     assert.ok(document.getElementById('app-toast-container').textContent.includes('备份恢复失败'));
   });
 

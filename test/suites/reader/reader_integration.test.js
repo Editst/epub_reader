@@ -1,5 +1,6 @@
 'use strict';
 
+require('../../helpers/test_bootstrap');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -317,7 +318,6 @@ test.describe('Reader 入口装配与生命周期集成', () => {
       getCover: async () => 'existing',
       saveCover: async () => {},
       savePosition: async () => {},
-      saveReadingTime: async () => {},
       saveReadingSpeed: async () => {},
       flushSessionBundle: async (bookId, bundle) => { savedBundles.push({ bookId, bundle }); },
       savePendingFlushSync: () => 'tok-1',

@@ -4,6 +4,7 @@
  */
 'use strict';
 
+require('../../helpers/test_bootstrap');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -17,8 +18,8 @@ function loadPopupInSandbox({
   confirmImpl = () => true,
   mockUrl = null
 } = {}) {
-  const elementIds = ['open-btn', 'home-btn', 'recent-list', 'empty-state'];
-  const { document, elements } = createMockDocument(elementIds);
+  const elementIds = extractHtmlIds('src/popup/popup.html');
+  const { document, elements } = createMockDocument(elementIds, { strictGetElementById: true });
   if (!document.documentElement) document.documentElement = { dataset: {} };
   else if (!document.documentElement.dataset) document.documentElement.dataset = {};
 

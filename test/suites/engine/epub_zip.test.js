@@ -1,14 +1,14 @@
 'use strict';
 
+require('../../helpers/test_bootstrap');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { loadWindowScript } = require('../../helpers/browser_env');
+const { withMutedConsole } = require('../../helpers/browser_env');
 const { buildZip, buildEdgeCasesEpub } = require('../../fixtures/epub_fixtures');
 
-loadWindowScript(path.resolve('src/engine/epub-zip.js'));
 const EpubZip = global.EpubZip;
 
 test.describe('EpubZip 零依赖 ZIP 解析契约', () => {
@@ -102,7 +102,11 @@ test.describe('EpubZip 零依赖 ZIP 解析契约', () => {
       { name: 'OEBPS/caf\xe9.txt', data: 'latin1', encoding: 'latin1', flags: 0, store: true }
     ]);
 
-    const zip = await EpubZip.open(new Uint8Array(buf));
+    const zip = await withMutedConsole(async (logs) => {
+      const z = await EpubZip.open(new Uint8Array(buf));
+      assert.ok(logs.warn.some((m) => /non-UTF-8 ZIP entry name/.test(m)));
+      return z;
+    });
     assert.equal(zip.has('OEBPS'), false);
     assert.equal(zip.resolveCanonicalPath('OEBPS/file#1?v=2.xhtml'), 'OEBPS/file#1?v=2.xhtml');
     assert.equal(await zip.readText('OEBPS/file#1?v=2.xhtml'), '<p>sharp</p>');

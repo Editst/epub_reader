@@ -268,7 +268,7 @@
       if (!changed.layout && !changed.spread && !changed.typography && !changed.theme) return;
 
       state.prefs = next;
-      syncPrefsToControls();
+      syncPrefsToControls({ skipRendererTheme: true });
       if (!state.renderer || !state.isBookLoaded) return;
 
       if (changed.layout && _runtime && typeof _runtime.setLayout === 'function') {
@@ -385,7 +385,7 @@
      * @param {string}  theme
      * @param {boolean} save   是否持久化到 storage
      */
-    function applyTheme(theme, save = true) {
+    function applyTheme(theme, save = true, options = null) {
       const normalizedTheme = PREF_SCHEMA.theme.sanitize(theme);
       document.documentElement.setAttribute('data-theme', normalizedTheme);
       state.prefs.theme = normalizedTheme;
@@ -395,7 +395,8 @@
       if (dom.customThemeOptions) {
         dom.customThemeOptions.classList.toggle('is-visible', normalizedTheme === 'custom');
       }
-      applyThemeToRenderer(normalizedTheme);
+      if (options?.skipRenderer) _syncCustomHostThemeVars(normalizedTheme);
+      else applyThemeToRenderer(normalizedTheme);
       if (save) _savePreferencesSafely({ theme: normalizedTheme });
     }
 
@@ -629,7 +630,7 @@
     /**
      * 将已加载的 state.prefs 同步到 DOM 控件。
      */
-    function syncPrefsToControls() {
+    function syncPrefsToControls(options = null) {
       state.prefs = Utils.normalizePreferences(state.prefs);
       _syncReaderFontSizeVar(state.prefs.fontSize);
       if (dom.customBgColor)   dom.customBgColor.value   = state.prefs.customBg;
@@ -659,7 +660,7 @@
         btn.classList.toggle('active', btn.dataset.layout === state.prefs.layout);
       });
       // 主题按钮
-      applyTheme(state.prefs.theme, false);
+      applyTheme(state.prefs.theme, false, options?.skipRendererTheme ? { skipRenderer: true } : null);
     }
 
     // ── Event Binding ─────────────────────────────────────────────────────────

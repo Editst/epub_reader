@@ -938,6 +938,24 @@ async function seedBookRecord(storage, book = {}) {
   return rec;
 }
 
+function createLocalStorageMock() {
+  const map = new Map();
+  return new Proxy({
+    getItem: (k) => (map.has(String(k)) ? map.get(String(k)) : null),
+    setItem: (k, v) => { map.set(String(k), String(v)); },
+    removeItem: (k) => { map.delete(String(k)); },
+    clear: () => { map.clear(); },
+    key: (i) => Array.from(map.keys())[i] ?? null,
+    get length() { return map.size; }
+  }, {
+    ownKeys: () => Array.from(map.keys()),
+    getOwnPropertyDescriptor: (t, prop) => (map.has(String(prop))
+      ? { enumerable: true, configurable: true, value: map.get(String(prop)) }
+      : Object.getOwnPropertyDescriptor(t, prop)),
+    get: (t, prop) => (prop in t ? t[prop] : map.get(String(prop)))
+  });
+}
+
 module.exports = {
   MockDomNode,
   parseHtmlIntoNode,
@@ -951,6 +969,7 @@ module.exports = {
   createMockDocument,
   createMockElement,
   createClassList,
+  createLocalStorageMock,
   createFidelityDOMParser,
   withPatchedGlobals,
   withMutedConsole

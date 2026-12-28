@@ -1,10 +1,11 @@
 'use strict';
 
+require('../../helpers/test_bootstrap');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 
-const { loadWindowScript, createMockDocument } = require('../../helpers/browser_env');
+const { loadWindowScript, createMockDocument, withMutedConsole } = require('../../helpers/browser_env');
 
 loadWindowScript('src/reader/reader-runtime.js');
 loadWindowScript('src/reader/reader-persistence.js');
@@ -55,8 +56,6 @@ test.describe('ReaderPersistence', () => {
   const originalTOC = global.TOC;
   const originalBookmarks = global.Bookmarks;
   const origSavePosition = EpubStorage.savePosition;
-  const origAddTime = EpubStorage.addReadingTime;
-  const origAddSpeed = EpubStorage.addReadingSpeedSample;
   const origFlushBundle = EpubStorage.flushSessionBundle;
   const origSetTimeout = global.setTimeout;
   const origClearTimeout = global.clearTimeout;
@@ -69,8 +68,6 @@ test.describe('ReaderPersistence', () => {
     global.TOC = originalTOC;
     global.Bookmarks = originalBookmarks;
     EpubStorage.savePosition = origSavePosition;
-    EpubStorage.addReadingTime = origAddTime;
-    EpubStorage.addReadingSpeedSample = origAddSpeed;
     EpubStorage.flushSessionBundle = origFlushBundle;
     global.setTimeout = origSetTimeout;
     global.clearTimeout = origClearTimeout;
@@ -167,7 +164,10 @@ test.describe('ReaderPersistence', () => {
 
     state.currentStableAnchor = 'p:0:1';
     state.lastPercent = 1.0;
-    await persistence.flushSessionBundle();
+    await withMutedConsole(async (logs) => {
+      await persistence.flushSessionBundle();
+      assert.ok(logs.warn.some((m) => /flush session bundle failed/.test(m)));
+    });
     assert.ok(state.lastPositionSave);
   });
 
@@ -265,26 +265,36 @@ test.describe('ReaderPersistence', () => {
     assert.deepEqual(bundles[0].bundle.speedSample.samples, [{ units: 250, seconds: 30 }]);
   });
 
-  test.it('挂机 300s 但 activeSeconds 仍为 0 时不产出速度样本', async () => {
+  test.it('挂机 300s 但 activeSeconds 仍为 0 时不产出速度样本；有活跃秒数时正常产出', async () => {
     const { document, state, persistence } = createHarness();
     global.document = document;
     global.TOC = { setActive() {} };
     global.Bookmarks = { async isBookmarked() { return false; } };
 
-    const speedWrites = [];
-    EpubStorage.addReadingSpeedSample = async (_id, s, p, epoch) => {
-      speedWrites.push({ s, p, epoch });
-      return { sampledSeconds: s, sampledProgress: p };
+    const bundles = [];
+    EpubStorage.flushSessionBundle = async (_id, bundle) => {
+      bundles.push(bundle);
+      return {};
     };
 
-    persistence.onRelocated({ anchor: 'p:0:100', spineIndex: 0, offset: 100, href: 'ch1.xhtml', percentage: 10 });
+    // 负向：绕过跳转与最小字数门槛（sequential + 300 字），但 activeSeconds = 0
+    persistence.onRelocated({ anchor: 'p:0:100', spineIndex: 0, offset: 100, href: 'ch1.xhtml', percentage: 10, turnType: 'jump' });
     state.sessionStart.timestamp = Date.now() - 300_000;
     state.sessionStart.activeSeconds = 0;
-    persistence.onRelocated({ anchor: 'p:1:120', spineIndex: 1, offset: 120, href: 'ch2.xhtml', percentage: 30 });
-    await new Promise((r) => setImmediate(r));
+    persistence.onRelocated({ anchor: 'p:0:400', spineIndex: 0, offset: 400, href: 'ch1.xhtml', percentage: 12, turnType: 'sequential', deltaUnits: 300 });
+    await persistence.flushSessionBundle();
 
-    assert.equal(speedWrites.length, 0, '未聚焦挂钟时间不得污染阅读速度样本');
-    assert.equal(state.sessionStart.progress, 0.3);
+    assert.equal(state.cachedSpeed?.samples?.length || 0, 0, '未聚焦挂钟时间不得污染阅读速度样本');
+    assert.equal(bundles.some((b) => b.speedSample), false, 'activeSeconds=0 不得落盘 speedSample');
+
+    // 正对照：相同 300 字顺序翻页 + 45s 真实活跃时长必须产出速度样本
+    persistence.onRelocated({ anchor: 'p:0:400', spineIndex: 0, offset: 400, href: 'ch1.xhtml', percentage: 12, turnType: 'jump' });
+    state.sessionStart.activeSeconds = 45;
+    persistence.onRelocated({ anchor: 'p:0:700', spineIndex: 0, offset: 700, href: 'ch1.xhtml', percentage: 14, turnType: 'sequential', deltaUnits: 300 });
+    await persistence.flushSessionBundle();
+
+    assert.deepEqual(state.cachedSpeed?.samples, [{ units: 300, seconds: 45 }], '正对照应沉淀 300 字 / 45s 速度样本');
+    assert.deepEqual(bundles.at(-1)?.speedSample, { samples: [{ units: 300, seconds: 45 }] });
   });
 
   test.it('onRelocated 忽略切书后延迟返回的书签查询结果', async () => {
@@ -393,7 +403,10 @@ test.describe('ReaderPersistence', () => {
     state.pendingReadingSeconds = 8;
     state.sessionStart.timestamp = Date.now() - 45_000;
     state.lastProgress = 0.40;
-    await persistence.flushSessionBundle();
+    await withMutedConsole(async (logs) => {
+      await persistence.flushSessionBundle();
+      assert.ok(logs.warn.some((m) => /flush session bundle failed/.test(m)));
+    });
     assert.equal(state.pendingReadingSeconds, 8);
     assert.ok(state.sessionStart);
 
@@ -719,8 +732,11 @@ test.describe('ReaderPersistence', () => {
       fakeNow += 29_000;
       persistence.onRelocated({ anchor: 'p:0:600', spineIndex: 0, offset: 600, href: 'ch1.xhtml', percentage: 15, turnType: 'sequential' });
       fakeNow += 1_000;
-      tickFn();
-      await new Promise((r) => setImmediate(r));
+      await withMutedConsole(async (logs) => {
+        tickFn();
+        await new Promise((r) => setImmediate(r));
+        assert.ok(logs.warn.some((m) => /flush session bundle failed/.test(m)));
+      });
       assert.equal(flushedBundles.length, 3);
       assert.deepEqual(flushedBundles[2].bundle.speedSample, { samples: [{ units: 300, seconds: 30 }] });
       assert.equal(state.pendingReadingSeconds, 30, '失败后应回滚待落盘阅读秒数');

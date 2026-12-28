@@ -1,9 +1,10 @@
 'use strict';
 
+require('../../helpers/test_bootstrap');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { createFakeClock, flushAsync } = require('../../helpers/browser_env');
+const { createFakeClock, flushAsync, withMutedConsole } = require('../../helpers/browser_env');
 const { createReaderUiHarness, createMockRenderer } = require('../../helpers/reader_mocks');
 
 test.describe('ReaderUi 界面与交互模块', () => {
@@ -155,7 +156,6 @@ test.describe('ReaderUi 界面与交互模块', () => {
             invalidCount: 1
           };
         },
-        async addRecentBook() {},
         async savePreferences() {}
       }
     });
@@ -214,9 +214,12 @@ test.describe('ReaderUi 界面与交互模块', () => {
     document.getElementById('btn-next').click();
     assert.deepEqual(calls, ['new-next', 'new-next']);
 
-    layoutBtn.click();
-    await flushAsync();
-    assert.equal(layoutRejectedHandled, true);
+    await withMutedConsole(async (logs) => {
+      layoutBtn.click();
+      await flushAsync();
+      assert.equal(layoutRejectedHandled, true);
+      assert.ok(logs.warn.some((m) => /layout switch failed/.test(m)));
+    });
     ui.unmount();
   });
 
@@ -232,10 +235,6 @@ test.describe('ReaderUi 界面与交互模块', () => {
       Bookmarks: {
         async toggle(anchor) { bookmarkToggles.push(anchor); },
         async isBookmarked() { return false; }
-      },
-      ReaderRuntime: {
-        findTocItem() { return null; },
-        getTocItemLabel() { return '章节'; }
       }
     });
     const themeBtn = document.createElement('button');
@@ -612,29 +611,45 @@ test.describe('ReaderUi 界面与交互模块', () => {
     ui.unmount();
   });
 
-  test.it('Cycle 1 回归：跨标签变更 homeView/homeTheme 不得触发阅读器 setLayout 重排或主题重绘', () => {
+  test.it('跨标签变更 homeView/homeTheme 不得触发阅读器重排/主题重绘，变更阅读器主题与字号必生效', () => {
     let syncCb = null;
     const setLayoutCalls = [];
-    const setThemeCalls = [];
-    const renderer = createMockRenderer({ setTheme(t) { setThemeCalls.push(t); } });
+    const setSpreadCalls = [];
+    const renderer = createMockRenderer();
     const { ReaderUi } = createReaderUiHarness({
       EpubStorage: {
         subscribeSync(cb) { syncCb = cb; return () => {}; }
       }
     });
     const state = {
-      prefs: { theme: 'light', homeTheme: 'light', homeView: 'grid', layout: 'paginated', spread: 'auto', fontSize: 18, lineHeight: 1.8, fontFamily: '', paragraphIndent: true, customBg: '#ffffff', customText: '#333333' },
+      prefs: { theme: 'light', homeTheme: 'light', homeView: 'grid', layout: 'paginated', spread: 'auto', fontSize: 18, lineHeight: 1.8, fontFamily: '', paragraphIndent: true, readingWidth: 'medium', customBg: '#ffffff', customText: '#333333' },
       isBookLoaded: true,
       renderer,
       book: { toc: [] }
     };
     const ui = ReaderUi.createReaderUi({ state });
-    ui.bindRuntime({ setLayout(l) { setLayoutCalls.push(l); return Promise.resolve(true); } }, {});
+    ui.bindRuntime({
+      setLayout(l) { setLayoutCalls.push(l); return Promise.resolve(true); },
+      setSpread(s) { setSpreadCalls.push(s); return Promise.resolve(true); }
+    });
     ui.mount();
+    // 清除 mount 阶段初始同步产生的一次渲染调用，仅观测跨标签 syncCb 的增量副作用
+    renderer.themeVarsCalls.length = 0;
+    renderer.typographyCalls.length = 0;
 
+    // 负向：书架偏好变更不得触发阅读器任何渲染写操作
     syncCb({ type: 'prefs', prefs: { ...state.prefs, homeView: 'list', homeTheme: 'dark' } });
     assert.deepEqual(setLayoutCalls, [], '书架切换列表视图不得触发阅读器 setLayout');
-    assert.deepEqual(setThemeCalls, [], '书架切换深浅主题不得触发阅读器主题重绘');
+    assert.deepEqual(setSpreadCalls, [], '书架偏好变更不得触发阅读器 setSpread');
+    assert.equal(renderer.themeVarsCalls.length, 0, '书架切换深浅主题不得触发阅读器 setThemeVars');
+    assert.equal(renderer.typographyCalls.length, 0, '书架偏好变更不得触发阅读器 setTypography');
+
+    // 正对照：变更阅读器主题与字号必须真实下发至 renderer
+    syncCb({ type: 'prefs', prefs: { ...state.prefs, theme: 'dark', fontSize: 22 } });
+    assert.equal(renderer.themeVarsCalls.length, 1, '阅读器主题变更应触发一次 setThemeVars');
+    assert.equal(renderer.themeVarsCalls[0].theme, 'dark');
+    assert.equal(renderer.typographyCalls.length, 1, '阅读器字号变更应触发一次 setTypography');
+    assert.equal(renderer.typographyCalls[0].fontSize, 22);
     ui.unmount();
   });
 

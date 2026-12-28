@@ -1,9 +1,10 @@
 'use strict';
 
+require('../../helpers/test_bootstrap');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { buildZip } = require('../../fixtures/epub_fixtures');
-const { flushAsync, withPatchedGlobals, seedBookRecord } = require('../../helpers/browser_env');
+const { flushAsync, withPatchedGlobals, withMutedConsole, seedBookRecord, createLocalStorageMock } = require('../../helpers/browser_env');
 
 function makeFileFromBuffer(fileBuf, fileName = 'test.epub', opts = {}) {
   return {
@@ -336,12 +337,15 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
           }
         }
       }, async () => {
-        EpubStorage._dbPromise = null;
-        const p = EpubStorage.connect();
-        await flushAsync(2);
-        assert.ok(blockedCb, '应注册 blocked 超时回调');
-        blockedCb();
-        await assert.rejects(() => p, /blocked/i);
+        await withMutedConsole(async (logs) => {
+          EpubStorage._dbPromise = null;
+          const p = EpubStorage.connect();
+          await flushAsync(2);
+          assert.ok(blockedCb, '应注册 blocked 超时回调');
+          blockedCb();
+          await assert.rejects(() => p, /blocked/i);
+          assert.ok(logs.warn.some((m) => /IDB open blocked/.test(m)));
+        });
       });
     } finally {
       EpubStorage._dbPromise = null;
@@ -438,16 +442,8 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
   });
 
   test.it('savePendingFlushSync 与 replayPendingFlushes 兜底关页未落盘的进度与阅读时长并在重放后清理', async () => {
-    const store = new Map();
-    await withPatchedGlobals({
-      localStorage: {
-        get length() { return store.size; },
-        key: (i) => Array.from(store.keys())[i] ?? null,
-        getItem: (k) => (store.has(k) ? store.get(k) : null),
-        setItem: (k, v) => { store.set(k, String(v)); },
-        removeItem: (k) => { store.delete(k); }
-      }
-    }, async () => {
+    const ls = createLocalStorageMock();
+    await withPatchedGlobals({ localStorage: ls }, async () => {
       const bookId = 'book_pending_replay';
       await seedBookRecord(EpubStorage, { id: bookId, title: 'T', author: 'A', filename: 'a.epub' });
       const meta0 = await EpubStorage.getBookMeta(bookId);
@@ -463,21 +459,21 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
         meta0.epoch
       );
       assert.ok(typeof token1 === 'string' && typeof token2 === 'string' && token1 !== token2);
-      assert.equal(store.size, 2, '每次 savePendingFlushSync 应写独立不可变键 epub_pf_<token>');
+      assert.equal(ls.length, 2, '每次 savePendingFlushSync 应写独立不可变键 epub_pf_<token>');
 
       const res = await EpubStorage.replayPendingFlushes();
       assert.equal(res.replayed, 2);
       assert.equal(res.failed, 0);
-      assert.equal(store.size, 0);
+      assert.equal(ls.length, 0);
 
       // clearPendingFlushSync(bookId, token) 精准移除对应不可变键
       const tokA = EpubStorage.savePendingFlushSync(bookId, { readingSeconds: 3 }, meta0.epoch);
       const tokB = EpubStorage.savePendingFlushSync(bookId, { readingSeconds: 4 }, meta0.epoch);
       assert.equal(EpubStorage.clearPendingFlushSync(bookId, tokA), true);
-      assert.equal(store.has('epub_pf_' + tokA), false);
-      assert.equal(store.has('epub_pf_' + tokB), true);
+      assert.equal(ls.getItem('epub_pf_' + tokA), null);
+      assert.notEqual(ls.getItem('epub_pf_' + tokB), null);
       assert.equal(EpubStorage.clearPendingFlushSync(bookId, tokB), true);
-      assert.equal(store.size, 0);
+      assert.equal(ls.length, 0);
 
       const meta1 = await EpubStorage.getBookMeta(bookId);
       assert.equal(meta1.pos.anchor, 'epub:s=2:o=55');
@@ -759,12 +755,16 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
     try {
       const f1 = makeMinimalEpubZip(101, 'first.epub');
       const f2 = makeMinimalEpubZip(102, 'second.epub');
-      const res = await EpubStorage.importEpubFiles([
-        { name: 'note.txt', size: 10 },
-        f1,
-        f2,
-        { name: 'corrupt.epub', size: 5, async arrayBuffer() { return new Uint8Array([0, 0, 0, 0, 0]).buffer; } }
-      ], { pinFirst: true, pinBookIds: ['extra-pin'], maxCachedFiles: 5 });
+      const res = await withMutedConsole(async (logs) => {
+        const out = await EpubStorage.importEpubFiles([
+          { name: 'note.txt', size: 10 },
+          f1,
+          f2,
+          { name: 'corrupt.epub', size: 5, async arrayBuffer() { return new Uint8Array([0, 0, 0, 0, 0]).buffer; } }
+        ], { pinFirst: true, pinBookIds: ['extra-pin'], maxCachedFiles: 5 });
+        assert.ok(logs.warn.some((m) => /importEpubFiles item failed/.test(m)));
+        return out;
+      });
 
       assert.equal(res.invalidCount, 1);
       assert.equal(res.imported.length, 2);
@@ -1144,16 +1144,8 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
   });
 
   test.it('savePendingFlushSync 独立不可变 WAL 写零读、上限 32 条淘汰孤儿键与多笔安全重放', async () => {
-    const store = new Map();
-    const origLS = global.localStorage;
-    global.localStorage = {
-      get length() { return store.size; },
-      key: (i) => Array.from(store.keys())[i] ?? null,
-      getItem: (k) => (store.has(k) ? store.get(k) : null),
-      setItem: (k, v) => { store.set(k, String(v)); },
-      removeItem: (k) => { store.delete(k); }
-    };
-    try {
+    const ls = createLocalStorageMock();
+    await withPatchedGlobals({ localStorage: ls }, async () => {
       const bookId = 'book_pending_merge';
       await seedBookRecord(EpubStorage, { id: bookId, title: 'Merge', filename: 'merge.epub' });
       const tok1 = EpubStorage.savePendingFlushSync(bookId, {
@@ -1164,8 +1156,8 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
         readingSeconds: 30,
         speedSample: { sampledSeconds: 30, sampledProgress: 0.02 }
       });
-      assert.equal(store.size, 2);
-      assert.ok(store.has('epub_pf_' + tok1) && store.has('epub_pf_' + tok2));
+      assert.equal(ls.length, 2);
+      assert.ok(ls.getItem('epub_pf_' + tok1) !== null && ls.getItem('epub_pf_' + tok2) !== null);
       const res = await EpubStorage.replayPendingFlushes();
       assert.equal(res.replayed, 2);
       const meta = await EpubStorage.getBookMeta(bookId);
@@ -1177,15 +1169,13 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       for (let i = 0; i < 36; i++) {
         EpubStorage.savePendingFlushSync(bookId, { readingSeconds: 1 });
       }
-      assert.equal(store.size, 32, 'WAL 键上限应封顶为 32 条防孤儿堆积');
+      assert.equal(ls.length, 32, 'WAL 键上限应封顶为 32 条防孤儿堆积');
       await EpubStorage.replayPendingFlushes();
       const metaAfterCap = await EpubStorage.getBookMeta(bookId);
       assert.equal(metaAfterCap.time, 82);
       assert.ok(metaAfterCap._appliedFlushTokens.length <= 32, '_appliedFlushTokens 上限为 32');
-      assert.equal(store.size, 0);
-    } finally {
-      global.localStorage = origLS;
-    }
+      assert.equal(ls.length, 0);
+    });
   });
   test.it('importBookFile 将 Uint8Array/ArrayBuffer 归一化为 Blob 入库并正确记录 fileSize', async () => {
     const zipBytes = buildZip([
@@ -1206,16 +1196,8 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
   });
 
   test.it('getShelfSnapshot 与 getBookOpenBundle 自动门控回放 pending flush 且不与 connect 死锁', async () => {
-    const store = new Map();
-    const origLS = global.localStorage;
-    global.localStorage = {
-      get length() { return store.size; },
-      key: (i) => Array.from(store.keys())[i] ?? null,
-      getItem: (k) => (store.has(k) ? store.get(k) : null),
-      setItem: (k, v) => { store.set(k, String(v)); },
-      removeItem: (k) => { store.delete(k); }
-    };
-    try {
+    const ls = createLocalStorageMock();
+    await withPatchedGlobals({ localStorage: ls }, async () => {
       const bookId = 'book_gate_replay';
       await seedBookRecord(EpubStorage, { id: bookId, title: 'Gate', filename: 'gate.epub' });
       EpubStorage.savePendingFlushSync(bookId, {
@@ -1233,23 +1215,13 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       assert.equal(item.pos.anchor, 'p:2:42');
       assert.equal(bundle.meta.time, 18);
       assert.equal(bundle.meta.pos.anchor, 'p:2:42');
-      assert.equal(store.size, 0, '回放完成后应清理 pending flush');
-    } finally {
-      global.localStorage = origLS;
-    }
+      assert.equal(ls.length, 0, '回放完成后应清理 pending flush');
+    });
   });
 
   test.it('P0-1/P0-2: flushToken 幂等防双倍累加、跨 epoch 隔离、删书清 pending 不复活且导出先回放', async () => {
-    const store = new Map();
-    await withPatchedGlobals({
-      localStorage: {
-        get length() { return store.size; },
-        key: (i) => Array.from(store.keys())[i] ?? null,
-        getItem: (k) => (store.has(k) ? store.get(k) : null),
-        setItem: (k, v) => { store.set(k, String(v)); },
-        removeItem: (k) => { store.delete(k); }
-      }
-    }, async () => {
+    const ls = createLocalStorageMock();
+    await withPatchedGlobals({ localStorage: ls }, async () => {
       const bookId = 'book_idempotent_flush';
       await seedBookRecord(EpubStorage, { id: bookId, title: 'Idempotent', filename: 'idemp.epub', epoch: 'ep-A' });
 
@@ -1299,7 +1271,7 @@ test.describe('EpubStorage 行为覆盖 (IDB v7)', () => {
       // 删书必须清理 pending flush，后续 replayPendingFlushes 不得复活幽灵书
       EpubStorage.savePendingFlushSync(bookId, { readingSeconds: 20 }, undefined);
       await EpubStorage.removeBook(bookId);
-      assert.equal(store.size, 0, 'removeBook 应清理 pending flush');
+      assert.equal(ls.length, 0, 'removeBook 应清理 pending flush');
       // 即使外部残留了无 epoch pending 条目，replay 也不得复活已删书
       EpubStorage.savePendingFlushSync('deleted_ghost_book', { readingSeconds: 12 }, undefined);
       await EpubStorage.replayPendingFlushes();
