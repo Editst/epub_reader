@@ -4,6 +4,23 @@
 
 ---
 
+## [3.10.1] - 2026-12-28
+
+### Fixed
+- **滚动模式行内 `<style>` `:scope` 编译修复 (`src/engine/epub-book.js`, `src/engine/epub-renderer.js`)**：修复 `rewriteCssText` 误传 `mapRoot: false`（应为 `mapRootSelectors: false`）导致提前把 `html/body` 映成 `.epub-chapter` 的缺陷；行内 `<style>` 改为 `{ text, media }` 结构单遍编译 `compileBothRoots: true` 再按 `wrapCompiledWithMedia` 包装，消除二次编译并正确提层 `<style media>` 中的 `@namespace`。
+- **跨标签偏好同步重复渲染与书签 TOC 回退 (`src/reader/reader-ui.js`, `src/reader/reader-persistence.js`, `src/reader/bookmarks.js`)**：`_applyExternalPreferences` 改为 `syncPrefsToControls({ skipRendererTheme: true })`，消除跨标签改主题触发两次 `setThemeVars` 以及仅改字号误触主题重绘的问题；`reader-persistence.js` 与 `bookmarks.js` 调用 `Utils.findTocItem` 补齐 `spine` 参数，修复未直连目录拆分章节的书签状态不一致。
+- **样式与边界防御 (`src/reader/reader.css`, `src/engine/epub-renderer.js`, `src/utils/storage.js`)**：修正 `.bookmark-item-remove` 未定义变量 `--bg-hover` → `--btn-hover-bg`；片段跳转 `CSS.escape` 统一走 `_escapeCssAttr` 兜底；`getBookOpenBundle` 收紧损坏 `kv.preferences` 回退防止泄漏 `{ key: 'preferences' }`。
+
+### Changed & Refactored
+- **第一性原理精简与去重 (`src/`)**：
+  - `EpubSanitizer` 抽出 Stage 1 `_lexBalanceCss` 复用词法括号配平；`EpubBook` 增补 `urlToMeta` 反向 Map 使 `_touchCssAssetUrls` 降至 O(1)，并为 `getSectionRawHtml(s, { noCache: true })` 增加防冲刷选项供 `Annotations` Method 4 倒扫使用。
+  - `EpubRenderer` 合并 `setSpread`/`setTypography`/`resize` 重排尾链与滚动步进，移除不可达 `_processAuthorCss`、未读 `activeHighlights` 与重复 `destroy()` 清理；`EpubStorage` 抽出同步 `_mergeSpeedPatch` 与非 `async` 零额外微任务 `_matchesExpectedEpoch`，消除 `_normalizeBookRecord` 重复 `_sanitizeSpeedSamples`。
+  - `ReaderUi` 复用 `_isRtlBook()`、`ReaderRuntime` 合并 `goBack`/`goForward`、`ReaderPersistence` 合并 `backup-restored`/`shelf` 刷新、`Utils` 下沉 `relativeLuminance`/`isQuotaError`/`bindFileDropOverlay`；清理 `toc.js`/`search.js` 过期键盘骨架与无操作 `.search-status-empty`，收敛 `themes.css`/`reader.css`/`home.css` 冗余 `.is-hidden`、重复选择器与 `.sr-file-input` 公共类。
+
+### Testing & Benchmarks
+- **消除假绿与噪音 (`test/suites/`, `test/helpers/`)**：修复 `reader_ui.test.js`（不存在的 `setTheme`）与 `reader_persistence.test.js`（已删 `addReadingSpeedSample` + 跳转/最小字数三重短路）两处假绿并补正对照；清理全仓死亡 Mock；8 个套件负向路径接入 `withMutedConsole` 告警断言实现 **0 意外 stderr**；抽离幂等 `test_bootstrap.js`（显式加载 `EpubAnchor`）支持单文件独立运行；拆分独立 `epub_sanitizer.test.js` 并为 `ReaderUi`/`Home`/`Popup` 启用 `strictGetElementById: true`（由真实 HTML ID 播种）。
+- **微基准纠偏与真实 Chrome E2E 补齐 (`test/bench/run_bench.js`, `test/e2e/`)**：`sanitizeSubtree*Ms` 改为循环外预解析 18 份独立脏 DOM 树（排除正则解析噪音与原地变异偏差），`streamSearchMs` 复用 `EpubZip` 与 `EpubAnchor.buildSearchRegex`，`--chrome` 缺本地实书自动回退 `buildBenchmarkEpub()`；`cdp_harness.js` 删除 142 行死代码 `MinimalNodeWebSocket` 并改用 `--remote-debugging-port=0` + `DevToolsActivePort` 消除端口碰撞；`shelf_and_fixtures.js` 严格断言 XSS 零未捕获异常/错误；新增 `ui_workflows_and_recovery.js` 端到端实测大图封面 `OffscreenCanvas` WebP 压缩、滚动行内样式 `:scope`、`readingWidth`、`custom` 深色宿主变量、`#search-nav-bar` (`F3`/`Shift+F3`)、书签侧栏、纯笔记、含笔记删除 `window.confirm`（经 CDP dialog 处理防死锁）、Home 标注管理与淘汰/损坏书重导恢复。
+
 ## [3.10.0] - 2026-12-28
 
 ### Fixed & Improved — 四轮 PDCA 全链路阅读体验深度优化
