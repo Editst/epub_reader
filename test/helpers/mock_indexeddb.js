@@ -16,16 +16,6 @@ function makeDomException(message, name) {
   return err;
 }
 
-function _isMockBlobLike(val) {
-  return Boolean(
-    val &&
-    typeof val === 'object' &&
-    !(val instanceof Blob) &&
-    Number.isFinite(val.size) &&
-    (typeof val.arrayBuffer === 'function' || typeof val.slice === 'function')
-  );
-}
-
 function cloneIdbValue(val) {
   if (val === null || typeof val !== 'object') {
     if (typeof val === 'function' || typeof val === 'symbol') {
@@ -35,9 +25,6 @@ function cloneIdbValue(val) {
   }
   if (val instanceof Blob || val instanceof ArrayBuffer || ArrayBuffer.isView(val) || val instanceof Date) {
     return structuredClone(val);
-  }
-  if (_isMockBlobLike(val)) {
-    return val;
   }
   if (Array.isArray(val)) {
     return val.map((item) => cloneIdbValue(item));

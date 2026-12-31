@@ -18,7 +18,7 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..');
 function loadWindowExport(relPath, exportName) {
   const fullPath = path.resolve(REPO_ROOT, relPath);
   const code = fs.readFileSync(fullPath, 'utf8');
-  vm.runInThisContext(code, { filename: relPath });
+  vm.runInThisContext(code, { filename: fullPath });
   return global[exportName];
 }
 

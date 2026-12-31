@@ -281,15 +281,18 @@ test.describe('Utils 业务逻辑 (速度模型与 ETA)', () => {
     }
   });
 
-  test.it('estimateRemainingMinutes: 完成/历史/实时会话/低样本边界与阈值判断', () => {
-    const done = Utils.estimateRemainingMinutes({ remainingProgress: 0, cachedSpeed: { sampledSeconds: 100, sampledProgress: 0.1 } });
+  test.it('estimateRemainingMinutes: 完成/滑窗/实时会话/低样本边界与阈值判断', () => {
+    const done = Utils.estimateRemainingMinutes({
+      remainingProgress: 0,
+      cachedSpeed: { samples: [{ units: 300, seconds: 30 }], contentUnitCount: 10000, contentUnitVersion: 1 }
+    });
     assert.deepEqual(done, { minutes: 0, isEstimating: false, source: 'done' });
 
-    const history = Utils.estimateRemainingMinutes({
+    const fromWindow = Utils.estimateRemainingMinutes({
       remainingProgress: 0.5,
-      cachedSpeed: { sampledSeconds: 600, sampledProgress: 0.25 }
+      cachedSpeed: { samples: [{ units: 250, seconds: 60 }], contentUnitCount: 10000, contentUnitVersion: 1 }
     });
-    assert.deepEqual(history, { minutes: 20, isEstimating: false, source: 'history' });
+    assert.deepEqual(fromWindow, { minutes: 20, isEstimating: false, source: 'window' });
 
     const liveSession = Utils.estimateRemainingMinutes({
       remainingProgress: 0.9,
@@ -312,23 +315,23 @@ test.describe('Utils 业务逻辑 (速度模型与 ETA)', () => {
 
     const low = Utils.estimateRemainingMinutes({
       remainingProgress: 0.8,
-      cachedSpeed: { sampledSeconds: 10, sampledProgress: 0.001 }
+      cachedSpeed: { samples: [{ units: 10, seconds: 2 }] }
     });
     assert.deepEqual(low, { minutes: null, isEstimating: true, source: 'insufficient' });
   });
 
-  test.it('estimateReadingSpeed: 使用历史进度与正文量换算字速', () => {
+  test.it('estimateReadingSpeed: 使用滑动窗口样本换算字速并处理无字/失败边界', () => {
     assert.deepEqual(
-      Utils.estimateReadingSpeed({ sampledSeconds: 600, sampledProgress: 0.2, contentUnitCount: 10000, contentUnitVersion: 1 }),
-      { unitsPerMinute: 200, isEstimating: false, source: 'history' }
+      Utils.estimateReadingSpeed({ samples: [{ units: 200, seconds: 60 }], contentUnitCount: 10000, contentUnitVersion: 1 }),
+      { unitsPerMinute: 200, isEstimating: false, source: 'window' }
     );
     assert.equal(
-      Utils.estimateReadingSpeed({ sampledSeconds: 120, sampledProgress: 0.01, contentUnitCount: 10000, contentUnitVersion: 1 }).isEstimating,
+      Utils.estimateReadingSpeed({ samples: [], contentUnitCount: 10000, contentUnitVersion: 1 }).isEstimating,
       true
     );
-    assert.equal(Utils.estimateReadingSpeed({ sampledSeconds: 600, sampledProgress: 0.2 }).source, 'insufficient');
+    assert.equal(Utils.estimateReadingSpeed({ contentUnitCount: 10000 }).source, 'insufficient');
     assert.equal(
-      Utils.estimateReadingSpeed({ sampledSeconds: 600, sampledProgress: 0.2, contentUnitCount: 0, contentUnitVersion: 1 }).source,
+      Utils.estimateReadingSpeed({ contentUnitCount: 0, contentUnitVersion: 1 }).source,
       'unavailable'
     );
     assert.equal(Utils.estimateReadingSpeed(null, 'failed').source, 'unavailable');
@@ -342,6 +345,33 @@ test.describe('Utils 业务逻辑 (速度模型与 ETA)', () => {
     assert.equal(Utils.normalizePercent('12; width:999px'), 0);
     assert.equal(Utils.normalizePercent(null), 0);
     assert.equal(Utils.normalizePercent(Infinity), 0);
+  });
+
+  test.it('T14: speed estimation uses pure samples[] window model and ignores zombie sampledSeconds/sampledProgress', () => {
+    const legacyOnly = { sampledSeconds: 600, sampledProgress: 0.25, contentUnitCount: 10000, contentUnitVersion: 1 };
+    assert.deepEqual(
+      Utils.estimateReadingSpeed(legacyOnly),
+      { unitsPerMinute: null, isEstimating: true, source: 'insufficient' },
+      '僵尸字段 sampledSeconds/sampledProgress 不得再驱动估算'
+    );
+    assert.deepEqual(
+      Utils.estimateRemainingMinutes({ remainingProgress: 0.5, cachedSpeed: legacyOnly }),
+      { minutes: null, isEstimating: true, source: 'insufficient' }
+    );
+
+    const pureWindow = {
+      samples: [{ units: 300, seconds: 30 }, { units: 300, seconds: 30 }],
+      contentUnitCount: 12000,
+      contentUnitVersion: 1
+    };
+    assert.deepEqual(
+      Utils.estimateReadingSpeed(pureWindow),
+      { unitsPerMinute: 600, isEstimating: false, source: 'window' }
+    );
+    assert.deepEqual(
+      Utils.estimateRemainingMinutes({ remainingProgress: 0.5, cachedSpeed: pureWindow }),
+      { minutes: 10, isEstimating: false, source: 'window' }
+    );
   });
 });
 
@@ -386,10 +416,9 @@ test.describe('安全与注入防护 (Utils)', () => {
     ];
     assert.equal(Utils.computeWindowSpeed(samples), 500);
 
-    // 历史损坏的 13000 字/分钟应被拦截回退为估算中，而不直接展示
+    // 异常超高速样本应被拦截回退为估算中，而不直接展示
     const corrupted = Utils.estimateReadingSpeed({
-      sampledSeconds: 130,
-      sampledProgress: 0.28,
+      samples: [{ units: 10000, seconds: 10 }],
       contentUnitCount: 100000,
       contentUnitVersion: 1
     });
@@ -445,5 +474,75 @@ test.describe('安全与注入防护 (Utils)', () => {
       global.createImageBitmap = origCIB;
       global.OffscreenCanvas = origOC;
     }
+  });
+
+  test.it('T10: HIGHLIGHT_PALETTE 与 normalizeHighlightColor 统一历史色板并保持 sanitizeColor/resolveDisplayColor 不变', () => {
+    assert.deepEqual(Utils.HIGHLIGHT_PALETTE, {
+      yellow: '#ffeb3b',
+      green: '#a5d6a7',
+      blue: '#90caf9',
+      red: '#ef9a9a',
+      note: 'transparent'
+    });
+    assert.equal(Object.isFrozen(Utils.HIGHLIGHT_PALETTE), true);
+
+    assert.equal(Utils.normalizeHighlightColor('transparent'), 'transparent');
+    assert.equal(Utils.normalizeHighlightColor('  TRANSPARENT '), 'transparent');
+
+    for (const c of ['#8bc34a', '#4caf50', '#a5d6a7', '#4CAF50', ' #8BC34A ']) {
+      assert.equal(Utils.normalizeHighlightColor(c), '#a5d6a7', `历史绿应映射至 #a5d6a7: ${c}`);
+    }
+    for (const c of ['#81d4fa', '#64b5f6', '#3b82f6', '#90caf9', '#3B82F6']) {
+      assert.equal(Utils.normalizeHighlightColor(c), '#90caf9', `历史蓝应映射至 #90caf9: ${c}`);
+    }
+    for (const c of ['#f48fb1', '#ff8a80', '#e94560', '#ef9a9a', '#E94560']) {
+      assert.equal(Utils.normalizeHighlightColor(c), '#ef9a9a', `历史红粉应映射至 #ef9a9a: ${c}`);
+    }
+    for (const c of ['#ffeb3b', '#FFEB3B', '#123456', '#ABC', '', null, undefined, 'invalid']) {
+      assert.equal(Utils.normalizeHighlightColor(c), '#ffeb3b', `其余色应回退规范黄: ${c}`);
+    }
+
+    // 确认既有契约未受影响
+    assert.equal(Utils.sanitizeColor('#ABC'), '#ABC');
+    assert.equal(Utils.resolveDisplayColor('#abc'), '#abc');
+  });
+
+  test.it('T10: createSerialQueue 严格 FIFO、错误隔离不断链、异常透传并触发 onError', async () => {
+    const order = [];
+    const errors = [];
+    const queue = Utils.createSerialQueue({ onError: (e) => errors.push(e.message) });
+
+    let releaseFirst;
+    const p1 = queue.enqueue(() => new Promise((resolve) => {
+      order.push('start-1');
+      releaseFirst = () => {
+        order.push('end-1');
+        resolve('r1');
+      };
+    }));
+    const p2 = queue.enqueue(() => {
+      order.push('sync-throw-2');
+      throw new Error('boom-sync');
+    });
+    const p3 = queue.enqueue(async () => {
+      order.push('async-reject-3');
+      throw new Error('boom-async');
+    });
+    const p4 = queue.enqueue(async () => {
+      order.push('ok-4');
+      return 'r4';
+    });
+
+    await Promise.resolve();
+    assert.deepEqual(order, ['start-1']);
+    releaseFirst();
+
+    assert.equal(await p1, 'r1');
+    await assert.rejects(p2, /boom-sync/);
+    await assert.rejects(p3, /boom-async/);
+    assert.equal(await p4, 'r4');
+
+    assert.deepEqual(order, ['start-1', 'end-1', 'sync-throw-2', 'async-reject-3', 'ok-4']);
+    assert.deepEqual(errors, ['boom-sync', 'boom-async']);
   });
 });

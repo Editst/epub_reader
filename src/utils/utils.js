@@ -1,13 +1,13 @@
 /**
  * src/utils/utils.js
- * 共享工具函数 — 跨页面通用函数集合
- * 纯函数集合，不依赖扩展 API 与 DOM。
+ * 共享工具模块 — 跨页面通用能力集合（无构建单文件内按三段职责分区）：
+ *   1. 纯算法、安全校验、偏好 Schema 与规范色板
+ *   2. 混合语言字词统计、滑动窗口测速与 ETA 引擎
+ *   3. 跨页面 DOM 列表/委托、封面托管与界面辅助
  */
 (function () {
   'use strict';
 
-const READING_SPEED_MIN_SAMPLED_PROGRESS = 0.01;
-const READING_SPEED_MIN_SAMPLED_SECONDS = 120;
 const READING_SPEED_MIN_UPM = 40;
 const READING_SPEED_MAX_UPM = 1500;
 const READING_SPEED_WINDOW_SIZE = 25;
@@ -30,6 +30,28 @@ const VALID_FONT_FAMILIES = new Set([
 ]);
 const DEFAULT_CUSTOM_BG = '#ffffff';
 const DEFAULT_CUSTOM_TEXT = '#333333';
+const HIGHLIGHT_PALETTE = Object.freeze({
+  yellow: '#ffeb3b',
+  green: '#a5d6a7',
+  blue: '#90caf9',
+  red: '#ef9a9a',
+  note: 'transparent'
+});
+const HIGHLIGHT_COLOR_ALIASES = Object.freeze({
+  '#ffeb3b': '#ffeb3b',
+  '#a5d6a7': '#a5d6a7',
+  '#8bc34a': '#a5d6a7',
+  '#4caf50': '#a5d6a7',
+  '#90caf9': '#90caf9',
+  '#81d4fa': '#90caf9',
+  '#64b5f6': '#90caf9',
+  '#3b82f6': '#90caf9',
+  '#ef9a9a': '#ef9a9a',
+  '#f48fb1': '#ef9a9a',
+  '#ff8a80': '#ef9a9a',
+  '#e94560': '#ef9a9a',
+  transparent: 'transparent'
+});
 
 function _normalizeNumber(value, fallback, min, max) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
@@ -165,6 +187,7 @@ function _classifyReadingCodePoint(cp) {
 }
 
 const Utils = {
+  // ── 1. 纯算法与色板（格式化、安全校验、色板归一化、串行队列） ──────────────
 
   /**
    * HTML 实体转义，防止将用户内容插入 innerHTML 时产生 XSS。
@@ -269,6 +292,41 @@ const Utils = {
     return safeColor && safeColor !== 'transparent' ? safeColor : '#ffeb3b';
   },
 
+  HIGHLIGHT_PALETTE,
+
+  /**
+   * 将历史/规范高亮色归一化至 4 色规范色板或 'transparent'；其余色回退规范黄。
+   * 仅用于渲染分桶、UI 徽章与按钮选中态比色，不触碰存储数据。
+   *
+   * @param {*} color
+   * @returns {string}
+   */
+  normalizeHighlightColor(color) {
+    if (typeof color !== 'string') return HIGHLIGHT_PALETTE.yellow;
+    const lower = color.trim().toLowerCase();
+    return HIGHLIGHT_COLOR_ALIASES[lower] || HIGHLIGHT_PALETTE.yellow;
+  },
+
+  /**
+   * 创建 FIFO 串行异步任务队列：单任务同步/异步抛错透传给调用方并触发可选 onError，但不中断后续任务。
+   *
+   * @param {{ onError?: (err: unknown) => void }} [options]
+   * @returns {{ enqueue: <T>(fn: () => T | Promise<T>) => Promise<T> }}
+   */
+  createSerialQueue({ onError } = {}) {
+    let tail = Promise.resolve();
+    const handleError = typeof onError === 'function' ? onError : null;
+    return {
+      enqueue(fn) {
+        const next = tail.then(() => fn());
+        tail = next.catch((err) => {
+          if (handleError) handleError(err);
+        });
+        return next;
+      }
+    };
+  },
+
   /**
    * 将任意进度输入归一化为 0-100 的有限数字。
    * 用于从 storage 读取进度后进入 UI 文本或 CSS 自定义属性前的安全边界。
@@ -281,6 +339,8 @@ const Utils = {
     if (!Number.isFinite(num)) return 0;
     return Math.min(100, Math.max(0, num));
   },
+
+  // ── 2. 测速引擎（混合语言字词统计、滑动窗口测速与 ETA 估算） ───────────────
 
   /**
    * 统计混合语言正文的阅读单位。
@@ -383,10 +443,14 @@ const Utils = {
       if (!Number.isFinite(upm) || upm < READING_SPEED_MIN_UPM || upm > READING_SPEED_MAX_UPM) {
         continue;
       }
-      cleaned.push({
+      const sample = {
         units: Math.round(units),
         seconds: Math.round(seconds * 10) / 10
-      });
+      };
+      if (Number.isFinite(item.ts) && item.ts > 0) {
+        sample.ts = Math.floor(item.ts);
+      }
+      cleaned.push(sample);
     }
     return cleaned.slice(-READING_SPEED_WINDOW_SIZE);
   },
@@ -426,7 +490,7 @@ const Utils = {
   },
 
   /**
-   * 将局部翻页滑动窗口（优先）或历史进度速度换算为混合语言阅读单位/分钟。
+   * 将局部翻页滑动窗口换算为混合语言阅读单位/分钟。
    * 返回 { unitsPerMinute, isEstimating, source }。
    *
    * @param {object|null} cachedSpeed
@@ -449,27 +513,8 @@ const Utils = {
     const hasCurrentCount = cachedSpeed &&
       cachedSpeed.contentUnitVersion === READING_CONTENT_UNIT_VERSION &&
       Number.isFinite(cachedSpeed.contentUnitCount);
-    if (!hasCurrentCount) {
-      return { unitsPerMinute: null, isEstimating: true, source: 'insufficient' };
-    }
-    if (cachedSpeed.contentUnitCount <= 0) {
+    if (hasCurrentCount && cachedSpeed.contentUnitCount <= 0) {
       return { unitsPerMinute: null, isEstimating: false, source: 'unavailable' };
-    }
-    if (
-      cachedSpeed.sampledProgress > READING_SPEED_MIN_SAMPLED_PROGRESS &&
-      cachedSpeed.sampledSeconds > READING_SPEED_MIN_SAMPLED_SECONDS
-    ) {
-      const legacyUpm = Math.round(
-        (cachedSpeed.contentUnitCount * cachedSpeed.sampledProgress * 60) /
-        cachedSpeed.sampledSeconds
-      );
-      if (legacyUpm >= READING_SPEED_MIN_UPM && legacyUpm <= READING_SPEED_MAX_UPM) {
-        return {
-          unitsPerMinute: legacyUpm,
-          isEstimating: false,
-          source: 'history'
-        };
-      }
     }
     return { unitsPerMinute: null, isEstimating: true, source: 'insufficient' };
   },
@@ -498,19 +543,6 @@ const Utils = {
       };
     }
 
-    if (
-      cachedSpeed &&
-      cachedSpeed.sampledProgress > READING_SPEED_MIN_SAMPLED_PROGRESS &&
-      cachedSpeed.sampledSeconds > READING_SPEED_MIN_SAMPLED_SECONDS
-    ) {
-      const secsPerUnit = cachedSpeed.sampledSeconds / cachedSpeed.sampledProgress;
-      return {
-        minutes: Math.max(0, Math.round((secsPerUnit * remainingProgress) / 60)),
-        isEstimating: false,
-        source: 'history'
-      };
-    }
-
     if (session && Number.isFinite(session.startProgress) && Number.isFinite(session.lastProgress)) {
       const sessionDeltaProgress = session.lastProgress - session.startProgress;
       const sessionDeltaSeconds = Number(session.deltaSeconds) || 0;
@@ -526,6 +558,8 @@ const Utils = {
 
     return { minutes: null, isEstimating: true, source: 'insufficient' };
   },
+
+  // ── 3. DOM 与界面辅助（列表/委托原语、路径/TOC 匹配、封面托管与 Toast） ──
 
   /**
    * 安全释放挂载在 DOM 节点 dataset 上的 Blob ObjectURL，防止内存泄漏。

@@ -207,16 +207,42 @@
       return connectionPromise;
     },
 
-    async _kvGet(db, key) {
-      if (!db.objectStoreNames.contains(STORES.kv)) return undefined;
-      const tx = db.transaction(STORES.kv, 'readonly');
-      const rec = await _reqToPromise(tx.objectStore(STORES.kv).get(key));
-      return rec ? rec.value : undefined;
+    _isClosedConnectionError(err) {
+      return Boolean(err && (err.name === 'InvalidStateError' || /closing|closed/i.test(String(err.message || ''))));
+    },
+
+    _openTx(storeNames, mode, execTx) {
+      const attempt = (db, retried) => {
+        let tx;
+        try {
+          tx = db.transaction(storeNames, mode);
+        } catch (err) {
+          if (!retried && this._isClosedConnectionError(err)) {
+            if (this._db === db) this._db = null;
+            this._dbPromise = null;
+            return this.connect().then((nextDb) => attempt(nextDb, true));
+          }
+          return Promise.reject(err);
+        }
+        try {
+          return Promise.resolve(execTx(tx));
+        } catch (err) {
+          return Promise.reject(err);
+        }
+      };
+
+      if (this._dbPromise && this._db && typeof this._db.transaction === 'function') {
+        return attempt(this._db, false);
+      }
+      return this.connect().then((db) => attempt(db, false));
+    },
+
+    _runReadOnlyTx(storeNames, fn) {
+      return this._openTx(storeNames, 'readonly', fn);
     },
 
     _runReadWriteTx(storeNames, label, fn) {
-      const exec = (db) => {
-        const tx = db.transaction(storeNames, 'readwrite');
+      return this._openTx(storeNames, 'readwrite', (tx) => {
         const done = _txDone(tx, label);
         done.catch(() => {});
         try {
@@ -243,20 +269,7 @@
           }
           throw err;
         }
-      };
-      if (this._dbPromise && this._db && typeof this._db.transaction === 'function') {
-        try {
-          return exec(this._db);
-        } catch (err) {
-          if (err && err.name === 'InvalidStateError') {
-            this._db = null;
-            this._dbPromise = null;
-            return this.connect().then(exec);
-          }
-          return Promise.reject(err);
-        }
-      }
-      return this.connect().then(exec);
+      });
     },
 
     // ── BroadcastChannel Sync & Theme Mirror ─────────────────────────────────
@@ -335,15 +348,8 @@
           callback(msg.bookId);
         } else if (msg.type === 'shelf' && msg.cleared === true) {
           callback('*');
-        } else if (msg.type === 'backup-restored' && msg.mode === 'replace') {
-          callback('*');
         }
       }, opts);
-    },
-
-    notifyTimerReleased(bookId) {
-      if (!bookId) return;
-      this._broadcast({ type: 'timer-released', bookId });
     },
 
     // ── Preferences ──────────────────────────────────────────────────────────
@@ -372,8 +378,8 @@
     },
 
     async getPreferences() {
-      const db = await this.connect();
-      const stored = await this._kvGet(db, 'preferences');
+      const rec = await this._runReadOnlyTx(STORES.kv, (tx) => _reqToPromise(tx.objectStore(STORES.kv).get('preferences')));
+      const stored = rec ? rec.value : undefined;
       return {
         ...DEFAULT_PREFERENCES,
         ...(this._isRecord(stored) ? stored : {})
@@ -384,10 +390,7 @@
 
     async getShelfSnapshot() {
       await this._ensurePendingFlushesReplayed();
-      const db = await this.connect();
-      const tx = db.transaction(STORES.books, 'readonly');
-      const store = tx.objectStore(STORES.books);
-      const all = await _reqToPromise(store.getAll());
+      const all = await this._runReadOnlyTx(STORES.books, (tx) => _reqToPromise(tx.objectStore(STORES.books).getAll()));
       const valid = (Array.isArray(all) ? all : [])
         .filter((b) => this._isRecord(b) && typeof b.id === 'string' && b.id.trim().length > 0)
         .map((b) => this._normalizeBookRecord(b, b.id));
@@ -400,26 +403,56 @@
     async getBookMeta(bookId) {
       if (!bookId) return null;
       await this._ensurePendingFlushesReplayed();
-      const db = await this.connect();
-      const tx = db.transaction(STORES.books, 'readonly');
-      const raw = await _reqToPromise(tx.objectStore(STORES.books).get(bookId));
+      const raw = await this._runReadOnlyTx(STORES.books, (tx) => _reqToPromise(tx.objectStore(STORES.books).get(bookId)));
       return this._normalizeBookRecord(raw, bookId);
     },
 
-    async getBookOpenBundle(bookId) {
-      if (!bookId) return { meta: null, prefs: { ...DEFAULT_PREFERENCES }, highlights: [], bookmarks: [] };
+    async getBookOpenBundle(bookId, options = {}) {
+      const includeFile = Boolean(options?.includeFile);
+      const onPreferences = typeof options?.onPreferences === 'function' ? options.onPreferences : null;
+      if (!bookId) {
+        return {
+          meta: null,
+          prefs: { ...DEFAULT_PREFERENCES },
+          highlights: [],
+          bookmarks: [],
+          ...(includeFile ? { file: null } : {})
+        };
+      }
       await this._ensurePendingFlushesReplayed();
-      const db = await this.connect();
-      const tx = db.transaction([STORES.books, STORES.kv, STORES.highlights, STORES.bookmarks], 'readonly');
-      const [rawBook, rawPrefs, rawHl, rawBm] = await Promise.all([
-        _reqToPromise(tx.objectStore(STORES.books).get(bookId)),
-        _reqToPromise(tx.objectStore(STORES.kv).get('preferences')),
-        _reqToPromise(tx.objectStore(STORES.highlights).index('by_bookId').getAll(bookId)),
-        _reqToPromise(tx.objectStore(STORES.bookmarks).index('by_bookId').getAll(bookId))
-      ]);
+      const stores = includeFile
+        ? [STORES.kv, STORES.books, STORES.highlights, STORES.bookmarks, STORES.files]
+        : [STORES.kv, STORES.books, STORES.highlights, STORES.bookmarks];
+      const [prefs, rawBook, rawHl, rawBm, rawFile] = await this._runReadOnlyTx(stores, (tx) => {
+        const prefsReq = tx.objectStore(STORES.kv).get('preferences');
+        const prefsPromise = new Promise((resolve, reject) => {
+          prefsReq.onsuccess = () => {
+            const rawPrefs = prefsReq.result;
+            const prefsVal = (rawPrefs && this._isRecord(rawPrefs.value)) ? rawPrefs.value : {};
+            const normalizedPrefs = { ...DEFAULT_PREFERENCES, ...prefsVal };
+            if (onPreferences) {
+              try {
+                onPreferences(normalizedPrefs);
+              } catch (cbErr) {
+                console.warn('[Storage] getBookOpenBundle onPreferences callback failed:', cbErr);
+              }
+            }
+            resolve(normalizedPrefs);
+          };
+          prefsReq.onerror = () => reject(prefsReq.error);
+        });
+        const requests = [
+          prefsPromise,
+          _reqToPromise(tx.objectStore(STORES.books).get(bookId)),
+          _reqToPromise(tx.objectStore(STORES.highlights).index('by_bookId').getAll(bookId)),
+          _reqToPromise(tx.objectStore(STORES.bookmarks).index('by_bookId').getAll(bookId))
+        ];
+        if (includeFile) {
+          requests.push(_reqToPromise(tx.objectStore(STORES.files).get(bookId)));
+        }
+        return Promise.all(requests);
+      });
       const meta = rawBook ? this._normalizeBookRecord(rawBook, bookId) : null;
-      const prefsVal = (rawPrefs && this._isRecord(rawPrefs.value)) ? rawPrefs.value : {};
-      const prefs = { ...DEFAULT_PREFERENCES, ...prefsVal };
       const highlights = (Array.isArray(rawHl) ? rawHl : [])
         .map((r) => this._normalizeRecordWithKey(r, bookId))
         .filter(Boolean)
@@ -428,7 +461,12 @@
         .map((r) => this._normalizeRecordWithKey(r, bookId))
         .filter(Boolean)
         .sort((a, b) => (Number(a.progress) || 0) - (Number(b.progress) || 0));
-      return { meta, prefs, highlights, bookmarks };
+      if (!includeFile) {
+        return { meta, prefs, highlights, bookmarks };
+      }
+      const fileBlob = rawFile ? (rawFile.blob ?? rawFile.data ?? null) : null;
+      const file = rawFile ? { ...rawFile, blob: fileBlob, data: fileBlob } : null;
+      return { meta, prefs, highlights, bookmarks, file };
     },
 
     async recordBookOpened(bookId, identityPatch = null, expectedEpoch = undefined) {
@@ -492,36 +530,77 @@
       return Utils.sanitizeSpeedSamples(rawSamples);
     },
 
+    _mergeLegacySpeedSamples(first, second) {
+      if (first.length === 0) return second;
+      if (second.length === 0) return first;
+      const eq = (a, b) => a.units === b.units && a.seconds === b.seconds;
+      const isSubseq = (haystack, needle) => {
+        if (needle.length > haystack.length) return false;
+        const limit = haystack.length - needle.length;
+        for (let i = 0; i <= limit; i++) {
+          let matched = true;
+          for (let j = 0; j < needle.length; j++) {
+            if (!eq(haystack[i + j], needle[j])) { matched = false; break; }
+          }
+          if (matched) return true;
+        }
+        return false;
+      };
+      if (isSubseq(first, second)) return first;
+      if (isSubseq(second, first)) return second;
+      const maxOverlap = Math.min(first.length, second.length);
+      let overlap = 0;
+      for (let k = maxOverlap; k >= 1; k--) {
+        let matched = true;
+        const start = first.length - k;
+        for (let j = 0; j < k; j++) {
+          if (!eq(first[start + j], second[j])) { matched = false; break; }
+        }
+        if (matched) { overlap = k; break; }
+      }
+      return first.concat(second.slice(overlap));
+    },
+
+    _mergeSpeedSampleWindows(exWindow, inWindow, existingIsOlder) {
+      if (exWindow.length === 0) return this._sanitizeSpeedSamples(inWindow);
+      if (inWindow.length === 0) return this._sanitizeSpeedSamples(exWindow);
+      const first = existingIsOlder ? exWindow : inWindow;
+      const second = existingIsOlder ? inWindow : exWindow;
+      const hasAnyTs = first.some((s) => Number.isFinite(s.ts)) || second.some((s) => Number.isFinite(s.ts));
+      if (!hasAnyTs) {
+        return this._sanitizeSpeedSamples(this._mergeLegacySpeedSamples(first, second));
+      }
+      const firstLegacy = first.filter((s) => !Number.isFinite(s.ts));
+      const secondLegacy = second.filter((s) => !Number.isFinite(s.ts));
+      const mergedLegacy = this._mergeLegacySpeedSamples(firstLegacy, secondLegacy);
+      const seenTs = new Set();
+      const timed = [];
+      for (const s of first.concat(second)) {
+        if (!Number.isFinite(s.ts)) continue;
+        const key = `${s.ts}|${s.units}|${s.seconds}`;
+        if (seenTs.has(key)) continue;
+        seenTs.add(key);
+        timed.push(s);
+      }
+      timed.sort((a, b) => a.ts - b.ts);
+      return this._sanitizeSpeedSamples(mergedLegacy.concat(timed));
+    },
+
     _applySpeedSampleToRecord(currentSpeed, speedSample) {
       if (!speedSample || !this._isRecord(speedSample)) return null;
-      let next = null;
       const incomingList = Array.isArray(speedSample.samples)
         ? speedSample.samples
         : (Number.isFinite(speedSample.units) && Number.isFinite(speedSample.seconds)
           ? [{ units: speedSample.units, seconds: speedSample.seconds }]
           : null);
-      if (incomingList && incomingList.length > 0) {
-        const validIncoming = this._sanitizeSpeedSamples(incomingList);
-        if (validIncoming.length > 0) {
-          const prevSamples = this._sanitizeSpeedSamples(currentSpeed.samples);
-          next = {
-            ...(next || currentSpeed),
-            samples: this._sanitizeSpeedSamples(prevSamples.concat(validIncoming))
-          };
-        }
-      }
-      if (
-        Number.isFinite(speedSample.sampledSeconds) && speedSample.sampledSeconds > 0 &&
-        Number.isFinite(speedSample.sampledProgress) && speedSample.sampledProgress > 0
-      ) {
-        const base = next || currentSpeed;
-        next = {
-          ...base,
-          sampledSeconds: (Number.isFinite(base.sampledSeconds) ? base.sampledSeconds : 0) + speedSample.sampledSeconds,
-          sampledProgress: (Number.isFinite(base.sampledProgress) ? base.sampledProgress : 0) + speedSample.sampledProgress
-        };
-      }
-      return next;
+      if (!incomingList || incomingList.length === 0) return null;
+      const validIncoming = this._sanitizeSpeedSamples(incomingList);
+      if (validIncoming.length === 0) return null;
+      const prevSamples = this._sanitizeSpeedSamples(currentSpeed.samples);
+      return {
+        ...currentSpeed,
+        samples: this._sanitizeSpeedSamples(prevSamples.concat(validIncoming))
+      };
     },
 
     _mergeSpeedPatch(baseSpeed, speedPatch) {
@@ -533,8 +612,6 @@
         ? this._sanitizeSpeedSamples(speedPatch.samples)
         : (Array.isArray(s.samples) ? this._sanitizeSpeedSamples(s.samples) : undefined);
       return {
-        sampledSeconds:     speedPatch.sampledSeconds     ?? s.sampledSeconds,
-        sampledProgress:    speedPatch.sampledProgress    ?? s.sampledProgress,
         contentUnitCount:   speedPatch.contentUnitCount   ?? s.contentUnitCount,
         contentUnitVersion: speedPatch.contentUnitVersion ?? s.contentUnitVersion,
         ...(nextUnits ? { chapterUnits: nextUnits } : {}),
@@ -834,10 +911,9 @@
 
     async getHighlights(bookId) {
       if (!bookId) return [];
-      const db = await this.connect();
-      const tx = db.transaction(STORES.highlights, 'readonly');
-      const idx = tx.objectStore(STORES.highlights).index('by_bookId');
-      const list = await _reqToPromise(idx.getAll(bookId));
+      const list = await this._runReadOnlyTx(STORES.highlights, (tx) =>
+        _reqToPromise(tx.objectStore(STORES.highlights).index('by_bookId').getAll(bookId))
+      );
       return (Array.isArray(list) ? list : [])
         .map((r) => this._normalizeRecordWithKey(r, bookId))
         .filter(Boolean)
@@ -925,9 +1001,9 @@
     },
 
     async getAllHighlights() {
-      const db = await this.connect();
-      const tx = db.transaction(STORES.highlights, 'readonly');
-      const rows = await _reqToPromise(tx.objectStore(STORES.highlights).getAll());
+      const rows = await this._runReadOnlyTx(STORES.highlights, (tx) =>
+        _reqToPromise(tx.objectStore(STORES.highlights).getAll())
+      );
 
       const result = {};
       for (const raw of (Array.isArray(rows) ? rows : [])) {
@@ -944,10 +1020,9 @@
 
     async getBookmarks(bookId) {
       if (!bookId) return [];
-      const db = await this.connect();
-      const tx = db.transaction(STORES.bookmarks, 'readonly');
-      const idx = tx.objectStore(STORES.bookmarks).index('by_bookId');
-      const list = await _reqToPromise(idx.getAll(bookId));
+      const list = await this._runReadOnlyTx(STORES.bookmarks, (tx) =>
+        _reqToPromise(tx.objectStore(STORES.bookmarks).index('by_bookId').getAll(bookId))
+      );
       return (Array.isArray(list) ? list : [])
         .map((r) => this._normalizeRecordWithKey(r, bookId))
         .filter(Boolean)
@@ -979,9 +1054,9 @@
 
     async getCover(bookId) {
       if (!bookId) return null;
-      const db = await this.connect();
-      const tx = db.transaction(STORES.covers, 'readonly');
-      const rec = await _reqToPromise(tx.objectStore(STORES.covers).get(bookId));
+      const rec = await this._runReadOnlyTx(STORES.covers, (tx) =>
+        _reqToPromise(tx.objectStore(STORES.covers).get(bookId))
+      );
       return rec ? rec.blob : null;
     },
 
@@ -1158,9 +1233,9 @@
 
     async getFile(bookId) {
       if (!bookId) return null;
-      const db = await this.connect();
-      const tx = db.transaction(STORES.files, 'readonly');
-      const rec = await _reqToPromise(tx.objectStore(STORES.files).get(bookId));
+      const rec = await this._runReadOnlyTx(STORES.files, (tx) =>
+        _reqToPromise(tx.objectStore(STORES.files).get(bookId))
+      );
       if (!rec) return null;
       const blob = rec.blob ?? rec.data ?? null;
       return {
@@ -1464,14 +1539,15 @@
 
     async exportBackupJson() {
       await this._ensurePendingFlushesReplayed();
-      const db = await this.connect();
-      const tx = db.transaction([STORES.kv, STORES.books, STORES.highlights, STORES.bookmarks], 'readonly');
-      const [prefsRec, books, highlights, bookmarks] = await Promise.all([
-        _reqToPromise(tx.objectStore(STORES.kv).get('preferences')),
-        _reqToPromise(tx.objectStore(STORES.books).getAll()),
-        _reqToPromise(tx.objectStore(STORES.highlights).getAll()),
-        _reqToPromise(tx.objectStore(STORES.bookmarks).getAll())
-      ]);
+      const [prefsRec, books, highlights, bookmarks] = await this._runReadOnlyTx(
+        [STORES.kv, STORES.books, STORES.highlights, STORES.bookmarks],
+        (tx) => Promise.all([
+          _reqToPromise(tx.objectStore(STORES.kv).get('preferences')),
+          _reqToPromise(tx.objectStore(STORES.books).getAll()),
+          _reqToPromise(tx.objectStore(STORES.highlights).getAll()),
+          _reqToPromise(tx.objectStore(STORES.bookmarks).getAll())
+        ])
+      );
       const cleanBooks = (Array.isArray(books) ? books : []).map((b) => {
         if (!this._isRecord(b) || !Object.prototype.hasOwnProperty.call(b, '_appliedFlushTokens')) return b;
         const copy = { ...b };
@@ -1604,6 +1680,9 @@
                 if (existing.title && existing.title !== '未知书名' && (!normBook.title || normBook.title === '未知书名')) {
                   normBook.title = existing.title;
                 }
+                if (fileKeySet.has(targetBookId) && existing.filename) {
+                  normBook.filename = existing.filename;
+                }
                 if (existing.author && !normBook.author) normBook.author = existing.author;
                 if (existing.writingMode && !normBook.writingMode) normBook.writingMode = existing.writingMode;
                 if (existing.epoch) normBook.epoch = existing.epoch;
@@ -1615,7 +1694,6 @@
                 if (existing.speed) {
                   const exSp = existing.speed;
                   const inSp = normBook.speed || this._createDefaultSpeed();
-                  const keepExSamples = (exSp.sampledSeconds || 0) > (inSp.sampledSeconds || 0);
                   const exVer = Number(exSp.contentUnitVersion) || 0;
                   const inVer = Number(inSp.contentUnitVersion) || 0;
                   const exCount = Number.isFinite(exSp.contentUnitCount) ? exSp.contentUnitCount : null;
@@ -1624,10 +1702,11 @@
                   const chosenUnits = useExUnits ? exSp : inSp;
                   const exWindow = this._sanitizeSpeedSamples(exSp.samples);
                   const inWindow = this._sanitizeSpeedSamples(inSp.samples);
-                  const combinedSamples = (Number(existing.lastOpened) || 0) <= (Number(normBook.lastOpened) || 0)
-                    ? exWindow.concat(inWindow)
-                    : inWindow.concat(exWindow);
-                  const mergedWindow = this._sanitizeSpeedSamples(combinedSamples);
+                  const mergedWindow = this._mergeSpeedSampleWindows(
+                    exWindow,
+                    inWindow,
+                    (Number(existing.lastOpened) || 0) <= (Number(normBook.lastOpened) || 0)
+                  );
                   const rawChapterUnits = Array.isArray(chosenUnits.chapterUnits)
                     ? chosenUnits.chapterUnits
                     : (Array.isArray(exSp.chapterUnits) ? exSp.chapterUnits : null);
@@ -1635,8 +1714,6 @@
                     ? rawChapterUnits.map((n) => (Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0))
                     : undefined;
                   normBook.speed = {
-                    sampledSeconds: Math.max(0, Number(keepExSamples ? exSp.sampledSeconds : inSp.sampledSeconds) || 0),
-                    sampledProgress: Math.max(0, Number(keepExSamples ? exSp.sampledProgress : inSp.sampledProgress) || 0),
                     contentUnitCount: chosenUnits.contentUnitCount ?? (useExUnits ? inCount : exCount) ?? null,
                     contentUnitVersion: useExUnits ? exVer : inVer,
                     ...(safeChapterUnits ? { chapterUnits: safeChapterUnits } : {}),
@@ -1648,6 +1725,10 @@
             restoredBookIds.add(targetBookId);
             normBook.hasFile = fileKeySet.has(targetBookId);
             booksStore.put(normBook);
+            if (mode === 'merge') {
+              existingBookMap.set(targetBookId, normBook);
+              if (normBook.contentHash) existingByContentHash.set(normBook.contentHash, normBook);
+            }
             booksRestored++;
           }
 
@@ -1718,6 +1799,7 @@
               if (existingBm && Number(existingBm.timestamp || 0) >= Number(normBm.timestamp || 0)) {
                 continue;
               }
+              existingBmMap.set(`${normBm.bookId}\0${normBm.id}`, normBm);
             }
             bmStore.put(normBm);
             bookmarksRestored++;
@@ -1787,8 +1869,6 @@
 
     _createDefaultSpeed() {
       return {
-        sampledSeconds: 0,
-        sampledProgress: 0,
         contentUnitCount: null,
         contentUnitVersion: 0
       };
@@ -1837,8 +1917,6 @@
         pos,
         time: Number.isFinite(raw.time) ? Math.max(0, Math.floor(raw.time)) : 0,
         speed: {
-          sampledSeconds: Number.isFinite(speed.sampledSeconds) ? Math.max(0, speed.sampledSeconds) : 0,
-          sampledProgress: Number.isFinite(speed.sampledProgress) ? Math.max(0, speed.sampledProgress) : 0,
           contentUnitCount: Number.isFinite(speed.contentUnitCount)
             ? Math.max(0, Math.floor(speed.contentUnitCount))
             : null,

@@ -6,18 +6,18 @@
 'use strict';
 
 const fs = require('node:fs');
+const path = require('node:path');
 const vm = require('node:vm');
 
 function loadWindowScript(filePath) {
   const code = fs.readFileSync(filePath, 'utf8');
   global.window = global;
-  vm.runInThisContext(code, { filename: filePath });
+  vm.runInThisContext(code, { filename: path.resolve(filePath) });
 }
 
 function loadIsolatedWindowExport(filePath, exportName, overrides = {}) {
   const code = fs.readFileSync(filePath, 'utf8');
   const sandbox = {
-    result: null,
     console,
     URL: global.URL,
     Blob: global.Blob,
@@ -43,8 +43,8 @@ function loadIsolatedWindowExport(filePath, exportName, overrides = {}) {
   sandbox.window = sandbox.window || sandbox;
   sandbox.globalThis = sandbox.window;
   vm.createContext(sandbox);
-  vm.runInContext(`${code}\n;result = window.${exportName};`, sandbox, { filename: filePath });
-  return sandbox.result;
+  vm.runInContext(code, sandbox, { filename: path.resolve(filePath) });
+  return sandbox.window[exportName];
 }
 
 async function flushAsync(ticks = 6) {
