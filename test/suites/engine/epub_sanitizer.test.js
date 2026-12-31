@@ -292,4 +292,67 @@ test.describe('EpubSanitizer 安全净化与 CSS 编译器', () => {
     assert.equal(EpubSanitizer.sanitizeAuthorCss, undefined, '0 引用的 sanitizeAuthorCss 应已清理');
     assert.equal(EpubSanitizer.balanceCssBraces, undefined, '0 引用的 balanceCssBraces 应已清理');
   });
+
+  test.it('A-E4 红队护栏：CSS 词法对抗（/*/ 伪闭合、\\\\r\\\\n 续行与未转义换行封口、url(a\\)b)、跨注释 !important、image-set 转义、processAuthorCss 选项安全）', () => {
+    // 1. /*/ 伪闭合注释不得提前结束注释导致后续远程 URL 或规则分叉
+    const pseudoClose = '/*/ a { background: url("https://evil.test/x.png"); } */ p { color: green; }';
+    const compiledPseudo = EpubSanitizer.compileAuthorCss(pseudoClose);
+    assert.equal(compiledPseudo.body.includes('evil.test'), false, '/*/ 注释内伪规则应被整段剥离');
+    assert.ok(compiledPseudo.body.includes('p { color: green; }'), '/*/ 闭合后的正常规则应保留');
+    const refsPseudo = EpubSanitizer.collectCssRefs('/*/ @import "x.css"; background: url("local.png"); */ body { color: #000; }');
+    assert.equal(refsPseudo.imports.length, 0);
+    assert.equal(refsPseudo.assetUrls.size, 0);
+
+    // 2. 未闭合字符串遇未转义换行立即封口（防止后续远程 url 逃逸）
+    const unclosedNl = 'p { content: "unclosed\n; background: url("https://evil.test/leak.png"); }';
+    const strippedNl = EpubSanitizer.stripRemoteCssResources(unclosedNl);
+    assert.equal(strippedNl.includes('evil.test'), false, `未闭合字符串换行后远程 URL 必须被剥离，实际: ${strippedNl}`);
+    const refsNl = EpubSanitizer.collectCssRefs('p { content: "unclosed\n; background: url("local-after-nl.png"); }');
+    assert.equal(refsNl.assetUrls.has('local-after-nl.png'), true, '未闭合字符串换行封口后应能采集后续本地 url');
+
+    // 3. 字符串内 \\\r\n 续行保持在字符串内（不破坏引号与花括号配平）
+    const crlfStr = 'p { content: "line1\\\r\n} url(https://in-str.test/a.png)"; color: blue; }';
+    const compiledCrlf = EpubSanitizer.compileAuthorCss(crlfStr, { hoist: false, mapRootSelectors: false, keepComments: true, stripImportant: false });
+    assert.equal(compiledCrlf.body, crlfStr);
+
+    // 4. 非引号 url(a\)b.png) 与带引号 url("c)d.png") 括号转义不截断
+    const parenCss = 'div { background: url(a\\)b.png); border-image: url("c)d.png"); color: red; }';
+    const parenRefs = EpubSanitizer.collectCssRefs(parenCss);
+    assert.equal(parenRefs.assetUrls.has('a)b.png'), true, 'url(a\\)b.png) 应完整解码并提取');
+    assert.equal(parenRefs.assetUrls.has('c)d.png'), true, 'url("c)d.png") 应完整提取');
+    const resolvedParen = EpubSanitizer.compileAuthorCss(parenCss, {
+      resolveUrl: (ref) => `blob:ok/${ref}`
+    });
+    assert.ok(resolvedParen.body.includes('url("blob:ok/a)b.png")'), `非引号转义括号改写失败: ${resolvedParen.body}`);
+    assert.ok(resolvedParen.body.includes('color: red;'), '非引号转义括号不得吞掉后续声明');
+
+    // 5. !important 跨注释空白裁剪（含 @layer/@media 嵌套）
+    const impAcrossComment = 'p { color: red /* c */ !important; } @layer base { @media screen { h1 { margin: 0 /* x */ ! important; } } }';
+    const impOut = EpubSanitizer.compileAuthorCss(impAcrossComment, { keepComments: false, stripImportant: true });
+    assert.equal(/!important/i.test(impOut.body), false);
+    assert.ok(impOut.body.includes('color: red;'), `跨注释 !important 应裁剪尾部多余空白，实际: ${impOut.body}`);
+    assert.ok(impOut.body.includes('margin: 0;'), `嵌套块内跨注释 !important 应裁剪尾部空白，实际: ${impOut.body}`);
+
+    // 6. image-set 双/单引号转义远程 URL 剥离
+    const imgSetEsc = 'a { background-image: image-set("\\68 ttps://evil.test/e1.png" 1x, url("ok.png") 2x); } b { background-image: image-set(\'\\68 ttps://evil.test/e2.png\' 1x); }';
+    const imgSetOut = EpubSanitizer.stripRemoteCssResources(imgSetEsc);
+    assert.equal(imgSetOut.includes('evil.test'), false, `image-set 转义远程 URL 必须剥离，实际: ${imgSetOut}`);
+    assert.ok(imgSetOut.includes('url("ok.png") 2x'));
+    assert.ok(imgSetOut.includes('b { background-image: none; }'));
+
+    // 7. 字符串内 \" 后紧跟 } 与 /*、以及注释内 " 均不破坏词法状态
+    const trickyQuote = '/* " */ p::before { content: "x\\" } /* y"; } div { color: red; }';
+    const trickyOut = EpubSanitizer.compileAuthorCss(trickyQuote, { keepComments: false });
+    assert.ok(trickyOut.body.includes('content: "x\\" } /* y";'), `字符串内转义引号应保留，实际: ${trickyOut.body}`);
+    assert.ok(trickyOut.body.includes('div { color: red; }'));
+
+    // 8. processAuthorCss 安全强制标志不可被 options 覆盖关闭
+    const hardened = EpubSanitizer.processAuthorCss(
+      '@font-face { font-family: "L"; src: url("f.woff2"); } p { color: red !important; background: url("https://evil.test/z.png"); }',
+      { stripRemote: false, stripImportant: false, hoist: false, rootSelector: ':scope' }
+    );
+    assert.equal(hardened.fontFaces.length, 1, 'processAuthorCss 必须强制 hoist: true');
+    assert.equal(hardened.body.includes('evil.test'), false, 'processAuthorCss 必须强制 stripRemote: true');
+    assert.equal(/!important/i.test(hardened.body), false, 'processAuthorCss 必须强制 stripImportant: true');
+  });
 });

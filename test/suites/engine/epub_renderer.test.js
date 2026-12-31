@@ -1672,4 +1672,104 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       renderer.destroy();
     });
   });
+
+  test.it('A-E3 红队护栏：vertical-rl 滚动驱逐/prepend 负 scrollLeft 夹紧、fallbackRemoved、imgDelta 与 wheel deltaX>0 符号行为', async () => {
+    const sb = createDomSandbox({ width: 800, height: 600 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      let slowImgEl = null;
+      const chapters = [
+        { href: 'ch0.xhtml', html: '<html><head><style>.v0 { color: #111; }</style></head><body><p>竖排零</p><img id="slow-v0" src="v0.png"/></body></html>' },
+        { href: 'ch1.xhtml', html: '<html><head><style>.v1 { color: #222; }</style></head><body><p>竖排一</p></body></html>' },
+        { href: 'ch2.xhtml', html: '<html><head><style>.v2 { color: #333; }</style></head><body><p>竖排二</p></body></html>' },
+        { href: 'ch3.xhtml', html: '<html><head><style>.v3 { color: #444; }</style></head><body><p>竖排三</p></body></html>' },
+        { href: 'ch4.xhtml', html: '<html><head><style>.v4 { color: #555; }</style></head><body><p>竖排四</p></body></html>' }
+      ];
+      const book = createFakeBook(chapters, { writingMode: 'vertical-rl' });
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, { layout: 'scrolled' });
+      await renderer.display(0);
+
+      const stage = sb.iframeDoc.getElementById('epub-stage');
+      stage.clientWidth = 800;
+      stage.scrollWidth = 2400;
+      // 滚出 ch1, ch2 填满 3 章窗口 [0, 1, 2]
+      stage.scrollLeft = -1400;
+      stage.dispatchEvent('scroll');
+      await flushAsync();
+      stage.scrollLeft = -1400;
+      stage.dispatchEvent('scroll');
+      await flushAsync();
+      assert.deepEqual(stage.querySelectorAll('.epub-chapter').map((el) => el.dataset.spineIndex), ['0', '1', '2']);
+
+      // 1. vertical-rl 向下驱逐：anchorRect delta 补偿（after.right - before.right = +250 -> scrollLeft = min(0, -1400 + 250) = -1150）
+      const ch0El = stage.querySelectorAll('.epub-chapter').find((el) => el.dataset.spineIndex === '0');
+      const ch1El = stage.querySelectorAll('.epub-chapter').find((el) => el.dataset.spineIndex === '1');
+      let ch0Removed = false;
+      const origCh0Remove = ch0El.remove.bind(ch0El);
+      ch0El.remove = () => { ch0Removed = true; return origCh0Remove(); };
+      ch1El.getBoundingClientRect = () => (ch0Removed
+        ? { left: 650, top: 0, width: 200, height: 600, right: 850, bottom: 600 }
+        : { left: 400, top: 0, width: 200, height: 600, right: 600, bottom: 600 });
+
+      stage.scrollLeft = -1400;
+      stage.dispatchEvent('scroll');
+      await flushAsync();
+      assert.equal(stage.scrollLeft, -1150, 'vertical-rl 向下驱逐 delta=+250 应补偿为 -1150');
+      assert.deepEqual(stage.querySelectorAll('.epub-chapter').map((el) => el.dataset.spineIndex), ['1', '2', '3']);
+
+      // 2. vertical-rl 向下驱逐 fallbackRemoved + 负值上界夹紧 Math.min(0, ...)
+      const ch1Old = stage.querySelectorAll('.epub-chapter').find((el) => el.dataset.spineIndex === '1');
+      const ch2Anchor = stage.querySelectorAll('.epub-chapter').find((el) => el.dataset.spineIndex === '2');
+      ch1Old.offsetWidth = 300;
+      ch2Anchor.getBoundingClientRect = () => ({ left: 400, top: 0, width: 200, height: 600, right: 600, bottom: 600 });
+      stage.scrollWidth = 1000; // maxDist = 200, scrolledDist = 150 >= 200 - 360 触发 next
+      stage.scrollLeft = -150;  // -150 + 300 = +150，必须被 Math.min(0, ...) 夹紧至 0
+      stage.dispatchEvent('scroll');
+      await flushAsync();
+      assert.equal(stage.scrollLeft, 0, 'vertical-rl 向下驱逐 fallbackRemoved 必须朝 0 补偿并夹紧 <= 0');
+      assert.deepEqual(stage.querySelectorAll('.epub-chapter').map((el) => el.dataset.spineIndex), ['2', '3', '4']);
+
+      // 3. vertical-rl 向上 prepend：通过 wheel deltaX > 0 触发，验证 initialShift (-300) 与异步图片 imgDelta (-80) 双阶段负向补偿
+      const ch2El = stage.querySelectorAll('.epub-chapter').find((el) => el.dataset.spineIndex === '2');
+      let phase = 'before';
+      const origPrepend = stage.prepend.bind(stage);
+      stage.prepend = (el) => {
+        const res = origPrepend(el);
+        phase = 'mid';
+        return res;
+      };
+      // 在 _buildChapterSection 之后拦截新创建的 ch1 节点让其包含一张慢图
+      const origAdopt = sb.iframeDoc.adoptNode.bind(sb.iframeDoc);
+      sb.iframeDoc.adoptNode = (n) => {
+        const adopted = origAdopt(n);
+        if (adopted.tagName === 'P' && String(adopted.textContent || '').includes('竖排一')) {
+          const img = sb.iframeDoc.createElement('img');
+          img.setAttribute('src', 'blob:mock/slow.png');
+          img.complete = false;
+          slowImgEl = img;
+          adopted.appendChild(img);
+        }
+        return adopted;
+      };
+      ch2El.getBoundingClientRect = () => {
+        if (phase === 'before') return { left: 600, top: 0, width: 200, height: 600, right: 800, bottom: 600 };
+        if (phase === 'mid') return { left: 300, top: 0, width: 200, height: 600, right: 500, bottom: 600 };
+        return { left: 220, top: 0, width: 200, height: 600, right: 420, bottom: 600 };
+      };
+
+      stage.scrollLeft = -1; // 贴近右起点，且 deltaX > 0 触发 wheel 顶边 prepend
+      sb.iframeDoc.dispatchEvent('wheel', { deltaX: 40, deltaY: 0 });
+      await flushAsync();
+      assert.equal(stage.scrollLeft, -301, 'vertical-rl prepend 同步首轮位移应执行 scrollLeft -= initialShift (800-500=300)');
+      assert.ok(slowImgEl, '应构造异步未解码图片验证 imgDelta');
+      phase = 'afterImg';
+      slowImgEl.complete = true;
+      slowImgEl.dispatchEvent('load');
+      await flushAsync();
+      assert.equal(stage.scrollLeft, -381, 'vertical-rl prepend 慢图解码后应继续执行 scrollLeft -= imgDelta (500-420=80)');
+      assert.deepEqual(stage.querySelectorAll('.epub-chapter').map((el) => el.dataset.spineIndex), ['1', '2', '3']);
+
+      renderer.destroy();
+    });
+  });
 });

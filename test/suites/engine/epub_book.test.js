@@ -816,4 +816,85 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
       '不含 0x0112 标签的 EXIF 必须保留原宽高'
     );
   });
+
+  test.it('A-E5 红队护栏：部分预算下 getAssetInfo 与 _touchCssAssetUrls 刷新共享 CSS 资产后的真实 LRU 驱逐序（绝不退化为 FIFO）', async () => {
+    const mkImgBytes = (byteVal, len = 400) => {
+      const u = Buffer.alloc(len, byteVal);
+      TINY_PNG_BUF.copy(u, 0);
+      return u;
+    };
+    const imgA = mkImgBytes(1, 400);
+    const imgB = mkImgBytes(2, 400);
+    const imgC = mkImgBytes(3, 400);
+
+    const zipBuf = buildBasicEpub({
+      id: 'ae5-lru-order',
+      title: 'A-E5 LRU Order',
+      language: 'en',
+      chapters: [
+        { href: 'ch0.xhtml', title: 'Ch0', xhtml: '<html><body><p>LRU</p></body></html>' }
+      ],
+      extraFiles: [
+        { href: 'img/a.png', data: imgA },
+        { href: 'img/b.png', data: imgB },
+        { href: 'img/c.png', data: imgC },
+        { href: 'styles/common.css', data: 'body { background: url("../img/a.png"); }' }
+      ]
+    });
+
+    const revoked = [];
+    let urlSeq = 0;
+    await withPatchedGlobals({
+      DOMParser: MiniDOMParser,
+      URL: {
+        createObjectURL: () => `blob:ae5-${++urlSeq}`,
+        revokeObjectURL: (u) => revoked.push(u)
+      }
+    }, async () => {
+      // 场景 1：经 getAssetInfo 刷新 A 后的部分预算 LRU 驱逐（应驱逐 B，保留 A 与 C）
+      const book1 = await EpubBook.open(new Uint8Array(zipBuf));
+      try {
+        const infoA = await book1.getAssetInfo('OEBPS/img/a.png');
+        const infoB = await book1.getAssetInfo('OEBPS/img/b.png');
+        // 再次命中 A 刷新其 LRU 序
+        const infoA2 = await book1.getAssetInfo('OEBPS/img/a.png');
+        assert.equal(infoA2.url, infoA.url);
+        const infoC = await book1.getAssetInfo('OEBPS/img/c.png');
+
+        const released = book1.releaseChapterAssets(new Set(), 850);
+        assert.equal(released, 1, '预算 850B 容纳 2 张 400B 图，应仅驱逐 1 张');
+        assert.deepEqual(revoked, [infoB.url], '刷新 A 后最老的是 B，必须驱逐 B 而非 FIFO 驱逐 A');
+        assert.equal(book1.blobUrls.has('OEBPS/img/a.png'), true);
+        assert.equal(book1.blobUrls.has('OEBPS/img/b.png'), false);
+        assert.equal(book1.blobUrls.has('OEBPS/img/c.png'), true);
+      } finally {
+        book1.destroy();
+      }
+
+      // 场景 2：经 getRewrittenCssResult 缓存命中触发 _touchCssAssetUrls 刷新共享 CSS 资产 A
+      revoked.length = 0;
+      const book2 = await EpubBook.open(new Uint8Array(zipBuf));
+      try {
+        const cssRes1 = await book2.getRewrittenCssResult('OEBPS/styles/common.css');
+        assert.equal(cssRes1.assetUrls.size, 1);
+        const urlA = book2.blobUrls.get('OEBPS/img/a.png');
+        assert.ok(urlA);
+        const urlB = await book2.getAssetBlobUrl('OEBPS/img/b.png');
+
+        // 命中 rewrittenCssCache -> _touchCssAssetUrls 刷新 A 的 LRU 序
+        const cssRes2 = await book2.getRewrittenCssResult('OEBPS/styles/common.css');
+        assert.equal(cssRes2, cssRes1);
+
+        const urlC = await book2.getAssetBlobUrl('OEBPS/img/c.png');
+        const released2 = book2.releaseChapterAssets(new Set(), 850);
+        assert.equal(released2, 1);
+        assert.deepEqual(revoked, [urlB], '_touchCssAssetUrls 刷新后必须驱逐 B，保留共享 CSS 资产 A');
+        assert.equal(book2.blobUrls.get('OEBPS/img/a.png'), urlA);
+        assert.equal(book2.blobUrls.has('OEBPS/img/b.png'), false);
+        assert.equal(book2.blobUrls.get('OEBPS/img/c.png'), urlC);
+      } finally {
+        book2.destroy();
+      }
+    });
+  });
 });

@@ -67,16 +67,13 @@
   }
 
   async function sliceBytes(source, start, end) {
-    if (source instanceof Uint8Array) {
-      return source.subarray(start, end);
-    }
-    if (source instanceof ArrayBuffer) {
-      return new Uint8Array(source.slice(start, end));
-    }
     if (ArrayBuffer.isView(source)) {
       const clampedStart = Math.max(0, Math.min(source.byteLength, start));
       const clampedEnd = Math.max(clampedStart, Math.min(source.byteLength, end));
       return new Uint8Array(source.buffer, source.byteOffset + clampedStart, clampedEnd - clampedStart);
+    }
+    if (source instanceof ArrayBuffer) {
+      return new Uint8Array(source.slice(start, end));
     }
     if (typeof source.slice === 'function') {
       const sliced = source.slice(start, end);
@@ -134,17 +131,26 @@
     return { chunks, total };
   }
 
-  async function inflateRaw(bytes, maxOutBytes = MAX_UNCOMP_BYTES) {
-    const { chunks, total } = await inflateRawChunks(bytes, maxOutBytes);
-    if (total === 0) return new Uint8Array(0);
-    if (chunks.length === 1) return chunks[0];
-    const out = new Uint8Array(total);
+  function _concatChunks(chunks, total, maxLen = total) {
+    const len = Math.min(total, maxLen);
+    if (len <= 0 || chunks.length === 0) return new Uint8Array(0);
+    if (chunks.length === 1 || chunks[0].byteLength >= len) {
+      return chunks[0].byteLength === len ? chunks[0] : chunks[0].subarray(0, len);
+    }
+    const out = new Uint8Array(len);
     let offset = 0;
     for (const chunk of chunks) {
-      out.set(chunk, offset);
-      offset += chunk.byteLength;
+      if (offset >= len) break;
+      const take = Math.min(chunk.byteLength, len - offset);
+      out.set(take === chunk.byteLength ? chunk : chunk.subarray(0, take), offset);
+      offset += take;
     }
     return out;
+  }
+
+  async function inflateRaw(bytes, maxOutBytes = MAX_UNCOMP_BYTES) {
+    const { chunks, total } = await inflateRawChunks(bytes, maxOutBytes);
+    return _concatChunks(chunks, total);
   }
 
   const EpubZip = {
@@ -319,52 +325,37 @@
       let closed = false;
       let activeSource = blobOrBuf;
 
-      async function _resolveEntryDataOffset(entry) {
-        if (Number.isInteger(entry._dataStart) && entry._dataStart >= 0) {
-          return entry._dataStart;
-        }
-        if (entry.lfhOffset + 30 > totalSize) {
-          throw new Error('Corrupt ZIP local file header out of bounds: ' + entry.name);
-        }
-        const lfhBytes = await sliceBytes(activeSource, entry.lfhOffset, entry.lfhOffset + 30);
-        if (lfhBytes.length < 30) throw new Error('Corrupt ZIP local file header: ' + entry.name);
-        const lfhDv = new DataView(lfhBytes.buffer, lfhBytes.byteOffset, lfhBytes.byteLength);
+      function _parseLfhDataStart(entry, bytes) {
+        if (bytes.length < 30) throw new Error('Corrupt ZIP local file header: ' + entry.name);
+        const lfhDv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
         if (lfhDv.getUint32(0, true) !== SIG_LFH) {
           throw new Error('Invalid ZIP local file header signature: ' + entry.name);
         }
-        const lfhNameLen = lfhDv.getUint16(26, true);
-        const lfhExtraLen = lfhDv.getUint16(28, true);
-        const dataStart = entry.lfhOffset + 30 + lfhNameLen + lfhExtraLen;
+        const relDataStart = 30 + lfhDv.getUint16(26, true) + lfhDv.getUint16(28, true);
+        const dataStart = entry.lfhOffset + relDataStart;
         if (dataStart + entry.compSize > totalSize) {
           throw new Error('Corrupt ZIP entry data out of bounds: ' + entry.name);
         }
         entry._dataStart = dataStart;
-        return dataStart;
+        return { relDataStart, dataStart };
+      }
+
+      async function _resolveEntryDataOffset(entry) {
+        if (Number.isInteger(entry._dataStart) && entry._dataStart >= 0) return entry._dataStart;
+        if (entry.lfhOffset + 30 > totalSize) throw new Error('Corrupt ZIP local file header out of bounds: ' + entry.name);
+        const lfhBytes = await sliceBytes(activeSource, entry.lfhOffset, entry.lfhOffset + 30);
+        return _parseLfhDataStart(entry, lfhBytes).dataStart;
       }
 
       async function _readCompressedBytes(entry) {
         if (Number.isInteger(entry._dataStart) && entry._dataStart >= 0) {
           return sliceBytes(activeSource, entry._dataStart, entry._dataStart + entry.compSize);
         }
-        if (entry.lfhOffset + 30 > totalSize) {
-          throw new Error('Corrupt ZIP local file header out of bounds: ' + entry.name);
-        }
+        if (entry.lfhOffset + 30 > totalSize) throw new Error('Corrupt ZIP local file header out of bounds: ' + entry.name);
         // Single-slice prefetch: read LFH + expected name + up to 256B extra + compressed payload in 1 I/O
         const prefetchEnd = Math.min(totalSize, entry.lfhOffset + 30 + (entry.nameLen || 0) + LFH_PREFETCH_EXTRA + entry.compSize);
         const chunk = await sliceBytes(activeSource, entry.lfhOffset, prefetchEnd);
-        if (chunk.length < 30) throw new Error('Corrupt ZIP local file header: ' + entry.name);
-        const lfhDv = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-        if (lfhDv.getUint32(0, true) !== SIG_LFH) {
-          throw new Error('Invalid ZIP local file header signature: ' + entry.name);
-        }
-        const lfhNameLen = lfhDv.getUint16(26, true);
-        const lfhExtraLen = lfhDv.getUint16(28, true);
-        const relDataStart = 30 + lfhNameLen + lfhExtraLen;
-        const dataStart = entry.lfhOffset + relDataStart;
-        if (dataStart + entry.compSize > totalSize) {
-          throw new Error('Corrupt ZIP entry data out of bounds: ' + entry.name);
-        }
-        entry._dataStart = dataStart;
+        const { relDataStart, dataStart } = _parseLfhDataStart(entry, chunk);
         return (relDataStart + entry.compSize <= chunk.length)
           ? chunk.subarray(relDataStart, relDataStart + entry.compSize)
           : sliceBytes(activeSource, dataStart, dataStart + entry.compSize);
@@ -451,23 +442,7 @@
           if (entry.method === 8) {
             const compBytes = await _readCompressedBytes(entry);
             const { chunks, total } = await inflateRawChunks(compBytes, MAX_UNCOMP_BYTES);
-            let headBytes = null;
-            if (wantHead > 0 && chunks.length > 0) {
-              const first = chunks[0];
-              if (first.byteLength >= wantHead || chunks.length === 1) {
-                headBytes = first.subarray(0, Math.min(first.byteLength, wantHead));
-              } else {
-                const headLen = Math.min(total, wantHead);
-                headBytes = new Uint8Array(headLen);
-                let off = 0;
-                for (const c of chunks) {
-                  if (off >= headLen) break;
-                  const take = Math.min(c.byteLength, headLen - off);
-                  headBytes.set(c.subarray(0, take), off);
-                  off += take;
-                }
-              }
-            }
+            const headBytes = wantHead > 0 && chunks.length > 0 ? _concatChunks(chunks, total, wantHead) : null;
             return { blob: new Blob(chunks, { type: mime }), headBytes };
           }
           const bytes = await this.readBytes(path);

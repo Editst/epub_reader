@@ -31,21 +31,39 @@
     return Boolean(c) && /[a-zA-Z0-9_-]/.test(c);
   }
 
+  function _skipCssComment(str, startIdx, limit = str.length) {
+    const end = str.indexOf('*/', startIdx + 2);
+    return (end < 0 || end + 2 > limit) ? limit : end + 2;
+  }
+
+  function _skipCssString(str, startIdx, limit = str.length) {
+    const quote = str[startIdx];
+    let i = startIdx + 1;
+    while (i < limit) {
+      const ch = str[i];
+      if (ch === '\n' || ch === '\r') return i;
+      if (ch === '\\') {
+        if (i + 2 < limit && str[i + 1] === '\r' && str[i + 2] === '\n') i += 3;
+        else if (i + 1 < limit) i += 2;
+        else i++;
+        continue;
+      }
+      if (ch === quote) return i + 1;
+      i++;
+    }
+    return limit;
+  }
+
   function _splitCssTopLevel(str, delimiter) {
     const parts = [];
     let start = 0;
-    let quote = '';
     let pDepth = 0;
     let bDepth = 0;
-    for (let i = 0; i < str.length; i++) {
+    const len = str.length;
+    for (let i = 0; i < len; ) {
       const ch = str[i];
-      if (quote) {
-        if (ch === '\\') { i++; continue; }
-        if (ch === quote) quote = '';
-        continue;
-      }
-      if (ch === '"' || ch === "'") quote = ch;
-      else if (ch === '(') pDepth++;
+      if (ch === '"' || ch === "'") { i = _skipCssString(str, i, len); continue; }
+      if (ch === '(') pDepth++;
       else if (ch === ')' && pDepth > 0) pDepth--;
       else if (ch === '[') bDepth++;
       else if (ch === ']' && bDepth > 0) bDepth--;
@@ -53,6 +71,7 @@
         parts.push(str.slice(start, i));
         start = i + 1;
       }
+      i++;
     }
     parts.push(str.slice(start));
     return parts;
@@ -60,27 +79,17 @@
 
   function _findBalancedParen(str, openIdx) {
     let depth = 1;
-    let quote = '';
     let i = openIdx + 1;
-    while (i < str.length && depth > 0) {
+    const len = str.length;
+    while (i < len && depth > 0) {
       const ch = str[i];
-      if (quote) {
-        if (ch === '\\') {
-          if (str[i + 1] === '\r' && str[i + 2] === '\n') i += 3;
-          else if (i + 1 < str.length) i += 2;
-          else i++;
-          continue;
-        }
-        if (ch === quote) quote = '';
-      } else if (ch === '\\' && i + 1 < str.length) {
-        i += 2;
-        continue;
-      } else if (ch === '"' || ch === "'") quote = ch;
-      else if (ch === '(') depth++;
+      if (ch === '"' || ch === "'") { i = _skipCssString(str, i, len); continue; }
+      if (ch === '\\' && i + 1 < len) { i += 2; continue; }
+      if (ch === '(') depth++;
       else if (ch === ')') depth--;
       i++;
     }
-    return depth === 0 ? i - 1 : str.length;
+    return depth === 0 ? i - 1 : len;
   }
 
   function decodeCssEscapes(raw) {
@@ -151,25 +160,19 @@
   function _transformCssValueUrls(val, resolveUrl, stripRemote) {
     if (!val || (!/url\s*\(/i.test(val) && !/image-set\s*\(/i.test(val))) return val;
     const len = val.length;
-    let out = '';
-    let quote = '';
+    const out = [];
+    let lastEmit = 0;
     let i = 0;
     while (i < len) {
       const ch = val[i];
-      if (quote) {
-        out += ch;
-        if (ch === '\\' && i + 1 < len) out += val[++i];
-        else if (ch === quote) quote = '';
-        i++;
-        continue;
-      }
-      if (ch === '"' || ch === "'") { quote = ch; out += ch; i++; continue; }
+      if (ch === '"' || ch === "'") { i = _skipCssString(val, i, len); continue; }
       const lowerRest = val.slice(i, i + 18).toLowerCase();
       if (lowerRest.startsWith('url(') && (i === 0 || !_isIdentChar(val[i - 1]))) {
         const closeIdx = _findBalancedParen(val, i + 3);
-        const inner = val.slice(i + 4, closeIdx);
-        out += _transformCssUrlCall(inner, resolveUrl, stripRemote);
+        if (i > lastEmit) out.push(val.slice(lastEmit, i));
+        out.push(_transformCssUrlCall(val.slice(i + 4, closeIdx), resolveUrl, stripRemote));
         i = closeIdx + 1;
+        lastEmit = i;
         continue;
       }
       const isPrefixLen = lowerRest.startsWith('-webkit-image-set(') ? 18 : (lowerRest.startsWith('image-set(') ? 10 : 0);
@@ -182,14 +185,8 @@
           const cand = rawCand.trim();
           if (!cand) continue;
           let hasRemote = false;
-          const rewrittenCand = _transformCssValueUrls(cand, (ref) => {
-            if (stripRemote && REMOTE_URL_PATTERN.test(ref)) {
-              hasRemote = true;
-              return null;
-            }
-            return typeof resolveUrl === 'function' ? resolveUrl(ref) : ref;
-          }, stripRemote);
-          if (stripRemote && !hasRemote) {
+          const rewrittenCand = _transformCssValueUrls(cand, resolveUrl, stripRemote);
+          if (stripRemote) {
             cand.replace(/(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:\\[\s\S]|[^'\\])*)')/g, (_, q1, q2) => {
               const decoded = decodeCssEscapes(q1 !== undefined ? q1 : q2).trim();
               if (REMOTE_URL_PATTERN.test(decoded)) hasRemote = true;
@@ -199,14 +196,17 @@
             kept.push(rewrittenCand);
           }
         }
-        out += kept.length > 0 ? `${prefix}${kept.join(', ')})` : 'none';
+        if (i > lastEmit) out.push(val.slice(lastEmit, i));
+        out.push(kept.length > 0 ? `${prefix}${kept.join(', ')})` : 'none');
         i = closeIdx + 1;
+        lastEmit = i;
         continue;
       }
-      out += ch;
       i++;
     }
-    return out;
+    if (lastEmit === 0) return val;
+    if (lastEmit < len) out.push(val.slice(lastEmit));
+    return out.join('');
   }
 
   function _cleanFontFaceBlock(blockText, resolveUrl, stripRemote) {
@@ -231,17 +231,8 @@
       for (const rawCand of _splitCssTopLevel(srcMatch[1], ',')) {
         const cand = rawCand.trim();
         if (!cand) continue;
-        let hasRemote = false;
-        const rewritten = _transformCssValueUrls(cand, (ref) => {
-          if (stripRemote && REMOTE_URL_PATTERN.test(ref)) {
-            hasRemote = true;
-            return null;
-          }
-          return typeof resolveUrl === 'function' ? resolveUrl(ref) : ref;
-        }, stripRemote);
-        if (!hasRemote && !/\bnone\b/i.test(rewritten)) {
-          keptCands.push(rewritten);
-        }
+        const rewritten = _transformCssValueUrls(cand, resolveUrl, stripRemote);
+        if (!/\bnone\b/i.test(rewritten)) keptCands.push(rewritten);
       }
       if (keptCands.length > 0) {
         hasValidSrc = true;
@@ -258,57 +249,54 @@
 
     const mapSingle = (rawSel) => {
       let withFn = '';
-      let q = '';
-      for (let i = 0; i < rawSel.length; i++) {
+      for (let i = 0; i < rawSel.length; ) {
         const ch = rawSel[i];
-        if (q) {
-          withFn += ch;
-          if (ch === '\\' && i + 1 < rawSel.length) withFn += rawSel[++i];
-          else if (ch === q) q = '';
+        if (ch === '"' || ch === "'") {
+          const end = _skipCssString(rawSel, i);
+          withFn += rawSel.slice(i, end);
+          i = end;
           continue;
         }
-        if (ch === '"' || ch === "'") { q = ch; withFn += ch; continue; }
         if (ch === ':') {
           const fnMatch = /^:(is|where)\(/i.exec(rawSel.slice(i));
           if (fnMatch) {
             const closeIdx = _findBalancedParen(rawSel, i + fnMatch[0].length - 1);
             const inner = rawSel.slice(i + fnMatch[0].length, closeIdx);
             withFn += fnMatch[0] + _mapRootSelectors(inner, target) + (closeIdx < rawSel.length ? ')' : '');
-            i = closeIdx;
+            i = closeIdx + 1;
             continue;
           }
         }
         withFn += ch;
+        i++;
       }
 
       const tokens = [];
       let cur = '';
       let bDepth = 0;
       let pDepth = 0;
-      q = '';
       const trimmed = withFn.trim();
-      for (let i = 0; i < trimmed.length; i++) {
+      for (let i = 0; i < trimmed.length; ) {
         const ch = trimmed[i];
-        if (q) {
-          cur += ch;
-          if (ch === '\\' && i + 1 < trimmed.length) cur += trimmed[++i];
-          else if (ch === q) q = '';
+        if (ch === '"' || ch === "'") {
+          const end = _skipCssString(trimmed, i);
+          cur += trimmed.slice(i, end);
+          i = end;
           continue;
         }
-        if (ch === '"' || ch === "'") { q = ch; cur += ch; continue; }
-        if (ch === '[') { bDepth++; cur += ch; continue; }
-        if (ch === ']' && bDepth > 0) { bDepth--; cur += ch; continue; }
-        if (ch === '(') { pDepth++; cur += ch; continue; }
-        if (ch === ')' && pDepth > 0) { pDepth--; cur += ch; continue; }
+        if (ch === '[') { bDepth++; cur += ch; i++; continue; }
+        if (ch === ']' && bDepth > 0) { bDepth--; cur += ch; i++; continue; }
+        if (ch === '(') { pDepth++; cur += ch; i++; continue; }
+        if (ch === ')' && pDepth > 0) { pDepth--; cur += ch; i++; continue; }
         if (bDepth === 0 && pDepth === 0 && /[\s>+~]/.test(ch)) {
           if (cur) { tokens.push({ type: 'compound', text: cur }); cur = ''; }
           let comb = '';
           while (i < trimmed.length && /[\s>+~]/.test(trimmed[i])) comb += trimmed[i++];
-          i--;
           tokens.push({ type: 'comb', text: /[>+~]/.test(comb) ? ` ${comb.trim()} ` : ' ' });
           continue;
         }
         cur += ch;
+        i++;
       }
       if (cur) tokens.push({ type: 'compound', text: cur });
 
@@ -401,19 +389,14 @@
     const blockStack = []; // 'group' | 'decl' | 'leaf'
     let pos = 0;
     let segStart = 0;
-    let inStr = '';
 
     const readStatementEnd = (fromIdx) => {
       let j = fromIdx;
-      let q = '';
       while (j < sLen) {
         const c = s[j];
-        if (q) {
-          if (c === '\\' && j + 1 < sLen) { j += 2; continue; }
-          if (c === q) q = '';
-        } else if (c === '"' || c === "'") q = c;
-        else if (c === ';') return j + 1;
-        else if (c === '{' || c === '}') return j;
+        if (c === '"' || c === "'") { j = _skipCssString(s, j, sLen); continue; }
+        if (c === ';') return j + 1;
+        if (c === '{' || c === '}') return j;
         j++;
       }
       return j;
@@ -421,16 +404,12 @@
 
     const readBlockEnd = (fromIdx) => {
       let j = fromIdx;
-      let q = '';
       let d = 0;
       let saw = false;
       while (j < sLen) {
         const c = s[j];
-        if (q) {
-          if (c === '\\' && j + 1 < sLen) { j += 2; continue; }
-          if (c === q) q = '';
-        } else if (c === '"' || c === "'") q = c;
-        else if (c === '{') { d++; saw = true; }
+        if (c === '"' || c === "'") { j = _skipCssString(s, j, sLen); continue; }
+        if (c === '{') { d++; saw = true; }
         else if (c === '}') {
           d--;
           if (saw && d === 0) return j + 1;
@@ -442,19 +421,11 @@
 
     while (pos < sLen) {
       const ch = s[pos];
-      if (inStr) {
-        if (ch === '\\' && pos + 1 < sLen) { pos += 2; continue; }
-        if (ch === inStr) inStr = '';
-        pos++;
-        continue;
-      }
+      if (ch === '"' || ch === "'") { pos = _skipCssString(s, pos, sLen); continue; }
       if (keepComments && ch === '/' && s[pos + 1] === '*') {
-        pos += 2;
-        while (pos < sLen && !(s[pos] === '*' && s[pos + 1] === '/')) pos++;
-        pos = Math.min(sLen, pos + 2);
+        pos = _skipCssComment(s, pos, sLen);
         continue;
       }
-      if (ch === '"' || ch === "'") { inStr = ch; pos++; continue; }
 
       const inRuleContainer = blockStack.length === 0 || blockStack[blockStack.length - 1] === 'group';
       if (inRuleContainer && ch === '@') {
@@ -561,69 +532,69 @@
 
   function _lexBalanceCss(raw, { stripImportant = false, keepComments = true } = {}) {
     const len = raw.length;
-    const cleanBuf = [];
+    const out = [];
+    let lastEmit = 0;
     let depth = 0;
-    let inStr = '';
     let i = 0;
     while (i < len) {
       const ch = raw[i];
-      const next = raw[i + 1];
-      if (inStr) {
-        if (ch === '\n' || ch === '\r') {
-          inStr = '';
-          cleanBuf.push(ch);
-          i++;
-          continue;
-        }
-        if (ch === '\\') {
-          if (next === '\r' && raw[i + 2] === '\n') { cleanBuf.push('\\\r\n'); i += 3; }
-          else if (next !== undefined) { cleanBuf.push('\\', next); i += 2; }
-          else { cleanBuf.push(ch); i++; }
-          continue;
-        }
-        cleanBuf.push(ch);
-        if (ch === inStr) inStr = '';
-        i++;
-        continue;
-      }
-      if (ch === '/' && next === '*') {
-        const cStart = i;
-        i += 2;
-        while (i < len && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
-        i = Math.min(len, i + 2);
-        if (keepComments) cleanBuf.push(raw.slice(cStart, i));
-        continue;
-      }
       if (ch === '"' || ch === "'") {
-        inStr = ch;
-        cleanBuf.push(ch);
-        i++;
+        i = _skipCssString(raw, i, len);
+        continue;
+      }
+      if (ch === '/' && raw[i + 1] === '*') {
+        const cEnd = _skipCssComment(raw, i, len);
+        if (!keepComments) {
+          if (i > lastEmit) out.push(raw.slice(lastEmit, i));
+          lastEmit = cEnd;
+        }
+        i = cEnd;
         continue;
       }
       if (stripImportant && ch === '!') {
         let j = i + 1;
-        while (j < len && (raw[j] === ' ' || raw[j] === '\t' || raw[j] === '\r' || raw[j] === '\n' || raw[j] === '\f')) j++;
-        if (raw.slice(j, j + 9).toLowerCase() === 'important' && !_isIdentChar(raw[j + 9])) {
-          while (cleanBuf.length > 0 && /^[ \t\r\n\f]+$/.test(cleanBuf[cleanBuf.length - 1])) cleanBuf.pop();
+        while (j < len) {
+          const ws = raw.charCodeAt(j);
+          if (ws === 32 || ws === 9 || ws === 13 || ws === 10 || ws === 12) j++;
+          else break;
+        }
+        if (j + 9 <= len && raw.slice(j, j + 9).toLowerCase() === 'important' && !_isIdentChar(raw[j + 9])) {
+          let trimEnd = i;
+          while (trimEnd > lastEmit) {
+            const ws = raw.charCodeAt(trimEnd - 1);
+            if (ws === 32 || ws === 9 || ws === 13 || ws === 10 || ws === 12) trimEnd--;
+            else break;
+          }
+          if (trimEnd > lastEmit) {
+            out.push(raw.slice(lastEmit, trimEnd));
+          } else if (trimEnd === lastEmit) {
+            while (out.length > 0) {
+              const trimmedPrev = out[out.length - 1].replace(/[ \t\r\n\f]+$/, '');
+              if (trimmedPrev.length > 0) { out[out.length - 1] = trimmedPrev; break; }
+              out.pop();
+            }
+          }
+          lastEmit = j + 9;
           i = j + 9;
           continue;
         }
       }
       if (ch === '{') {
         depth++;
-        cleanBuf.push(ch);
       } else if (ch === '}') {
         if (depth > 0) {
           depth--;
-          cleanBuf.push(ch);
+        } else {
+          if (i > lastEmit) out.push(raw.slice(lastEmit, i));
+          lastEmit = i + 1;
         }
-      } else {
-        cleanBuf.push(ch);
       }
       i++;
     }
-    if (depth > 0) cleanBuf.push('}'.repeat(depth));
-    return cleanBuf.join('');
+    if (lastEmit === 0 && depth === 0) return raw;
+    if (lastEmit < len) out.push(raw.slice(lastEmit));
+    if (depth > 0) out.push('}'.repeat(depth));
+    return out.join('');
   }
 
   /**
@@ -639,135 +610,60 @@
     }
     const len = cssText.length;
     let i = 0;
-    let quote = '';
     let depth = 0;
 
     const skipWsAndComments = (from, limit) => {
       let j = from;
       while (j < limit) {
         const c = cssText[j];
-        if (c === ' ' || c === '\t' || c === '\r' || c === '\n' || c === '\f') {
-          j++;
-          continue;
-        }
-        if (c === '/' && cssText[j + 1] === '*') {
-          j += 2;
-          while (j < limit && !(cssText[j] === '*' && cssText[j + 1] === '/')) j++;
-          j = Math.min(limit, j + 2);
-          continue;
-        }
+        if (c === ' ' || c === '\t' || c === '\r' || c === '\n' || c === '\f') { j++; continue; }
+        if (c === '/' && cssText[j + 1] === '*') { j = _skipCssComment(cssText, j, limit); continue; }
         break;
       }
       return j;
     };
 
     const stripCommentsOutsideStrings = (str) => {
-      let out = '';
-      let q = '';
-      let k = 0;
-      while (k < str.length) {
+      const out = [];
+      let lastEmit = 0;
+      for (let k = 0; k < str.length; ) {
         const c = str[k];
-        if (q) {
-          out += c;
-          if (c === '\\' && k + 1 < str.length) out += str[++k];
-          else if (c === q) q = '';
-          k++;
-          continue;
-        }
+        if (c === '"' || c === "'") { k = _skipCssString(str, k); continue; }
         if (c === '/' && str[k + 1] === '*') {
-          k += 2;
-          while (k < str.length && !(str[k] === '*' && str[k + 1] === '/')) k++;
-          k = Math.min(str.length, k + 2);
-          out += ' ';
+          if (k > lastEmit) out.push(str.slice(lastEmit, k));
+          out.push(' ');
+          k = _skipCssComment(str, k);
+          lastEmit = k;
           continue;
         }
-        if (c === '"' || c === "'") q = c;
-        out += c;
         k++;
       }
-      return out.trim();
+      if (lastEmit === 0) return str.trim();
+      if (lastEmit < str.length) out.push(str.slice(lastEmit));
+      return out.join('').trim();
     };
 
     while (i < len) {
       const ch = cssText[i];
-      if (quote) {
-        if (ch === '\n' || ch === '\r') {
-          quote = '';
-          i++;
-          continue;
-        }
-        if (ch === '\\') {
-          if (cssText[i + 1] === '\r' && cssText[i + 2] === '\n') i += 3;
-          else if (i + 1 < len) i += 2;
-          else i++;
-          continue;
-        }
-        if (ch === quote) quote = '';
-        i++;
-        continue;
-      }
-      if (ch === '/' && cssText[i + 1] === '*') {
-        i += 2;
-        while (i < len && !(cssText[i] === '*' && cssText[i + 1] === '/')) i++;
-        i = Math.min(len, i + 2);
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        quote = ch;
-        i++;
-        continue;
-      }
-      if (ch === '{') {
-        depth++;
-        i++;
-        continue;
-      }
-      if (ch === '}') {
-        if (depth > 0) depth--;
-        i++;
-        continue;
-      }
+      if (ch === '"' || ch === "'") { i = _skipCssString(cssText, i, len); continue; }
+      if (ch === '/' && cssText[i + 1] === '*') { i = _skipCssComment(cssText, i, len); continue; }
+      if (ch === '{') { depth++; i++; continue; }
+      if (ch === '}') { if (depth > 0) depth--; i++; continue; }
 
       if (depth === 0 && ch === '@' && cssText.slice(i, i + 7).toLowerCase() === '@import' && !_isIdentChar(cssText[i + 7])) {
         // 扫描整条 @import 语句至顶层分号或块边界
         let j = i + 7;
-        let sq = '';
         let pDepth = 0;
         let stmtEnd = len;
         let contentEnd = len;
         while (j < len) {
           const c = cssText[j];
-          if (sq) {
-            if (c === '\n' || c === '\r') { sq = ''; j++; continue; }
-            if (c === '\\') {
-              if (cssText[j + 1] === '\r' && cssText[j + 2] === '\n') j += 3;
-              else if (j + 1 < len) j += 2;
-              else j++;
-              continue;
-            }
-            if (c === sq) sq = '';
-            j++;
-            continue;
-          }
-          if (c === '/' && cssText[j + 1] === '*') {
-            j += 2;
-            while (j < len && !(cssText[j] === '*' && cssText[j + 1] === '/')) j++;
-            j = Math.min(len, j + 2);
-            continue;
-          }
-          if (c === '"' || c === "'") { sq = c; j++; continue; }
+          if (c === '"' || c === "'") { j = _skipCssString(cssText, j, len); continue; }
+          if (c === '/' && cssText[j + 1] === '*') { j = _skipCssComment(cssText, j, len); continue; }
           if (c === '(') { pDepth++; j++; continue; }
           if (c === ')' && pDepth > 0) { pDepth--; j++; continue; }
-          if (pDepth === 0 && c === ';') {
-            contentEnd = j;
-            stmtEnd = j + 1;
-            break;
-          }
-          if (pDepth === 0 && (c === '{' || c === '}')) {
-            contentEnd = j;
-            stmtEnd = j;
-            break;
-          }
+          if (pDepth === 0 && c === ';') { contentEnd = j; stmtEnd = j + 1; break; }
+          if (pDepth === 0 && (c === '{' || c === '}')) { contentEnd = j; stmtEnd = j; break; }
           j++;
         }
 
@@ -782,16 +678,10 @@
               afterTarget = closeIdx + 1;
             }
           } else if (cssText[tStart] === '"' || cssText[tStart] === "'") {
-            const tq = cssText[tStart];
-            let k = tStart + 1;
-            while (k < contentEnd) {
-              const c = cssText[k];
-              if (c === '\\') { k += 2; continue; }
-              if (c === tq) break;
-              k++;
-            }
-            rawTarget = cssText.slice(tStart + 1, Math.min(k, contentEnd)).trim();
-            afterTarget = Math.min(k + 1, contentEnd);
+            const strEnd = _skipCssString(cssText, tStart, contentEnd);
+            const hasCloseQuote = strEnd > tStart + 1 && cssText[strEnd - 1] === cssText[tStart];
+            rawTarget = cssText.slice(tStart + 1, hasCloseQuote ? strEnd - 1 : strEnd).trim();
+            afterTarget = strEnd;
           }
         }
         if (rawTarget) {
@@ -907,16 +797,10 @@
     compileAuthorCss,
     collectCssRefs,
     decodeCssEscapes,
+    _findBalancedParen,
 
     processAuthorCss(cssText, options = {}) {
-      return compileAuthorCss(cssText, {
-        stripRemote: true,
-        stripImportant: true,
-        hoist: true,
-        mapRootSelectors: options?.mapRootSelectors !== false,
-        rootSelector: options?.rootSelector || ':scope',
-        resolveUrl: options?.resolveUrl
-      });
+      return compileAuthorCss(cssText, { ...(options || {}), stripRemote: true, stripImportant: true, hoist: true });
     },
 
     sanitizeSubtree(root, profile = 'footnote') {

@@ -317,82 +317,9 @@
     return null;
   }
 
-  function _firstVisibleOffsetInTextNode(doc, node, classifyRect) {
+  function _visibleOffsetInTextNode(doc, node, classifyRect, isEnd) {
     const len = node.data ? node.data.length : 0;
-    if (!len || typeof doc.createRange !== 'function') return 0;
-    const str = node.data;
-    const probeChar = (idx) => {
-      if (idx < 0 || idx >= len) return null;
-      range.setStart(node, idx);
-      range.setEnd(node, idx + 1);
-      const r = range.getBoundingClientRect();
-      if (!r || (r.width === 0 && r.height === 0)) return null;
-      return r;
-    };
-    let lo = 0;
-    let hi = len - 1;
-    let ans = 0;
-    let foundVisible = false;
-    const range = doc.createRange();
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      let rect = probeChar(mid);
-      let probedIdx = mid;
-      if (!rect) {
-        // 跳过折叠空白（换行/缩进空格的 0×0 盒），就近寻找同节点首个有盒字符避免误判视口前
-        for (let step = 1; step <= 8 && !rect; step++) {
-          if (mid + step <= hi && !/\s/.test(str[mid + step])) {
-            rect = probeChar(mid + step);
-            if (rect) probedIdx = mid + step;
-          }
-          if (!rect && mid - step >= lo && !/\s/.test(str[mid - step])) {
-            rect = probeChar(mid - step);
-            if (rect) probedIdx = mid - step;
-          }
-        }
-      }
-      if (!rect) {
-        // 跨越连续空白段，避免长缩进/换行触发盲目右移丢弃左半段可见文本
-        let leftIdx = mid - 1;
-        while (leftIdx >= lo && /\s/.test(str[leftIdx])) leftIdx--;
-        let rightIdx = mid + 1;
-        while (rightIdx <= hi && /\s/.test(str[rightIdx])) rightIdx++;
-        if (leftIdx >= lo) {
-          const leftRect = probeChar(leftIdx);
-          if (leftRect) {
-            const leftPos = leftRect.width >= 0 && leftRect.height >= 0 ? classifyRect(leftRect) : -1;
-            if (leftPos === 0) {
-              ans = leftIdx;
-              foundVisible = true;
-              hi = leftIdx - 1;
-              continue;
-            }
-            if (leftPos > 0) {
-              hi = leftIdx - 1;
-              continue;
-            }
-          }
-        }
-        lo = rightIdx;
-        continue;
-      }
-      const pos = rect.width >= 0 && rect.height >= 0 ? classifyRect(rect) : -1;
-      if (pos === 0) {
-        ans = probedIdx;
-        foundVisible = true;
-        hi = Math.min(mid, probedIdx) - 1;
-      } else if (pos < 0) {
-        lo = Math.max(mid, probedIdx) + 1;
-      } else {
-        hi = Math.min(mid, probedIdx) - 1;
-      }
-    }
-    return foundVisible ? ans : 0;
-  }
-
-  function _lastVisibleOffsetInTextNode(doc, node, classifyRect) {
-    const len = node.data ? node.data.length : 0;
-    if (!len || typeof doc.createRange !== 'function') return len;
+    if (!len || typeof doc.createRange !== 'function') return isEnd ? len : 0;
     const str = node.data;
     const range = doc.createRange();
     const probeChar = (idx) => {
@@ -403,62 +330,73 @@
       if (!r || (r.width === 0 && r.height === 0)) return null;
       return r;
     };
+    const firstDir = isEnd ? -1 : 1;
+    const invalidPos = isEnd ? 1 : -1;
     let lo = 0;
     let hi = len - 1;
-    let ans = len - 1;
+    let ans = isEnd ? len - 1 : 0;
     let foundVisible = false;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
       let rect = probeChar(mid);
       let probedIdx = mid;
       if (!rect) {
+        // 跳过折叠空白（换行/缩进空格的 0×0 盒），就近寻找同节点首个有盒字符避免误判视口边界
         for (let step = 1; step <= 8 && !rect; step++) {
-          if (mid - step >= lo && !/\s/.test(str[mid - step])) {
-            rect = probeChar(mid - step);
-            if (rect) probedIdx = mid - step;
+          const p1 = mid + firstDir * step;
+          if (p1 >= lo && p1 <= hi && !/\s/.test(str[p1])) {
+            rect = probeChar(p1);
+            if (rect) probedIdx = p1;
           }
-          if (!rect && mid + step <= hi && !/\s/.test(str[mid + step])) {
-            rect = probeChar(mid + step);
-            if (rect) probedIdx = mid + step;
+          const p2 = mid - firstDir * step;
+          if (!rect && p2 >= lo && p2 <= hi && !/\s/.test(str[p2])) {
+            rect = probeChar(p2);
+            if (rect) probedIdx = p2;
           }
         }
       }
       if (!rect) {
-        let rightIdx = mid + 1;
-        while (rightIdx <= hi && /\s/.test(str[rightIdx])) rightIdx++;
+        // 跨越连续空白段，避免长缩进/换行触发盲目偏移丢弃可见文本
         let leftIdx = mid - 1;
         while (leftIdx >= lo && /\s/.test(str[leftIdx])) leftIdx--;
-        if (rightIdx <= hi) {
-          const rightRect = probeChar(rightIdx);
-          if (rightRect) {
-            const rightPos = rightRect.width >= 0 && rightRect.height >= 0 ? classifyRect(rightRect) : 1;
-            if (rightPos === 0) {
-              ans = rightIdx;
+        let rightIdx = mid + 1;
+        while (rightIdx <= hi && /\s/.test(str[rightIdx])) rightIdx++;
+        const primaryIdx = isEnd ? rightIdx : leftIdx;
+        if (isEnd ? primaryIdx <= hi : primaryIdx >= lo) {
+          const pRect = probeChar(primaryIdx);
+          if (pRect) {
+            const pPos = pRect.width >= 0 && pRect.height >= 0 ? classifyRect(pRect) : invalidPos;
+            if (pPos === 0) {
+              ans = primaryIdx;
               foundVisible = true;
-              lo = rightIdx + 1;
+              if (isEnd) lo = primaryIdx + 1;
+              else hi = primaryIdx - 1;
               continue;
             }
-            if (rightPos < 0) {
-              lo = rightIdx + 1;
+            if (isEnd ? pPos < 0 : pPos > 0) {
+              if (isEnd) lo = primaryIdx + 1;
+              else hi = primaryIdx - 1;
               continue;
             }
           }
         }
-        hi = leftIdx;
+        if (isEnd) hi = leftIdx;
+        else lo = rightIdx;
         continue;
       }
-      const pos = rect.width >= 0 && rect.height >= 0 ? classifyRect(rect) : 1;
+      const pos = rect.width >= 0 && rect.height >= 0 ? classifyRect(rect) : invalidPos;
       if (pos === 0) {
         ans = probedIdx;
         foundVisible = true;
-        lo = Math.max(mid, probedIdx) + 1;
+        if (isEnd) lo = Math.max(mid, probedIdx) + 1;
+        else hi = Math.min(mid, probedIdx) - 1;
       } else if (pos < 0) {
         lo = Math.max(mid, probedIdx) + 1;
       } else {
         hi = Math.min(mid, probedIdx) - 1;
       }
     }
-    return foundVisible ? ans + 1 : len;
+    return foundVisible ? (isEnd ? ans + 1 : ans) : (isEnd ? len : 0);
   }
 
   function _getViewportBox(doc, containerEl) {
@@ -500,19 +438,16 @@
     };
   }
 
-  function capturePageStart(doc, containerEl, index, mode = 'paginated', options = {}) {
+  function _capturePageEdge(doc, containerEl, index, mode, options, isEnd) {
     if (!doc || !containerEl || !index || !index.nodes.length) return 0;
-    if (options?.atChapterStart) return 0;
+    if (isEnd ? options?.atChapterEnd : options?.atChapterStart) return isEnd ? index.totalLength : 0;
     const box = _getViewportBox(doc, containerEl);
-    const isVertical = Boolean(options?.isVertical);
-
-    // 精确 O(log N) 文本节点矩形二分 + 字符二分查找（精确处理居中标题、双栏、段首缩进、宽屏滚动与长 CJK 节点）
-    const classifyRect = _makeClassifyRect(box, mode, isVertical);
+    const classifyRect = _makeClassifyRect(box, mode, Boolean(options?.isVertical));
     const probeNode = _makeNodeProber(doc, index, classifyRect);
 
     let lo = 0;
     let hi = index.nodes.length - 1;
-    let firstVisibleIdx = -1;
+    let edgeVisibleIdx = -1;
     let lastBeforeIdx = -1;
     while (lo <= hi) {
       let mid = (lo + hi) >> 1;
@@ -533,8 +468,9 @@
         mid = found;
       }
       if (pos === 0) {
-        firstVisibleIdx = mid;
-        hi = mid - 1;
+        edgeVisibleIdx = mid;
+        if (isEnd) lo = mid + 1;
+        else hi = mid - 1;
       } else if (pos < 0) {
         lastBeforeIdx = Math.max(lastBeforeIdx, mid);
         lo = mid + 1;
@@ -543,11 +479,11 @@
       }
     }
 
-    if (firstVisibleIdx >= 0) {
-      const localOff = _firstVisibleOffsetInTextNode(doc, index.nodes[firstVisibleIdx], classifyRect);
-      return index.starts[firstVisibleIdx] + localOff;
+    if (edgeVisibleIdx >= 0) {
+      const localOff = _visibleOffsetInTextNode(doc, index.nodes[edgeVisibleIdx], classifyRect, isEnd);
+      const total = index.starts[edgeVisibleIdx] + localOff;
+      return isEnd ? Math.min(index.totalLength, total) : total;
     }
-    // Image-only page fallback: preserve progress at end of last preceding text node
     if (lastBeforeIdx >= 0) {
       const prevNode = index.nodes[lastBeforeIdx];
       return index.starts[lastBeforeIdx] + (prevNode?.data?.length || 0);
@@ -555,56 +491,12 @@
     return 0;
   }
 
+  function capturePageStart(doc, containerEl, index, mode = 'paginated', options = {}) {
+    return _capturePageEdge(doc, containerEl, index, mode, options, false);
+  }
+
   function capturePageEnd(doc, containerEl, index, mode = 'paginated', options = {}) {
-    if (!doc || !containerEl || !index || !index.nodes.length) return 0;
-    if (options?.atChapterEnd) return index.totalLength;
-    const box = _getViewportBox(doc, containerEl);
-    const isVertical = Boolean(options?.isVertical);
-    const classifyRect = _makeClassifyRect(box, mode, isVertical);
-    const probeNode = _makeNodeProber(doc, index, classifyRect);
-
-    let lo = 0;
-    let hi = index.nodes.length - 1;
-    let lastVisibleIdx = -1;
-    let lastBeforeIdx = -1;
-    while (lo <= hi) {
-      let mid = (lo + hi) >> 1;
-      let pos = probeNode(mid);
-      if (pos === null) {
-        let found = -1;
-        for (let d = 1; mid + d <= hi || mid - d >= lo; d++) {
-          if (mid + d <= hi) {
-            const pR = probeNode(mid + d);
-            if (pR !== null) { found = mid + d; pos = pR; break; }
-          }
-          if (mid - d >= lo) {
-            const pL = probeNode(mid - d);
-            if (pL !== null) { found = mid - d; pos = pL; break; }
-          }
-        }
-        if (found < 0) break;
-        mid = found;
-      }
-      if (pos === 0) {
-        lastVisibleIdx = mid;
-        lo = mid + 1;
-      } else if (pos < 0) {
-        lastBeforeIdx = Math.max(lastBeforeIdx, mid);
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
-    }
-
-    if (lastVisibleIdx >= 0) {
-      const localEnd = _lastVisibleOffsetInTextNode(doc, index.nodes[lastVisibleIdx], classifyRect);
-      return Math.min(index.totalLength, index.starts[lastVisibleIdx] + localEnd);
-    }
-    if (lastBeforeIdx >= 0) {
-      const prevNode = index.nodes[lastBeforeIdx];
-      return index.starts[lastBeforeIdx] + (prevNode?.data?.length || 0);
-    }
-    return 0;
+    return _capturePageEdge(doc, containerEl, index, mode, options, true);
   }
 
   window.EpubAnchor = {

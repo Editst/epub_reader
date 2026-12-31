@@ -8,14 +8,38 @@
   const SECTION_CACHE_LIMIT = 16;
   const MAX_PLAIN_TEXT_CACHE_BYTES = 16 * 1024 * 1024;
   const SCAN_FRAME_BUDGET_MS = 6;
-  const SKIP_TAGS = new Set([
-    'head', 'script', 'style', 'noscript', 'template', 'rt', 'rp',
-    'base', 'object', 'embed', 'iframe', 'frame', 'frameset',
-    'applet', 'portal', 'form', 'foreignobject',
-    'animate', 'set', 'animatetransform', 'animatemotion'
-  ]);
   const PROBEABLE_IMAGE_RE = /^image\/(?:png|jpeg|jpg|gif|webp)$/i;
   const HORIZONTAL_ONLY_LANG_RE = /^(?:en|fr|de|es|it|pt|ru|nl|pl|sv)\b/i;
+
+  function _createLruMap({ maxEntries = Infinity, maxBytes = Infinity, sizeOf = null } = {}) {
+    const map = new Map();
+    let totalBytes = 0;
+    return {
+      has: (k) => map.has(k),
+      get(k, touch = true) {
+        if (!map.has(k)) return undefined;
+        const v = map.get(k);
+        if (touch) { map.delete(k); map.set(k, v); }
+        return v;
+      },
+      set(k, v) {
+        const sz = sizeOf ? sizeOf(v) : 0;
+        if (sz > maxBytes) return;
+        if (map.has(k)) {
+          if (sizeOf) totalBytes -= sizeOf(map.get(k));
+          map.delete(k);
+        }
+        while (map.size > 0 && (map.size >= maxEntries || (sizeOf && totalBytes + sz > maxBytes))) {
+          const oldestKey = map.keys().next().value;
+          if (sizeOf) totalBytes -= sizeOf(map.get(oldestKey));
+          map.delete(oldestKey);
+        }
+        map.set(k, v);
+        totalBytes += sz;
+      },
+      clear() { map.clear(); totalBytes = 0; }
+    };
+  }
 
   /**
    * 二进制头 O(1) 嗅探图片固有尺寸（PNG / GIF / WebP / JPEG，仅扫描前 64KB，< 5μs）。
@@ -176,11 +200,11 @@
       : str;
   }
 
-  function _parseXml(xmlText) {
+  function _parseMarkup(rawText, mime = 'application/xml') {
     const parser = new DOMParser();
-    let doc = parser.parseFromString(xmlText || '', 'application/xml');
-    if (doc.querySelector('parsererror')) {
-      doc = parser.parseFromString(_expandHtmlFallback(xmlText), 'text/html');
+    let doc = parser.parseFromString(rawText || '', mime);
+    if (doc.querySelector?.('parsererror')) {
+      doc = parser.parseFromString(_expandHtmlFallback(rawText), 'text/html');
     }
     return doc;
   }
@@ -209,23 +233,10 @@
    */
   function extractSectionPlainText(xhtml) {
     if (!xhtml || typeof xhtml !== 'string' || typeof DOMParser !== 'function') return '';
-    const parser = new DOMParser();
-    let parsed = parser.parseFromString(xhtml, 'application/xhtml+xml');
-    if (parsed.querySelector && parsed.querySelector('parsererror')) {
-      parsed = parser.parseFromString(_expandHtmlFallback(xhtml), 'text/html');
-    }
+    const parsed = _parseMarkup(xhtml, 'application/xhtml+xml');
     const root = parsed.body || parsed.documentElement;
     if (!root) return '';
-    const shouldSkip = typeof EpubAnchor !== 'undefined' && typeof EpubAnchor.shouldSkipElement === 'function'
-      ? EpubAnchor.shouldSkipElement
-      : (el) => {
-        const rawTag = String(el.localName || el.tagName || '').toLowerCase();
-        const tag = rawTag.includes(':') ? rawTag.split(':').pop() : rawTag;
-        return SKIP_TAGS.has(tag) ||
-          (tag === 'meta' && typeof el.hasAttribute === 'function' && el.hasAttribute('http-equiv')) ||
-          (typeof el.hasAttribute === 'function' && el.hasAttribute('hidden')) ||
-          (typeof el.getAttribute === 'function' && String(el.getAttribute('aria-hidden') || '').toLowerCase() === 'true');
-      };
+    const shouldSkip = EpubAnchor.shouldSkipElement;
     if (shouldSkip(root)) return '';
     const out = [];
     const walk = (node) => {
@@ -244,10 +255,7 @@
   }
 
   function _parseNavToc(navHtml, navZipPath, resolveHrefFn) {
-    const doc = new DOMParser().parseFromString(navHtml || '', 'application/xhtml+xml');
-    const cleanDoc = doc.querySelector('parsererror')
-      ? new DOMParser().parseFromString(_expandHtmlFallback(navHtml), 'text/html')
-      : doc;
+    const cleanDoc = _parseMarkup(navHtml, 'application/xhtml+xml');
 
     const navs = _byLocalName(cleanDoc, 'nav');
     let tocNav = navs.find((n) => {
@@ -311,7 +319,7 @@
   }
 
   function _parseNcxToc(ncxXml, ncxZipPath, resolveHrefFn) {
-    const doc = _parseXml(ncxXml);
+    const doc = _parseMarkup(ncxXml);
     const navMap = _byLocalName(doc, 'navMap')[0];
     if (!navMap) return [];
 
@@ -385,7 +393,7 @@
         zip.close();
         throw new Error('Invalid EPUB: missing META-INF/container.xml');
       }
-      const containerDoc = _parseXml(containerXml);
+      const containerDoc = _parseMarkup(containerXml);
       const rootfile = _byLocalName(containerDoc, 'rootfile')[0];
       const opfPath = EpubZip.normalizePath(rootfile?.getAttribute('full-path') || '');
       if (!opfPath) {
@@ -397,18 +405,17 @@
         zip.close();
         throw new Error('Invalid EPUB: cannot read OPF at ' + opfPath);
       }
-      const opfDoc = _parseXml(opfXml);
+      const opfDoc = _parseMarkup(opfXml);
 
       // 元数据解析
       const title = _firstText(opfDoc, 'title') || '';
       const author = _firstText(opfDoc, 'creator') || '';
       const language = _firstText(opfDoc, 'language') || '';
-      let identifier = '';
+      const identifier = _firstText(opfDoc, 'identifier') || '';
       let layoutMode = 'reflowable';
       let spreadMode = '';
       let coverMetaId = '';
       let guideCoverHref = '';
-      let pageProgression = '';
       const manifestById = new Map();
       const manifestByZipPath = new Map();
       const manifestByLower = new Map();
@@ -420,10 +427,6 @@
       const spineIndexByZipPath = new Map();
       const spineIndexByLower = new Map();
       let totalWeight = 0;
-      identifier = _firstText(opfDoc, 'identifier') || '';
-
-
-
 
       for (const meta of _byLocalName(opfDoc, 'meta')) {
         const prop = (meta.getAttribute('property') || '').trim();
@@ -435,27 +438,18 @@
       }
 
       const spineEl = _byLocalName(opfDoc, 'spine')[0];
-      pageProgression = (spineEl?.getAttribute('page-progression-direction') || '').trim();
+      const pageProgression = (spineEl?.getAttribute('page-progression-direction') || '').trim();
 
       // Manifest 索引
-
-
-
-
-
-
-
-
       for (const item of _byLocalName(opfDoc, 'item')) {
         const id = item.getAttribute('id') || '';
         const href = item.getAttribute('href') || '';
         const mediaType = item.getAttribute('media-type') || '';
         const properties = item.getAttribute('properties') || '';
         const rawZipPath = _resolveZipPath(opfPath, href).zipPath;
-        const canonical = rawZipPath && typeof zip.resolveCanonicalPath === 'function'
+        const zipPath = rawZipPath && typeof zip.resolveCanonicalPath === 'function'
           ? (zip.resolveCanonicalPath(rawZipPath) || rawZipPath)
           : rawZipPath;
-        const zipPath = canonical;
         const rec = { id, href, zipPath, mediaType, properties };
         if (id) manifestById.set(id, rec);
         if (zipPath) {
@@ -472,7 +466,6 @@
       }
 
       // OPF2 <guide><reference type="cover" href="..."> 回退
-      guideCoverHref = '';
       for (const ref of _byLocalName(opfDoc, 'reference')) {
         const refType = (ref.getAttribute('type') || '').trim().toLowerCase();
         if (refType === 'cover') {
@@ -487,11 +480,6 @@
       }
 
       // Spine 列表与 t=0 CD 字节权重计算
-
-
-
-
-
       for (const ref of _byLocalName(opfDoc, 'itemref')) {
         const idref = ref.getAttribute('idref') || '';
         const linear = ref.getAttribute('linear') !== 'no';
@@ -617,15 +605,12 @@
       })(toc);
 
       // 缓存与资源生命周期
-      const sectionHtmlCache = new Map();
-      const sectionTextCache = new Map();
-      let sectionTextBytes = 0;
-      const rawCssPrefetchMap = new Map();
+      const sectionHtmlCache = _createLruMap({ maxEntries: SECTION_CACHE_LIMIT });
+      const sectionTextCache = _createLruMap({ maxBytes: MAX_PLAIN_TEXT_CACHE_BYTES, sizeOf: (s) => s.length * 2 });
       const pendingRawCssMap = new Map();
       const blobUrls = new Map();
-      const blobUrlMeta = new Map();
+      const blobUrlMeta = new Map(); // Map 插入序即真实 LRU 序（队首最老，队尾最新）
       const urlToMeta = new Map();
-      let blobAccessSeq = 0;
       const pendingBlobUrls = new Map();
       const PINNED_ASSET_RE = /\.(?:css|woff2?|ttf|otf|eot)$/i;
       const FONT_MIME_RE = /^(?:font\/|application\/(?:x-font-|font-|vnd\.ms-opentype))/i;
@@ -635,6 +620,12 @@
       let unitsResult = null;
       let unitsPromise = null;
       let destroyed = false;
+
+      function _touchBlobMeta(meta) {
+        if (!meta || !meta.norm || !blobUrlMeta.has(meta.norm)) return;
+        blobUrlMeta.delete(meta.norm);
+        blobUrlMeta.set(meta.norm, meta);
+      }
 
       function _hasRootVerticalWritingMode(cssText) {
         if (!cssText || !/writing-mode\s*:\s*vertical-rl/i.test(cssText)) return false;
@@ -647,59 +638,24 @@
       const isHorizontalRtlLang = /^(?:ar|he|iw|fa|ur|ps|sd|yi)\b/i.test(String(language || '').trim());
       let writingMode = pageProgression === 'rtl' && !isHorizontalRtlLang ? 'vertical-rl' : 'horizontal-tb';
 
-      function _putSectionTextCache(s, text) {
-        if (destroyed || typeof text !== 'string') return;
-        const bytes = text.length * 2;
-        if (bytes > MAX_PLAIN_TEXT_CACHE_BYTES) return;
-        if (sectionTextCache.has(s)) {
-          sectionTextBytes -= sectionTextCache.get(s).length * 2;
-          sectionTextCache.delete(s);
-        }
-        while (sectionTextBytes + bytes > MAX_PLAIN_TEXT_CACHE_BYTES && sectionTextCache.size > 0) {
-          const oldestKey = sectionTextCache.keys().next().value;
-          const oldestVal = sectionTextCache.get(oldestKey);
-          sectionTextCache.delete(oldestKey);
-          sectionTextBytes -= (oldestVal ? oldestVal.length * 2 : 0);
-        }
-        sectionTextCache.set(s, text);
-        sectionTextBytes += bytes;
-      }
-
       async function getSectionPlainText(s) {
         if (destroyed || s < 0 || s >= spine.length) return '';
-        if (sectionTextCache.has(s)) {
-          const cached = sectionTextCache.get(s);
-          sectionTextCache.delete(s);
-          sectionTextCache.set(s, cached);
-          return cached;
-        }
+        if (sectionTextCache.has(s)) return sectionTextCache.get(s);
         const rawHtml = sectionHtmlCache.has(s)
-          ? sectionHtmlCache.get(s)
+          ? sectionHtmlCache.get(s, false)
           : await zip.readText(spine[s].zipPath);
         if (destroyed) return '';
         const text = extractSectionPlainText(rawHtml);
-        _putSectionTextCache(s, text);
+        if (!destroyed && typeof text === 'string') sectionTextCache.set(s, text);
         return text;
       }
 
       async function getSectionRawHtml(s, options = null) {
         if (destroyed || s < 0 || s >= spine.length) return '';
-        const item = spine[s];
         const noCache = Boolean(options && options.noCache);
-        if (sectionHtmlCache.has(s)) {
-          const cached = sectionHtmlCache.get(s);
-          if (!noCache) {
-            sectionHtmlCache.delete(s);
-            sectionHtmlCache.set(s, cached);
-          }
-          return cached;
-        }
-        const text = await zip.readText(item.zipPath);
+        if (sectionHtmlCache.has(s)) return sectionHtmlCache.get(s, !noCache);
+        const text = await zip.readText(spine[s].zipPath);
         if (destroyed || noCache) return text;
-        if (sectionHtmlCache.size >= SECTION_CACHE_LIMIT) {
-          const oldestKey = sectionHtmlCache.keys().next().value;
-          sectionHtmlCache.delete(oldestKey);
-        }
         sectionHtmlCache.set(s, text);
         return text;
       }
@@ -712,7 +668,7 @@
         if (blobUrls.has(norm)) {
           const meta = blobUrlMeta.get(norm);
           if (meta) {
-            meta.lastUsed = ++blobAccessSeq;
+            _touchBlobMeta(meta);
             if (shouldPin) meta.pinned = true;
             return { url: meta.url, width: meta.width || 0, height: meta.height || 0 };
           }
@@ -746,7 +702,7 @@
           if (blobUrls.has(norm)) {
             const meta = blobUrlMeta.get(norm);
             if (meta) {
-              meta.lastUsed = ++blobAccessSeq;
+              _touchBlobMeta(meta);
               if (shouldPin) meta.pinned = true;
               return { url: meta.url, width: meta.width || 0, height: meta.height || 0 };
             }
@@ -791,12 +747,12 @@
           const width = dims ? dims.width : 0;
           const height = dims ? dims.height : 0;
           const meta = {
+            norm,
             url,
             width,
             height,
             bytes: Number.isFinite(blob.size) ? blob.size : 0,
-            pinned: shouldPin || PINNED_ASSET_RE.test(norm) || FONT_MIME_RE.test(mime) || mime === 'text/css',
-            lastUsed: ++blobAccessSeq
+            pinned: shouldPin || PINNED_ASSET_RE.test(norm) || FONT_MIME_RE.test(mime) || mime === 'text/css'
           };
           blobUrls.set(norm, url);
           blobUrlMeta.set(norm, meta);
@@ -815,23 +771,6 @@
         return info ? info.url : '';
       }
 
-      function _findBalancedParenEnd(str, openIdx) {
-        let depth = 1;
-        let quote = '';
-        let i = openIdx + 1;
-        while (i < str.length && depth > 0) {
-          const ch = str[i];
-          if (quote) {
-            if (ch === '\\') { i += 2; continue; }
-            if (ch === quote) quote = '';
-          } else if (ch === '"' || ch === "'") quote = ch;
-          else if (ch === '(') depth++;
-          else if (ch === ')') depth--;
-          i++;
-        }
-        return depth === 0 ? i - 1 : str.length;
-      }
-
       function _parseImportConditions(condRaw) {
         let rest = String(condRaw || '').trim();
         let hasLayer = false;
@@ -841,7 +780,7 @@
         const layerFnMatch = /^layer\s*\(/i.exec(rest);
         if (layerFnMatch) {
           const openIdx = rest.indexOf('(');
-          const closeIdx = _findBalancedParenEnd(rest, openIdx);
+          const closeIdx = EpubSanitizer._findBalancedParen(rest, openIdx);
           hasLayer = true;
           layerName = rest.slice(openIdx + 1, closeIdx).trim();
           rest = rest.slice(closeIdx + 1).trim();
@@ -853,7 +792,7 @@
         const supFnMatch = /^supports\s*\(/i.exec(rest);
         if (supFnMatch) {
           const openIdx = rest.indexOf('(');
-          const closeIdx = _findBalancedParenEnd(rest, openIdx);
+          const closeIdx = EpubSanitizer._findBalancedParen(rest, openIdx);
           supportsExpr = rest.slice(openIdx + 1, closeIdx).trim();
           rest = rest.slice(closeIdx + 1).trim();
         }
@@ -891,32 +830,14 @@
           EpubZip.normalizePath(cssPath);
       }
 
-      function _isRemoteCssUrl(ref) {
-        return typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.isRemoteResourceUrl === 'function'
-          ? EpubSanitizer.isRemoteResourceUrl(ref)
-          : /^(?:(?:https?|ftp|wss?):|\/\/)/i.test(String(ref || '').trim());
-      }
-
-      async function _fetchRawCss(norm) {
-        if (destroyed || !norm) return '';
-        if (rawCssPrefetchMap.has(norm)) return rawCssPrefetchMap.get(norm);
+      function _fetchRawCss(norm) {
+        if (destroyed || !norm) return Promise.resolve('');
         if (pendingRawCssMap.has(norm)) return pendingRawCssMap.get(norm);
-        const p = Promise.resolve(zip.readText(norm)).then((txt) => {
-          const val = txt || '';
-          if (!destroyed && val) rawCssPrefetchMap.set(norm, val);
-          return val;
-        }).finally(() => {
-          if (pendingRawCssMap.get(norm) === p) pendingRawCssMap.delete(norm);
-        });
+        const p = Promise.resolve(zip.readText(norm))
+          .then((txt) => txt || '')
+          .finally(() => { if (pendingRawCssMap.get(norm) === p) pendingRawCssMap.delete(norm); });
         pendingRawCssMap.set(norm, p);
         return p;
-      }
-
-      function _collectCssRefsSafe(cssText) {
-        if (typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.collectCssRefs === 'function') {
-          return EpubSanitizer.collectCssRefs(cssText);
-        }
-        return { imports: [], assetUrls: new Set() };
       }
 
       /**
@@ -932,12 +853,12 @@
         let frontier = [];
 
         const registerNode = (key, basePath, rawText) => {
-          const refs = _collectCssRefsSafe(rawText);
+          const refs = EpubSanitizer.collectCssRefs(rawText);
           const analyzedImports = [];
           for (const imp of refs.imports) {
             const rawTarget = String(imp.rawTarget || '').trim();
             if (!rawTarget) continue;
-            const isRemote = _isRemoteCssUrl(rawTarget);
+            const isRemote = EpubSanitizer.isRemoteResourceUrl(rawTarget);
             const isDataOrBlob = /^(?:data:|blob:)/i.test(rawTarget);
             const parsedCond = _parseImportConditions(imp.cond);
             const skipMedia = _isNonScreenMedia(parsedCond.mediaQuery);
@@ -987,7 +908,6 @@
 
         // Stage 2: 每个 CSS 节点按自身 basePath 独立解析资产并分段编译
         const compiledNodes = new Map();
-        const hasSanitizerCompiler = typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.compileAuthorCss === 'function';
         await Promise.all(Array.from(nodes.values()).map(async (node) => {
           const resolvedUrlMap = new Map();
           const nodeAssetUrls = new Set();
@@ -1009,37 +929,25 @@
           const resolveCssUrl = (rawRef) => {
             const trimmed = String(rawRef || '').trim();
             if (!trimmed || /^(?:data:|blob:|#)/i.test(trimmed)) return trimmed;
-            if (_isRemoteCssUrl(trimmed)) return null;
-            if (resolvedUrlMap.has(trimmed)) return resolvedUrlMap.get(trimmed);
-            return null;
+            if (EpubSanitizer.isRemoteResourceUrl(trimmed)) return null;
+            return resolvedUrlMap.has(trimmed) ? resolvedUrlMap.get(trimmed) : null;
           };
 
           const compileChunk = (chunkText) => {
             if (!chunkText || !chunkText.trim()) return null;
-            if (compile && hasSanitizerCompiler) {
-              return EpubSanitizer.compileAuthorCss(chunkText, {
-                resolveUrl: resolveCssUrl,
-                rootSelector: ':scope',
-                keepComments: false
-              });
-            }
-            if (hasSanitizerCompiler) {
-              const single = EpubSanitizer.compileAuthorCss(chunkText, {
-                resolveUrl: resolveCssUrl,
-                hoist: false,
-                mapRootSelectors: false,
-                keepComments: true
-              });
-              return { namespaces: [], fontFaces: [], keyframes: [], body: single.body };
-            }
-            const urlRe = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)'"\s]+))\s*\)/gi;
-            const rewritten = chunkText.replace(urlRe, (full, q1, q2, bare) => {
-              const rawRef = (q1 || q2 || bare || '').trim();
-              const mapped = resolveCssUrl(rawRef);
-              if (mapped === null) return 'none';
-              return mapped === rawRef ? full : `url("${mapped}")`;
-            });
-            return { namespaces: [], fontFaces: [], keyframes: [], body: rewritten };
+            return compile
+              ? EpubSanitizer.compileAuthorCss(chunkText, { resolveUrl: resolveCssUrl, rootSelector: ':scope', keepComments: false })
+              : {
+                namespaces: [],
+                fontFaces: [],
+                keyframes: [],
+                body: EpubSanitizer.compileAuthorCss(chunkText, {
+                  resolveUrl: resolveCssUrl,
+                  hoist: false,
+                  mapRootSelectors: false,
+                  keepComments: true
+                }).body
+              };
           };
 
           const segments = [];
@@ -1157,7 +1065,7 @@
 
       async function rewriteCssText(cssText, basePath, seenSet = new Set(), collectedUrls = null, options = null) {
         if (destroyed || !cssText) return '';
-        const compile = Boolean(options && options.compile && typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.compileAuthorCss === 'function');
+        const compile = Boolean(options && options.compile);
         const assembled = await _compileCssGraph(
           { kind: 'inline', cssText, basePath },
           { compile, initialAncestors: seenSet }
@@ -1166,22 +1074,16 @@
         if (collectedUrls && assembled.assetUrls) {
           for (const u of assembled.assetUrls) collectedUrls.add(u);
         }
-        if (compile) {
-          return {
-            namespaces: assembled.namespaces,
-            fontFaces: assembled.fontFaces,
-            keyframes: assembled.keyframes,
-            body: assembled.body
-          };
-        }
-        return assembled.body;
+        return compile
+          ? { namespaces: assembled.namespaces, fontFaces: assembled.fontFaces, keyframes: assembled.keyframes, body: assembled.body }
+          : assembled.body;
       }
 
       function _touchCssAssetUrls(assetUrls) {
         if (!assetUrls || !assetUrls.size) return;
         for (const u of assetUrls) {
           const meta = urlToMeta.get(u);
-          if (meta) meta.lastUsed = ++blobAccessSeq;
+          if (meta) _touchBlobMeta(meta);
         }
       }
 
@@ -1197,23 +1099,20 @@
         if (!seenSet && pendingCssMap.has(norm)) return pendingCssMap.get(norm);
 
         const run = (async () => {
-          const canCompile = typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.compileAuthorCss === 'function';
           const assembled = await _compileCssGraph(
             { kind: 'file', norm },
-            { compile: canCompile, initialAncestors: seenSet }
+            { compile: true, initialAncestors: seenSet }
           );
           if (!assembled || destroyed) return { css: '', assetUrls: new Set() };
-          const entry = canCompile
-            ? {
-              css: [...assembled.namespaces, ...assembled.fontFaces, ...assembled.keyframes, assembled.body].filter(Boolean).join('\n'),
-              assetUrls: assembled.assetUrls,
-              compiled: true,
-              namespaces: assembled.namespaces,
-              fontFaces: assembled.fontFaces,
-              keyframes: assembled.keyframes,
-              body: assembled.body
-            }
-            : { css: assembled.body, assetUrls: assembled.assetUrls };
+          const entry = {
+            css: [...assembled.namespaces, ...assembled.fontFaces, ...assembled.keyframes, assembled.body].filter(Boolean).join('\n'),
+            assetUrls: assembled.assetUrls,
+            compiled: true,
+            namespaces: assembled.namespaces,
+            fontFaces: assembled.fontFaces,
+            keyframes: assembled.keyframes,
+            body: assembled.body
+          };
           if (!destroyed && !seenSet) rewrittenCssCache.set(norm, entry);
           return entry;
         })().finally(() => {
@@ -1230,53 +1129,23 @@
       }
 
       /**
-       * 分页模式空闲期 s±1 轻预热：仅解压章节原始 HTML 与外链 CSS 原文入缓存，
-       * 严禁预分配任何图片/字体 Blob URL，避免干扰 16MB 资源 LRU。
+       * 分页模式空闲期 s±1 轻预热：仅解压章节原始 HTML 入 16 章有界 LRU，零 Blob URL 分配。
        */
       async function prefetchChapterLight(s) {
         if (destroyed || s < 0 || s >= spine.length) return false;
-        const rawHtml = await getSectionRawHtml(s);
-        if (destroyed || !rawHtml) return false;
-        const basePath = spine[s]?.zipPath || '';
-        const linkRe = /<link\b[^>]*>/gi;
-        const cssPaths = [];
-        let m;
-        while ((m = linkRe.exec(rawHtml)) !== null) {
-          const tag = m[0];
-          if (!/\brel\s*=\s*(?:"[^"]*\bstylesheet\b[^"]*"|'[^']*\bstylesheet\b[^']*'|stylesheet\b)/i.test(tag)) continue;
-          const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(tag);
-          const rawHref = (hrefMatch && (hrefMatch[1] || hrefMatch[2] || hrefMatch[3]) || '').trim();
-          if (!rawHref || /^(?:https?:|ftp:|data:|blob:|\/\/)/i.test(rawHref)) continue;
-          const resolved = resolveHref(basePath, rawHref).zipPath;
-          if (!resolved) continue;
-          const norm = (typeof zip.resolveCanonicalPath === 'function' ? zip.resolveCanonicalPath(resolved) : '') ||
-            EpubZip.normalizePath(resolved);
-          if (norm && !rewrittenCssCache.has(norm) && !rawCssPrefetchMap.has(norm) && !cssPaths.includes(norm)) {
-            cssPaths.push(norm);
-          }
-        }
-        if (cssPaths.length > 0 && !destroyed) {
-          await Promise.all(cssPaths.map(async (cssNorm) => {
-            try {
-              const txt = await zip.readText(cssNorm);
-              if (!destroyed && txt && !rewrittenCssCache.has(cssNorm)) {
-                rawCssPrefetchMap.set(cssNorm, txt);
-              }
-            } catch (_err) {
-              // 忽略预热失败，正式翻页时再走标准路径报错或降级
-            }
-          }));
-        }
-        return true;
+        return Boolean(await getSectionRawHtml(s));
       }
 
       async function getCoverBlob() {
         if (destroyed) return null;
-        const isRemoteCoverUrl = (u) => (
-          typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.isRemoteResourceUrl === 'function'
-            ? EpubSanitizer.isRemoteResourceUrl(u)
-            : /^(?:(?:https?|ftp|wss?):|\/\/)/i.test(String(u || '').trim())
-        );
+        const extractCoverFromHtml = async (html, basePath) => {
+          if (!html) return null;
+          const img = _parseMarkup(html).querySelector('img[src], image[href], image');
+          const rawSrc = img ? (img.getAttribute('src') || img.getAttribute('href') || img.getAttribute('xlink:href') || '') : '';
+          if (!rawSrc || EpubSanitizer.isRemoteResourceUrl(rawSrc) || /^(data:|blob:)/i.test(rawSrc)) return null;
+          const resPath = resolveHref(basePath, rawSrc).zipPath;
+          return resPath ? zip.readBlob(resPath, _guessMime(resPath)) : null;
+        };
         // 1. manifest properties="cover-image"
         if (coverPropItem) {
           const b = await zip.readBlob(coverPropItem.zipPath, coverPropItem.mediaType || _guessMime(coverPropItem.zipPath));
@@ -1303,35 +1172,16 @@
             : null;
           if (guideRes.zipPath) {
             const mime = guideMeta?.mediaType || _guessMime(guideRes.zipPath);
-            if (mime.startsWith('image/')) {
-              const b = await zip.readBlob(guideRes.zipPath, mime);
-              if (b) return b;
-            } else {
-              const coverHtml = await zip.readText(guideRes.zipPath);
-              if (coverHtml) {
-                const coverDoc = _parseXml(coverHtml);
-                const img = coverDoc.querySelector('img[src], image[href], image');
-                const rawSrc = img ? (img.getAttribute('src') || img.getAttribute('href') || img.getAttribute('xlink:href') || '') : '';
-                if (rawSrc && !(isRemoteCoverUrl(rawSrc) || /^(data:|blob:)/i.test(rawSrc))) {
-                  const resPath = resolveHref(guideRes.zipPath, rawSrc).zipPath;
-                  const b = await zip.readBlob(resPath, _guessMime(resPath));
-                  if (b) return b;
-                }
-              }
-            }
+            const b = mime.startsWith('image/')
+              ? await zip.readBlob(guideRes.zipPath, mime)
+              : await extractCoverFromHtml(await zip.readText(guideRes.zipPath), guideRes.zipPath);
+            if (b) return b;
           }
         }
         // 4. 首章首张 img / image
         if (spine.length > 0) {
-          const firstHtml = await getSectionRawHtml(0);
-          const firstDoc = _parseXml(firstHtml);
-          const img = firstDoc.querySelector('img[src], image[href], image');
-          const rawSrc = img ? (img.getAttribute('src') || img.getAttribute('href') || img.getAttribute('xlink:href') || '') : '';
-          if (rawSrc && !(isRemoteCoverUrl(rawSrc) || /^(data:|blob:)/i.test(rawSrc))) {
-            const resPath = resolveHref(spine[0].zipPath, rawSrc).zipPath;
-            const b = await zip.readBlob(resPath, _guessMime(resPath));
-            if (b) return b;
-          }
+          const b = await extractCoverFromHtml(await getSectionRawHtml(0), spine[0].zipPath);
+          if (b) return b;
         }
         return null;
       }
@@ -1448,7 +1298,7 @@
       };
 
       // 快速竖排检测：若已持久化 cachedMeta.writingMode 或明确西文横排语种则 0ms 跳过预扫；
-      // 否则扫前 3 章 <head> 并将预读 CSS 缓存到 rawCssPrefetchMap 供首章免二次解压
+      // 否则扫前 3 章 <head> 与外链 CSS（章节 HTML 顺带落入 16 章有界 LRU）
       const isHorizontalOnlyLang = direction !== 'rtl' && HORIZONTAL_ONLY_LANG_RE.test(String(language || '').trim());
       let writingModeDetected = false;
 
@@ -1488,11 +1338,6 @@
               checkedCssPaths.add(cssTarget);
               const cssSample = await zip.readText(cssTarget);
               if (destroyed) return metadata.writingMode;
-              if (cssSample) {
-                const canonCss = (typeof zip.resolveCanonicalPath === 'function' ? zip.resolveCanonicalPath(cssTarget) : '') ||
-                  EpubZip.normalizePath(cssTarget);
-                rawCssPrefetchMap.set(canonCss, cssSample);
-              }
               if (_hasRootVerticalWritingMode(cssSample)) {
                 writingMode = 'vertical-rl';
                 metadata.writingMode = 'vertical-rl';
@@ -1526,10 +1371,6 @@
       return {
         metadata,
         get writingMode() { return metadata.writingMode; },
-        set writingMode(val) {
-          writingMode = val;
-          metadata.writingMode = val;
-        },
         detectWritingMode,
         ensureWritingMode,
         opfPath,
@@ -1552,22 +1393,21 @@
             if (meta.pinned) continue;
             totalBytes += meta.bytes;
             if (keepSet && (keepSet.has(meta.url) || keepSet.has(norm))) continue;
-            evictable.push({ norm, meta });
+            evictable.push(meta);
           }
           if (totalBytes <= maxBytes) return 0;
-          evictable.sort((a, b) => a.meta.lastUsed - b.meta.lastUsed);
           let revoked = 0;
           const revokedUrls = new Set();
-          for (const item of evictable) {
+          for (const meta of evictable) {
             if (totalBytes <= maxBytes) break;
-            try { URL.revokeObjectURL(item.meta.url); } catch (err) {
+            try { URL.revokeObjectURL(meta.url); } catch (err) {
               console.warn('[EpubBook] revokeObjectURL LRU failed:', err);
             }
-            revokedUrls.add(item.meta.url);
-            if (urlToMeta.get(item.meta.url) === item.meta) urlToMeta.delete(item.meta.url);
-            blobUrls.delete(item.norm);
-            blobUrlMeta.delete(item.norm);
-            totalBytes -= item.meta.bytes;
+            revokedUrls.add(meta.url);
+            if (urlToMeta.get(meta.url) === meta) urlToMeta.delete(meta.url);
+            blobUrls.delete(meta.norm);
+            blobUrlMeta.delete(meta.norm);
+            totalBytes -= meta.bytes;
             revoked++;
           }
           if (revokedUrls.size > 0) {
@@ -1613,11 +1453,9 @@
           urlToMeta.clear();
           rewrittenCssCache.clear();
           pendingCssMap.clear();
-          rawCssPrefetchMap.clear();
           pendingRawCssMap.clear();
           sectionHtmlCache.clear();
           sectionTextCache.clear();
-          sectionTextBytes = 0;
           zip.close();
         }
       };
