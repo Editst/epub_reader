@@ -30,8 +30,9 @@
 
 ## 活跃技术债与审计待办
 
-当前无未决 P0/P1 技术债（`v3.9.0` 已落地全局防 Bug 底座、结构性状态减法与体验/性能三阶段升级：补齐 `sys_integrity` 能力边界红线、`sys_invariants` 固定种子混沌模糊套件与 4 条真实 Chrome 物理断言；收敛 `state.phase` 单一真源 FSM 与单一 `reconcileOnVisible()`；经 `GATE-1` 实测移除 `caretRangeFromPoint` 双轨猜点并升级 CSS 真单遍与 DEFLATE 首块零拷贝嗅探；新增桌面宽屏舒适阅读行宽、CJK 排版细节、`OffscreenCanvas` WebP 封面压缩、16MB 纯文本 LRU + 4 路流水线搜索与文内命中导航条，并经 `GATE-2` 实测补齐分页 `s±1` HTML+CSS 轻预热）；以下为持续评估的 P2 架构演进项：
+当前无未决 P0/P1 技术债（近期已完成第一性原理全链路审计与多波次 TDD 治理：解锁全部 19 个生产 JS 文件 V8 覆盖率映射，落地三段式 `@import` 防死锁、`srcdoc` 严格 CSP 与 CSS 转义解码、`@scope` 单根隔离、`activeBuilds`/`cssRevision` LRU 同步、JPEG EXIF 方向探测、全部 `readonly` 同步断连自愈、`?bookId=` 单事务冷启动、纯同步 `pagehide` WAL 闭环、焦点+可见性单活计时、纯净 `samples[]` 滑窗测速、三层单向 DI 双向红线、`Utils` 统一色板/串行队列、功能模块严格 `reader.html` ID Harness 与空白探测全分支单测）；以下为持续评估的 P2 架构演进项：
 
 - [ ] **P2 — `annotations.js` / `epub-renderer.js` 内部模块化评估**：在保持零构建与脚本加载数克制的前提下，仅在新增实质需求时再评估进一步拆分内部纯逻辑，避免制造纯文件切分负担。
+- [ ] **P2 — 本地版权大书回归解耦**：逐步将依赖本地版权 `.epub` 的加压检查收敛为 `--real-books` 可选模式，保证干净环境零 `t.skip` 确定性运行。
 
 > 注：原 `M3`、`M6`、`M12` 均已收口并通过真实 Chromium E2E 闭环验证，详情见 `CHANGELOG.md`。
