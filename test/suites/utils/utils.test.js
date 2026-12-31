@@ -222,6 +222,204 @@ test.describe('Utils 基础工具函数与 DOM 原语', () => {
     document.dispatchEvent('drop', { dataTransfer: { files: [{ name: 'a.epub' }] } });
     assert.deepEqual(dropped, [{ name: 'a.epub' }]);
   });
+
+  test.it('Utils.delegateActivate: click + Enter/Space 委托、双向 ignoreSelector、防 repeat 与 AbortSignal', () => {
+    const { document } = createMockDocument(['list']);
+    const root = document.getElementById('list');
+    const card = document.createElement('div');
+    card.classList.add('book-card');
+    const title = document.createElement('span');
+    const delBtn = document.createElement('button');
+    delBtn.classList.add('book-delete');
+    const delIcon = document.createElement('span');
+    delBtn.appendChild(delIcon);
+    card.appendChild(title);
+    card.appendChild(delBtn);
+    root.appendChild(card);
+
+    // 空根/无效回调安全返回空退订
+    const noop = Utils.delegateActivate(null, '.book-card', () => {});
+    assert.equal(typeof noop, 'function');
+    noop();
+    Utils.delegateActivate(root, '.book-card', null)();
+
+    const calls = [];
+    const unsub = Utils.delegateActivate(
+      root,
+      '.book-card',
+      (e, target) => calls.push({ type: e.type, key: e.key || null, target }),
+      { ignoreSelector: '.book-delete' }
+    );
+
+    // 正常点击子节点命中 card
+    title.dispatch('click');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].target, card);
+
+    // click 命中 ignoreSelector（自身及内部子节点）应被过滤
+    delBtn.dispatch('click');
+    delIcon.dispatch('click');
+    assert.equal(calls.length, 1);
+
+    // keydown Enter & Space 激活并 preventDefault
+    let preventedEnter = false;
+    card.dispatch('keydown', { key: 'Enter', preventDefault: () => { preventedEnter = true; } });
+    assert.equal(preventedEnter, true);
+    assert.equal(calls.length, 2);
+
+    let preventedSpace = false;
+    title.dispatch('keydown', { key: ' ', preventDefault: () => { preventedSpace = true; } });
+    assert.equal(preventedSpace, true);
+    assert.equal(calls.length, 3);
+
+    // 其他按键不触发
+    let preventedOther = false;
+    card.dispatch('keydown', { key: 'Escape', preventDefault: () => { preventedOther = true; } });
+    assert.equal(preventedOther, false);
+    assert.equal(calls.length, 3);
+
+    // keydown 命中 ignoreSelector 应双向过滤且不拦截默认按键行为
+    let preventedIgnored = false;
+    delBtn.dispatch('keydown', { key: 'Enter', preventDefault: () => { preventedIgnored = true; } });
+    delIcon.dispatch('keydown', { key: ' ', preventDefault: () => { preventedIgnored = true; } });
+    assert.equal(preventedIgnored, false);
+    assert.equal(calls.length, 3);
+
+    // keydown repeat 应拦截重复触发，但仍调用 preventDefault 防止空格滚动穿透
+    let preventedRepeat = false;
+    card.dispatch('keydown', { key: ' ', repeat: true, preventDefault: () => { preventedRepeat = true; } });
+    assert.equal(preventedRepeat, true);
+    assert.equal(calls.length, 3);
+
+    // 手动退订同时解绑 click 与 keydown
+    unsub();
+    title.dispatch('click');
+    card.dispatch('keydown', { key: 'Enter', preventDefault: () => {} });
+    assert.equal(calls.length, 3);
+
+    // AbortSignal 自动退订 click 与 keydown
+    const ac = new AbortController();
+    Utils.delegateActivate(root, '.book-card', (_e, target) => calls.push({ target }), {
+      ignoreSelector: '.book-delete',
+      signal: ac.signal
+    });
+    title.dispatch('click');
+    card.dispatch('keydown', { key: 'Enter', preventDefault: () => {} });
+    assert.equal(calls.length, 5);
+    ac.abort();
+    title.dispatch('click');
+    card.dispatch('keydown', { key: 'Enter', preventDefault: () => {} });
+    assert.equal(calls.length, 5);
+  });
+
+  test.it('Utils.applyCachedUiTheme / syncUiThemeCache: 双写 dataset+attr、白名单校验与无 localStorage 容错', () => {
+    const makeDocWithDataset = () => {
+      const { document } = createMockDocument();
+      document.documentElement.dataset = {};
+      return document;
+    };
+    const store = new Map();
+    const lsMock = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v))
+    };
+
+    // 无 localStorage 环境安全无操作；无 dataset 的精简 documentElement 亦不抛错
+    const doc1 = makeDocWithDataset();
+    withPatchedGlobals({ document: doc1, localStorage: undefined }, () => {
+      assert.equal(Utils.applyCachedUiTheme(), null);
+      assert.equal(doc1.documentElement.dataset.theme, undefined);
+      assert.equal(doc1.documentElement.attrs['data-theme'], undefined);
+
+      // syncUiThemeCache 在无 localStorage 时仍能应用 DOM
+      assert.equal(Utils.syncUiThemeCache('dark'), 'dark');
+      assert.equal(doc1.documentElement.dataset.theme, 'dark');
+      assert.equal(doc1.documentElement.attrs['data-theme'], 'dark');
+    });
+    const { document: minimalDoc } = createMockDocument();
+    withPatchedGlobals({ document: minimalDoc, localStorage: undefined }, () => {
+      assert.equal(Utils.syncUiThemeCache('light'), 'light');
+      assert.equal(minimalDoc.documentElement.attrs['data-theme'], 'light');
+    });
+
+    // 正常 localStorage：读写、双写、白名单、persist/apply 选项与自定义 key
+    const doc2 = makeDocWithDataset();
+    withPatchedGlobals({ document: doc2, localStorage: lsMock }, () => {
+      store.set('epub_ui_theme_cache', 'sepia');
+      assert.equal(Utils.applyCachedUiTheme(), null);
+      assert.equal(doc2.documentElement.dataset.theme, undefined);
+      assert.equal(doc2.documentElement.attrs['data-theme'], undefined);
+
+      store.set('epub_ui_theme_cache', 'dark');
+      assert.equal(Utils.applyCachedUiTheme(), 'dark');
+      assert.equal(doc2.documentElement.dataset.theme, 'dark');
+      assert.equal(doc2.documentElement.attrs['data-theme'], 'dark');
+
+      // 非法主题拒绝写 DOM 与缓存
+      assert.equal(Utils.syncUiThemeCache('green'), null);
+      assert.equal(doc2.documentElement.dataset.theme, 'dark');
+      assert.equal(store.get('epub_ui_theme_cache'), 'dark');
+
+      // persist: false 仅改 DOM 不写缓存
+      assert.equal(Utils.syncUiThemeCache('light', { persist: false }), 'light');
+      assert.equal(doc2.documentElement.dataset.theme, 'light');
+      assert.equal(doc2.documentElement.attrs['data-theme'], 'light');
+      assert.equal(store.get('epub_ui_theme_cache'), 'dark');
+
+      // apply: false 仅写缓存不改 DOM
+      assert.equal(Utils.syncUiThemeCache('dark', { apply: false }), 'dark');
+      assert.equal(doc2.documentElement.dataset.theme, 'light');
+      assert.equal(store.get('epub_ui_theme_cache'), 'dark');
+
+      // 自定义 cacheKey
+      assert.equal(Utils.syncUiThemeCache('dark', 'custom_theme_key'), 'dark');
+      assert.equal(store.get('custom_theme_key'), 'dark');
+      assert.equal(Utils.applyCachedUiTheme('custom_theme_key'), 'dark');
+    });
+
+    // localStorage 抛异常时不崩溃（带容错日志）
+    const doc3 = makeDocWithDataset();
+    const throwingLs = {
+      getItem: () => { throw new Error('blocked'); },
+      setItem: () => { throw new Error('quota'); }
+    };
+    const origWarn = console.warn;
+    const warns = [];
+    console.warn = (...args) => warns.push(args.join(' '));
+    try {
+      withPatchedGlobals({ document: doc3, localStorage: throwingLs }, () => {
+        assert.equal(Utils.applyCachedUiTheme(), null);
+        assert.equal(Utils.syncUiThemeCache('dark'), 'dark');
+        assert.equal(doc3.documentElement.dataset.theme, 'dark');
+        assert.equal(doc3.documentElement.attrs['data-theme'], 'dark');
+      });
+    } finally {
+      console.warn = origWarn;
+    }
+    assert.equal(warns.length, 2);
+  });
+
+  test.it('Utils.createCoverImg 竞态换图失败时仍回收过期 Blob URL', () => {
+    const { document } = createMockDocument(['host']);
+    const host = document.getElementById('host');
+    let seq = 0;
+    const revoked = [];
+    withPatchedGlobals({
+      document,
+      URL: {
+        createObjectURL: () => `blob:cover/${++seq}`,
+        revokeObjectURL: (u) => revoked.push(u)
+      }
+    }, () => {
+      const img1 = Utils.createCoverImg(host, { size: 10 });
+      assert.equal(host.dataset.coverUrl, 'blob:cover/1');
+      // 模拟竞态：host 已切换至第 2 张封面后，第 1 张迟到触发 error
+      host.dataset.coverUrl = 'blob:cover/2';
+      img1.dispatch('error');
+      assert.equal(host.dataset.coverUrl, 'blob:cover/2', '不得误清当前新封面 URL');
+      assert.deepEqual(revoked, ['blob:cover/1'], '过期封面 URL 必须走 else 分支释放');
+    });
+  });
 });
 
 test.describe('Utils 业务逻辑 (速度模型与 ETA)', () => {

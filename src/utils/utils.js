@@ -30,6 +30,8 @@ const VALID_FONT_FAMILIES = new Set([
 ]);
 const DEFAULT_CUSTOM_BG = '#ffffff';
 const DEFAULT_CUSTOM_TEXT = '#333333';
+const UI_THEME_CACHE_KEY = 'epub_ui_theme_cache';
+const HTML_ESCAPE_MAP = Object.freeze({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' });
 const HIGHLIGHT_PALETTE = Object.freeze({
   yellow: '#ffeb3b',
   green: '#a5d6a7',
@@ -59,66 +61,18 @@ function _normalizeNumber(value, fallback, min, max) {
 }
 
 const PREF_SCHEMA = Object.freeze({
-  theme: {
-    default: 'light',
-    sanitize: (v) => (VALID_THEMES.has(v) ? v : 'light'),
-    category: 'theme'
-  },
-  homeTheme: {
-    default: null,
-    sanitize: (v) => (v === 'light' || v === 'dark' ? v : null),
-    category: 'home'
-  },
-  customBg: {
-    default: DEFAULT_CUSTOM_BG,
-    sanitize: (v) => Utils.normalizeHexColor(v) || DEFAULT_CUSTOM_BG,
-    category: 'theme'
-  },
-  customText: {
-    default: DEFAULT_CUSTOM_TEXT,
-    sanitize: (v) => Utils.normalizeHexColor(v) || DEFAULT_CUSTOM_TEXT,
-    category: 'theme'
-  },
-  fontFamily: {
-    default: '',
-    sanitize: (v) => (VALID_FONT_FAMILIES.has(v) ? v : ''),
-    category: 'typography'
-  },
-  fontSize: {
-    default: 18,
-    sanitize: (v) => _normalizeNumber(v, 18, 12, 32),
-    category: 'typography'
-  },
-  lineHeight: {
-    default: 1.8,
-    sanitize: (v) => _normalizeNumber(v, 1.8, 1.2, 3),
-    category: 'typography'
-  },
-  paragraphIndent: {
-    default: true,
-    sanitize: (v) => (typeof v === 'boolean' ? v : true),
-    category: 'typography'
-  },
-  readingWidth: {
-    default: 'medium',
-    sanitize: (v) => (VALID_READING_WIDTHS.has(v) ? v : 'medium'),
-    category: 'typography'
-  },
-  layout: {
-    default: 'paginated',
-    sanitize: (v) => (VALID_LAYOUTS.has(v) ? v : 'paginated'),
-    category: 'layout'
-  },
-  spread: {
-    default: 'auto',
-    sanitize: (v) => (VALID_SPREADS.has(v) ? v : 'auto'),
-    category: 'spread'
-  },
-  homeView: {
-    default: 'grid',
-    sanitize: (v) => (v === 'list' ? 'list' : 'grid'),
-    category: 'home'
-  }
+  theme:           { default: 'light',            sanitize: (v) => (VALID_THEMES.has(v) ? v : 'light'),                category: 'theme' },
+  homeTheme:       { default: null,               sanitize: (v) => (v === 'light' || v === 'dark' ? v : null),         category: 'home' },
+  customBg:        { default: DEFAULT_CUSTOM_BG,  sanitize: (v) => Utils.normalizeHexColor(v) || DEFAULT_CUSTOM_BG,    category: 'theme' },
+  customText:      { default: DEFAULT_CUSTOM_TEXT, sanitize: (v) => Utils.normalizeHexColor(v) || DEFAULT_CUSTOM_TEXT, category: 'theme' },
+  fontFamily:      { default: '',                 sanitize: (v) => (VALID_FONT_FAMILIES.has(v) ? v : ''),              category: 'typography' },
+  fontSize:        { default: 18,                 sanitize: (v) => _normalizeNumber(v, 18, 12, 32),                    category: 'typography' },
+  lineHeight:      { default: 1.8,                sanitize: (v) => _normalizeNumber(v, 1.8, 1.2, 3),                   category: 'typography' },
+  paragraphIndent: { default: true,               sanitize: (v) => (typeof v === 'boolean' ? v : true),                category: 'typography' },
+  readingWidth:    { default: 'medium',           sanitize: (v) => (VALID_READING_WIDTHS.has(v) ? v : 'medium'),       category: 'typography' },
+  layout:          { default: 'paginated',        sanitize: (v) => (VALID_LAYOUTS.has(v) ? v : 'paginated'),           category: 'layout' },
+  spread:          { default: 'auto',             sanitize: (v) => (VALID_SPREADS.has(v) ? v : 'auto'),                category: 'spread' },
+  homeView:        { default: 'grid',             sanitize: (v) => (v === 'list' ? 'list' : 'grid'),                   category: 'home' }
 });
 
 function normalizePreferences(prefs) {
@@ -131,11 +85,18 @@ function normalizePreferences(prefs) {
 }
 
 function resolveHomeTheme(prefs) {
-  if (prefs?.homeTheme === 'dark' || prefs?.homeTheme === 'light') {
-    return prefs.homeTheme;
+  if (prefs?.homeTheme === 'dark' || prefs?.homeTheme === 'light') return prefs.homeTheme;
+  return prefs?.theme === 'dark' ? 'dark' : 'light';
+}
+
+function _applyDocumentUiTheme(theme) {
+  if (theme !== 'light' && theme !== 'dark') return null;
+  const root = typeof document !== 'undefined' ? document.documentElement : null;
+  if (root) {
+    if (root.dataset) root.dataset.theme = theme;
+    if (typeof root.setAttribute === 'function') root.setAttribute('data-theme', theme);
   }
-  if (prefs?.theme === 'dark') return 'dark';
-  return 'light';
+  return theme;
 }
 
 // 0 = 分隔/标点, 1 = CJK单字, 2 = 西文词字符, 3 = 词内连接符 (' / ’ / -), 4 = 小数点 (.)
@@ -198,12 +159,7 @@ const Utils = {
    */
   escapeHtml(text) {
     if (text === null || text === undefined) return '';
-    return String(text)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
+    return String(text).replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch]);
   },
 
   /**
@@ -274,7 +230,6 @@ const Utils = {
   sanitizeColor(colorStr) {
     if (typeof colorStr !== 'string') return '#ffeb3b';
     const trimmed = colorStr.trim();
-    if (!trimmed) return '#ffeb3b';
     if (trimmed === 'transparent') return 'transparent';
     return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed)
       ? trimmed
@@ -483,12 +438,6 @@ const Utils = {
     return Math.min(READING_SPEED_MAX_UPM, Math.max(READING_SPEED_MIN_UPM, Math.round(avg)));
   },
 
-  _getWindowUpmIfValid(cachedSpeed) {
-    return cachedSpeed && Array.isArray(cachedSpeed.samples)
-      ? Utils.computeWindowSpeed(cachedSpeed.samples)
-      : null;
-  },
-
   /**
    * 将局部翻页滑动窗口换算为混合语言阅读单位/分钟。
    * 返回 { unitsPerMinute, isEstimating, source }。
@@ -497,23 +446,18 @@ const Utils = {
    * @param {string} [contentStatus]
    */
   estimateReadingSpeed(cachedSpeed, contentStatus = '') {
-    const windowUpm = Utils._getWindowUpmIfValid(cachedSpeed);
+    const windowUpm = Utils.computeWindowSpeed(cachedSpeed?.samples);
     if (windowUpm !== null) {
-      return {
-        unitsPerMinute: windowUpm,
-        isEstimating: false,
-        source: 'window'
-      };
+      return { unitsPerMinute: windowUpm, isEstimating: false, source: 'window' };
     }
-
     if (contentStatus === 'failed') {
       return { unitsPerMinute: null, isEstimating: false, source: 'unavailable' };
     }
-
-    const hasCurrentCount = cachedSpeed &&
-      cachedSpeed.contentUnitVersion === READING_CONTENT_UNIT_VERSION &&
-      Number.isFinite(cachedSpeed.contentUnitCount);
-    if (hasCurrentCount && cachedSpeed.contentUnitCount <= 0) {
+    if (
+      cachedSpeed?.contentUnitVersion === READING_CONTENT_UNIT_VERSION &&
+      Number.isFinite(cachedSpeed.contentUnitCount) &&
+      cachedSpeed.contentUnitCount <= 0
+    ) {
       return { unitsPerMinute: null, isEstimating: false, source: 'unavailable' };
     }
     return { unitsPerMinute: null, isEstimating: true, source: 'insufficient' };
@@ -528,10 +472,10 @@ const Utils = {
       return { minutes: 0, isEstimating: false, source: 'done' };
     }
 
-    const windowUpm = Utils._getWindowUpmIfValid(cachedSpeed);
+    const windowUpm = Utils.computeWindowSpeed(cachedSpeed?.samples);
     if (
       windowUpm !== null &&
-      cachedSpeed.contentUnitVersion === READING_CONTENT_UNIT_VERSION &&
+      cachedSpeed?.contentUnitVersion === READING_CONTENT_UNIT_VERSION &&
       Number.isFinite(cachedSpeed.contentUnitCount) &&
       cachedSpeed.contentUnitCount > 0
     ) {
@@ -570,9 +514,7 @@ const Utils = {
     const objectUrl = element?.dataset?.[attrName];
     if (!objectUrl) return;
     delete element.dataset[attrName];
-    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-      URL.revokeObjectURL(objectUrl);
-    }
+    if (typeof URL !== 'undefined') URL.revokeObjectURL?.(objectUrl);
   },
 
   /**
@@ -594,8 +536,7 @@ const Utils = {
     const el = target || activeElement || (typeof document !== 'undefined' ? document.activeElement : null);
     if (!el) return false;
     const tag = el.tagName ? el.tagName.toUpperCase() : '';
-    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return true;
-    return !!el.isContentEditable;
+    return tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || Boolean(el.isContentEditable);
   },
 
   /**
@@ -605,9 +546,7 @@ const Utils = {
     if (!container) return;
     container.innerHTML = '';
     const list = Array.isArray(items) ? items : [];
-    if (emptyCfg?.emptyEl) {
-      emptyCfg.emptyEl.classList.toggle(emptyCfg.showClass || 'show', list.length === 0);
-    }
+    emptyCfg?.emptyEl?.classList.toggle(emptyCfg.showClass || 'show', list.length === 0);
     if (list.length === 0) {
       if (emptyCfg?.fallbackText && typeof document !== 'undefined') {
         const empty = document.createElement('div');
@@ -617,12 +556,11 @@ const Utils = {
       }
       return;
     }
-    const frag = typeof document !== 'undefined' && typeof document.createDocumentFragment === 'function'
-      ? document.createDocumentFragment()
-      : null;
+    const frag = typeof document !== 'undefined' ? document.createDocumentFragment?.() : null;
+    const host = frag || container;
     for (let i = 0; i < list.length; i++) {
       const node = renderItem(list[i], i);
-      if (node) (frag || container).appendChild(node);
+      if (node) host.appendChild(node);
     }
     if (frag) container.appendChild(frag);
   },
@@ -631,17 +569,91 @@ const Utils = {
    * 共享事件委托原语，返回解绑函数并支持 AbortSignal。
    */
   delegate(root, eventType, selector, handler, options) {
-    if (!root || typeof root.addEventListener !== 'function') return () => {};
+    if (typeof root?.addEventListener !== 'function') return () => {};
     const listener = (e) => {
-      const target = e?.target && typeof e.target.closest === 'function'
-        ? e.target.closest(selector)
-        : null;
+      const target = e?.target?.closest?.(selector) || null;
       if (target && (typeof root.contains !== 'function' || root.contains(target))) {
         handler(e, target);
       }
     };
     root.addEventListener(eventType, listener, options);
     return () => root.removeEventListener(eventType, listener, options);
+  },
+
+  /**
+   * 共享激活事件委托（click + Enter/Space 键盘激活），支持 ignoreSelector 双向过滤、
+   * keydown 防长按重复与 AbortSignal 自动退订。
+   *
+   * @param {EventTarget|null} root
+   * @param {string} selector
+   * @param {(e: Event, target: Element) => void} handler
+   * @param {{ ignoreSelector?: string, signal?: AbortSignal }} [options]
+   * @returns {() => void}
+   */
+  delegateActivate(root, selector, handler, options = {}) {
+    if (typeof root?.addEventListener !== 'function' || typeof handler !== 'function') return () => {};
+    const { ignoreSelector = '', signal } = options || {};
+    const listenerOpts = signal ? { signal } : undefined;
+    const isIgnored = (e) => Boolean(ignoreSelector && e?.target?.closest?.(ignoreSelector));
+    const unsubClick = Utils.delegate(root, 'click', selector, (e, target) => {
+      if (isIgnored(e)) return;
+      handler(e, target);
+    }, listenerOpts);
+    const unsubKey = Utils.delegate(root, 'keydown', selector, (e, target) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (isIgnored(e)) return;
+      e.preventDefault?.();
+      if (e.repeat) return;
+      handler(e, target);
+    }, listenerOpts);
+    return () => {
+      unsubClick();
+      unsubKey();
+    };
+  },
+
+  /**
+   * 同步读取并首帧预涂缓存的 UI 浅/深色主题（无 localStorage 或非法值安全无操作）。
+   *
+   * @param {string} [cacheKey]
+   * @returns {'light'|'dark'|null}
+   */
+  applyCachedUiTheme(cacheKey = UI_THEME_CACHE_KEY) {
+    try {
+      const cached = typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function'
+        ? localStorage.getItem(cacheKey)
+        : null;
+      return _applyDocumentUiTheme(cached);
+    } catch (err) {
+      console.warn('[Utils] read ui theme cache failed:', err);
+      return null;
+    }
+  },
+
+  /**
+   * 应用并镜像写入 UI 浅/深色主题缓存（仅接受 'light' | 'dark'）。
+   * 支持 `syncUiThemeCache(theme, cacheKey, options)` 或 `syncUiThemeCache(theme, options)`。
+   *
+   * @param {'light'|'dark'} theme
+   * @param {string|{ cacheKey?: string, apply?: boolean, persist?: boolean }} [cacheKey]
+   * @param {{ cacheKey?: string, apply?: boolean, persist?: boolean }} [options]
+   * @returns {'light'|'dark'|null}
+   */
+  syncUiThemeCache(theme, cacheKey = UI_THEME_CACHE_KEY, options = {}) {
+    if (theme !== 'light' && theme !== 'dark') return null;
+    const opts = (cacheKey && typeof cacheKey === 'object') ? cacheKey : (options || {});
+    const key = typeof cacheKey === 'string' && cacheKey ? cacheKey : (opts.cacheKey || UI_THEME_CACHE_KEY);
+    if (opts.apply !== false) _applyDocumentUiTheme(theme);
+    if (opts.persist !== false) {
+      try {
+        if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+          localStorage.setItem(key, theme);
+        }
+      } catch (err) {
+        console.warn('[Utils] write ui theme cache failed:', err);
+      }
+    }
+    return theme;
   },
 
   /**
@@ -760,15 +772,15 @@ const Utils = {
   createCoverImg(hostEl, coverBlob) {
     this.releaseElementCoverUrl(hostEl);
     const objectUrl = URL.createObjectURL(coverBlob);
-    if (hostEl && hostEl.dataset) hostEl.dataset.coverUrl = objectUrl;
+    if (hostEl?.dataset) hostEl.dataset.coverUrl = objectUrl;
     const img = document.createElement('img');
     img.className = 'cover-img';
     img.alt = 'Cover';
     img.addEventListener('error', () => {
       if (hostEl?.dataset?.coverUrl === objectUrl) {
         this.releaseElementCoverUrl(hostEl);
-      } else if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-        try { URL.revokeObjectURL(objectUrl); } catch (_) { /* ignore */ }
+      } else if (typeof URL !== 'undefined') {
+        try { URL.revokeObjectURL?.(objectUrl); } catch (err) { console.warn('[Utils] revoke cover url failed:', err); }
       }
     }, { once: true });
     img.src = objectUrl;
@@ -797,17 +809,13 @@ const Utils = {
     const text = String(message ?? '').trim();
     if (!text || typeof document === 'undefined' || !document.body) return null;
     const safeType = (type === 'success' || type === 'warn' || type === 'error') ? type : 'info';
-    let container = typeof document.getElementById === 'function'
-      ? document.getElementById('app-toast-container')
-      : null;
+    let container = document.getElementById?.('app-toast-container') || null;
     if (!container) {
       container = document.createElement('div');
       container.id = 'app-toast-container';
       container.className = 'app-toast-container';
-      if (typeof container.setAttribute === 'function') {
-        container.setAttribute('role', 'status');
-        container.setAttribute('aria-live', 'polite');
-      }
+      container.setAttribute?.('role', 'status');
+      container.setAttribute?.('aria-live', 'polite');
       document.body.appendChild(container);
     }
     const toast = document.createElement('div');
@@ -821,15 +829,8 @@ const Utils = {
       : (typeof setTimeout === 'function' ? setTimeout : null);
     if (sched) {
       sched(() => {
-        if (toast.classList && typeof toast.classList.add === 'function') {
-          toast.classList.add('is-leaving');
-        }
-        sched(() => {
-          if (typeof toast.remove === 'function') toast.remove();
-          else if (toast.parentNode && typeof toast.parentNode.removeChild === 'function') {
-            toast.parentNode.removeChild(toast);
-          }
-        }, 220);
+        toast.classList?.add('is-leaving');
+        sched(() => (toast.remove ? toast.remove() : toast.parentNode?.removeChild?.(toast)), 220);
       }, ttl);
     }
     return toast;
@@ -845,14 +846,14 @@ const Utils = {
    */
   async compressCoverBlob(blob, options = {}) {
     if (!blob || typeof blob !== 'object') return blob;
-    const maxDim = Number.isFinite(options?.maxDim) && options.maxDim > 0 ? Math.floor(options.maxDim) : 420;
-    const quality = Number.isFinite(options?.quality) ? Math.min(1, Math.max(0.1, options.quality)) : 0.82;
-    const minBytes = Number.isFinite(options?.minBytes) && options.minBytes >= 0 ? options.minBytes : (80 * 1024);
+    const opts = options || {};
+    const minBytes = Number.isFinite(opts.minBytes) && opts.minBytes >= 0 ? opts.minBytes : (80 * 1024);
     const mime = String(blob.type || '').toLowerCase();
-    if (!/^image\/(?:jpeg|jpg|png|webp|gif)$/.test(mime)) return blob;
-    if (!Number.isFinite(blob.size) || blob.size <= minBytes) return blob;
+    if (!/^image\/(?:jpeg|jpg|png|webp|gif)$/.test(mime) || !Number.isFinite(blob.size) || blob.size <= minBytes) return blob;
     if (typeof createImageBitmap !== 'function' || typeof OffscreenCanvas !== 'function') return blob;
 
+    const maxDim = Number.isFinite(opts.maxDim) && opts.maxDim > 0 ? Math.floor(opts.maxDim) : 420;
+    const quality = Number.isFinite(opts.quality) ? Math.min(1, Math.max(0.1, opts.quality)) : 0.82;
     let bitmap = null;
     try {
       bitmap = await createImageBitmap(blob);
@@ -867,17 +868,12 @@ const Utils = {
       if (!ctx || typeof canvas.convertToBlob !== 'function') return blob;
       ctx.drawImage(bitmap, 0, 0, dstW, dstH);
       const webpBlob = await canvas.convertToBlob({ type: 'image/webp', quality });
-      if (webpBlob && Number.isFinite(webpBlob.size) && webpBlob.size > 0 && webpBlob.size < blob.size) {
-        return webpBlob;
-      }
-      return blob;
+      return (webpBlob?.size > 0 && webpBlob.size < blob.size) ? webpBlob : blob;
     } catch (err) {
       console.warn('[Utils] compressCoverBlob fallback to original:', err);
       return blob;
     } finally {
-      if (bitmap && typeof bitmap.close === 'function') {
-        try { bitmap.close(); } catch (closeErr) { console.warn('[Utils] bitmap.close failed:', closeErr); }
-      }
+      try { bitmap?.close?.(); } catch (closeErr) { console.warn('[Utils] bitmap.close failed:', closeErr); }
     }
   },
 
@@ -914,7 +910,7 @@ const Utils = {
     const target = options.target || document;
     const listen = typeof options.listen === 'function'
       ? options.listen
-      : (el, type, fn) => el && typeof el.addEventListener === 'function' && el.addEventListener(type, fn);
+      : (el, type, fn) => el?.addEventListener?.(type, fn);
     listen(target, 'dragover', (e) => {
       const types = e.dataTransfer?.types;
       if (types && types.length > 0 && !Array.from(types).includes('Files')) return;
