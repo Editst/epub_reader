@@ -37,7 +37,6 @@ html:not(.home-preload) body {
   top: 0;
   background: var(--bg-toolbar);
   backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
   z-index: 100;
   border-bottom: 1px solid var(--border-color);
   margin-bottom: 40px;
@@ -549,9 +548,7 @@ html:not(.home-preload) body {
   border: 1px solid color-mix(in srgb, var(--badge-tint, #eab308) 42%, transparent);
 }
 
-.type-hl,
 .badge-yellow { --badge-tint: #eab308; }
-.type-note,
 .badge-note   { --badge-tint: #64748b; }
 .badge-green  { --badge-tint: #22c55e; }
 .badge-blue   { --badge-tint: #3b82f6; }
@@ -595,7 +592,6 @@ html:not(.home-preload) body {
 
 /* --- Evicted Card Status --- */
 .book-card.is-evicted { opacity: 0.85; }
-.book-card.is-evicted .book-cover { position: relative; }
 .book-card.is-evicted .book-cover::after {
   content: '';
   position: absolute;

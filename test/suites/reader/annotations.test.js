@@ -26,7 +26,7 @@ function createAnnotationsHarness(overrides = {}) {
 }
 
 test.describe('Annotations 注释与脚注模块', () => {
-  test.it('init/mount/unmount 生命周期幂等、不再订阅 chapter-rendered 且切书后可用 Escape 关闭弹窗', () => {
+  test.it('init/mount/unmount 生命周期幂等、不再订阅 chapter-rendered 且通过原生 <dialog> cancel 关闭弹窗', () => {
     const { Annotations, document } = createAnnotationsHarness();
     const count = (el, type) => (el.listeners.get(type) || []).length;
 
@@ -34,6 +34,7 @@ test.describe('Annotations 注释与脚注模块', () => {
     Annotations.init();
     assert.equal(count(document.getElementById('annotation-close'), 'click'), 1);
     assert.equal(count(document.getElementById('annotation-popup'), 'click'), 1);
+    assert.equal(count(document.getElementById('annotation-popup'), 'cancel'), 1);
 
     let onCalls = 0;
     const r1 = { on: () => { onCalls++; return () => {}; } };
@@ -46,8 +47,15 @@ test.describe('Annotations 注释与脚注模块', () => {
     Annotations.mount({ book: { spine: [] }, renderer: r2 });
     const popup = document.getElementById('annotation-popup');
     popup.classList.add('is-visible');
+    popup.open = true;
+    // 不再重复绑 document Escape 监听（防止先于 ReaderUi 关闭导致穿透关闭底层面板）
     document.dispatchEvent('keydown', { key: 'Escape' });
+    assert.equal(popup.classList.contains('is-visible'), true);
+    let prevented = false;
+    popup.dispatch('cancel', { preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
     assert.equal(popup.classList.contains('is-visible'), false);
+    assert.equal(popup.open, false);
   });
 
   test.it('弹窗内容经 <template> DocumentFragment 与 isBackLink 清洗，剥离跨文件回链与书内属性', () => {
@@ -112,11 +120,6 @@ test.describe('Annotations 注释与脚注模块', () => {
   test.it('isFootnoteLink 识别启发式规则、XML 命名空间、FB2 notes 与拦截危险协议', () => {
     const { Annotations } = createAnnotationsHarness();
     const baseCtx = (extra = {}) => ({
-      isGlobalTocDoc: false,
-      hasTocLinks: false,
-      tocLinkNodes: new WeakSet(),
-      hasFootnoteSections: false,
-      footnoteSectionNodes: new WeakSet(),
       hasNavBlocks: false,
       doc: null,
       ...extra
@@ -643,5 +646,52 @@ test.describe('Annotations 注释与脚注模块', () => {
     const resTimeout = await timeAnnotations._loadFromBook('missing.xhtml', 'slow-fn', { cancelled: false });
     assert.equal(resTimeout, null);
     assert.equal(timeScanCalls, 1, '超过 180ms 预算后应在完成当前章即刻熔断');
+  });
+
+  test.it('空锚点收集跳过 HTML Comment/PI 节点，且 showFootnote 优先调用 renderer.getCurrentChapterInfo()', async () => {
+    const { Annotations } = createAnnotationsHarness();
+    // 1. 删 XMLSerializer 兜底后，Comment (nodeType=8) / PI (nodeType=7) 不得泄露进脚注文本
+    const textNode = { nodeType: 3, nodeValue: '真实脚注正文', textContent: '真实脚注正文', nextSibling: null };
+    const piNode = { nodeType: 7, textContent: 'secret-pi', nextSibling: textNode };
+    const commentNode = { nodeType: 8, textContent: 'TODO: internal note', nextSibling: piNode };
+    const emptyAnchor = { tagName: 'A', textContent: '', nextSibling: commentNode };
+    const extracted = Annotations._extractContent(emptyAnchor);
+    assert.match(extracted, /真实脚注正文/);
+    assert.doesNotMatch(extracted, /TODO|internal note|secret-pi/);
+
+    // 2. showFootnote / _loadFromBook 优先使用 getCurrentChapterInfo() 而不触发全量 getCurrentLocation()
+    let chapterInfoCalls = 0;
+    let locationCalls = 0;
+    const renderer = {
+      getCurrentChapterInfo() {
+        chapterInfoCalls++;
+        return { spineIndex: 0, href: 'OEBPS/ch1.xhtml', zipPath: 'OEBPS/ch1.xhtml' };
+      },
+      getCurrentLocation() {
+        locationCalls++;
+        return { href: 'OEBPS/ch1.xhtml' };
+      }
+    };
+    const book = {
+      spine: [
+        { index: 0, zipPath: 'OEBPS/ch1.xhtml', href: 'ch1.xhtml' },
+        { index: 1, zipPath: 'OEBPS/notes.xhtml', href: 'notes.xhtml' }
+      ],
+      resolveHref(base, rel) {
+        if (base === 'OEBPS/ch1.xhtml' && rel.startsWith('notes.xhtml')) {
+          return { spineIndex: 1, zipPath: 'OEBPS/notes.xhtml', fragment: 'fn1' };
+        }
+        return null;
+      },
+      async getSectionRawHtml() {
+        return '<div id="fn1"><p>跨章注释内容</p></div>';
+      }
+    };
+    Annotations.init();
+    Annotations.mount({ book, renderer });
+    const shown = await Annotations.showFootnote('notes.xhtml#fn1', {});
+    assert.equal(shown, true);
+    assert.ok(chapterInfoCalls >= 1, '应优先调用 getCurrentChapterInfo()');
+    assert.equal(locationCalls, 0, '存在 getCurrentChapterInfo() 时不应回退调用 getCurrentLocation()');
   });
 });

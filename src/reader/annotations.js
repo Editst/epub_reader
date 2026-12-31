@@ -14,19 +14,19 @@
 'use strict';
 
 const _RE = Object.freeze({
-  noteSemanticPos : /\bnoteref\b|\bdoc-noteref\b|\bannoref\b/i,
+  noteSemanticPos : /\bnoteref\b|\bannoref\b/i,
   noteContainer   : /\b(footnote|endnote|rearnote)\b/i,
   noteCls         : /\b(fn|ft|note|footnote|endnote|annotation|ann)([-_]?(ref|link|mark))?\d*\b/i,
   noteFragPos     : /^(fn|ft|note|endnote|footnote|annotation|en|n|ref)\d+/i,
   noteTextMarker  : /^[\[(【]?(\d{1,3}|[ivxlcdmIVXLCDM]{1,6})[\])】]?$|^[*†‡§‖¶]{1,3}$|^[\u00B9\u00B2\u00B3\u2070-\u2079]+$/,
   filepos         : /#filepos\d+/i,
   navCls          : /\b(toc|nav|contents?|chapter[-_]?link|catalog|index[-_]?entry)\b/i,
-  chapterText     : /^(chapter|part|section|preface|appendix|附录|第.+[章节]|Part\s+[IVXLCDM]+)/i,
+  chapterText     : /^(chapter|part|section|preface|appendix|附录|第.+[章节])/i,
   structFragNeg   : /^(ch(ap(ter)?)?|sec(tion)?|part|fig(ure)?|tbl|table|img|image)\d*/i,
-  backlinkSemantic: /\bbacklink\b|\bdoc-backlink\b/i,
+  backlinkSemantic: /\bbacklink\b/i,
   backlinkCls     : /\b(backlink|footnote-backref|back[-_]?ref|noteref[-_]?back|fn[-_]?back|return[-_]?link)\b/i,
   backlinkFrag    : /#(backref|back_ref|fnref|noteref|src_|return)/i,
-  backlinkGlyph   : /^[↩←⏎↲↑\u21A9\u2190^][\uFE0E\uFE0F]?$/,
+  backlinkGlyph   : /^[↩←⏎↲↑^][\uFE0E\uFE0F]?$/,
   backlinkWord    : /^(\[back\]|返回|回到正文|跳回|back|return)$/i
 });
 
@@ -36,10 +36,9 @@ const _BLOCK_TAGS = new Set([
   'dd', 'dt', 'figure', 'figcaption', 'article'
 ]);
 const _EMPTY_ANCHOR_BOUNDARY_TAGS = new Set(['hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
-const _SUPLIKE_VERTICAL_ALIGN_VALUES = new Set(['super']);
 const _FB2_NOTES_SEL = 'body[name="notes"], body[name="comments"], [data-body-name="notes"], [data-body-name="comments"]';
 const _FOOTNOTE_CONTAINER_SEL = `.footnotes, .endnotes, [role="doc-footnote"], [role="doc-endnotes"], ${_FB2_NOTES_SEL}`;
-const _TARGET_NOTE_CONTAINER_SEL = `.footnotes, .endnotes, ${_FB2_NOTES_SEL}, section[data-body-name="notes"], section[data-body-name="comments"]`;
+const _TARGET_NOTE_CONTAINER_SEL = `.footnotes, .endnotes, ${_FB2_NOTES_SEL}`;
 
 const _TOC_MIN_ITEMS = 3;
 const _TOC_LINK_TEXT_MIN_LENGTH = 10;
@@ -80,26 +79,20 @@ function _asSpineIndex(value) {
   return Number.isFinite(index) && index >= 0 ? index : -1;
 }
 
-function _normalizeZipPath(href) {
-  let raw = _parseHref(href).sectionHref.replace(/\\/g, '/').trim();
-  if (!raw) return '';
-  try {
-    raw = decodeURIComponent(raw);
-  } catch (err) {
-    console.warn('[Annotations] _normalizeZipPath decode failed:', raw, err);
-  }
-  return raw.replace(/^\/+/, '').replace(/^(\.\/)+/, '');
+function _getCurrentRendererZip(renderer) {
+  const info = renderer?.getCurrentChapterInfo?.() || renderer?.getCurrentLocation?.();
+  return Utils.normalizePath(info?.zipPath || info?.href || '');
 }
 
 function _getBasename(pathStr) {
-  const norm = _normalizeZipPath(pathStr).toLowerCase();
+  const norm = Utils.normalizePath(pathStr).toLowerCase();
   if (!norm) return '';
   const idx = norm.lastIndexOf('/');
   return idx >= 0 ? norm.slice(idx + 1) : norm;
 }
 
 function _getDirPath(pathStr) {
-  const norm = _normalizeZipPath(pathStr).toLowerCase();
+  const norm = Utils.normalizePath(pathStr).toLowerCase();
   const idx = norm.lastIndexOf('/');
   return idx >= 0 ? norm.slice(0, idx) : '';
 }
@@ -147,16 +140,7 @@ function _getIdCandidates(targetId) {
 }
 
 function _getElementHtml(el) {
-  if (!el) return '';
-  if (el.innerHTML) return el.innerHTML;
-  if (typeof XMLSerializer !== 'undefined') {
-    try {
-      return new XMLSerializer().serializeToString(el);
-    } catch (err) {
-      console.warn('[Annotations] _getElementHtml XMLSerializer failed:', err);
-    }
-  }
-  return el.textContent || '';
+  return el ? (el.innerHTML || el.textContent || '') : '';
 }
 
 function _isSameDocumentTargetBeforeSource(link, targetEl) {
@@ -184,9 +168,9 @@ function _resolveTargetSpine(book, baseZip, href) {
       console.warn('[Annotations] book.resolveHref failed:', href, err);
     }
   }
-  const targetNorm = _normalizeZipPath(href);
+  const targetNorm = Utils.normalizePath(href);
   if (!targetNorm || !Array.isArray(book.spine)) return null;
-  const idx = book.spine.findIndex((it) => it && _normalizeZipPath(it.zipPath || it.href) === targetNorm);
+  const idx = book.spine.findIndex((it) => it && Utils.normalizePath(it.zipPath || it.href) === targetNorm);
   return idx >= 0 ? { item: book.spine[idx], index: idx, fragment: _parseHref(href).fragmentId } : null;
 }
 
@@ -201,20 +185,11 @@ function _stripHtmlToText(html) {
   return _normalizeInlineText(String(html || '').replace(/<[^>]+>/g, ' '));
 }
 
-function _nodeText(node) {
-  return String(node?.textContent ?? node?.nodeValue ?? '');
-}
-
 function _serializeNode(node) {
-  if (!node) return '';
+  if (!node || node.nodeType === 8 || node.nodeType === 7) return '';
   if (node.nodeType === 3) return Utils.escapeHtml(node.nodeValue ?? node.textContent ?? '');
   if (typeof node.outerHTML === 'string') return node.outerHTML;
-  try {
-    if (typeof XMLSerializer !== 'undefined') return new XMLSerializer().serializeToString(node);
-  } catch (err) {
-    console.warn('[Annotations] _serializeNode XMLSerializer failed:', err);
-  }
-  return Utils.escapeHtml(_nodeText(node));
+  return Utils.escapeHtml(String(node.textContent ?? node.nodeValue ?? ''));
 }
 
 function _limitFootnoteHtml(html, plainText) {
@@ -238,9 +213,11 @@ function _collectAfterEmptyAnchor(anchor) {
   let node = anchor.nextSibling;
   while (node) {
     if (_isEmptyAnchorBoundary(node)) break;
-    html += _serializeNode(node);
-    text += ' ' + _nodeText(node);
-    if (_normalizeInlineText(text).length > _MAX_FOOTNOTE_TEXT) break;
+    if (node.nodeType !== 8 && node.nodeType !== 7) {
+      html += _serializeNode(node);
+      text += ' ' + String(node.textContent ?? node.nodeValue ?? '');
+      if (_normalizeInlineText(text).length > _MAX_FOOTNOTE_TEXT) break;
+    }
     node = node.nextSibling;
   }
   return html ? _limitFootnoteHtml(html, text) : '';
@@ -262,8 +239,7 @@ function _readVerticalAlign(el) {
 }
 
 function _hasSupLikeStyle(link) {
-  return _SUPLIKE_VERTICAL_ALIGN_VALUES.has(_readVerticalAlign(link)) ||
-    _SUPLIKE_VERTICAL_ALIGN_VALUES.has(_readVerticalAlign(link?.firstElementChild));
+  return _readVerticalAlign(link) === 'super' || _readVerticalAlign(link?.firstElementChild) === 'super';
 }
 
 function _getEpubTypeTokens(el) {
@@ -356,18 +332,8 @@ function _sanitizePopupHtml(html) {
   template.innerHTML = raw;
   const root = template.content;
   if (typeof root.querySelectorAll === 'function') {
-    const rootText = String(root.textContent || '').trim();
     for (const a of Array.from(root.querySelectorAll('a'))) {
-      const cls = a.getAttribute?.('class') || a.className || '';
-      const href = a.getAttribute?.('href') || '';
-      const aText = String(a.textContent || '').trim();
-      const isFragLeadingBacklink = Boolean(
-        a.parentNode === root && aText && _RE.noteTextMarker.test(aText) &&
-        !_hasSup(a) && rootText.startsWith(aText) && rootText.length > aText.length + 3
-      );
-      if (/\bfootnote-backref\b/i.test(cls) || /#(fnref|noteref|backref)/i.test(href) || isFragLeadingBacklink || Annotations.isBackLink(a, {})) {
-        a.remove?.();
-      }
+      if (Annotations.isBackLink(a, {})) a.remove?.();
     }
   }
   sanitizer.sanitizeSubtree(root, 'footnote');
@@ -411,27 +377,18 @@ const Annotations = {
     this.body    = document.getElementById('annotation-body');
     this.titleEl = document.getElementById('annotation-title');
 
-    if (this._boundDocument === document) {
-      this._bindGlobalEvents();
-      return;
-    }
+    if (this._boundDocument === document) return;
     this._boundDocument = document;
 
     document.getElementById('annotation-close')?.addEventListener('click', () => this.close());
     this.popup?.addEventListener('click', (e) => { if (e.target === this.popup) this.close(); });
     this.popup?.addEventListener('cancel', (e) => { e.preventDefault(); this.close(); });
-    this._onKeyDown = (e) => {
-      if (e.key === 'Escape' && this.popup?.classList.contains('is-visible')) this.close();
-    };
-    this._isKeyDownBound = false;
-    this._bindGlobalEvents();
   },
 
   mount(context) {
     if (!context) return;
     this._lookupSeq++;
     this.navigate = typeof context.navigate === 'function' ? context.navigate : null;
-    this._bindGlobalEvents();
     this.setBook(context.book);
     this.renderer = context.renderer || null;
   },
@@ -443,12 +400,8 @@ const Annotations = {
     this.renderer = null;
     this.navigate = null;
     this.close();
-    this._clearSectionCache();
+    this._sectionDocCache.clear();
     this._targetIdIndex.clear();
-    if (this._onKeyDown) {
-      document.removeEventListener('keydown', this._onKeyDown);
-      this._isKeyDownBound = false;
-    }
   },
 
   setBook(book) {
@@ -456,7 +409,7 @@ const Annotations = {
       this._contextSeq++;
       this._lookupSeq++;
       this.close();
-      this._clearSectionCache();
+      this._sectionDocCache.clear();
       this._targetIdIndex.clear();
     }
     this.book = book;
@@ -469,16 +422,6 @@ const Annotations = {
   _isCurrentContext(context) {
     return !!context && context.seq === this._contextSeq &&
       context.book === this.book && context.renderer === this.renderer;
-  },
-
-  _bindGlobalEvents() {
-    if (!this._onKeyDown || this._isKeyDownBound) return;
-    document.addEventListener('keydown', this._onKeyDown);
-    this._isKeyDownBound = true;
-  },
-
-  _clearSectionCache() {
-    this._sectionDocCache.clear();
   },
 
   _getCachedSectionDocument(cacheKey) {
@@ -524,7 +467,7 @@ const Annotations = {
       isTocContainerRoot: _RE.navCls.test(root?.id || '') || _RE.navCls.test(root?.className || ''),
       hasNavBlocks      : false,
       currentSpineIndex : curIdx,
-      currentSpineHref  : _normalizeZipPath(contents?.zipPath ?? contents?.href ?? spineItem?.zipPath ?? spineItem?.href ?? '')
+      currentSpineHref  : Utils.normalizePath(contents?.zipPath ?? contents?.href ?? spineItem?.zipPath ?? spineItem?.href ?? '')
     };
     if (ctx.isTocContainerRoot || !queryRoot) return ctx;
 
@@ -551,15 +494,15 @@ const Annotations = {
 
   isBackLink(link, _ctx) {
     if (_RE.backlinkSemantic.test(_getEpubTypeTokens(link))) return true;
-    if (_RE.backlinkSemantic.test(link.getAttribute('role') || '')) return true;
-    if (_RE.backlinkCls.test(link.className || '')) return true;
-    if (_RE.backlinkFrag.test(link.getAttribute('href') || '')) return true;
+    if (_RE.backlinkSemantic.test(link.getAttribute?.('role') || '')) return true;
+    if (_RE.backlinkCls.test(link.getAttribute?.('class') || link.className || '')) return true;
+    if (_RE.backlinkFrag.test(link.getAttribute?.('href') || '')) return true;
 
-    const text = link.textContent.trim();
+    const text = String(link.textContent || '').trim();
     if (_RE.backlinkGlyph.test(text) || _RE.backlinkWord.test(text)) return true;
 
     if (_RE.noteTextMarker.test(text) && !_hasSup(link)) {
-      const block = link.closest('p, li, div, dd, td') || link.parentElement;
+      const block = link.closest?.('p, li, div, dd, td') || link.parentElement || link.parentNode;
       if (block) {
         const blockText = String(block.textContent || '').trim();
         if (blockText.startsWith(text) && blockText.length > text.length + 3) return true;
@@ -573,7 +516,7 @@ const Annotations = {
     if (!link || !ctx) return false;
     const href = link.getAttribute('href') || '';
     if (!href || /^(https?:|mailto:|javascript:|data:|tel:)/i.test(href)) return false;
-    if (ctx.isTocContainerRoot || ctx.isGlobalTocDoc) return false;
+    if (ctx.isTocContainerRoot) return false;
     if (ctx.hasNavBlocks && link.closest?.('nav')) return false;
 
     const parentList = typeof link.closest === 'function' ? link.closest('ol, ul') : null;
@@ -612,8 +555,8 @@ const Annotations = {
     if (!this._isCurrentContext(context)) return false;
     try {
       const parsedHref = _parseHref(href);
-      const curZip = _normalizeZipPath(contents?.zipPath ?? contents?.href ?? '') ||
-        _normalizeZipPath(context.renderer?.getCurrentLocation?.()?.href || '');
+      const curZip = Utils.normalizePath(contents?.zipPath ?? contents?.href ?? '') ||
+        _getCurrentRendererZip(context.renderer);
 
       if (!parsedHref.sectionHref && parsedHref.fragmentId) {
         const targetId = parsedHref.fragmentId;
@@ -644,12 +587,7 @@ const Annotations = {
           console.warn('[Annotations] Resolved href fallback failed:', err);
         }
       }
-      this._displayContent(
-        '<p class="annotation-fallback-hint">点击下方链接查看注释内容</p>',
-        resolvedHref,
-        context,
-        { isFallbackHint: true }
-      );
+      this._displayContent('', resolvedHref, context, { isFallbackHint: true });
       return true;
     } catch (err) {
       if (!cancelToken?.cancelled) console.warn('Annotation: showFootnote failed', href, err);
@@ -762,7 +700,7 @@ const Annotations = {
   async _loadFromBook(sectionHref, targetId, cancelToken, context = this._currentContext(), curZipPath = '') {
     if (!this._isCurrentContext(context) || !context.book) return null;
     const activeBook = context.book;
-    const baseZip = curZipPath || _normalizeZipPath(context.renderer?.getCurrentLocation?.()?.href || '');
+    const baseZip = curZipPath || _getCurrentRendererZip(context.renderer);
     const spineArr = Array.isArray(activeBook.spine) ? activeBook.spine : [];
     try {
       // Step 1/2: Direct resolveHref / normalized path match
@@ -776,7 +714,7 @@ const Annotations = {
       const targetBase = sectionHref ? _getBasename(sectionHref) : '';
       if (targetBase && spineArr.length > 0) {
         const curIdx = baseZip
-          ? spineArr.findIndex((it) => it && _normalizeZipPath(it.zipPath || it.href) === baseZip)
+          ? spineArr.findIndex((it) => it && Utils.normalizePath(it.zipPath || it.href) === baseZip)
           : -1;
         const candidates = [];
         for (let i = 0; i < spineArr.length; i++) {
@@ -856,17 +794,16 @@ const Annotations = {
 
   _displayContent(html, href, context = this._currentContext(), options = {}) {
     if (!this._isCurrentContext(context) || !this.body || !this.titleEl || !this.popup) return;
+    let contentNode;
     if (options?.isFallbackHint) {
-      const hintP = document.createElement('p');
-      hintP.className = 'annotation-fallback-hint';
-      hintP.textContent = '点击下方链接查看注释内容';
-      if (typeof this.body.replaceChildren === 'function') this.body.replaceChildren(hintP);
-      else { this.body.innerHTML = ''; this.body.appendChild?.(hintP); }
+      contentNode = document.createElement('p');
+      contentNode.className = 'annotation-fallback-hint';
+      contentNode.textContent = '点击下方链接查看注释内容';
     } else {
-      const sanitizedNode = _sanitizePopupHtml(html);
-      if (typeof this.body.replaceChildren === 'function') this.body.replaceChildren(sanitizedNode);
-      else { this.body.innerHTML = ''; this.body.appendChild?.(sanitizedNode); }
+      contentNode = _sanitizePopupHtml(html);
     }
+    if (typeof this.body.replaceChildren === 'function') this.body.replaceChildren(contentNode);
+    else { this.body.innerHTML = ''; this.body.appendChild?.(contentNode); }
 
     this.titleEl.textContent = '注释';
     const jumpWrap = document.createElement('div');

@@ -2,40 +2,7 @@
  * src/popup/popup.js
  * Popup 快速入口 — 1 事务最近书籍列表 + 按需前 6 张封面 + 事件委托
  */
-const _POPUP_UI_THEME_CACHE_KEY = 'epub_ui_theme_cache';
-
-function _applyPopupDocumentTheme(theme) {
-  const root = document.documentElement;
-  if (!root || (theme !== 'light' && theme !== 'dark')) return;
-  if (root.dataset) root.dataset.theme = theme;
-  if (typeof root.setAttribute === 'function') root.setAttribute('data-theme', theme);
-}
-
-function _readCachedPopupTheme() {
-  try {
-    const cached = typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function'
-      ? localStorage.getItem(_POPUP_UI_THEME_CACHE_KEY)
-      : null;
-    return (cached === 'light' || cached === 'dark') ? cached : null;
-  } catch (err) {
-    console.warn('[Popup] read ui theme cache failed:', err);
-    return null;
-  }
-}
-
-function _writeCachedPopupTheme(theme) {
-  if (theme !== 'light' && theme !== 'dark') return;
-  try {
-    if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
-      localStorage.setItem(_POPUP_UI_THEME_CACHE_KEY, theme);
-    }
-  } catch (err) {
-    console.warn('[Popup] write ui theme cache failed:', err);
-  }
-}
-
-const _initialCachedPopupTheme = _readCachedPopupTheme();
-if (_initialCachedPopupTheme) _applyPopupDocumentTheme(_initialCachedPopupTheme);
+Utils.applyCachedUiTheme();
 
 document.addEventListener('DOMContentLoaded', () => {
   const MAX_POPUP_COVERS = 6;
@@ -46,6 +13,13 @@ document.addEventListener('DOMContentLoaded', () => {
   let recentBooksRenderSeq = 0;
   let _coverObserver = null;
   const removingBookIds = new Set();
+
+  function mkEl(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
 
   // Chrome 扩展 popup 在系统文件选择框弹出时失焦被自动销毁（close-on-deactivate），
   // 故在独立标签页（reader 欢迎页）中由用户发起文件选择。
@@ -59,17 +33,13 @@ document.addEventListener('DOMContentLoaded', () => {
     window.close();
   });
 
-  function releaseCoverObjectUrl(item) {
-    Utils.releaseElementCoverUrl(item);
-  }
-
   function clearRenderedRecentItems() {
     if (_coverObserver) {
       _coverObserver.disconnect();
       _coverObserver = null;
     }
     recentList.querySelectorAll('[data-cover-url]').forEach((item) => {
-      releaseCoverObjectUrl(item);
+      Utils.releaseElementCoverUrl(item);
     });
     recentList.innerHTML = '';
   }
@@ -90,40 +60,6 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  function onRecentListClick(e) {
-    const removeBtn = e.target.closest('.recent-item-remove');
-    if (removeBtn) {
-      e.stopPropagation();
-      const item = removeBtn.closest('.recent-item');
-      const bookId = item?.dataset?.bookId;
-      const bookTitle = item?.dataset?.bookTitle || '该书籍';
-      if (!bookId || removingBookIds.has(bookId) || removeBtn.disabled) return;
-      if (typeof confirm === 'function' && !confirm(Utils.formatRemoveBookConfirm(bookTitle))) {
-        return;
-      }
-      removingBookIds.add(bookId);
-      removeBtn.disabled = true;
-      Promise.resolve(EpubStorage.removeBook(bookId))
-        .then(() => {
-          releaseCoverObjectUrl(item);
-        })
-        .catch((err) => {
-          console.warn('[Popup] remove recent book failed:', err);
-          Utils.showToast('删除失败，请重试', 'error');
-        })
-        .finally(() => {
-          removingBookIds.delete(bookId);
-          removeBtn.disabled = false;
-          loadRecentBooksSafely();
-        });
-      return;
-    }
-
-    const item = e.target.closest('.recent-item');
-    if (item && item.dataset?.bookId) {
-      openRecentItem(item);
-    }
-  }
   function openRecentItem(item) {
     if (!item?.dataset?.bookId || removingBookIds.has(item.dataset.bookId)) return;
     if (item.dataset.evicted === 'true') {
@@ -138,25 +74,40 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     window.close();
   }
-  recentList.addEventListener('click', onRecentListClick);
-  recentList.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter' && e.key !== ' ') return;
-    if (e.target.closest?.('.recent-item-remove')) return;
-    const item = e.target.closest?.('.recent-item');
-    if (item && item.dataset?.bookId) {
-      e.preventDefault();
-      openRecentItem(item);
+
+  Utils.delegate(recentList, 'click', '.recent-item-remove', (e, removeBtn) => {
+    e.stopPropagation();
+    const item = removeBtn.closest('.recent-item');
+    const bookId = item?.dataset?.bookId;
+    const bookTitle = item?.dataset?.bookTitle || '该书籍';
+    if (!bookId || removingBookIds.has(bookId) || removeBtn.disabled) return;
+    if (typeof confirm === 'function' && !confirm(Utils.formatRemoveBookConfirm(bookTitle))) {
+      return;
     }
+    removingBookIds.add(bookId);
+    removeBtn.disabled = true;
+    Promise.resolve(EpubStorage.removeBook(bookId))
+      .then(() => {
+        Utils.releaseElementCoverUrl(item);
+      })
+      .catch((err) => {
+        console.warn('[Popup] remove recent book failed:', err);
+        Utils.showToast('删除失败，请重试', 'error');
+      })
+      .finally(() => {
+        removingBookIds.delete(bookId);
+        removeBtn.disabled = false;
+        loadRecentBooksSafely();
+      });
+  });
+  Utils.delegateActivate(recentList, '.recent-item', (_e, item) => openRecentItem(item), {
+    ignoreSelector: '.recent-item-remove'
   });
 
-  function applyPopupTheme(prefs) {
-    if (!prefs || typeof prefs !== 'object') return;
-    const resolved = Utils.resolveHomeTheme(prefs);
-    _applyPopupDocumentTheme(resolved);
-    _writeCachedPopupTheme(resolved);
-  }
   Promise.resolve(EpubStorage.getPreferences())
-    .then(applyPopupTheme)
+    .then((prefs) => {
+      if (prefs && typeof prefs === 'object') Utils.syncUiThemeCache(Utils.resolveHomeTheme(prefs));
+    })
     .catch((err) => {
       console.warn('[Popup] get preferences failed:', err);
     });
@@ -177,11 +128,9 @@ document.addEventListener('DOMContentLoaded', () => {
       : null;
     const itemEls = [];
 
-    for (let i = 0; i < books.length; i++) {
-      const book = books[i];
-      const item = document.createElement('div');
+    for (const book of books) {
       const isEvicted = book.hasFile === false;
-      item.className = isEvicted ? 'recent-item is-evicted' : 'recent-item';
+      const item = mkEl('div', isEvicted ? 'recent-item is-evicted' : 'recent-item');
       item.setAttribute('tabindex', '0');
       item.setAttribute('role', 'button');
       item.dataset.bookId = book.id;
@@ -189,51 +138,27 @@ document.addEventListener('DOMContentLoaded', () => {
       const label = book.title || book.filename || '未知书名';
       item.dataset.bookTitle = label;
 
-      const iconEl = document.createElement('div');
-      iconEl.className = 'recent-item-icon';
-      iconEl.textContent = '📖';
-
-      const infoEl = document.createElement('div');
-      infoEl.className = 'recent-item-info';
-
-      const titleEl = document.createElement('div');
-      titleEl.className = 'recent-item-title';
+      const iconEl = mkEl('div', 'recent-item-icon', '📖');
+      const infoEl = mkEl('div', 'recent-item-info');
+      const titleEl = mkEl('div', 'recent-item-title', label);
       titleEl.title = book.title || book.filename || '';
-      titleEl.textContent = label;
-
-      const authorEl = document.createElement('div');
-      authorEl.className = 'recent-item-date';
-      authorEl.textContent = book.author || '未知作者';
-
-      const dateEl = document.createElement('div');
-      dateEl.className = 'recent-item-date recent-item-opened-at';
-      dateEl.textContent = Utils.formatDate(book.lastOpened, '');
-
-      infoEl.append(titleEl, authorEl, dateEl);
-
-      const removeBtn = document.createElement('button');
-      removeBtn.className = 'recent-item-remove';
-      removeBtn.title = '移除';
-      removeBtn.textContent = '✕';
+      infoEl.append(
+        titleEl,
+        mkEl('div', 'recent-item-date', book.author || '未知作者'),
+        mkEl('div', 'recent-item-date recent-item-opened-at', Utils.formatDate(book.lastOpened, ''))
+      );
 
       item.append(iconEl, infoEl);
 
       if (book.pos && book.pos.percentage != null) {
-        const percent = Utils.normalizePercent(book.pos.percentage);
-        const progressEl = document.createElement('div');
-        progressEl.className = 'recent-item-progress';
-        progressEl.textContent = percent.toFixed(1) + '%';
-        item.appendChild(progressEl);
+        item.appendChild(mkEl('div', 'recent-item-progress', Utils.normalizePercent(book.pos.percentage).toFixed(1) + '%'));
       }
+      if (isEvicted) item.appendChild(mkEl('span', 'recent-item-evicted', '需重导'));
 
-      if (isEvicted) {
-        const evictedEl = document.createElement('span');
-        evictedEl.className = 'recent-item-evicted';
-        evictedEl.textContent = '需重导';
-        item.appendChild(evictedEl);
-      }
-
+      const removeBtn = mkEl('button', 'recent-item-remove', '✕');
+      removeBtn.title = '移除';
       item.appendChild(removeBtn);
+
       itemEls.push({ book, item, iconEl });
       (fragment || recentList).appendChild(item);
     }
@@ -250,7 +175,7 @@ document.addEventListener('DOMContentLoaded', () => {
         iconEl.textContent = '';
         iconEl.appendChild(img);
       } catch (coverErr) {
-        releaseCoverObjectUrl(item);
+        Utils.releaseElementCoverUrl(item);
         console.warn('[Popup] render cover failed:', coverErr);
       }
     };

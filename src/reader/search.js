@@ -73,8 +73,7 @@
       if (navPrevBtn) navPrevBtn.disabled = single;
       if (navNextBtn) navNextBtn.disabled = single;
     } else {
-      navBar.classList.add('is-hidden');
-      if (navCountEl) navCountEl.textContent = '';
+      _hideNavBar();
     }
   }
 
@@ -139,29 +138,20 @@
     navNextBtn?.addEventListener('click', () => nextMatch());
     navCloseBtn?.addEventListener('click', () => closeNavBar());
 
-    const activateDelegated = (itemEl) => {
+    Utils.delegateActivate(resultsList, '.search-result-item', (_e, itemEl) => {
       const payload = _resultDataMap.get(itemEl);
       if (!payload || payload.searchId !== _activeMatchSearchId || payload.activeBook !== book) return;
       _selectMatchAt(payload.matchIndex, true);
-    };
-    Utils.delegate(resultsList, 'click', '.search-result-item', (_e, itemEl) => activateDelegated(itemEl));
-    Utils.delegate(resultsList, 'keydown', '.search-result-item', (e, itemEl) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        activateDelegated(itemEl);
-      }
     });
 
     if (searchBtn && searchInput) {
-      searchBtn.addEventListener('click', () => {
+      const triggerSearch = () => {
         const query = searchInput.value.trim();
         if (query) doSearch(query);
-      });
+      };
+      searchBtn.addEventListener('click', triggerSearch);
       searchInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
-          const query = searchInput.value.trim();
-          if (query) doSearch(query);
-        }
+        if (e.key === 'Enter') triggerSearch();
       });
       searchInput.addEventListener('input', () => {
         if (!searchInput.value.trim()) {
@@ -351,7 +341,7 @@
         }
         if (hits.length > 0) {
           totalMatches += hits.length;
-          renderPartialResults(hits, query, searchId, activeBook);
+          renderPartialResults(hits, searchRe.source, searchId, activeBook);
         }
       }
 
@@ -377,11 +367,9 @@
     }
   }
 
-  function renderPartialResults(newResults, query, searchId, activeBook = book) {
+  function renderPartialResults(newResults, pattern, searchId, activeBook = book) {
     if (searchId !== currentSearchId || !resultsList || !Array.isArray(newResults)) return;
 
-    const tokens = String(query || '').replace(/\u00a0/g, ' ').trim().split(/\s+/).filter(Boolean);
-    const pattern = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+');
     const splitRegex = pattern ? new RegExp(`(${pattern})`, 'giu') : null;
     const testRegex = pattern ? new RegExp(`^(?:${pattern})$`, 'iu') : null;
 
@@ -403,7 +391,7 @@
       }
 
       const textEl = document.createElement('div');
-      textEl.className = 'bookmark-title search-result-text';
+      textEl.className = 'search-result-text';
 
       if (res.leadingEllipsis) {
         textEl.appendChild(document.createTextNode('...'));

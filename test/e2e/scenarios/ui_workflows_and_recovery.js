@@ -61,13 +61,14 @@ function buildWorkflowFixtureEpub() {
 
   const ch1 = [
     '<?xml version="1.0" encoding="UTF-8"?>',
-    '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>第一章</title>',
+    '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>第一章</title>',
     '<style>body { letter-spacing: 2px; }</style>',
     '</head><body>',
     '<h1>第一章 启程</h1>',
     '<p id="p1">我们向着星辰大海出发，记录第一段纯笔记锚点示例句子。</p>',
     '<p id="p2">第二段用于验证含笔记高亮删除确认弹窗拦截与放行流程。</p>',
-    '<p id="p3">星辰大海在夜色里闪烁，远处的灯塔指引航向。</p>',
+    '<p id="p3">星辰大海在夜色里闪烁，远处的灯塔指引航向<a id="fnref1" epub:type="noteref" href="#fn1">1</a>。</p>',
+    '<aside id="fn1" epub:type="footnote"><p>灯塔脚注内容，用于验证原生 dialog 按键分层不穿透底层侧栏。</p></aside>',
     '</body></html>'
   ].join('');
 
@@ -318,6 +319,58 @@ async function runUiWorkflowsAndRecoveryScenario({ pClient, urls }) {
   assert.equal(searchAndBookmarkCheck.bmPanelCountAfter, 0);
   assert.equal(searchAndBookmarkCheck.bmActiveAfterDel, false);
 
+  // 3b. <dialog> + 底层侧栏 Escape 分层防穿透（真实 Chrome CDP 键盘事件）
+  const dialogEscSetup = await pClient.eval(`(async () => {
+    document.getElementById('btn-toc').click();
+    const dlToc = Date.now() + 3000;
+    while (Date.now() < dlToc && !document.getElementById('sidebar')?.classList.contains('open')) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const fnLink = document.querySelector('#epub-viewer iframe')?.contentDocument?.getElementById('fnref1');
+    if (!fnLink) throw new Error('fnref1 link not found in ch1');
+    fnLink.click();
+    const dlDlg = Date.now() + 3000;
+    while (Date.now() < dlDlg) {
+      const popup = document.getElementById('annotation-popup');
+      if (popup?.open && popup.classList.contains('is-visible')) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const popup = document.getElementById('annotation-popup');
+    return {
+      tocOpenBefore: document.getElementById('sidebar')?.classList.contains('open') || false,
+      dialogOpenBefore: Boolean(popup?.open && popup.classList.contains('is-visible')),
+      bodyText: document.getElementById('annotation-body')?.textContent || ''
+    };
+  })()`);
+  assert.equal(dialogEscSetup.tocOpenBefore, true, '打开脚注弹窗前底层目录侧栏应处于打开状态');
+  assert.equal(dialogEscSetup.dialogOpenBefore, true, '点击脚注链接后原生 <dialog> 应以模态打开');
+  assert.ok(dialogEscSetup.bodyText.includes('灯塔脚注内容'), '脚注弹窗应渲染正确正文');
+
+  await pClient.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await pClient.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  const dialogEscFirst = await waitUntil(() => pClient.eval(`(async () => {
+    const popup = document.getElementById('annotation-popup');
+    if (popup?.open || popup?.classList.contains('is-visible')) return null;
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return {
+      dialogClosed: !popup.open && !popup.classList.contains('is-visible'),
+      tocStillOpen: document.getElementById('sidebar')?.classList.contains('open') || false,
+      overlayStillVisible: document.getElementById('sidebar-overlay')?.classList.contains('visible') || false
+    };
+  })()`), 4000, 20);
+  assert.equal(dialogEscFirst.dialogClosed, true, '首次 Escape 应关闭脚注 <dialog>');
+  assert.equal(dialogEscFirst.tocStillOpen, true, '首次 Escape 绝不得穿透关闭底层目录侧栏');
+  assert.equal(dialogEscFirst.overlayStillVisible, true, '底层侧栏仍开启时共享遮罩应保持可见');
+
+  // 二次 Escape 应正常关闭底层侧栏，确认 ReaderUi Escape 链路未卡死并干净收尾
+  await pClient.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await pClient.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  const dialogEscSecond = await waitUntil(() => pClient.eval(`(() => {
+    const tocOpen = document.getElementById('sidebar')?.classList.contains('open') || false;
+    return tocOpen ? null : { tocClosed: true };
+  })()`), 4000, 20);
+  assert.equal(dialogEscSecond.tocClosed, true, '二次 Escape 应正常关闭底层目录侧栏');
+
   // 4. 纯笔记 (transparent) + 含笔记高亮删除 confirm() 取消与确认（经 CDP Page.handleJavaScriptDialog 防死锁）
   const createSelectionNote = async (paraId, start, end, colorHex, noteText) => pClient.eval(`(async () => {
     const iframe = document.querySelector('#epub-viewer iframe');
@@ -558,6 +611,7 @@ async function runUiWorkflowsAndRecoveryScenario({ pClient, urls }) {
     coverCheck,
     styleAndThemeCheck,
     searchAndBookmarkCheck,
+    dialogEscCheck: { ...dialogEscFirst, ...dialogEscSecond },
     confirmDialogs: dialogMessages.length,
     homeAnnCheck,
     reimportCheck

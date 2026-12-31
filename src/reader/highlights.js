@@ -4,10 +4,50 @@
 (function () {
   'use strict';
 
+  const HEADER_HEIGHT_PX = 52;
+  const BOTTOM_BAR_HEIGHT_PX = 40;
   const FLOATING_UI_GAP_PX = 10;
   const NOTE_POPUP_FLIP_THRESHOLD_PX = 200;
   const NOTE_POPUP_FLIP_OFFSET_PX = 60;
   const TOOLBAR_ESTIMATED_HEIGHT_PX = 50;
+
+  function _clampFloatingLeft(rawLeft, halfWidth) {
+    const vw = window.innerWidth || 1280;
+    return Math.max(halfWidth + 12, Math.min(vw - halfWidth - 12, rawLeft));
+  }
+
+  function _normalizeLoadedHighlights(loaded) {
+    return (loaded || []).map((h) => ({
+      ...h,
+      color: h.color === 'transparent' ? 'transparent' : Utils.resolveDisplayColor(h.color)
+    }));
+  }
+
+  function _createSelectionRecord(id, sel, color, note = '') {
+    return {
+      id,
+      s: sel.s,
+      o: sel.o,
+      e: sel.e,
+      text: sel.text || '',
+      prefix: sel.prefix || '',
+      suffix: sel.suffix || '',
+      color,
+      note,
+      timestamp: Date.now()
+    };
+  }
+
+  function _syncToolbarColorState(hl) {
+    if (hl) {
+      const normColor = Utils.normalizeHighlightColor(hl.color);
+      colorBtns.forEach((b) => b.classList.toggle('active', b.dataset.color.toLowerCase() === normColor));
+      btnClearHl?.classList.remove('is-hidden');
+    } else {
+      colorBtns.forEach((b) => b.classList.remove('active'));
+      btnClearHl?.classList.add('is-hidden');
+    }
+  }
 
   let _renderer = null;
   let _bookId = '';
@@ -177,7 +217,7 @@
 
   function _onWindowMouseDown(e) {
     if (!toolbar?.contains(e.target) && !notePopup?.contains(e.target)) {
-      if (e.target.closest?.('#toolbar, #sidebar, .bottom-bar, #settings-panel, .settings-panel, #bookmarks-panel, #search-panel')) {
+      if (e.target.closest?.('#toolbar, #sidebar, .bottom-bar, #settings-panel, #bookmarks-panel, #search-panel')) {
         return;
       }
       closePanels();
@@ -202,14 +242,7 @@
       _activeHighlightId = null;
     }
     closeNotePopup();
-    if (hl) {
-      const normColor = Utils.normalizeHighlightColor(hl.color);
-      colorBtns.forEach((b) => b.classList.toggle('active', b.dataset.color.toLowerCase() === normColor));
-      btnClearHl?.classList.remove('is-hidden');
-    } else {
-      colorBtns.forEach((b) => b.classList.remove('active'));
-      btnClearHl?.classList.add('is-hidden');
-    }
+    _syncToolbarColorState(hl);
     _positionToolbarForRect(anchorRect, false);
   }
 
@@ -217,10 +250,7 @@
     if (!toolbar || !rect) return null;
     const TOOLBAR_WIDTH = 220;
     const TOOLBAR_HEIGHT = 45;
-    const HEADER_HEIGHT = 52;
-    const BOTTOM_BAR_HEIGHT = 40;
-    const vw = window.innerWidth || 1280;
-    const vh = (window.innerHeight || 900) - BOTTOM_BAR_HEIGHT;
+    const vh = (window.innerHeight || 900) - BOTTOM_BAR_HEIGHT_PX;
     const rectTop = Number.isFinite(rect.top) ? rect.top : 0;
     const rectBottom = Number.isFinite(rect.bottom) ? rect.bottom : rectTop;
     const rectLeft = Number.isFinite(rect.left) ? rect.left : 0;
@@ -229,7 +259,7 @@
     let shouldFlip = Boolean(preferBelow);
     let top = shouldFlip ? rectBottom : rectTop;
 
-    if (!shouldFlip && (top - FLOATING_UI_GAP_PX - TOOLBAR_HEIGHT) < HEADER_HEIGHT) {
+    if (!shouldFlip && (top - FLOATING_UI_GAP_PX - TOOLBAR_HEIGHT) < HEADER_HEIGHT_PX) {
       shouldFlip = true;
       top = rectBottom;
     } else if (shouldFlip && (top + FLOATING_UI_GAP_PX + TOOLBAR_ESTIMATED_HEIGHT_PX) > vh) {
@@ -238,15 +268,12 @@
     }
 
     if (shouldFlip) {
-      top = Math.max(HEADER_HEIGHT + 4, Math.min(vh - TOOLBAR_ESTIMATED_HEIGHT_PX - FLOATING_UI_GAP_PX, top));
+      top = Math.max(HEADER_HEIGHT_PX + 4, Math.min(vh - TOOLBAR_ESTIMATED_HEIGHT_PX - FLOATING_UI_GAP_PX, top));
     } else {
-      top = Math.max(HEADER_HEIGHT + TOOLBAR_HEIGHT + FLOATING_UI_GAP_PX, Math.min(vh - 8, top));
+      top = Math.max(HEADER_HEIGHT_PX + TOOLBAR_HEIGHT + FLOATING_UI_GAP_PX, Math.min(vh - 8, top));
     }
 
-    const left = Math.max(
-      TOOLBAR_WIDTH / 2 + 12,
-      Math.min(vw - TOOLBAR_WIDTH / 2 - 12, rectLeft + rectWidth / 2)
-    );
+    const left = _clampFloatingLeft(rectLeft + rectWidth / 2, TOOLBAR_WIDTH / 2);
     toolbar.classList.toggle('flip', shouldFlip);
     toolbar.style.top = `${top}px`;
     toolbar.style.left = `${left}px`;
@@ -265,8 +292,7 @@
     _pendingSelection = sel;
     _activeHighlightId = null;
     _lastAnchorRect = sel.rect;
-    colorBtns.forEach((b) => b.classList.remove('active'));
-    btnClearHl?.classList.add('is-hidden');
+    _syncToolbarColorState(null);
     _positionToolbarForRect(sel.rect, false);
   }
 
@@ -279,9 +305,7 @@
     _activeHighlightId = id;
     _currentSelection = null;
     _lastAnchorRect = payload.rect;
-    const normColor = Utils.normalizeHighlightColor(hl.color);
-    colorBtns.forEach((b) => b.classList.toggle('active', b.dataset.color.toLowerCase() === normColor));
-    btnClearHl?.classList.remove('is-hidden');
+    _syncToolbarColorState(hl);
 
     if (hl.note) {
       showNotePopup(hl, {
@@ -297,24 +321,22 @@
   function showNotePopup(hl, anchorRect) {
     if (!notePopup || !noteTextarea) return;
     const NOTE_POPUP_HALF_WIDTH = 150;
-    const HEADER_HEIGHT = 52;
-    const BOTTOM_BAR_HEIGHT = 40;
     const vw = window.innerWidth || 1280;
-    const vh = (window.innerHeight || 900) - BOTTOM_BAR_HEIGHT;
+    const vh = (window.innerHeight || 900) - BOTTOM_BAR_HEIGHT_PX;
 
     noteTextarea.value = hl.note || '';
-    const flipThreshold = Math.max(NOTE_POPUP_FLIP_THRESHOLD_PX, HEADER_HEIGHT + 175);
+    const flipThreshold = Math.max(NOTE_POPUP_FLIP_THRESHOLD_PX, HEADER_HEIGHT_PX + 175);
     let top = anchorRect.top;
     if (top < flipThreshold) {
       top = anchorRect.bottom != null ? anchorRect.bottom : anchorRect.top + NOTE_POPUP_FLIP_OFFSET_PX;
-      top = Math.max(HEADER_HEIGHT + 4, Math.min(vh - 185, top));
+      top = Math.max(HEADER_HEIGHT_PX + 4, Math.min(vh - 185, top));
       notePopup.classList.add('flip');
     } else {
       top = Math.min(vh - 12, top);
       notePopup.classList.remove('flip');
     }
     const rawLeft = anchorRect.left != null ? anchorRect.left : vw / 2;
-    const left = Math.max(NOTE_POPUP_HALF_WIDTH + 12, Math.min(vw - NOTE_POPUP_HALF_WIDTH - 12, rawLeft));
+    const left = _clampFloatingLeft(rawLeft, NOTE_POPUP_HALF_WIDTH);
     notePopup.style.top = `${top}px`;
     notePopup.style.left = `${left}px`;
     toolbar?.classList.remove('show');
@@ -357,18 +379,7 @@
             highlights[existingIdx].color = color;
             highlights[existingIdx].updatedAt = Date.now();
           } else {
-            highlights.push({
-              id,
-              s: sel.s,
-              o: sel.o,
-              e: sel.e,
-              text: sel.text || '',
-              prefix: sel.prefix || '',
-              suffix: sel.suffix || '',
-              color,
-              note: '',
-              timestamp: Date.now()
-            });
+            highlights.push(_createSelectionRecord(id, sel, color));
           }
           _repaintRenderer();
           await syncHighlightSafely(bookId, id, rollbackCtx);
@@ -465,19 +476,7 @@
       _repaintRenderer();
       await syncHighlightSafely(bookId, targetId, rollbackCtx);
     } else if (noteText && _pendingSelection) {
-      const sel = _pendingSelection;
-      highlights.push({
-        id: targetId,
-        s: sel.s,
-        o: sel.o,
-        e: sel.e,
-        text: sel.text || '',
-        prefix: sel.prefix || '',
-        suffix: sel.suffix || '',
-        color: 'transparent',
-        note: noteText,
-        timestamp: Date.now()
-      });
+      highlights.push(_createSelectionRecord(targetId, _pendingSelection, 'transparent', noteText));
       _repaintRenderer();
       await syncHighlightSafely(bookId, targetId, rollbackCtx);
     }
@@ -574,15 +573,11 @@
       renderer.on('highlight-click', (payload) => {
         if (isCurrentContext(contextSeq, bookId, renderer)) handleHighlightClick(payload);
       }, sigOpt);
-      renderer.on('blank-click', () => {
-        if (isCurrentContext(contextSeq, bookId, renderer)) closePanels();
-      }, sigOpt);
-      renderer.on('relocated', () => {
-        if (isCurrentContext(contextSeq, bookId, renderer)) closePanels();
-      }, sigOpt);
-      renderer.on('scroll-activity', () => {
-        if (isCurrentContext(contextSeq, bookId, renderer)) closePanels();
-      }, sigOpt);
+      for (const evt of ['blank-click', 'relocated', 'scroll-activity']) {
+        renderer.on(evt, () => {
+          if (isCurrentContext(contextSeq, bookId, renderer)) closePanels();
+        }, sigOpt);
+      }
       renderer.on('highlights-repaired', (repairs) => {
         if (isCurrentContext(contextSeq, bookId, renderer)) {
           _persistRepairedHighlights(bookId, repairs).catch((err) => {
@@ -604,10 +599,7 @@
     }
     if (!isCurrentContext(contextSeq, bookId, renderer)) return;
 
-    const merged = loaded.map((h) => ({
-      ...h,
-      color: h.color === 'transparent' ? 'transparent' : Utils.resolveDisplayColor(h.color)
-    }));
+    const merged = _normalizeLoadedHighlights(loaded);
     // 合并加载期间用户新建的本地高亮，避免异步读取覆盖空窗期操作。
     for (const local of highlights) {
       const localId = local.id;
@@ -652,10 +644,7 @@
       if (!isCurrentContext(contextSeq, bookId, renderer)) return;
       const loaded = await EpubStorage.getHighlights(bookId) || [];
       if (!isCurrentContext(contextSeq, bookId, renderer)) return;
-      highlights = loaded.map((h) => ({
-        ...h,
-        color: h.color === 'transparent' ? 'transparent' : Utils.resolveDisplayColor(h.color)
-      }));
+      highlights = _normalizeLoadedHighlights(loaded);
       _repaintRenderer();
     };
     return _writeQueue.enqueue(task);

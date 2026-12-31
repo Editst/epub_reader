@@ -1104,4 +1104,55 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
     assert.equal(ctx.document.documentElement.attrs['data-theme'], 'dark', 'visibilitychange(visible) 应校对偏好同步主题');
     assert.equal(ctx.localStorageMock.getItem('epub_ui_theme_cache'), 'dark');
   });
+
+  test.it('后台标签页（hidden）收到的同步广播必须先累积脏标记，切回可见时延迟刷盘更新', async () => {
+    let metaCalls = 0;
+    let coverCalls = 0;
+    let hlCalls = 0;
+    const bookState = { id: 'b-bg', title: '旧标题', hasFile: true, lastOpened: 100, pos: { percentage: 10 } };
+    const ctx = loadHomeInSandbox({
+      mockStorage: {
+        async getShelfSnapshot() { return [{ ...bookState }]; },
+        async getBookMeta(id) {
+          metaCalls++;
+          return id === 'b-bg' ? { ...bookState } : null;
+        },
+        async getCover() {
+          coverCalls++;
+          return new Blob(['c']);
+        },
+        async getAllHighlights() {
+          hlCalls++;
+          return { 'b-bg': [{ id: 'h1', text: '高亮', color: '#ffeb3b', timestamp: 10 }] };
+        }
+      }
+    });
+    await ctx.dispatchReady();
+    ctx.tabAnnotations.click();
+    await flushAsync();
+    const metaBefore = metaCalls;
+    const coverBefore = coverCalls;
+    const hlBefore = hlCalls;
+
+    // 切后台后广播到达：不得在 hidden 时触发刷盘，但必须保留脏标记
+    ctx.document.visibilityState = 'hidden';
+    bookState.title = '后台更新后的标题';
+    ctx.triggerSync({ type: 'shelf', bookId: 'b-bg' });
+    ctx.triggerSync({ type: 'cover', bookId: 'b-bg' });
+    ctx.triggerSync({ type: 'highlights', bookId: 'b-bg' });
+    await ctx.clock.advance(200);
+    await flushAsync();
+    assert.equal(metaCalls, metaBefore, 'hidden 期间不应触发单卡刷盘');
+    assert.equal(coverCalls, coverBefore, 'hidden 期间不应重拉封面');
+    assert.equal(hlCalls, hlBefore, 'hidden 期间不应重拉标注');
+
+    // 切回可见后一次性消费全部脏标记
+    ctx.document.visibilityState = 'visible';
+    ctx.document.dispatchEvent('visibilitychange');
+    await flushAsync();
+    assert.equal(metaCalls, metaBefore + 1, '恢复可见应刷新后台挂起的单卡元数据');
+    assert.equal(coverCalls, coverBefore + 1, '恢复可见应刷新后台挂起的封面');
+    assert.equal(hlCalls, hlBefore + 1, '恢复可见应刷新后台挂起的标注');
+    assert.equal(ctx.booksContainer.querySelector('.book-title').textContent, '后台更新后的标题');
+  });
 });

@@ -20,9 +20,6 @@ function extractHtmlIds(htmlPath) {
 
 function createMockRenderer(initial = {}) {
   const listeners = new Map();
-  let layout = initial.layout || 'paginated';
-  let writingMode = initial.writingMode || 'horizontal-tb';
-  let spread = initial.spread || 'auto';
   let spineIndex = initial.spineIndex ?? 0;
   let currentLocation = initial.currentLocation !== undefined
     ? initial.currentLocation
@@ -88,9 +85,6 @@ function createMockRenderer(initial = {}) {
     async loadBook(book, opts = {}) {
       this.book = book;
       this.loadedBooks.push({ book, opts });
-      if (opts.layout) layout = opts.layout;
-      if (opts.spread) spread = opts.spread;
-      if (book?.metadata?.writingMode) writingMode = book.metadata.writingMode;
       if (typeof initial.loadBook === 'function') return initial.loadBook(book, opts);
     },
     setHighlights(list) {
@@ -116,11 +110,9 @@ function createMockRenderer(initial = {}) {
       return true;
     },
     async setLayout(nextLayout) {
-      layout = nextLayout;
       if (typeof initial.setLayout === 'function') return initial.setLayout(nextLayout);
     },
     async setSpread(nextSpread) {
-      spread = nextSpread;
       if (typeof initial.setSpread === 'function') return initial.setSpread(nextSpread);
     },
     setTypography(patch) {
