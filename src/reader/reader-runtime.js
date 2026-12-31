@@ -16,13 +16,6 @@
   const NAV_HISTORY_MAX             = 50;
   const NAV_HISTORY_MIN_OFFSET_DELTA = 80;
   const NAV_HISTORY_BURST_MS        = 2000;
-  const PHASE_TRANSITIONS = Object.freeze({
-    idle: new Set(['idle', 'opening', 'error']),
-    opening: new Set(['opening', 'ready', 'idle', 'error']),
-    ready: new Set(['ready', 'switching-layout', 'opening', 'idle', 'error']),
-    'switching-layout': new Set(['switching-layout', 'ready', 'opening', 'idle', 'error']),
-    error: new Set(['error', 'idle', 'opening'])
-  });
 
   // ── State & Pure Helpers (absorbed from former reader-state.js) ──────────
 
@@ -41,7 +34,6 @@
       navLock: false,
       activeReadingSeconds: 0,
       pendingReadingSeconds: 0,
-      lastReadingTimeSave: null,
       lastPositionSave: null,
       sessionStart: null,
       lastProgress: 0,
@@ -76,7 +68,6 @@
     state.isScrubbing = false;
     state.activeReadingSeconds = 0;
     state.pendingReadingSeconds = 0;
-    state.lastReadingTimeSave = null;
     state.lastPositionSave = null;
     state.sessionStart = null;
     state.lastProgress = 0;
@@ -103,7 +94,9 @@
     let layoutSeq = 0;
     let openSessionSeq = 0;
     let isMounted = true;
-    let openBookQueue = Promise.resolve();
+    const openBookQueue = Utils.createSerialQueue({
+      onError: (e) => console.warn('[Runtime] previous open task failed:', e)
+    });
     let openPendingCount = 0;
     let appliedLayout = null;
     let bookAbort = null;
@@ -112,15 +105,6 @@
     let forwardStack = [];
     let lastJumpArrivedAt = 0;
     let _reconcilePromise = null;
-
-    function _setPhase(next, reason = '') {
-      const prev = state.phase || 'idle';
-      const allowed = PHASE_TRANSITIONS[prev];
-      if (!allowed || !allowed.has(next)) {
-        console.warn(`[Runtime] unexpected phase transition: ${prev} -> ${next}${reason ? ` (${reason})` : ''}`);
-      }
-      state.phase = next;
-    }
 
     function _notifyHistoryState() {
       ui.updateHistoryButtons?.({
@@ -276,46 +260,36 @@
       }
     }
 
-    function _clearActiveBookState() {
-      if (persistence && typeof persistence.stopReadingTimer === 'function') {
-        persistence.stopReadingTimer(true);
-      }
-      if (persistence && typeof persistence.clearTimers === 'function') {
-        persistence.clearTimers();
-      }
-      if (persistence && typeof persistence.clearAnchorCache === 'function') {
-        persistence.clearAnchorCache();
-      }
-      _destroyActiveBookResources();
-
+    function _resetBookFields() {
       state.book = null;
       state.renderer = null;
       state.currentBookId = '';
       state.currentFileName = '';
-      _setPhase('idle', 'clear-active');
+      state.phase = 'idle';
       state.navLock = false;
+      appliedLayout = null;
       _resetNavHistory();
       resetReadingSession(state);
+    }
+
+    function _clearActiveBookState() {
+      persistence?.stopReadingTimer?.();
+      persistence?.clearTimers?.();
+      persistence?.clearAnchorCache?.();
+      _destroyActiveBookResources();
+      _resetBookFields();
     }
 
     async function _teardownActiveBookForReplacement() {
       navigationSeq++;
       if (!state.book && !state.renderer) {
         persistence?.clearTimers?.();
-        state.currentBookId = '';
-        state.currentFileName = '';
-        _setPhase('idle', 'teardown-empty');
-        state.navLock = false;
-        appliedLayout = null;
-        _resetNavHistory();
-        resetReadingSession(state);
+        _resetBookFields();
         return;
       }
 
       const oldBookId = state.currentBookId;
-      const shouldFlushSession = !!(oldBookId && state.isBookLoaded);
-
-      if (shouldFlushSession) {
+      if (oldBookId && state.isBookLoaded) {
         try {
           if (typeof persistence.flushSessionBundle === 'function') {
             await persistence.flushSessionBundle(oldBookId);
@@ -326,6 +300,34 @@
       }
 
       _clearActiveBookState();
+    }
+
+    function _createAndMountRenderer(errLabel) {
+      const container = typeof ui.getViewerContainer === 'function'
+        ? ui.getViewerContainer()
+        : (typeof document !== 'undefined' ? document.getElementById('epub-viewer') : null);
+      const renderer = EpubRenderer.create(container);
+      const mountPromise = typeof renderer.mount === 'function' ? renderer.mount() : Promise.resolve();
+      if (typeof mountPromise?.catch === 'function') {
+        mountPromise.catch((err) => {
+          console.warn(`[Runtime] ${errLabel} failed:`, err);
+        });
+      }
+      return { renderer, mountPromise };
+    }
+
+    function _touchActivity() {
+      if (typeof persistence.recordUserActivity === 'function') persistence.recordUserActivity();
+      else persistence.ensureReadingTimer?.();
+    }
+
+    function _cleanupPreflight(preflightRenderer, nativeBook) {
+      if (preflightRenderer && state.renderer !== preflightRenderer) {
+        try { preflightRenderer.destroy?.(); } catch (err) { console.warn('[Runtime] destroy preflight renderer failed:', err); }
+      }
+      if (nativeBook && state.book !== nativeBook) {
+        try { nativeBook.destroy?.(); } catch (err) { console.warn('[Runtime] destroy preflight book failed:', err); }
+      }
     }
 
     function _resolveInitialTarget(book, targetArg, savedPos) {
@@ -342,24 +344,17 @@
 
       state.currentBookId   = bookId;
       state.currentFileName = fileName || '';
-      _setPhase('opening', 'init-book');
+      state.phase           = 'opening';
       state.navLock         = false;
       appliedLayout         = null;
 
       const { nativeBook, prefs, meta, renderer: preflightRenderer } = preflightData;
-      const container = typeof ui.getViewerContainer === 'function'
-        ? ui.getViewerContainer()
-        : (typeof document !== 'undefined' ? document.getElementById('epub-viewer') : null);
-      const renderer = preflightRenderer || EpubRenderer.create(container);
-      state.renderer = renderer;
-      const iframeReadyPromise = preflightRenderer
-        ? Promise.resolve()
-        : (typeof renderer.mount === 'function' ? renderer.mount() : Promise.resolve());
-      if (typeof iframeReadyPromise?.catch === 'function') {
-        iframeReadyPromise.catch((err) => {
-          console.warn('[Runtime] renderer mount failed:', err);
-        });
+      let renderer = preflightRenderer;
+      let iframeReadyPromise = Promise.resolve();
+      if (!renderer) {
+        ({ renderer, mountPromise: iframeReadyPromise } = _createAndMountRenderer('renderer mount'));
       }
+      state.renderer = renderer;
 
       state.prefs = { ...state.prefs, ...(prefs || {}) };
       ui.syncPrefsToControls();
@@ -367,7 +362,6 @@
       state.bookEpoch = (meta && typeof meta.epoch === 'string') ? meta.epoch : '';
       state.activeReadingSeconds = (meta && meta.time) ? meta.time : 0;
       state.pendingReadingSeconds = 0;
-      state.lastReadingTimeSave = null;
       state.cachedSpeed = (meta && meta.speed)
         ? meta.speed
         : {
@@ -452,40 +446,19 @@
         navigateTo(href);
       }, bookSigOpt);
       renderer.on('keydown', (e) => {
-        if (typeof persistence.recordUserActivity === 'function') persistence.recordUserActivity();
-        else persistence.ensureReadingTimer?.();
-        if (typeof ui.handleKeyNav === 'function') ui.handleKeyNav(e);
+        _touchActivity();
+        ui.handleKeyNav?.(e);
       }, bookSigOpt);
       renderer.on('wheel', (payload = {}) => {
-        if (typeof persistence.recordUserActivity === 'function') persistence.recordUserActivity();
-        else persistence.ensureReadingTimer?.();
-        if (typeof ui.handleWheelNav === 'function') {
-          ui.handleWheelNav(payload);
-        } else if (state.prefs.layout !== 'scrolled') {
-          const absX = Math.abs(payload.deltaX || 0);
-          const absY = Math.abs(payload.deltaY || 0);
-          if (Math.max(absX, absY) >= 8) {
-            const isVert = state.book?.metadata?.writingMode === 'vertical-rl';
-            const forward = absY >= absX ? (payload.deltaY || 0) > 0 : (isVert ? (payload.deltaX || 0) < 0 : (payload.deltaX || 0) > 0);
-            if (forward) next(); else prev();
-          }
-        }
+        _touchActivity();
+        ui.handleWheelNav?.(payload);
       }, bookSigOpt);
       renderer.on('blank-click', () => {
-        if (typeof persistence.recordUserActivity === 'function') persistence.recordUserActivity();
-        else persistence.ensureReadingTimer?.();
-        if (typeof ui.hasAnyPanelOpen === 'function' && ui.hasAnyPanelOpen()) {
-          ui.closeAllPanels?.();
-        }
+        _touchActivity();
+        if (ui.hasAnyPanelOpen?.()) ui.closeAllPanels?.();
       }, bookSigOpt);
-      renderer.on('selected', () => {
-        if (typeof persistence.recordUserActivity === 'function') persistence.recordUserActivity();
-        else persistence.ensureReadingTimer?.();
-      }, bookSigOpt);
-      renderer.on('scroll-activity', () => {
-        if (typeof persistence.recordUserActivity === 'function') persistence.recordUserActivity();
-        else persistence.ensureReadingTimer?.();
-      }, bookSigOpt);
+      renderer.on('selected', _touchActivity, bookSigOpt);
+      renderer.on('scroll-activity', _touchActivity, bookSigOpt);
       renderer.on('external-link-click', ({ href } = {}) => {
         if (typeof href !== 'string') return;
         const trimmed = href.trim();
@@ -552,7 +525,7 @@
         throw openErr;
       } finally {
         if (!openAborted && !openFailed && isMounted && !openSignal?.aborted) {
-          _setPhase('ready', 'open-settled');
+          state.phase = 'ready';
           const settledLoc = typeof renderer.getCurrentLocation === 'function'
             ? renderer.getCurrentLocation()
             : null;
@@ -577,9 +550,9 @@
             persistence.onRelocated({ ...settledLoc, turnType: 'init' });
           }
         } else if (openFailed) {
-          _setPhase('error', 'open-failed');
+          state.phase = 'error';
         } else if (openAborted) {
-          _setPhase('idle', 'open-aborted');
+          state.phase = 'idle';
         }
         state.isRestoringPosition = false;
       }
@@ -662,18 +635,7 @@
       let preflightRenderer = null;
       let preflightMountPromise = Promise.resolve();
       if (!hasActiveBook && typeof EpubRenderer !== 'undefined' && typeof EpubRenderer.create === 'function') {
-        const container = typeof ui.getViewerContainer === 'function'
-          ? ui.getViewerContainer()
-          : (typeof document !== 'undefined' ? document.getElementById('epub-viewer') : null);
-        preflightRenderer = EpubRenderer.create(container);
-        preflightMountPromise = typeof preflightRenderer.mount === 'function'
-          ? preflightRenderer.mount()
-          : Promise.resolve();
-        if (typeof preflightMountPromise?.catch === 'function') {
-          preflightMountPromise.catch((err) => {
-            console.warn('[Runtime] preflight renderer mount failed:', err);
-          });
-        }
+        ({ renderer: preflightRenderer, mountPromise: preflightMountPromise } = _createAndMountRenderer('preflight renderer mount'));
       }
 
       const prefetchedBundle = options?.prefetchedBundle || null;
@@ -722,12 +684,7 @@
           unitsHydrated = Boolean(nativeBook.hydrateCachedUnits(cachedUnits));
         }
       } catch (preflightErr) {
-        if (preflightRenderer) {
-          try { preflightRenderer.destroy?.(); } catch (destroyErr) { console.warn('[Runtime] destroy preflight renderer failed:', destroyErr); }
-        }
-        if (nativeBook && state.book !== nativeBook) {
-          try { nativeBook.destroy?.(); } catch (destroyErr) { console.warn('[Runtime] destroy preflight book failed:', destroyErr); }
-        }
+        _cleanupPreflight(preflightRenderer, nativeBook);
         throw preflightErr;
       }
 
@@ -753,12 +710,7 @@
           }
         );
       } catch (error) {
-        if (preflightRenderer && state.renderer !== preflightRenderer) {
-          try { preflightRenderer.destroy?.(); } catch (destroyErr) { console.warn('[Runtime] destroy preflight renderer failed:', destroyErr); }
-        }
-        if (nativeBook && state.book !== nativeBook) {
-          try { nativeBook.destroy?.(); } catch (destroyErr) { console.warn('[Runtime] destroy preflight book failed:', destroyErr); }
-        }
+        _cleanupPreflight(preflightRenderer, nativeBook);
         layoutSeq++;
         await _teardownActiveBookForReplacement();
         throw error;
@@ -768,14 +720,10 @@
     function openBook(fileData, bookId, fileName, targetCfi = null, options = null) {
       const openSignal = lifecycleAbort.signal;
       openPendingCount++;
-      const task = openBookQueue.then(() => {
+      return openBookQueue.enqueue(() => {
         _assertOpenActive(openSignal);
         return _openBook(fileData, bookId, fileName, targetCfi, openSignal, options);
-      });
-      openBookQueue = task.catch((e) => {
-        console.warn('[Runtime] previous open task failed:', e);
-      });
-      return task.finally(() => {
+      }).finally(() => {
         openPendingCount = Math.max(0, openPendingCount - 1);
       });
     }
@@ -897,20 +845,21 @@
       return run;
     }
 
+    function _finishHistoryJump(origin, dispRes) {
+      if (dispRes !== false && origin) {
+        const dest = _captureHistoryPoint();
+        if (dest && _isSignificantMove(origin, dest)) _pushHistoryOrigin(origin);
+      }
+      return dispRes;
+    }
+
     function navigateTo(target, options = {}) {
       if (!target) return Promise.resolve(false);
       const shouldRecord = options?.recordHistory !== false;
       return _runSerializedNav('display', { coalesce: true }, async () => {
         const origin = shouldRecord && state.isBookLoaded ? _captureHistoryPoint() : null;
         const resolved = resolveTargetToNative(state.book, target);
-        const res = await state.renderer.display(resolved || target);
-        if (res !== false && origin) {
-          const dest = _captureHistoryPoint();
-          if (dest && _isSignificantMove(origin, dest)) {
-            _pushHistoryOrigin(origin);
-          }
-        }
-        return res;
+        return _finishHistoryJump(origin, await state.renderer.display(resolved || target));
       });
     }
 
@@ -956,13 +905,7 @@
             : (typeof EpubAnchor !== 'undefined' ? EpubAnchor.encodePoint(res?.s || 0, res?.o || 0) : `p:${res?.s || 0}:${res?.o || 0}`);
           dispRes = await state.renderer.display(anchor);
         }
-        if (dispRes !== false && origin) {
-          const dest = _captureHistoryPoint();
-          if (dest && _isSignificantMove(origin, dest)) {
-            _pushHistoryOrigin(origin);
-          }
-        }
-        return dispRes;
+        return _finishHistoryJump(origin, dispRes);
       });
     }
 
@@ -1025,9 +968,9 @@
 
     // ── Layout Switch (in-place) ──────────────────────────────────────────────
 
-    function _saveLayoutPreferenceSafely(layout) {
-      EpubStorage.savePreferences({ layout }).catch((e) => {
-        console.warn('[Runtime] save layout preference failed:', e);
+    function _savePrefSafely(patch, label) {
+      EpubStorage.savePreferences(patch).catch((e) => {
+        console.warn(`[Runtime] save ${label} preference failed:`, e);
       });
     }
 
@@ -1039,7 +982,7 @@
       if (!activeBook || !activeRenderer || !state.isBookLoaded) {
         state.prefs.layout = layout;
         ui.syncPrefsToControls();
-        if (!skipSave) _saveLayoutPreferenceSafely(layout);
+        if (!skipSave) _savePrefSafely({ layout }, 'layout');
         return false;
       }
 
@@ -1052,7 +995,7 @@
       const navId = ++navigationSeq;
       state.navLock = true;
       state.isRestoringPosition = true;
-      _setPhase('switching-layout', 'layout-start');
+      state.phase = 'switching-layout';
       state.prefs.layout = layout;
       ui.syncPrefsToControls();
 
@@ -1070,7 +1013,7 @@
             return false;
           }
           appliedLayout = layout;
-          if (!skipSave) _saveLayoutPreferenceSafely(layout);
+          if (!skipSave) _savePrefSafely({ layout }, 'layout');
           succeeded = true;
           return true;
         } catch (e) {
@@ -1089,7 +1032,7 @@
         } finally {
           if (layoutId === layoutSeq && state.book === activeBook && state.renderer === activeRenderer) {
             state.isRestoringPosition = false;
-            _setPhase('ready', 'layout-settled');
+            state.phase = 'ready';
             if (!succeeded) ui.syncPrefsToControls();
           }
           if (navId === navigationSeq) {
@@ -1108,16 +1051,23 @@
     function setSpread(rawSpread, options = {}) {
       const spread = rawSpread === 'none' ? 'none' : 'auto';
       state.prefs.spread = spread;
-      if (!options?.skipSave) {
-        EpubStorage.savePreferences({ spread }).catch((e) => {
-          console.warn('[Runtime] save spread preference failed:', e);
-        });
-      }
+      if (!options?.skipSave) _savePrefSafely({ spread }, 'spread');
       if (!state.renderer || !state.isBookLoaded) return Promise.resolve(false);
       return _runSerializedNav('setSpread', { coalesce: true }, () => state.renderer.setSpread(spread));
     }
 
     // ── Lifecycle & Unified Visibility Reconciliation ─────────────────────────
+
+    function _fetchMetaAndPrefs(bookId, checkBook = true) {
+      return Promise.all([
+        checkBook && typeof EpubStorage?.getBookMeta === 'function'
+          ? EpubStorage.getBookMeta(bookId).catch(() => undefined)
+          : Promise.resolve(undefined),
+        typeof EpubStorage?.getPreferences === 'function'
+          ? EpubStorage.getPreferences().catch(() => null)
+          : Promise.resolve(null)
+      ]);
+    }
 
     async function _runReconcileOnVisible() {
       if (!isMounted) return;
@@ -1125,14 +1075,7 @@
       const bookEpoch = state.bookEpoch || '';
       const checkBook = Boolean(bookId && state.isBookLoaded);
       try {
-        const [freshMeta, freshPrefs] = await Promise.all([
-          checkBook && typeof EpubStorage?.getBookMeta === 'function'
-            ? EpubStorage.getBookMeta(bookId).catch(() => undefined)
-            : Promise.resolve(undefined),
-          typeof EpubStorage?.getPreferences === 'function'
-            ? EpubStorage.getPreferences().catch(() => null)
-            : Promise.resolve(null)
-        ]);
+        const [freshMeta, freshPrefs] = await _fetchMetaAndPrefs(bookId, checkBook);
         if (!isMounted) return;
 
         // 1. 删书 / epoch 校验（已删即中止并提示，不继续同步位置或恢复计时）
@@ -1199,14 +1142,7 @@
       const bookId = state.currentBookId;
       if (!bookId || !state.isBookLoaded) return false;
       try {
-        const [freshMeta, freshPrefs] = await Promise.all([
-          typeof EpubStorage?.getBookMeta === 'function'
-            ? EpubStorage.getBookMeta(bookId).catch(() => undefined)
-            : Promise.resolve(undefined),
-          typeof EpubStorage?.getPreferences === 'function'
-            ? EpubStorage.getPreferences().catch(() => null)
-            : Promise.resolve(null)
-        ]);
+        const [freshMeta, freshPrefs] = await _fetchMetaAndPrefs(bookId, true);
         if (!isMounted || bookId !== state.currentBookId || !state.isBookLoaded) return false;
         if (freshPrefs && typeof ui.applyExternalPreferences === 'function') {
           ui.applyExternalPreferences(freshPrefs);

@@ -1578,4 +1578,72 @@ test.describe('ReaderPersistence', () => {
       global.clearInterval = origClearInterval;
     }
   });
+
+  test.it('forceSyncPosition 强制同步语义：取消挂起 posTimer、允许旧时间戳回退、同锚点覆写 observedAt/百分比并钳位非法时间戳', () => {
+    const { document, state, persistence } = createHarness();
+    global.document = document;
+    const cleared = [];
+    let nextTimer = 500;
+    global.setTimeout = () => ++nextTimer;
+    global.clearTimeout = (id) => { if (id) cleared.push(id); };
+
+    // 1. 即使处于 restoring/resizing/非稳定态且远端时间戳更旧，也强制同步并取消 posTimer 防反杀
+    state.isRestoringPosition = true;
+    state.isResizing = true;
+    state.phase = 'loading';
+    state.currentStableAnchor = 'p:2:300';
+    state.currentStableObservedAt = 9000;
+    state.lastPercent = 50;
+    persistence.schedulePositionSave(state.currentBookId, 'p:2:400', 55, 9500);
+    assert.equal(persistence.hasPendingPositionTimer(), true);
+
+    // 未加载书籍时返回 null 且不改状态
+    assert.equal(persistence.forceSyncPosition({ pos: { anchor: 'p:0:10', percentage: 1, observedAt: 100 } }), null);
+
+    // 就绪态强制回退到更旧时间戳，即使 restoring/resizing 也生效
+    state.phase = 'ready';
+    const target = persistence.forceSyncPosition({
+      pos: { anchor: 'p:1:50', percentage: 12.5, observedAt: 2000 }
+    });
+    assert.equal(target, 'p:1:50', '不同锚点应返回目标锚点供强制跳转');
+    assert.equal(persistence.hasPendingPositionTimer(), false, 'forceSyncPosition 必须取消挂起的 posTimer');
+    assert.ok(cleared.length >= 1);
+    assert.equal(state.currentStableAnchor, 'p:1:50');
+    assert.equal(state.currentStableObservedAt, 2000, '允许回退至更旧 observedAt');
+    assert.equal(state.lastPercent, 12.5);
+    assert.ok(Math.abs(state.lastProgress - 0.125) < 1e-6);
+
+    // 2. 同锚点场景：返回 null 免重绘，但必须覆写 observedAt、百分比并清 posTimer
+    persistence.schedulePositionSave(state.currentBookId, 'p:1:99', 20, 9999);
+    const sameRes = persistence.forceSyncPosition({
+      pos: { anchor: 'p:1:50', percentage: 18, observedAt: -42 }
+    });
+    assert.equal(sameRes, null, '同锚点应返回 null 免重绘');
+    assert.equal(persistence.hasPendingPositionTimer(), false, '同锚点也必须清掉 posTimer');
+    assert.equal(state.currentStableObservedAt, 0, '非法/负 observedAt 应钳位为 0');
+    assert.equal(state.lastPercent, 18, '同锚点仍应更新 lastPercent');
+    assert.ok(Math.abs(state.lastProgress - 0.18) < 1e-6);
+
+    // 3. 空锚点仍须取消 posTimer 且返回 null，仅更新有效 percentage
+    persistence.schedulePositionSave(state.currentBookId, 'p:1:120', 22, 9999);
+    const emptyRes = persistence.forceSyncPosition({ pos: { anchor: '', percentage: 30, observedAt: 500 } });
+    assert.equal(emptyRes, null);
+    assert.equal(persistence.hasPendingPositionTimer(), false, '空锚点也必须清掉 posTimer');
+    assert.equal(state.currentStableAnchor, 'p:1:50', '空锚点不覆盖现有稳定锚点');
+    assert.equal(state.lastPercent, 30);
+
+    // 4. 对照验证：acceptRemotePosition 在同锚点或拒绝远端时不得清除 posTimer 或修改状态
+    state.isRestoringPosition = false;
+    state.isResizing = false;
+    state.currentStableObservedAt = 5000;
+    persistence.schedulePositionSave(state.currentBookId, 'p:1:200', 35, 6000);
+    assert.equal(
+      persistence.acceptRemotePosition({ pos: { anchor: 'p:1:50', percentage: 40, observedAt: 8000 } }),
+      null,
+      'acceptRemotePosition 同锚点返回 null'
+    );
+    assert.equal(persistence.hasPendingPositionTimer(), true, 'acceptRemotePosition 拒绝/同锚点不得清 posTimer');
+    assert.equal(state.currentStableObservedAt, 5000, 'acceptRemotePosition 同锚点不得修改 observedAt');
+    persistence.clearTimers();
+  });
 });

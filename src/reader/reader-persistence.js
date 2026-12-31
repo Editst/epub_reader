@@ -105,17 +105,21 @@
       return 0;
     }
 
-    function _isPositionChanged(newAnchor, oldAnchor) {
-      if (!newAnchor && !oldAnchor) return false;
-      return newAnchor !== oldAnchor;
+    function _clearPosTimer() {
+      clearTimeout(_posTimer);
+      _posTimer = null;
+      _pendingPositionSave = null;
     }
 
-    function _isPercentChanged(newPercent, oldPercent) {
-      return newPercent !== null && newPercent !== undefined && newPercent !== oldPercent;
+    function _clearReadingInterval() {
+      if (_readingTimer) {
+        clearInterval(_readingTimer);
+        _readingTimer = null;
+      }
     }
 
     function schedulePositionSave(bookId, anchor, percent, observedAt, expectedEpoch = state.bookEpoch || undefined) {
-      clearTimeout(_posTimer);
+      _clearPosTimer();
       _pendingPositionSave = { bookId, anchor, percent, observedAt, expectedEpoch };
       _posTimer = setTimeout(() => {
         _posTimer = null;
@@ -140,7 +144,7 @@
       const loc = state.renderer.getCurrentLocation();
       if (!loc || !loc.anchor) return;
       const percent = Number.isFinite(loc.percentage) ? Math.round(loc.percentage * 10) / 10 : state.lastPercent;
-      const changed = _isPositionChanged(loc.anchor, state.currentStableAnchor);
+      const changed = (loc.anchor || '') !== (state.currentStableAnchor || '');
       state.currentStableAnchor = loc.anchor;
       if (changed) {
         state.currentStableObservedAt = Date.now();
@@ -153,9 +157,7 @@
 
     function _extractFlushPositionPayload(onlyIfChanged = false) {
       const hasPendingPositionSave = !!_posTimer;
-      clearTimeout(_posTimer);
-      _posTimer = null;
-      _pendingPositionSave = null;
+      _clearPosTimer();
       if (!hasPendingPositionSave || !state.currentStableAnchor) {
         _refreshStablePositionFromRenderer();
       }
@@ -164,8 +166,8 @@
         onlyIfChanged &&
         !hasPendingPositionSave &&
         !_posDirty &&
-        !_isPositionChanged(state.currentStableAnchor, _lastPersistedAnchor) &&
-        !_isPercentChanged(state.lastPercent, _lastPersistedPercent)
+        (state.currentStableAnchor || '') === (_lastPersistedAnchor || '') &&
+        !(state.lastPercent != null && state.lastPercent !== _lastPersistedPercent)
       ) {
         return null;
       }
@@ -179,15 +181,8 @@
 
     // ── Speed Session ─────────────────────────────────────────────────────────
 
-    function _getSessionActiveSeconds(sessionStart, now = Date.now()) {
-      if (!sessionStart) return 0;
-      if (Number.isFinite(sessionStart.activeSeconds)) {
-        return Math.max(0, sessionStart.activeSeconds);
-      }
-      // 仅兼容缺少 activeSeconds 字段的历史夹具；新会话始终初始化 0，
-      // 避免标签打开却未聚焦时用挂钟时间污染阅读速度。
-      const wallSeconds = (now - sessionStart.timestamp) / 1000;
-      return Math.max(0, Math.min(7200, wallSeconds));
+    function _getSessionActiveSeconds(sessionStart) {
+      return Number.isFinite(sessionStart?.activeSeconds) ? Math.max(0, sessionStart.activeSeconds) : 0;
     }
 
     function _createSessionAnchor(location, progress, now = Date.now()) {
@@ -301,7 +296,7 @@
         return;
       }
 
-      const deltaSeconds = _getSessionActiveSeconds(state.sessionStart, now);
+      const deltaSeconds = _getSessionActiveSeconds(state.sessionStart);
       if (state.prefs?.layout === 'scrolled' && deltaSeconds < SPEED_MIN_SAMPLE_SECONDS && totalUnits <= 1000) {
         // 滚动模式分步滚轮常在 3 秒内触发，继续累进同一时间窗直到满 3s 再按窗口 UPM 结算
         state.sessionStart.carriedUnits = totalUnits;
@@ -431,8 +426,8 @@
           }
           _posDirty = false;
         } else {
-          const anchorChanged = _isPositionChanged(anchor, state.currentStableAnchor);
-          const percentChanged = _isPercentChanged(percent, state.lastPercent);
+          const anchorChanged = (anchor || '') !== (state.currentStableAnchor || '');
+          const percentChanged = percent != null && percent !== state.lastPercent;
 
           if (anchorChanged || percentChanged) {
             state.currentStableAnchor = anchor;
@@ -577,28 +572,18 @@
       _cancelBlurCheck();
       _settleElapsedActiveTime();
       _activeSince = null;
-      if (_readingTimer) {
-        clearInterval(_readingTimer);
-        _readingTimer = null;
-      }
+      _clearReadingInterval();
     }
 
     function clearTimers() {
-      if (_posTimer) {
-        clearTimeout(_posTimer);
-        _posTimer = null;
-      }
-      _pendingPositionSave = null;
+      _clearPosTimer();
       _cancelBlurCheck();
       _activeSince = null;
-      if (_readingTimer) {
-        clearInterval(_readingTimer);
-        _readingTimer = null;
-      }
+      _clearReadingInterval();
     }
 
     function _startTimerInterval() {
-      if (_readingTimer) clearInterval(_readingTimer);
+      _clearReadingInterval();
       _activeSince = Date.now();
       _lastStatsRefreshAt = _activeSince;
       // 10s 低频检查（替代 1Hz 常驻轮询，CPU 唤醒降 10x）；失焦/隐藏仅结算至最后一次真实交互时刻，既不把未知后台挂机算入时长，也不丢失失焦前活跃秒
@@ -762,52 +747,28 @@
         });
 
       state.lastPositionSave = write;
-      state.lastReadingTimeSave = write;
       return write;
     }
 
     // ── Visibility & Pagehide ─────────────────────────────────────────────────
 
-    function acceptRemotePosition(meta) {
-      if (!meta || !state.currentBookId || !state.isBookLoaded || state.isRestoringPosition) return null;
-      const remoteObs = Number(meta.pos?.observedAt ?? meta.pos?.timestamp ?? 0);
-      const pendingObs = Number(_pendingPositionSave?.observedAt || 0);
-      const localObs = Math.max(Number(state.currentStableObservedAt || 0), pendingObs);
-      const remoteAnchor = meta.pos?.anchor || '';
-      if (
-        remoteAnchor &&
-        Number.isFinite(remoteObs) &&
-        remoteObs > localObs &&
-        remoteAnchor !== state.currentStableAnchor &&
-        state.isLayoutStable &&
-        !state.isResizing
-      ) {
-        state.currentStableAnchor = remoteAnchor;
-        state.currentStableObservedAt = remoteObs;
-        _lastPersistedAnchor = remoteAnchor;
-        _posDirty = false;
-        if (Number.isFinite(meta.pos.percentage)) {
-          state.lastPercent = meta.pos.percentage;
-          _lastPersistedPercent = meta.pos.percentage;
-          state.lastProgress = Math.min(1, Math.max(0, meta.pos.percentage / 100));
-        }
-        return remoteAnchor;
-      }
-      return null;
-    }
-
-    function forceSyncPosition(meta) {
+    function _applySyncedPosition(meta, force) {
       if (!meta || !state.currentBookId || !state.isBookLoaded) return null;
-      clearTimeout(_posTimer);
-      _posTimer = null;
-      _pendingPositionSave = null;
       const remoteAnchor = meta.pos?.anchor || '';
       const remoteObs = Number(meta.pos?.observedAt ?? meta.pos?.timestamp ?? 0);
-      const safeObs = Number.isFinite(remoteObs) && remoteObs >= 0 ? remoteObs : 0;
+      if (force) {
+        _clearPosTimer();
+      } else {
+        if (state.isRestoringPosition || !state.isLayoutStable || state.isResizing) return null;
+        const localObs = Math.max(Number(state.currentStableObservedAt || 0), Number(_pendingPositionSave?.observedAt || 0));
+        if (!remoteAnchor || !Number.isFinite(remoteObs) || remoteObs <= localObs || remoteAnchor === state.currentStableAnchor) {
+          return null;
+        }
+      }
       const anchorChanged = Boolean(remoteAnchor && remoteAnchor !== state.currentStableAnchor);
       if (remoteAnchor) {
         state.currentStableAnchor = remoteAnchor;
-        state.currentStableObservedAt = safeObs;
+        state.currentStableObservedAt = force ? (Number.isFinite(remoteObs) && remoteObs >= 0 ? remoteObs : 0) : remoteObs;
         _lastPersistedAnchor = remoteAnchor;
         _posDirty = false;
       }
@@ -838,7 +799,7 @@
 
     function _onVisibilityChange() {
       if (document.hidden) {
-        _stopReadingTimer(true);
+        _stopReadingTimer();
         if (state.currentBookId && state.isBookLoaded) {
           flushSessionBundle(undefined, { syncFallback: false });
         }
@@ -853,22 +814,14 @@
       // 若仍为 true（如点击书页 <iframe id="epub-frame">），延迟一个宏任务复检，
       // 避免把焦点切入子 iframe 误判为窗口失焦。
       if (typeof document.hasFocus === 'function' && !document.hasFocus()) {
-        _stopReadingTimer(true);
+        _stopReadingTimer();
         return;
       }
       _blurCheckTimer = setTimeout(() => {
         _blurCheckTimer = null;
         if (typeof document.hasFocus === 'function' && document.hasFocus()) return;
-        _stopReadingTimer(true);
+        _stopReadingTimer();
       }, 0);
-    }
-
-    function _onWindowFocus() {
-      _cancelBlurCheck();
-      const now = Date.now();
-      _settleElapsedActiveTime(now);
-      _lastActivityAt = now;
-      _ensureReadingTimer();
     }
 
     function _onUserActivity() {
@@ -878,10 +831,15 @@
       _ensureReadingTimer();
     }
 
+    function _onWindowFocus() {
+      _cancelBlurCheck();
+      _onUserActivity();
+    }
+
     // ── Lifecycle ─────────────────────────────────────────────────────────────
 
     function _onPageHide() {
-      _stopReadingTimer(true);
+      _stopReadingTimer();
       if (state.currentBookId && state.isBookLoaded) {
         // 若 visibilitychange(hidden) 刚发起的异步 IDB 刷盘仍在途，沿用同一幂等 flushToken 补写 WAL，
         // 防止进程在 IDB 提交前被杀丢失时长/速度，同时保证 IDB 若成功提交时重放零双计。
@@ -914,18 +872,30 @@
       }
     }
 
+    const _DOC_LISTENERS = [
+      ['visibilitychange', _onVisibilityChange],
+      ['focusin', _onUserActivity],
+      ['pointerdown', _onUserActivity],
+      ['keydown', _onUserActivity]
+    ];
+    const _WIN_LISTENERS = [
+      ['pagehide', _onPageHide],
+      ['blur', _onWindowBlur],
+      ['focus', _onWindowFocus]
+    ];
+
+    function _toggleListeners(add) {
+      const method = add ? 'addEventListener' : 'removeEventListener';
+      for (const [ev, fn] of _DOC_LISTENERS) document[method](ev, fn);
+      if (typeof window !== 'undefined' && typeof window[method] === 'function') {
+        for (const [ev, fn] of _WIN_LISTENERS) window[method](ev, fn);
+      }
+    }
+
     function mount() {
       _isMounted = true;
       _unmounted = false;
-      document.addEventListener('visibilitychange', _onVisibilityChange);
-      document.addEventListener('focusin', _onUserActivity);
-      document.addEventListener('pointerdown', _onUserActivity);
-      document.addEventListener('keydown', _onUserActivity);
-      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-        window.addEventListener('pagehide', _onPageHide);
-        window.addEventListener('blur', _onWindowBlur);
-        window.addEventListener('focus', _onWindowFocus);
-      }
+      _toggleListeners(true);
       if (_timerSyncUnsub) _timerSyncUnsub();
       let _shelfSyncSeq = 0;
       const _refreshStatsFromStorage = (reason) => {
@@ -964,7 +934,7 @@
     function unmount() {
       _bookmarkStateSeq++;
       // 1. 先停表结算未落盘活跃秒数，再触发原子刷盘，确保待写秒数与测速样本不丢失
-      _stopReadingTimer(true);
+      _stopReadingTimer();
       let pendingFlush = null;
       if (state.currentBookId && state.isBookLoaded) {
         pendingFlush = flushSessionBundle();
@@ -981,15 +951,7 @@
         _timerSyncUnsub();
         _timerSyncUnsub = null;
       }
-      document.removeEventListener('visibilitychange', _onVisibilityChange);
-      document.removeEventListener('focusin', _onUserActivity);
-      document.removeEventListener('pointerdown', _onUserActivity);
-      document.removeEventListener('keydown', _onUserActivity);
-      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('pagehide', _onPageHide);
-        window.removeEventListener('blur', _onWindowBlur);
-        window.removeEventListener('focus', _onWindowFocus);
-      }
+      _toggleListeners(false);
       _resetTocCache();
       return pendingFlush;
     }
@@ -1001,8 +963,8 @@
       onRelocated,
       schedulePositionSave,
       flushSessionBundle,
-      acceptRemotePosition,
-      forceSyncPosition,
+      acceptRemotePosition: (meta) => _applySyncedPosition(meta, false),
+      forceSyncPosition: (meta) => _applySyncedPosition(meta, true),
       resumeOnVisible,
       updateReadingStats,
       startReadingTimer,
