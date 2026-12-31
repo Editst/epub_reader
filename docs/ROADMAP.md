@@ -1,6 +1,6 @@
 # EPUB Reader — Roadmap
 
-> 更新：2026-12-28（v3.10.1）
+> 更新：2026-12-31（v3.11.0）
 
 本文件只记录未来方向和仍需评估的工作。已完成版本、修复细节与历史演进统一归档到 `CHANGELOG.md`；架构约束与设计决策统一维护在 `docs/architecture.md`。
 
@@ -30,7 +30,7 @@
 
 ## 活跃技术债与审计待办
 
-当前无未决 P0/P1 技术债（近期已完成第一性原理全链路审计与多波次 TDD 治理：解锁全部 19 个生产 JS 文件 V8 覆盖率映射，落地三段式 `@import` 防死锁、`srcdoc` 严格 CSP 与 CSS 转义解码、`@scope` 单根隔离、`activeBuilds`/`cssRevision` LRU 同步、JPEG EXIF 方向探测、全部 `readonly` 同步断连自愈、`?bookId=` 单事务冷启动、纯同步 `pagehide` WAL 闭环、焦点+可见性单活计时、纯净 `samples[]` 滑窗测速、三层单向 DI 双向红线、`Utils` 统一色板/串行队列、功能模块严格 `reader.html` ID Harness 与空白探测全分支单测）；以下为持续评估的 P2 架构演进项：
+当前无未决 P0/P1 技术债（`v3.11.0` 已完成第一性原理全链路审计、Wave 1–3 多波次 TDD 治理及受控消融精简：解锁全部 19 个生产 JS 文件 V8 覆盖率映射，落地三段式 `@import` 防死锁、`srcdoc` 严格 CSP 与 CSS 转义解码、`@scope` 单根隔离、`activeBuilds`/`cssRevision` LRU 同步、JPEG EXIF 方向探测、切片化 `_lexBalanceCss` 词法器、声明式 `DB_SCHEMA` 与全部 `readonly` 同步断连自愈、`?bookId=` 单事务冷启动、纯同步 `pagehide` WAL 闭环、焦点+可见性单活计时、纯净 `samples[]` 滑窗测速、三层单向 DI 双向红线、`Utils` 统一色板/串行队列/`delegateActivate`/共享主题缓存、`annotations` O(1) 章节查询与 `<dialog>` 分层防穿透、并行 Chrome CDP E2E 回归提速 ~56% 与净减 ~1,179 LOC 生产代码）；以下为持续评估的 P2 架构演进项：
 
 - [ ] **P2 — `annotations.js` / `epub-renderer.js` 内部模块化评估**：在保持零构建与脚本加载数克制的前提下，仅在新增实质需求时再评估进一步拆分内部纯逻辑，避免制造纯文件切分负担。
 - [ ] **P2 — 本地版权大书回归解耦**：逐步将依赖本地版权 `.epub` 的加压检查收敛为 `--real-books` 可选模式，保证干净环境零 `t.skip` 确定性运行。

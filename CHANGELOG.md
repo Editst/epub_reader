@@ -4,6 +4,33 @@
 
 ---
 
+## [3.11.0] - 2026-12-31
+
+### Security & Stability — Wave 1 全链路安全、数据一致性与死锁止血
+- **沙箱安全边界与 CSS/DOM 防御 (`src/engine/epub-sanitizer.js`, `src/engine/epub-book.js`, `src/engine/epub-renderer.js`, `src/reader/annotations.js`)**：
+  - 沙箱 `iframe` `srcdoc` `<head>` 首位注入严格 CSP（`default-src 'none'`，仅放行 `blob:`/`data:` 图片/媒体/字体）；`EpubSanitizer` 补齐 `decodeCssEscapes()` 完整解码十六进制/反斜杠转义以封堵 CSS 逃逸，升级 `sanitizeSubtree` 递归覆盖 `<template>.content` 与 SVG/MathML 命名空间 `localName`，脚注清洗缺失时 fail-closed 降级纯文本。
+  - `EpubBook.getRewrittenCss` 升级为三段式 `@import` 解析管线（并发拉取原文 → 按节点 `basePath` 独立编译 → 同步 DFS + 祖先栈按源序组装），根治并发循环 `@import` 死锁；补齐 EPUB2 字体 MIME pin 白名单、`activeBuilds` 并发构建引用保护与 LRU 驱逐单调 `cssRevision` 驱动 CSS 缓存及渲染器 `authorCssSignature` 自动失效。
+- **存储健壮性与持久化防竞态 (`src/utils/storage.js`, `src/reader/reader-persistence.js`, `src/reader/reader-runtime.js`)**：
+  - 全部 `readonly` 读方法经 `_runReadOnlyTx` 统一实现 `db.transaction()` 同步 `InvalidStateError` 断连单次重连自愈；`importBackupJson(mode: 'merge')` 实时回写内存映射、保护本地 `hasFile=true` 文件名并按 `ts` 去重 + 无 `ts` 最长前后缀幂等合并测速样本。
+  - 修复 `ReaderPersistence.unmount()` 在途异步回调复活定时器与 `pagehide` WAL 遗漏纯 `pos` 抢救；`pagehide` 优先纯同步写不可变 `epub_pf_<flushToken>` WAL 并仅在配额满或失败时降级异步刷盘；`openBook()` 渲染阶段接入 `openSignal` 可即时中止，消除迟到渲染回写与卸载竞态。
+
+### Changed & Refactored — Wave 2 架构收敛与受控消融精简
+- **渲染器 `@scope` 单根隔离、冷启动压平与三层 DI 红线 (`src/engine/epub-renderer.js`, `src/engine/epub-book.js`, `src/reader/reader-*.js`, `src/reader/reader.js`, `test/suites/system/sys_integrity.test.js`)**：
+  - 书内 CSS 全面收敛为 `@layer reader-defaults, epub-author` + `@scope` 单根隔离，消除分页/滚动双轨根选择器；`probeImageDimensions` 支持 JPEG EXIF Orientation 方向交换；滚动向下驱逐改为先重建 `authorSheet` 再按 `anchorRect` 差值补偿。
+  - `?bookId=` 冷启动收敛为 `getBookOpenBundle(bookId, { includeFile: true, onPreferences })` 单事务 5 表读取 + 延迟 `ensureWritingMode(cached)` + 单次 `hydrateCachedUnits`，并向 `Highlights` / `Bookmarks` 直接水合初始数据。
+  - 三层内核与功能模块执行词法剥注释双向单向 DI 红线校验；以 `ui.flushReflowBeforeNav()` 取代跨层 `state.resizePromise`；以“焦点 + 可见性单活计时”（含 `_onWindowBlur` 延迟复检防沙箱 iframe 点击误停）与纯净 `samples[]` 滑动窗口测速替代 `navigator.locks` 与冗余双轨统计；`reconcileOnVisible()` 与 `reconcileAfterBackupReplace()` 单飞收口跨端同步与备份替换。
+- **受控消融精简与热路径提速 (`src/`, 净减 ~1,179 LOC)**：
+  - `EpubSanitizer` 将 `_lexBalanceCss` 升级为切片化单遍词法器，消除逐字符字符串拼接，`processAuthorCss` 微基准 P50 提速 ~45%；`EpubAnchor` 将 `capturePageStart` / `capturePageEnd` 统一收归 `_capturePageEdge` + `_visibleOffsetInTextNode` 双向纯 `O(log N)` 二分；`EpubBook` 统一 `_createLruMap` 并精简 `prefetchChapterLight` 为仅预热 `getSectionRawHtml(s±1)`（移除冗余 `rawCssPrefetchMap`）。
+  - `EpubStorage` 引入声明式 `DB_SCHEMA` 驱动 v7 升级；`Utils` 新增共享 `HIGHLIGHT_PALETTE` / `normalizeHighlightColor`、`createSerialQueue`、`delegateActivate` 与 `applyCachedUiTheme` / `syncUiThemeCache`；`ReaderUi` / `ReaderRuntime` / `ReaderPersistence` / `Home` / `Popup` 及功能模块系统消融重复样板代码。
+
+### Fixed & Improved — Wave 3 功能交互、无闪主题与 a11y 闭环
+- **双向零闪主题、书架缓存与功能细节 (`src/home/*`, `src/popup/*`, `src/styles/themes.css`, `src/reader/reader.css`, `src/reader/*.js`)**：
+  - 统一 `Utils.applyCachedUiTheme` / `syncUiThemeCache` 与 `themes.css` 预加载样式，彻底消除 Home / Popup 浅深色切换与首屏闪烁；修复书架封面 Blob 泄漏与标注缓存同步问题；Home/Popup 卡片列表统一接入 `Utils.delegateActivate` 键盘 `Enter`/`Space` 激活与可读性无障碍细节。
+  - `Annotations` 接入 O(1) `renderer.getCurrentChapterInfo()` 无回流查询并移除原生 `<dialog>` 上重复的 `Escape` 监听，修复按 `Escape` 关闭脚注弹窗时穿透关闭底层侧栏的缺陷；精调高亮/书签/搜索/图片灯箱边缘交互与并发入队一致性。
+
+### Testing & Benchmarks — 覆盖率全解锁与并行 Chrome CDP E2E
+- **覆盖率与 E2E 并行回归 (`test/`)**：解锁全部 19 个生产 JS 文件 V8 覆盖率统计；补齐 Chrome CDP E2E 3 大高危盲区（`advanced_interactions.js` 覆盖跨元素/`<ruby>` 划词 + W3C Quote 自愈、双标签并发高亮与 `observedAt`/reflow 竞争、竖排 `vertical-rl` 布局划词与重开）及 `<dialog>` + 底层侧栏 `Escape` 分层防穿透实测；清除盲等延迟并并行化 E2E Runner（整体运行提速 ~56%）。
+
 ## [3.10.1] - 2026-12-28
 
 ### Fixed

@@ -1,8 +1,8 @@
 # EPUB Reader — 模块与架构参考
 
-版本：v3.10.1
+版本：v3.11.0
 
-更新：2026-12-28
+更新：2026-12-31
 
 本文档包含项目系统架构、核心数据模型、模块接口契约与关键调度约束。
 
@@ -227,7 +227,7 @@ interface FileRecord {
 
 ### 3.1 EpubStorage (`src/utils/storage.js`)
 
-所有持久化操作的统一门面单例。全量写事务均通过 `_runReadWriteTx` 包装确保异常 `tx.abort()` 回滚并原样透传 `QuotaExceededError` / `DataCloneError`；全部 `readonly` 读方法统一通过 `_runReadOnlyTx` 实现 `db.transaction()` 同步 `InvalidStateError` 断连单次重连自愈（不吞回调内部业务异常）；`importBookFile` 通过 `Blob.slice()` 校验 ZIP EOCD 与 Central Directory 内 `META-INF/container.xml` 存在性；`importBackupJson(mode:'merge')` 实时回写内存映射、保护本地 `hasFile=true` 书名并对测速样本执行“有 `ts` 按 `ts` 去重 + 无 `ts` 最长前后缀重叠”幂等合并；`BroadcastChannel` 失效时自动重建重试。
+所有持久化操作的统一门面单例。数据库结构升级采用声明式 `DB_SCHEMA` 驱动 `onupgradeneeded` 自动补齐对象存储与索引；全量写事务均通过 `_runReadWriteTx` 包装确保异常 `tx.abort()` 回滚并原样透传 `QuotaExceededError` / `DataCloneError`；全部 `readonly` 读方法统一通过 `_runReadOnlyTx` 实现 `db.transaction()` 同步 `InvalidStateError` 断连单次重连自愈（不吞回调内部业务异常）；`importBookFile` 通过 `Blob.slice()` 校验 ZIP EOCD 与 Central Directory 内 `META-INF/container.xml` 存在性；`importBackupJson(mode:'merge')` 实时回写内存映射、保护本地 `hasFile=true` 书名并对测速样本执行“有 `ts` 按 `ts` 去重 + 无 `ts` 最长前后缀重叠”幂等合并；`BroadcastChannel` 失效时自动重建重试。
 
 ```typescript
 interface IEpubStorage {
@@ -290,10 +290,10 @@ interface IEpubStorage {
 
 ### 3.2 零依赖原生引擎 (`src/engine/`)
 
-- **`EpubSanitizer` (`src/engine/epub-sanitizer.js`)**：独立 HTML/CSS/SVG 安全净化模块（仅 `reader.html` 按需显式加载为 `window.EpubSanitizer`），包含 O(N) 线性 `expandSelfClosingNonVoidTags`、`decodeCssEscapes()`（完整解码十六进制转义、反斜杠单字符与换行续行以封堵 CSS 逃逸）、`isRemoteResourceUrl`、`stripRemoteCssResources`、`collectCssRefs(css)`（单遍词法收集 CSS 资源引用并跳过字符串/注释/`@import`）、`balanceCssBraces`、`sanitizeAuthorCss`、单遍 `@scope` 单根编译器 `compileAuthorCss` / `processAuthorCss`（提层 `@namespace`/`@font-face`/`@keyframes`、`hoist: true` 剥离残留 `@import`、将顶层 `html/body/:root` 统一映射至 `:scope` 并将 Kindle `@media amzn-kf8` 归一化为 `all`）与双档位 `sanitizeSubtree(root, 'chapter' | 'footnote')`（支持 `<template>.content` 递归与命名空间 `localName` 检查）。
+- **`EpubSanitizer` (`src/engine/epub-sanitizer.js`)**：独立 HTML/CSS/SVG 安全净化模块（仅 `reader.html` 按需显式加载为 `window.EpubSanitizer`），包含 O(N) 线性 `expandSelfClosingNonVoidTags`、`decodeCssEscapes()`（完整解码十六进制转义、反斜杠单字符与换行续行以封堵 CSS 逃逸）、`isRemoteResourceUrl`、`stripRemoteCssResources`、`collectCssRefs(css)`（单遍词法收集 CSS 资源引用并跳过字符串/注释/`@import`）、基于 `_lexBalanceCss` 切片化词法器的 `balanceCssBraces` / `sanitizeAuthorCss`、单遍 `@scope` 单根编译器 `compileAuthorCss` / `processAuthorCss`（提层 `@namespace`/`@font-face`/`@keyframes`、`hoist: true` 剥离残留 `@import`、将顶层 `html/body/:root` 统一映射至 `:scope` 并将 Kindle `@media amzn-kf8` 归一化为 `all`）与双档位 `sanitizeSubtree(root, 'chapter' | 'footnote')`（支持 `<template>.content` 递归与命名空间 `localName` 检查）。
 - **`EpubZip` (`src/engine/epub-zip.js`)**：`EpubZip.open(blobOrBuf)` → `{ entries, has, readBytes, readText, readBlob, readBlobWithHead, close }`；`Blob.slice` 仅读取 EOCD/CD（`TAIL_MAX_BYTES = 65577` 兼容长注释）与按需条目，单次切片读取 LFH+正文与原生 `DecompressionStream('deflate-raw')` 流式解压（限制单条目输出上限 256 MB 防压缩炸弹），支持 XML `encoding` 字符集嗅探（`GB18030/Big5/Shift_JIS`）、GB18030 文件名、UTF-16LE/BE BOM 与 ZIP64，显式拒绝多盘 ZIP 与加密条目。
-- **`EpubAnchor` (`src/engine/epub-anchor.js`)**：基于渲染后 DOM `TreeWalker(SHOW_TEXT)` 的唯一权威文本索引；编码 `"p:s:o"` / `"r:s:o:e"`；`_resolvePointToOffset` 采用 `O(log N)` `compareDocumentPosition` 二分（精确处理 `pos === 0`、游离节点 `pos & 1` 与无该方法时的线性回退）；`capturePageStart`/`capturePageEnd` 纯 `O(log N)` 文本节点与单字二分（支持 8 步空白探测与长连续空白跨越，无 `caretRangeFromPoint` 猜点）；与 `EpubBook.extractSectionPlainText` 同源跳过规则，支持 W3C `prefix`/`text`/`suffix` 自愈重定位与章内第 `n` 次搜索匹配（含 `\u00a0` 归一化）。
-- **`EpubBook` (`src/engine/epub-book.js`)**：`EpubBook.open(source, { deferWritingModeDetect? })` → EPUB2/3 OPF/NAV/NCX 解析（支持 `ensureWritingMode(cached)` 延迟探测跳过重复首章扫描、`linear="no"` 排除出全书进度权重分母）、5 级封面回退提取、`probeImageDimensions`（含 JPEG TIFF IFD0 tag `0x0112` EXIF Orientation 方向交换）、**三段式 `getRewrittenCss`**（① 无递归并发拉取全部依赖 CSS 原文本；② 各节点按自身 `basePath` 独立改写 `url()` 与编译；③ 同步 DFS + 祖先栈按源序组装，防并发循环 `@import` 死锁并识别 CSS5 `layer()`/`supports()`）、EPUB2 字体 MIME pin 白名单、`activeBuilds: Set<Set<string>>` 多章并发构建引用保护、LRU 驱逐递增单调 `cssRevision` 并精准失效关联 CSS 缓存、`t=0` 字节权重进度估算、`computeReadingUnitsOnly()` / `hydrateCachedUnits()` 持久化字词统计与 16 MB 章节纯文本 LRU（`getSectionPlainText(s)` 逐章流式读取）；`resolveHref` 支持章节相对路径、ZIP 根路径与 OPF 相对路径多级匹配及 URI 编码兼容。
+- **`EpubAnchor` (`src/engine/epub-anchor.js`)**：基于渲染后 DOM `TreeWalker(SHOW_TEXT)` 的唯一权威文本索引；编码 `"p:s:o"` / `"r:s:o:e"`；`_resolvePointToOffset` 采用 `O(log N)` `compareDocumentPosition` 二分（精确处理 `pos === 0`、游离节点 `pos & 1` 与无该方法时的线性回退）；`capturePageStart`/`capturePageEnd` 统一收归 `_capturePageEdge` + `_visibleOffsetInTextNode` 双向纯 `O(log N)` 文本节点与单字二分（支持 8 步空白探测与长连续空白跨越，无 `caretRangeFromPoint` 猜点）；与 `EpubBook.extractSectionPlainText` 同源跳过规则，支持 W3C `prefix`/`text`/`suffix` 自愈重定位与章内第 `n` 次搜索匹配（含 `\u00a0` 归一化）。
+- **`EpubBook` (`src/engine/epub-book.js`)**：`EpubBook.open(source, { deferWritingModeDetect? })` → EPUB2/3 OPF/NAV/NCX 解析（支持 `ensureWritingMode(cached)` 延迟探测跳过重复首章扫描、`linear="no"` 排除出全书进度权重分母）、5 级封面回退提取、`probeImageDimensions`（含 JPEG TIFF IFD0 tag `0x0112` EXIF Orientation 方向交换）、**三段式 `getRewrittenCss`**（① 无递归并发拉取全部依赖 CSS 原文本；② 各节点按自身 `basePath` 独立改写 `url()` 与编译；③ 同步 DFS + 祖先栈按源序组装，防并发循环 `@import` 死锁并识别 CSS5 `layer()`/`supports()`）、EPUB2 字体 MIME pin 白名单、`activeBuilds: Set<Set<string>>` 多章并发构建引用保护、统一 `_createLruMap` 管理资产/章节文本 LRU（驱逐递增单调 `cssRevision` 并精准失效关联 CSS 缓存）、`t=0` 字节权重进度估算、`computeReadingUnitsOnly()` / `hydrateCachedUnits()` 持久化字词统计、分页空闲期 `s±1` `prefetchChapterLight`（仅预热 `getSectionRawHtml(s±1)` 原始章节文本，零图片 Blob URL 分配与无冗余 `rawCssPrefetchMap`）与 16 MB 章节纯文本 LRU（`getSectionPlainText(s)` 逐章流式读取）；`resolveHref` 支持章节相对路径、ZIP 根路径与 OPF 相对路径多级匹配及 URI 编码兼容。
 - **`EpubRenderer` (`src/engine/epub-renderer.js`)**：`EpubRenderer.create(containerEl)` → 按书隔离的 `sandbox="allow-same-origin"` `<iframe>`（`srcdoc` `<head>` 首位注入严格 CSP `default-src 'none'`，仅放行 `blob:`/`data:` 图片/媒体/字体；`destroy()` 彻底卸载且 `_buildChapterSection`/`loadBook` 每处 `await` 后带 `destroyed` 守卫），基于 `@layer reader-defaults, epub-author` + **`@scope` 单根隔离**（分页 `@scope (.epub-chapter)` / 滚动 `@scope (.epub-chapter[data-spine-index="s"])`，`authorCssSignature` 并入 `book.cssRevision` 驱逐自失效；`<body>` inline style 注入 `@layer epub-author` 避免覆写暗色主题；`<html>` 不拷贝 `aria-hidden`；双栏接入 `readingWidth` `460/560/660px` + `64px` 栏距；单栏 `640/760/920px`），过滤 `rel="alternate stylesheet"` 与非屏幕 `media`、渲染前剥离书内 CSS/DOM 远程子资源（仅放行 `<a href>` 点击外跳）、`getCurrentLocation()` 同微任务缓存与 `getCurrentChapterInfo()` O(1) 无回流查询、滚动向下驱逐先重建 `authorSheet` 再按 `anchorRect` 差值补偿（消除折叠外边距跳动）、CSS Multi-Column 分页与 1–3 章滚动滑动窗口就地切换、章节级 `tocFragments` 偏移缓存与 `usedBlobUrls` 精准回收、16 MB 窗口化 Blob URL LRU、6 桶 `CSS.highlights`、分级安全清洗、`destroy()` 对未完成 `mount()` 立即 `AbortError` 解锁与键盘/点击/选区事件桥接。
 
 ### 3.3 Utils (`src/utils/utils.js`)
@@ -344,6 +344,9 @@ Utils.formatRemoveBookConfirm(title?: string): string
 Utils.isEditableTarget(target?: EventTarget | null, activeElement?: Element | null): boolean
 Utils.renderList(container: HTMLElement, items: any[], renderItem: Function, emptyCfg?: object | null): void
 Utils.delegate(container: HTMLElement, eventType: string, selector: string, handler: Function, options?: object): () => void
+Utils.delegateActivate(root: HTMLElement, selector: string, handler: Function, options?: { ignoreSelector?: string; signal?: AbortSignal }): () => void
+Utils.applyCachedUiTheme(cacheKey?: string): 'light' | 'dark' | null
+Utils.syncUiThemeCache(theme: 'light' | 'dark', cacheKey?: string, options?: { apply?: boolean; cacheKey?: string }): 'light' | 'dark' | null
 Utils.normalizePath(path: string): string
 Utils.isTocHrefMatch(itemHref: string, currentHref: string): boolean
 Utils.findTocItem(items: object[], href: string, spine?: object[] | null): object | null
@@ -531,7 +534,7 @@ interface LifecycleContext {
 | **TOC** (`toc.js`) | `init(): void`<br/>`build(tocItems, book): void`<br/>`setActive(href): void`<br/>`open(): void`<br/>`close(): void`<br/>`toggle(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • 递归构建原生 `book.toc`，支持 3 级嵌套<br/>• 目录路径匹配使用 `isTocHrefMatch` 校验边界<br/>• 侧边栏互斥委托 `panelController`<br/>• 目录点击跳转直调注入的 `navigate(target)` |
 | **Search** (`search.js`) | `init(): void`<br/>`setBook(book, renderer): void`<br/>`doSearch(query): Promise<void>`<br/>`togglePanel(): void`<br/>`closePanel(): void`<br/>`reset(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • `_SEARCH_MAX_RESULTS = 1000` 结果上限<br/>• `_SEARCH_TIME_BUDGET_MS = 5ms` 连续帧预算让步（优先 `scheduler.yield()`，回退 `setTimeout(0)`）<br/>• 走 `EpubBook` 纯文本快路径与章内第 `n` 次出现高亮<br/>• 搜索结果跳转直调注入的 `navigate(target)` |
 | **ImageViewer** (`image-viewer.js`) | `init(): void`<br/>`open(src): void`<br/>`close(): void`<br/>`zoom(delta): void`<br/>`resetTransform(): void`<br/>`applyTransform(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • 基于原生 `<dialog>` 展示，CSS 显式覆写 UA 尺寸为 `100vw × 100vh`（透明 `::backdrop`）保证全屏居中<br/>• 缩放范围 `0.2x` ~ `8.0x`，滚轮 `0.15` / 按钮 `0.3`<br/>• 拖拽平移时临时禁用 CSS transition |
-| **Annotations** (`annotations.js`) | `init(): void`<br/>`setBook(book): void`<br/>`tryHandleLinkClick(payload): Promise<boolean> | boolean`<br/>`showFootnote(href, sourceSectionIndex, cancelToken, context): Promise<boolean>`<br/>`isBackLink(link, ctx): boolean`<br/>`isFootnoteLink(link, ctx): boolean`<br/>`close(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • `_FOOTNOTE_SECTION_CACHE_LIMIT = 5` LRU 缓存<br/>• 完整保留 24 条脚注判定启发式<br/>• Method 4 先对 raw HTML 字符串预筛唯一章节再解析<br/>• 弹窗正文经 `<template>` 逐属性严格清洗后落入 `<dialog>` |
+| **Annotations** (`annotations.js`) | `init(): void`<br/>`setBook(book): void`<br/>`tryHandleLinkClick(payload): Promise<boolean> | boolean`<br/>`showFootnote(href, sourceSectionIndex, cancelToken, context): Promise<boolean>`<br/>`isBackLink(link, ctx): boolean`<br/>`isFootnoteLink(link, ctx): boolean`<br/>`close(): void`<br/>`mount(context): void`<br/>`unmount(): void` | • `_FOOTNOTE_SECTION_CACHE_LIMIT = 5` LRU 缓存；当前章路径直读 O(1) `renderer.getCurrentChapterInfo()` 无回流查询<br/>• 完整保留 24 条脚注判定启发式<br/>• Method 4 先对 raw HTML 字符串预筛唯一章节再解析<br/>• 弹窗正文经 `<template>` 逐属性严格清洗后落入 `<dialog>`，交由原生 `cancel` 事件关闭避免重复 `Escape` 监听穿透底层面板 |
 
 ---
 
