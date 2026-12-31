@@ -101,6 +101,25 @@
     }
   }
 
+  function _binarySearchDocOrder(nodes, refNode, allowContained) {
+    let lo = 0;
+    let hi = nodes.length - 1;
+    let ans = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const pos = refNode.compareDocumentPosition(nodes[mid]);
+      if (pos & 1 /* DISCONNECTED */) return -2;
+      const isAtOrAfter = pos === 0 || ((pos & 4 /* FOLLOWING */) !== 0 && (allowContained || (pos & 16 /* CONTAINED_BY */) === 0));
+      if (isAtOrAfter) {
+        ans = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    return ans;
+  }
+
   function _resolvePointToOffset(index, container, offset) {
     if (!index || !index.nodes.length || !container) return null;
     if (container.nodeType === 3) {
@@ -108,41 +127,33 @@
       if (idx >= 0) {
         return index.starts[idx] + Math.max(0, Math.min(container.data.length, offset));
       }
-      // 若落在被过滤节点（如 <rt>、aria-hidden="true"）内部，回退至紧邻其后的有效文本起点；游离节点直接返回 null
+      // 若落在被过滤节点（如 <rt>、aria-hidden="true"）内部，二分回退至紧邻其后的有效文本起点；游离节点返回 null
       if (typeof container.compareDocumentPosition === 'function') {
-        let sawConnected = false;
-        for (let i = 0; i < index.nodes.length; i++) {
-          const rel = container.compareDocumentPosition(index.nodes[i]);
-          if (rel & 1 /* DISCONNECTED */) continue;
-          sawConnected = true;
-          if (rel & 4 /* FOLLOWING */) {
-            return index.starts[i];
-          }
-        }
-        if (!sawConnected && index.nodes.length > 0) return null;
+        const posIdx = _binarySearchDocOrder(index.nodes, container, true);
+        if (posIdx === -2) return null;
+        return posIdx >= 0 ? index.starts[posIdx] : index.totalLength;
       }
       return index.totalLength;
     }
     const targetChild = container.childNodes && container.childNodes[offset];
+    if (targetChild && targetChild.nodeType === 3 && index.nodeToIdx && index.nodeToIdx.has(targetChild)) {
+      return index.starts[index.nodeToIdx.get(targetChild)];
+    }
     const refNode = targetChild || container;
     const allowContained = Boolean(targetChild);
-    let sawConnectedEl = false;
-    for (let i = 0; i < index.nodes.length; i++) {
-      const tn = index.nodes[i];
-      if (targetChild && (targetChild === tn || (typeof targetChild.contains === 'function' && targetChild.contains(tn)))) {
-        return index.starts[i];
-      }
-      if (typeof refNode.compareDocumentPosition === 'function') {
-        const pos = refNode.compareDocumentPosition(tn);
-        if (pos & 1 /* DISCONNECTED */) continue;
-        sawConnectedEl = true;
-        if ((pos & 4 /* FOLLOWING */) && (allowContained || !(pos & 16 /* CONTAINED_BY */))) {
+    if (typeof refNode.compareDocumentPosition === 'function') {
+      const posIdx = _binarySearchDocOrder(index.nodes, refNode, allowContained);
+      if (posIdx === -2) return null;
+      return posIdx >= 0 ? index.starts[posIdx] : index.totalLength;
+    }
+    // 兼容无 compareDocumentPosition 的轻量 MockDomNode 线性回退
+    if (targetChild) {
+      for (let i = 0; i < index.nodes.length; i++) {
+        const tn = index.nodes[i];
+        if (targetChild === tn || (typeof targetChild.contains === 'function' && targetChild.contains(tn))) {
           return index.starts[i];
         }
       }
-    }
-    if (!sawConnectedEl && typeof refNode.compareDocumentPosition === 'function' && index.nodes.length > 0) {
-      return null;
     }
     return index.totalLength;
   }

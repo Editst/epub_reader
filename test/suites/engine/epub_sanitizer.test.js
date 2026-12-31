@@ -170,26 +170,27 @@ test.describe('EpubSanitizer 安全净化与 CSS 编译器', () => {
     assert.ok(onlyRemoteImgSet.includes('background-image: none;'));
   });
 
-  test.it('sanitizeAuthorCss / processAuthorCss / balanceCssBraces 词法配平、双根映射与 KF8 归一化', () => {
+  test.it('compileAuthorCss / processAuthorCss 词法配平、单根折叠与 KF8 归一化', () => {
     const raw = '@charset "UTF-8"; @namespace epub "http://www.idpf.org/2007/ops"; @font-face { font-family: "F"; src: url("f.woff2"); } <![CDATA[ html, body { text-align: center !important; background: url("https://evil.test/x.png"); } ]]>';
-    const cleaned = EpubSanitizer.sanitizeAuthorCss(raw);
+    const cleaned = EpubSanitizer.compileAuthorCss(raw, { hoist: false, mapRootSelectors: false }).body;
     assert.equal(/@charset/i.test(cleaned), false);
     assert.equal(/CDATA/i.test(cleaned), false);
     assert.equal(/!important/i.test(cleaned), false);
     assert.equal(cleaned.includes('evil.test'), false);
     assert.equal(cleaned.trim().endsWith('}'), true);
-    assert.equal(EpubSanitizer.sanitizeAuthorCss(''), '');
+    assert.equal(EpubSanitizer.compileAuthorCss('').body, '');
 
     // 字符串内 !important 与左括号保护、CRLF 续行括号配平
     const cssIn = 'p::before { content: "Note!important { "; } /* keep !important */ body { color: red !important; }';
-    const cssOut = EpubSanitizer.sanitizeAuthorCss(cssIn);
+    const cssOut = EpubSanitizer.compileAuthorCss(cssIn, { hoist: false, mapRootSelectors: false }).body;
     assert.ok(cssOut.includes('"Note!important { "'));
     assert.ok(!/color:\s*red\s*!important/i.test(cssOut));
-    assert.equal(EpubSanitizer.balanceCssBraces('p { color: red; }} /* } */ div { margin: 0;'), 'p { color: red; } /* } */ div { margin: 0;}');
+    const balanced = EpubSanitizer.compileAuthorCss('p { color: red; }} /* } */ div { margin: 0;', { hoist: false, mapRootSelectors: false, keepComments: true, stripImportant: false }).body;
+    assert.equal(balanced, 'p { color: red; } /* } */ div { margin: 0;}');
     const crlfCss = 'a { content: "line1\\\r\nline2 { "; color: blue; }';
-    assert.equal(EpubSanitizer.balanceCssBraces(crlfCss), crlfCss);
+    assert.equal(EpubSanitizer.compileAuthorCss(crlfCss, { hoist: false, mapRootSelectors: false, keepComments: true, stripImportant: false }).body, crlfCss);
 
-    // 提层与双根折叠
+    // 提层与单根折叠
     const processed = EpubSanitizer.processAuthorCss(raw, { rootSelector: ':scope' });
     assert.equal(processed.namespaces.length, 1);
     assert.equal(processed.fontFaces.length, 1);
@@ -209,10 +210,86 @@ test.describe('EpubSanitizer 安全净化与 CSS 编译器', () => {
     // Kindle KF8 @media 归一化
     const kf8 = EpubSanitizer.processAuthorCss(
       '@media amzn-kf8 { img.ornament { width: 2em; } } @media not amzn-kf8 { img.ornament { width: 100%; } } @media amzn-mobi { img.ornament { width: 90%; } }',
-      { rootSelector: '.epub-chapter' }
+      { rootSelector: ':scope' }
     );
     assert.ok(kf8.body.includes('@media all { img.ornament { width: 2em; } }'));
     assert.ok(kf8.body.includes('@media not all { img.ornament { width: 100%; } }'));
     assert.ok(kf8.body.includes('@media amzn-mobi {'));
+  });
+
+  test.it('T1: collectCssRefs skips comments/strings, excludes @import url() from assetUrls, and preserves CSS strings containing /* or @import', () => {
+    assert.equal(typeof EpubSanitizer.collectCssRefs, 'function', 'EpubSanitizer.collectCssRefs 必须导出');
+    const css = [
+      '/* @import "in-comment.css"; background: url("in-comment.png"); */',
+      '@import url("sub/imported.css") layer(base) screen;',
+      '@import "grid.css" supports(display: grid) (min-width: 1px);',
+      '@import \'anon.css\' layer;',
+      'p::before { content: "/* @import \'fake.css\' */ url(\'fake.png\')"; }',
+      'body { background: url("../img/bg.png"); }',
+      '@font-face { font-family: "F"; src: url("fonts/a.woff2") format("woff2"); }'
+    ].join('\n');
+
+    const refs = EpubSanitizer.collectCssRefs(css);
+    assert.equal(refs.imports.length, 3);
+    assert.equal(refs.imports[0].rawTarget, 'sub/imported.css');
+    assert.equal(refs.imports[0].cond.trim(), 'layer(base) screen');
+    assert.equal(refs.imports[1].rawTarget, 'grid.css');
+    assert.equal(refs.imports[1].cond.trim(), 'supports(display: grid) (min-width: 1px)');
+    assert.equal(refs.imports[2].rawTarget, 'anon.css');
+    assert.equal(refs.imports[2].cond.trim(), 'layer');
+
+    assert.equal(refs.assetUrls.has('sub/imported.css'), false, '@import url(...) 不得误计入 assetUrls');
+    assert.equal(refs.assetUrls.has('in-comment.png'), false, '注释内 url() 不得提取');
+    assert.equal(refs.assetUrls.has('fake.png'), false, '字符串内 url() 不得提取');
+    assert.equal(refs.assetUrls.has('../img/bg.png'), true);
+    assert.equal(refs.assetUrls.has('fonts/a.woff2'), true);
+
+    const compiled = EpubSanitizer.compileAuthorCss('p::before { content: "/* @import \'x\' */"; }');
+    assert.ok(compiled.body.includes('"/* @import \'x\' */"'), '字符串内 /* 与 @import 必须保留');
+  });
+
+  test.it('T3: CSS backslash escape bypass (\\68 , \\h\\t\\t\\p\\s, line-continuation) is stripped and hoist mode drops leftover @import', () => {
+    assert.equal(typeof EpubSanitizer.decodeCssEscapes, 'function', 'EpubSanitizer.decodeCssEscapes 必须导出');
+    assert.equal(EpubSanitizer.decodeCssEscapes('\\68 ttps://evil.test/a.png'), 'https://evil.test/a.png');
+    assert.equal(EpubSanitizer.decodeCssEscapes('\\h\\t\\t\\p\\s://evil.test/b.png'), 'https://evil.test/b.png');
+    assert.equal(EpubSanitizer.decodeCssEscapes('ht\\\ntps://evil.test/c.png'), 'https://evil.test/c.png');
+    assert.equal(EpubSanitizer.decodeCssEscapes('ht\\\r\ntps://evil.test/c2.png'), 'https://evil.test/c2.png');
+    assert.equal(EpubSanitizer.decodeCssEscapes('\\2f\\2f evil.test/d.png'), '//evil.test/d.png');
+
+    const bypassCss = [
+      '@import "\\68 ttps://evil.test/imp1.css";',
+      '@import "\\h\\t\\t\\p\\s://evil.test/imp2.css";',
+      '@font-face { font-family: "Evil"; src: url("\\68 ttps://evil.test/f.woff2"); }',
+      'a { background: url("\\68 ttps://evil.test/hex.png"); }',
+      'b { background: url("\\h\\t\\t\\p\\s://evil.test/lit.png"); }',
+      'c { background: url("ht\\\ntps://evil.test/cont.png"); }',
+      'd { background: url(\\68 ttps://evil.test/unquoted.png); }',
+      'e { background-image: image-set("\\68 ttps://evil.test/is.png" 1x); }'
+    ].join('\n');
+
+    const stripped = EpubSanitizer.stripRemoteCssResources(bypassCss);
+    assert.equal(stripped.includes('evil.test'), false, `stripRemoteCssResources 必须彻底剥离全部转义绕过，实际:\n${stripped}`);
+
+    const compiled = EpubSanitizer.compileAuthorCss('@import "leftover.css";\n@import url("data:text/css,body{}");\np { color: green; }', { hoist: true });
+    assert.equal(compiled.body.includes('@import'), false, 'hoist: true 模式必须丢弃全部残留 @import');
+    assert.ok(compiled.body.includes('color: green'));
+
+    // hoist: false (stripRemoteCssResources) 仍须保留本地 @import
+    const keptLocal = EpubSanitizer.stripRemoteCssResources('@import "local-keep.css" screen;\np { color: blue; }');
+    assert.ok(keptLocal.includes('@import "local-keep.css" screen;'), 'hoist: false 仍应保留本地 @import');
+  });
+
+  test.it('T13: compileAuthorCss emits single :scope root without dual paginatedBody/scopedBody output and preserves stripRemoteCssResources', () => {
+    const out = EpubSanitizer.compileAuthorCss(
+      '@namespace epub "http://www.idpf.org/2007/ops";\nhtml.calibre > body.main p { color: red !important; }\n:root { --x: 1; }'
+    );
+    assert.equal(out.namespaces.length, 1);
+    assert.ok(out.body.includes(':scope.calibre.main p {'), `默认应输出单 :scope 根，实际: ${out.body}`);
+    assert.ok(out.body.includes(':scope { --x: 1; }'));
+    assert.equal(out.paginatedBody, undefined, '不应再输出双份 paginatedBody');
+    assert.equal(out.scopedBody, undefined, '不应再输出双份 scopedBody');
+    assert.equal(typeof EpubSanitizer.stripRemoteCssResources, 'function', 'RTE-1: 严禁删除 EpubSanitizer.stripRemoteCssResources');
+    assert.equal(EpubSanitizer.sanitizeAuthorCss, undefined, '0 引用的 sanitizeAuthorCss 应已清理');
+    assert.equal(EpubSanitizer.balanceCssBraces, undefined, '0 引用的 balanceCssBraces 应已清理');
   });
 });

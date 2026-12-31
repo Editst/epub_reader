@@ -194,7 +194,26 @@ function createFakeBook(chapters, opts = {}) {
     metadata: { layout: opts.layout || 'reflowable', direction: opts.direction || 'ltr', writingMode: opts.writingMode },
     async getSectionRawHtml(i) { return chapters[i].html; },
     async getRewrittenCss(p) { return opts.cssByPath?.[p] || ''; },
-    async rewriteCssText(css) { return css; },
+    async getRewrittenCssResult(p) {
+      const raw = opts.cssByPath?.[p] || '';
+      if (!raw) return { css: '', assetUrls: new Set(), compiled: true, namespaces: [], fontFaces: [], keyframes: [], body: '' };
+      if (typeof global.EpubSanitizer !== 'undefined' && typeof global.EpubSanitizer.compileAuthorCss === 'function') {
+        const compiled = global.EpubSanitizer.compileAuthorCss(raw, { rootSelector: ':scope' });
+        return {
+          css: [...compiled.namespaces, ...compiled.fontFaces, ...compiled.keyframes, compiled.body].filter(Boolean).join('\n'),
+          assetUrls: new Set(),
+          compiled: true,
+          ...compiled
+        };
+      }
+      return { css: raw, assetUrls: new Set() };
+    },
+    async rewriteCssText(css, _base, _seen, _urls, rwOpts) {
+      if (rwOpts?.compile && typeof global.EpubSanitizer !== 'undefined' && typeof global.EpubSanitizer.compileAuthorCss === 'function') {
+        return global.EpubSanitizer.compileAuthorCss(css, { rootSelector: ':scope' });
+      }
+      return css;
+    },
     async getAssetBlobUrl(p) { return `blob:mock/${p}`; },
     resolveHref(_base, href) {
       const [base, frag = ''] = String(href || '').split('#');

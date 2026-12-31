@@ -68,9 +68,11 @@
       }
     }
 
-    // JPEG: FF D8 -> 扫描段头命中 SOF0..SOF15 (排除 C4/C8/CC)
+    // JPEG: FF D8 -> 扫描段头，解析 APP1/Exif TIFF IFD0 (0x0112) 并命中 SOF0..SOF15 (排除 C4/C8/CC)
     if (u8[0] === 0xFF && u8[1] === 0xD8 && (!mime || /jpeg|jpg/i.test(mime))) {
       let p = 2;
+      let orientation = 1;
+      let exifUncertain = false;
       const maxScan = Math.min(len, 65536);
       while (p + 4 < maxScan) {
         while (p < maxScan && u8[p] !== 0xFF) p++;
@@ -81,12 +83,45 @@
         if (marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue; // standalone
         if (p + 2 > maxScan) break;
         const segLen = (u8[p] << 8) | u8[p + 1];
-        if (segLen < 2 || p + segLen > maxScan) break;
+        if (segLen < 2) break;
+        if (marker === 0xE1 && p + 16 <= maxScan &&
+            u8[p + 2] === 0x45 && u8[p + 3] === 0x78 && u8[p + 4] === 0x69 &&
+            u8[p + 5] === 0x66 && u8[p + 6] === 0x00 && u8[p + 7] === 0x00) {
+          const tiffStart = p + 8;
+          const segEnd = Math.min(p + segLen, maxScan);
+          const isLe = u8[tiffStart] === 0x49 && u8[tiffStart + 1] === 0x49;
+          const isBe = u8[tiffStart] === 0x4D && u8[tiffStart + 1] === 0x4D;
+          if (!isLe && !isBe) {
+            exifUncertain = true;
+          } else {
+            const u16 = (o) => (isLe ? (u8[o] | (u8[o + 1] << 8)) : ((u8[o] << 8) | u8[o + 1]));
+            const u32 = (o) => (isLe
+              ? ((u8[o] | (u8[o + 1] << 8) | (u8[o + 2] << 16) | (u8[o + 3] << 24)) >>> 0)
+              : (((u8[o] << 24) | (u8[o + 1] << 16) | (u8[o + 2] << 8) | u8[o + 3]) >>> 0));
+            const ifd = tiffStart + u32(tiffStart + 4);
+            if (u16(tiffStart + 2) !== 0x002A || ifd + 2 > segEnd) {
+              exifUncertain = true;
+            } else {
+              const count = u16(ifd);
+              for (let k = 0; k < count; k++) {
+                const entry = ifd + 2 + k * 12;
+                if (entry + 12 > segEnd) { exifUncertain = true; break; }
+                if (u16(entry) === 0x0112) {
+                  if (u16(entry + 2) === 3 && u32(entry + 4) === 1) orientation = u16(entry + 8);
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (p + segLen > maxScan) break;
         if (marker >= 0xC0 && marker <= 0xCF && marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC) {
           if (p + 7 <= maxScan) {
+            if (exifUncertain) return null;
             const h = (u8[p + 3] << 8) | u8[p + 4];
             const w = (u8[p + 5] << 8) | u8[p + 6];
-            return w > 0 && h > 0 ? { width: w, height: h } : null;
+            if (w <= 0 || h <= 0) return null;
+            return (orientation >= 5 && orientation <= 8) ? { width: h, height: w } : { width: w, height: h };
           }
           break;
         }
@@ -342,7 +377,8 @@
     extractSectionPlainText,
     probeImageDimensions,
 
-    async open(source, cachedMeta = null) {
+    async open(source, options = null) {
+      const cachedMeta = options;
       const zip = await EpubZip.open(source);
       const containerXml = await zip.readText('META-INF/container.xml');
       if (!containerXml) {
@@ -585,14 +621,17 @@
       const sectionTextCache = new Map();
       let sectionTextBytes = 0;
       const rawCssPrefetchMap = new Map();
+      const pendingRawCssMap = new Map();
       const blobUrls = new Map();
       const blobUrlMeta = new Map();
       const urlToMeta = new Map();
       let blobAccessSeq = 0;
       const pendingBlobUrls = new Map();
       const PINNED_ASSET_RE = /\.(?:css|woff2?|ttf|otf|eot)$/i;
+      const FONT_MIME_RE = /^(?:font\/|application\/(?:x-font-|font-|vnd\.ms-opentype))/i;
       const rewrittenCssCache = new Map();
       const pendingCssMap = new Map();
+      let cssRevision = 0;
       let unitsResult = null;
       let unitsPromise = null;
       let destroyed = false;
@@ -756,7 +795,7 @@
             width,
             height,
             bytes: Number.isFinite(blob.size) ? blob.size : 0,
-            pinned: shouldPin || PINNED_ASSET_RE.test(norm) || /^font\//i.test(mime) || mime === 'text/css',
+            pinned: shouldPin || PINNED_ASSET_RE.test(norm) || FONT_MIME_RE.test(mime) || mime === 'text/css',
             lastUsed: ++blobAccessSeq
           };
           blobUrls.set(norm, url);
@@ -776,159 +815,366 @@
         return info ? info.url : '';
       }
 
-      function _wrapImportConditions(condRaw, importedCss) {
-        const cond = String(condRaw || '').trim().replace(/\bamzn-kf8\b/gi, 'all');
-        if (!cond || !importedCss) return importedCss;
-        const supMatch = /^supports\(\s*([\s\S]+?)\s*\)(?:\s+([\s\S]+))?$/i.exec(cond);
-        if (supMatch) {
-          const supExpr = supMatch[1].trim();
-          const restMedia = (supMatch[2] || '').trim();
-          const inner = restMedia ? `@media ${restMedia} {\n${importedCss}\n}` : importedCss;
-          return `@supports (${supExpr}) {\n${inner}\n}`;
+      function _findBalancedParenEnd(str, openIdx) {
+        let depth = 1;
+        let quote = '';
+        let i = openIdx + 1;
+        while (i < str.length && depth > 0) {
+          const ch = str[i];
+          if (quote) {
+            if (ch === '\\') { i += 2; continue; }
+            if (ch === quote) quote = '';
+          } else if (ch === '"' || ch === "'") quote = ch;
+          else if (ch === '(') depth++;
+          else if (ch === ')') depth--;
+          i++;
         }
-        return `@media ${cond} {\n${importedCss}\n}`;
+        return depth === 0 ? i - 1 : str.length;
+      }
+
+      function _parseImportConditions(condRaw) {
+        let rest = String(condRaw || '').trim();
+        let hasLayer = false;
+        let layerName = '';
+        let supportsExpr = '';
+
+        const layerFnMatch = /^layer\s*\(/i.exec(rest);
+        if (layerFnMatch) {
+          const openIdx = rest.indexOf('(');
+          const closeIdx = _findBalancedParenEnd(rest, openIdx);
+          hasLayer = true;
+          layerName = rest.slice(openIdx + 1, closeIdx).trim();
+          rest = rest.slice(closeIdx + 1).trim();
+        } else if (/^layer(?:\s|$)/i.test(rest)) {
+          hasLayer = true;
+          rest = rest.slice(5).trim();
+        }
+
+        const supFnMatch = /^supports\s*\(/i.exec(rest);
+        if (supFnMatch) {
+          const openIdx = rest.indexOf('(');
+          const closeIdx = _findBalancedParenEnd(rest, openIdx);
+          supportsExpr = rest.slice(openIdx + 1, closeIdx).trim();
+          rest = rest.slice(closeIdx + 1).trim();
+        }
+
+        const mediaQuery = rest.replace(/\bamzn-kf8\b/gi, 'all').trim();
+        return { hasLayer, layerName, supportsExpr, mediaQuery };
+      }
+
+      function _isNonScreenMedia(mediaQuery) {
+        if (!mediaQuery) return false;
+        const branches = mediaQuery.split(',').map((b) => b.trim()).filter(Boolean);
+        if (!branches.length) return false;
+        return branches.every((b) => /^(?:only\s+)?(?:print|speech|aural|braille|embossed|tty|amzn-mobi)\b/i.test(b));
+      }
+
+      function _wrapImportConditions(condRaw, importedCss) {
+        if (!importedCss) return '';
+        const { hasLayer, layerName, supportsExpr, mediaQuery } = _parseImportConditions(condRaw);
+        let out = importedCss;
+        if (mediaQuery) {
+          out = `@media ${mediaQuery} {\n${out}\n}`;
+        }
+        if (supportsExpr) {
+          const supClause = /^(?:not\s|\(|selector\()/i.test(supportsExpr) ? supportsExpr : `(${supportsExpr})`;
+          out = `@supports ${supClause} {\n${out}\n}`;
+        }
+        if (hasLayer) {
+          out = layerName ? `@layer ${layerName} {\n${out}\n}` : `@layer {\n${out}\n}`;
+        }
+        return out;
+      }
+
+      function _normalizeCssPath(cssPath) {
+        return (typeof zip.resolveCanonicalPath === 'function' ? zip.resolveCanonicalPath(cssPath) : '') ||
+          EpubZip.normalizePath(cssPath);
+      }
+
+      function _isRemoteCssUrl(ref) {
+        return typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.isRemoteResourceUrl === 'function'
+          ? EpubSanitizer.isRemoteResourceUrl(ref)
+          : /^(?:(?:https?|ftp|wss?):|\/\/)/i.test(String(ref || '').trim());
+      }
+
+      async function _fetchRawCss(norm) {
+        if (destroyed || !norm) return '';
+        if (rawCssPrefetchMap.has(norm)) return rawCssPrefetchMap.get(norm);
+        if (pendingRawCssMap.has(norm)) return pendingRawCssMap.get(norm);
+        const p = Promise.resolve(zip.readText(norm)).then((txt) => {
+          const val = txt || '';
+          if (!destroyed && val) rawCssPrefetchMap.set(norm, val);
+          return val;
+        }).finally(() => {
+          if (pendingRawCssMap.get(norm) === p) pendingRawCssMap.delete(norm);
+        });
+        pendingRawCssMap.set(norm, p);
+        return p;
+      }
+
+      function _collectCssRefsSafe(cssText) {
+        if (typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.collectCssRefs === 'function') {
+          return EpubSanitizer.collectCssRefs(cssText);
+        }
+        return { imports: [], assetUrls: new Set() };
+      }
+
+      /**
+       * 三段式无死锁 CSS 编译管线：
+       * ① 非递归并发拉取所有可达 CSS 原文本并词法收集 @import 与局部 url()；
+       * ② 各 CSS 节点按自身 basePath 独立解析资产并编译分段，保留子目录相对路径；
+       * ③ 同步 DFS + 祖先栈 ancestors 破环，严格按源序组装并包装 layer/supports/media。
+       */
+      async function _compileCssGraph(rootSpec, { compile = false, initialAncestors = null } = {}) {
+        if (destroyed) return null;
+        const nodes = new Map(); // key -> { key, basePath, rawText, imports, assetUrls }
+        const queued = new Set();
+        let frontier = [];
+
+        const registerNode = (key, basePath, rawText) => {
+          const refs = _collectCssRefsSafe(rawText);
+          const analyzedImports = [];
+          for (const imp of refs.imports) {
+            const rawTarget = String(imp.rawTarget || '').trim();
+            if (!rawTarget) continue;
+            const isRemote = _isRemoteCssUrl(rawTarget);
+            const isDataOrBlob = /^(?:data:|blob:)/i.test(rawTarget);
+            const parsedCond = _parseImportConditions(imp.cond);
+            const skipMedia = _isNonScreenMedia(parsedCond.mediaQuery);
+            let targetNorm = '';
+            if (!isRemote && !isDataOrBlob && !skipMedia) {
+              const resolvedPath = resolveHref(basePath, rawTarget).zipPath;
+              targetNorm = resolvedPath ? _normalizeCssPath(resolvedPath) : '';
+              if (targetNorm && !nodes.has(targetNorm) && !queued.has(targetNorm)) {
+                queued.add(targetNorm);
+                frontier.push(targetNorm);
+              }
+            }
+            analyzedImports.push({
+              start: imp.start,
+              end: imp.end,
+              cond: imp.cond,
+              rawStmt: rawText.slice(imp.start, imp.end),
+              skip: isRemote || skipMedia,
+              isDataOrBlob,
+              targetNorm
+            });
+          }
+          nodes.set(key, { key, basePath, rawText, imports: analyzedImports, assetUrls: refs.assetUrls });
+        };
+
+        // Stage 1: 无递归并发加载全部依赖 CSS 原文本
+        let rootKey;
+        if (rootSpec.kind === 'inline') {
+          rootKey = '__inline__';
+          registerNode(rootKey, rootSpec.basePath || '', String(rootSpec.cssText || ''));
+        } else {
+          rootKey = rootSpec.norm;
+          queued.add(rootKey);
+          frontier.push(rootKey);
+        }
+
+        while (frontier.length > 0 && !destroyed) {
+          const batch = frontier;
+          frontier = [];
+          const texts = await Promise.all(batch.map((norm) => _fetchRawCss(norm)));
+          if (destroyed) return null;
+          for (let idx = 0; idx < batch.length; idx++) {
+            registerNode(batch[idx], batch[idx], texts[idx] || '');
+          }
+        }
+        if (destroyed) return null;
+
+        // Stage 2: 每个 CSS 节点按自身 basePath 独立解析资产并分段编译
+        const compiledNodes = new Map();
+        const hasSanitizerCompiler = typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.compileAuthorCss === 'function';
+        await Promise.all(Array.from(nodes.values()).map(async (node) => {
+          const resolvedUrlMap = new Map();
+          const nodeAssetUrls = new Set();
+          if (node.assetUrls.size > 0) {
+            await Promise.all(Array.from(node.assetUrls).map(async (rawRef) => {
+              const resolvedRef = resolveHref(node.basePath, rawRef);
+              const blobUrl = resolvedRef.zipPath ? await getAssetBlobUrl(resolvedRef.zipPath) : '';
+              if (destroyed) return;
+              if (blobUrl) {
+                nodeAssetUrls.add(blobUrl.split('#')[0]);
+                resolvedUrlMap.set(rawRef, resolvedRef.fragment ? `${blobUrl}#${resolvedRef.fragment}` : blobUrl);
+              } else {
+                resolvedUrlMap.set(rawRef, null);
+              }
+            }));
+          }
+          if (destroyed) return;
+
+          const resolveCssUrl = (rawRef) => {
+            const trimmed = String(rawRef || '').trim();
+            if (!trimmed || /^(?:data:|blob:|#)/i.test(trimmed)) return trimmed;
+            if (_isRemoteCssUrl(trimmed)) return null;
+            if (resolvedUrlMap.has(trimmed)) return resolvedUrlMap.get(trimmed);
+            return null;
+          };
+
+          const compileChunk = (chunkText) => {
+            if (!chunkText || !chunkText.trim()) return null;
+            if (compile && hasSanitizerCompiler) {
+              return EpubSanitizer.compileAuthorCss(chunkText, {
+                resolveUrl: resolveCssUrl,
+                rootSelector: ':scope',
+                keepComments: false
+              });
+            }
+            if (hasSanitizerCompiler) {
+              const single = EpubSanitizer.compileAuthorCss(chunkText, {
+                resolveUrl: resolveCssUrl,
+                hoist: false,
+                mapRootSelectors: false,
+                keepComments: true
+              });
+              return { namespaces: [], fontFaces: [], keyframes: [], body: single.body };
+            }
+            const urlRe = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)'"\s]+))\s*\)/gi;
+            const rewritten = chunkText.replace(urlRe, (full, q1, q2, bare) => {
+              const rawRef = (q1 || q2 || bare || '').trim();
+              const mapped = resolveCssUrl(rawRef);
+              if (mapped === null) return 'none';
+              return mapped === rawRef ? full : `url("${mapped}")`;
+            });
+            return { namespaces: [], fontFaces: [], keyframes: [], body: rewritten };
+          };
+
+          const segments = [];
+          let cursor = 0;
+          for (const imp of node.imports) {
+            if (imp.start > cursor) {
+              const compiledChunk = compileChunk(node.rawText.slice(cursor, imp.start));
+              if (compiledChunk) segments.push({ type: 'chunk', compiled: compiledChunk });
+            }
+            segments.push({ type: 'import', imp });
+            cursor = imp.end;
+          }
+          if (cursor < node.rawText.length) {
+            const compiledChunk = compileChunk(node.rawText.slice(cursor));
+            if (compiledChunk) segments.push({ type: 'chunk', compiled: compiledChunk });
+          }
+
+          compiledNodes.set(node.key, { segments, assetUrls: nodeAssetUrls });
+        }));
+        if (destroyed) return null;
+
+        // Stage 3: 同步 DFS + 祖先栈 ancestors 破环，按源序组装
+        const assemble = (key, ancestors) => {
+          if (ancestors.has(key)) {
+            return {
+              hitCycle: true,
+              namespaces: [],
+              fontFaces: [],
+              keyframes: [],
+              body: '',
+              assetUrls: new Set()
+            };
+          }
+          const cn = compiledNodes.get(key);
+          if (!cn) {
+            return {
+              hitCycle: false,
+              namespaces: [],
+              fontFaces: [],
+              keyframes: [],
+              body: '',
+              assetUrls: new Set()
+            };
+          }
+
+          ancestors.add(key);
+          let hitCycle = false;
+          const namespaces = [];
+          const fontFaces = [];
+          const keyframes = [];
+          const seenNs = new Set();
+          const seenFf = new Set();
+          const seenKf = new Set();
+          const bodyParts = [];
+          const outAssetUrls = new Set(cn.assetUrls);
+
+          const mergeHoisted = (src) => {
+            for (const r of (src.namespaces || [])) { if (!seenNs.has(r)) { seenNs.add(r); namespaces.push(r); } }
+            for (const r of (src.fontFaces || [])) { if (!seenFf.has(r)) { seenFf.add(r); fontFaces.push(r); } }
+            for (const r of (src.keyframes || [])) { if (!seenKf.has(r)) { seenKf.add(r); keyframes.push(r); } }
+          };
+
+          for (const seg of cn.segments) {
+            if (seg.type === 'chunk') {
+              const c = seg.compiled;
+              mergeHoisted(c);
+              if (c.body) bodyParts.push(c.body);
+            } else {
+              const imp = seg.imp;
+              if (imp.skip) continue;
+              if (imp.isDataOrBlob) {
+                if (!compile) bodyParts.push(imp.rawStmt);
+                continue;
+              }
+              if (!imp.targetNorm) continue;
+              const child = assemble(imp.targetNorm, ancestors);
+              if (child.hitCycle) hitCycle = true;
+              for (const u of child.assetUrls) outAssetUrls.add(u);
+              mergeHoisted(child);
+              if (child.body) bodyParts.push(_wrapImportConditions(imp.cond, child.body));
+            }
+          }
+
+          ancestors.delete(key);
+
+          const body = bodyParts.join('\n').trim();
+          const assembled = {
+            hitCycle,
+            namespaces,
+            fontFaces,
+            keyframes,
+            body,
+            assetUrls: outAssetUrls
+          };
+
+          // 无环子样式表一并写入 rewrittenCssCache，后续独立读取零重复编译
+          if (compile && key !== '__inline__' && !hitCycle && !destroyed && !rewrittenCssCache.has(key)) {
+            rewrittenCssCache.set(key, {
+              css: [...namespaces, ...fontFaces, ...keyframes, body].filter(Boolean).join('\n'),
+              assetUrls: new Set(outAssetUrls),
+              compiled: true,
+              namespaces: [...namespaces],
+              fontFaces: [...fontFaces],
+              keyframes: [...keyframes],
+              body
+            });
+          }
+
+          return assembled;
+        };
+
+        const ancestors = initialAncestors instanceof Set ? new Set(initialAncestors) : new Set();
+        return assemble(rootKey, ancestors);
       }
 
       async function rewriteCssText(cssText, basePath, seenSet = new Set(), collectedUrls = null, options = null) {
         if (destroyed || !cssText) return '';
-        const comments = [];
-        let result = String(cssText).replace(/\/\*[\s\S]*?\*\//g, (c) => {
-          const idx = comments.length;
-          comments.push(c);
-          return `/*__CSS_CMT_${idx}__*/`;
-        });
-        const isRemoteUrl = (ref) => (
-          typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.isRemoteResourceUrl === 'function'
-            ? EpubSanitizer.isRemoteResourceUrl(ref)
-            : /^(?:(?:https?|ftp|wss?):|\/\/)/i.test(String(ref || '').trim())
+        const compile = Boolean(options && options.compile && typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.compileAuthorCss === 'function');
+        const assembled = await _compileCssGraph(
+          { kind: 'inline', cssText, basePath },
+          { compile, initialAncestors: seenSet }
         );
-
-        // 递归展开 @import（支持无分号 EOF 与 supports(...) 语法包装；剥离远程 @import）
-        const compileBothRoots = Boolean(options && options.compileBothRoots && typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.compileAuthorCss === 'function');
-        const compiledImports = [];
-        const importRe = /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^)'"\s]+))\s*\)|"([^"]+)"|'([^']+)')\s*([^;]*)(?:;|$)/gi;
-        const imports = [...result.matchAll(importRe)];
-        if (imports.length > 0) {
-          const parts = [];
-          let cursor = 0;
-          for (const m of imports) {
-            parts.push(result.slice(cursor, m.index));
-            cursor = m.index + m[0].length;
-            const rawTarget = (m[1] || m[2] || m[3] || m[4] || m[5] || '').trim();
-            if (!rawTarget) {
-              parts.push(m[0]);
-              continue;
-            }
-            if (isRemoteUrl(rawTarget)) continue;
-            if (/^(data:|blob:)/i.test(rawTarget)) {
-              parts.push(m[0]);
-              continue;
-            }
-            const targetPath = resolveHref(basePath, rawTarget).zipPath;
-            const branchSeen = seenSet ? new Set(seenSet) : new Set();
-            const importedRes = await getRewrittenCssResult(targetPath, branchSeen);
-            if (destroyed) return '';
-            if (collectedUrls && importedRes?.assetUrls) {
-              for (const u of importedRes.assetUrls) collectedUrls.add(u);
-            }
-            if (compileBothRoots && importedRes?.compiled) {
-              const impIdx = compiledImports.length;
-              compiledImports.push({ cond: m[6], res: importedRes });
-              parts.push(`/*__CSS_IMP_${impIdx}__*/`);
-            } else {
-              const importedCss = importedRes?.css || '';
-              parts.push(_wrapImportConditions(m[6], importedCss));
-            }
-          }
-          parts.push(result.slice(cursor));
-          result = parts.join('');
+        if (!assembled || destroyed) return '';
+        if (collectedUrls && assembled.assetUrls) {
+          for (const u of assembled.assetUrls) collectedUrls.add(u);
         }
-
-        // 预解析局部 url(...) 为异步 Map，再交由 EpubSanitizer 真单遍完成 URL 改写、远程剥离与（可选）双根编译
-        const urlRe = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)'"\s]+))\s*\)/gi;
-        const uniqueRefs = new Set();
-        let uMatch;
-        while ((uMatch = urlRe.exec(result)) !== null) {
-          const rawRef = (uMatch[1] || uMatch[2] || uMatch[3] || '').trim();
-          if (rawRef && !/^(data:|blob:|#)/i.test(rawRef) && !isRemoteUrl(rawRef)) {
-            uniqueRefs.add(rawRef);
-          }
+        if (compile) {
+          return {
+            namespaces: assembled.namespaces,
+            fontFaces: assembled.fontFaces,
+            keyframes: assembled.keyframes,
+            body: assembled.body
+          };
         }
-        const resolvedUrlMap = new Map();
-        if (uniqueRefs.size > 0) {
-          await Promise.all(Array.from(uniqueRefs).map(async (rawRef) => {
-            const resolvedRef = resolveHref(basePath, rawRef);
-            const blobUrl = resolvedRef.zipPath ? await getAssetBlobUrl(resolvedRef.zipPath) : '';
-            if (destroyed) return;
-            if (blobUrl) {
-              if (collectedUrls) collectedUrls.add(blobUrl.split('#')[0]);
-              resolvedUrlMap.set(rawRef, resolvedRef.fragment ? `${blobUrl}#${resolvedRef.fragment}` : blobUrl);
-            } else {
-              resolvedUrlMap.set(rawRef, null);
-            }
-          }));
-          if (destroyed) return '';
-        }
-
-        const resolveCssUrl = (rawRef) => {
-          const trimmed = String(rawRef || '').trim();
-          if (!trimmed || /^(data:|blob:|#)/i.test(trimmed)) return trimmed;
-          if (isRemoteUrl(trimmed)) return null;
-          if (resolvedUrlMap.has(trimmed)) return resolvedUrlMap.get(trimmed);
-          return null;
-        };
-
-        const restored = result.replace(/\/\*__CSS_CMT_(\d+)__\*\//g, (_, idxStr) => comments[Number(idxStr)] || '');
-        if (compileBothRoots) {
-          const compiled = EpubSanitizer.compileAuthorCss(restored, {
-            resolveUrl: resolveCssUrl,
-            emitBothRoots: true,
-            keepComments: compiledImports.length > 0
-          });
-          if (compiledImports.length > 0) {
-            const seenNs = new Set(compiled.namespaces);
-            const seenFf = new Set(compiled.fontFaces);
-            const seenKf = new Set(compiled.keyframes);
-            for (const { res } of compiledImports) {
-              for (const r of (res.namespaces || [])) { if (!seenNs.has(r)) { seenNs.add(r); compiled.namespaces.push(r); } }
-              for (const r of (res.fontFaces || [])) { if (!seenFf.has(r)) { seenFf.add(r); compiled.fontFaces.push(r); } }
-              for (const r of (res.keyframes || [])) { if (!seenKf.has(r)) { seenKf.add(r); compiled.keyframes.push(r); } }
-            }
-            const impTokenRe = /\/\*__CSS_IMP_(\d+)__\*\//g;
-            compiled.paginatedBody = compiled.paginatedBody
-              .replace(impTokenRe, (_, iStr) => {
-                const it = compiledImports[Number(iStr)];
-                return it ? _wrapImportConditions(it.cond, it.res.paginatedBody || '') : '';
-              })
-              .replace(/\/\*[\s\S]*?\*\//g, '')
-              .trim();
-            compiled.scopedBody = compiled.scopedBody
-              .replace(impTokenRe, (_, iStr) => {
-                const it = compiledImports[Number(iStr)];
-                return it ? _wrapImportConditions(it.cond, it.res.scopedBody || '') : '';
-              })
-              .replace(/\/\*[\s\S]*?\*\//g, '')
-              .trim();
-          }
-          return compiled;
-        }
-        if (typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.compileAuthorCss === 'function') {
-          const single = EpubSanitizer.compileAuthorCss(restored, {
-            resolveUrl: resolveCssUrl,
-            emitBothRoots: false,
-            hoist: false,
-            mapRootSelectors: false,
-            keepComments: true
-          });
-          return single.body;
-        }
-        // 无 EpubSanitizer 降级回退
-        return restored.replace(urlRe, (full, q1, q2, bare) => {
-          const rawRef = (q1 || q2 || bare || '').trim();
-          const mapped = resolveCssUrl(rawRef);
-          if (mapped === null) return 'none';
-          return mapped === rawRef ? full : `url("${mapped}")`;
-        });
+        return assembled.body;
       }
 
       function _touchCssAssetUrls(assetUrls) {
@@ -941,50 +1187,40 @@
 
       async function getRewrittenCssResult(cssPath, seenSet = null) {
         if (destroyed || !cssPath) return { css: '', assetUrls: new Set() };
-        const norm = (typeof zip.resolveCanonicalPath === 'function' ? zip.resolveCanonicalPath(cssPath) : '') ||
-          EpubZip.normalizePath(cssPath);
-        const activeSeen = seenSet || new Set();
-        if (activeSeen.has(norm)) return { css: '', assetUrls: new Set() };
+        const norm = _normalizeCssPath(cssPath);
+        if (seenSet && seenSet.has(norm)) return { css: '', assetUrls: new Set() };
         if (rewrittenCssCache.has(norm)) {
           const cached = rewrittenCssCache.get(norm);
           _touchCssAssetUrls(cached.assetUrls);
           return cached;
         }
-        if (pendingCssMap.has(norm)) return pendingCssMap.get(norm);
-        activeSeen.add(norm);
+        if (!seenSet && pendingCssMap.has(norm)) return pendingCssMap.get(norm);
 
         const run = (async () => {
-          let cssText;
-          if (rawCssPrefetchMap.has(norm)) {
-            cssText = rawCssPrefetchMap.get(norm);
-            rawCssPrefetchMap.delete(norm);
-          } else {
-            cssText = await zip.readText(norm);
-          }
-          if (!cssText || destroyed) return { css: '', assetUrls: new Set() };
-          const assetUrls = new Set();
           const canCompile = typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.compileAuthorCss === 'function';
-          const out = await rewriteCssText(cssText, norm, activeSeen, assetUrls, canCompile ? { compileBothRoots: true } : null);
-          if (destroyed) return { css: '', assetUrls: new Set() };
-          const entry = canCompile && out && typeof out === 'object'
+          const assembled = await _compileCssGraph(
+            { kind: 'file', norm },
+            { compile: canCompile, initialAncestors: seenSet }
+          );
+          if (!assembled || destroyed) return { css: '', assetUrls: new Set() };
+          const entry = canCompile
             ? {
-              css: [...out.namespaces, ...out.fontFaces, ...out.keyframes, out.paginatedBody].filter(Boolean).join('\n'),
-              assetUrls,
+              css: [...assembled.namespaces, ...assembled.fontFaces, ...assembled.keyframes, assembled.body].filter(Boolean).join('\n'),
+              assetUrls: assembled.assetUrls,
               compiled: true,
-              namespaces: out.namespaces,
-              fontFaces: out.fontFaces,
-              keyframes: out.keyframes,
-              paginatedBody: out.paginatedBody,
-              scopedBody: out.scopedBody
+              namespaces: assembled.namespaces,
+              fontFaces: assembled.fontFaces,
+              keyframes: assembled.keyframes,
+              body: assembled.body
             }
-            : { css: typeof out === 'string' ? out : '', assetUrls };
-          if (!destroyed) rewrittenCssCache.set(norm, entry);
+            : { css: assembled.body, assetUrls: assembled.assetUrls };
+          if (!destroyed && !seenSet) rewrittenCssCache.set(norm, entry);
           return entry;
         })().finally(() => {
           if (pendingCssMap.get(norm) === run) pendingCssMap.delete(norm);
         });
 
-        pendingCssMap.set(norm, run);
+        if (!seenSet) pendingCssMap.set(norm, run);
         return run;
       }
 
@@ -1200,65 +1436,102 @@
         return res;
       }
 
+      const metadata = {
+        title,
+        author,
+        language,
+        identifier,
+        layout: layoutMode,
+        spread: spreadMode,
+        writingMode,
+        direction
+      };
+
       // 快速竖排检测：若已持久化 cachedMeta.writingMode 或明确西文横排语种则 0ms 跳过预扫；
       // 否则扫前 3 章 <head> 并将预读 CSS 缓存到 rawCssPrefetchMap 供首章免二次解压
       const isHorizontalOnlyLang = direction !== 'rtl' && HORIZONTAL_ONLY_LANG_RE.test(String(language || '').trim());
-      if (cachedMeta && (cachedMeta.writingMode === 'vertical-rl' || cachedMeta.writingMode === 'horizontal-tb')) {
-        writingMode = cachedMeta.writingMode;
-      } else if (writingMode === 'horizontal-tb' && !isHorizontalOnlyLang && spine.length > 0) {
-        const scanCount = Math.min(3, spine.length);
-        const checkedCssPaths = new Set();
-        for (let si = 0; si < scanCount && writingMode === 'horizontal-tb'; si++) {
-          const htmlSample = await getSectionRawHtml(si);
-          const headEnd = htmlSample.search(/<\/head>/i);
-          const headSlice = headEnd >= 0 ? htmlSample.slice(0, headEnd + 7) : htmlSample.slice(0, 4096);
-          const bodyTagMatch = htmlSample.match(/<(?:html|body)\b[^>]*>/gi);
-          const inlineRoot = bodyTagMatch ? bodyTagMatch.join(' ') : '';
-          if (
-            /writing-mode\s*:\s*vertical-rl/i.test(inlineRoot) ||
-            _hasRootVerticalWritingMode(headSlice)
-          ) {
-            writingMode = 'vertical-rl';
-            break;
-          }
-          const linkRe = /<link\b([^>]*?)>/gi;
-          let lm;
-          while ((lm = linkRe.exec(headSlice)) !== null) {
-            const attrs = lm[1] || '';
-            const hrefM = attrs.match(/\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
-            const href = hrefM ? (hrefM[1] || hrefM[2] || '') : '';
-            if (!href) continue;
-            const relM = attrs.match(/\brel\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
-            const rel = (relM ? (relM[1] || relM[2] || '') : '').toLowerCase();
-            if (rel && !rel.includes('stylesheet') && !href.toLowerCase().endsWith('.css')) continue;
-            const cssTarget = resolveHref(spine[si].zipPath, href).zipPath;
-            if (!cssTarget || checkedCssPaths.has(cssTarget)) continue;
-            checkedCssPaths.add(cssTarget);
-            const cssSample = await zip.readText(cssTarget);
-            if (cssSample) {
-              const canonCss = (typeof zip.resolveCanonicalPath === 'function' ? zip.resolveCanonicalPath(cssTarget) : '') ||
-                EpubZip.normalizePath(cssTarget);
-              rawCssPrefetchMap.set(canonCss, cssSample);
-            }
-            if (_hasRootVerticalWritingMode(cssSample)) {
+      let writingModeDetected = false;
+
+      async function detectWritingMode() {
+        if (destroyed) return metadata.writingMode;
+        if (writingModeDetected) return metadata.writingMode;
+        if (metadata.writingMode === 'horizontal-tb' && !isHorizontalOnlyLang && spine.length > 0) {
+          const scanCount = Math.min(3, spine.length);
+          const checkedCssPaths = new Set();
+          for (let si = 0; si < scanCount && metadata.writingMode === 'horizontal-tb'; si++) {
+            const htmlSample = await getSectionRawHtml(si);
+            if (destroyed) return metadata.writingMode;
+            const headEnd = htmlSample.search(/<\/head>/i);
+            const headSlice = headEnd >= 0 ? htmlSample.slice(0, headEnd + 7) : htmlSample.slice(0, 4096);
+            const bodyTagMatch = htmlSample.match(/<(?:html|body)\b[^>]*>/gi);
+            const inlineRoot = bodyTagMatch ? bodyTagMatch.join(' ') : '';
+            if (
+              /writing-mode\s*:\s*vertical-rl/i.test(inlineRoot) ||
+              _hasRootVerticalWritingMode(headSlice)
+            ) {
               writingMode = 'vertical-rl';
+              metadata.writingMode = 'vertical-rl';
               break;
+            }
+            const linkRe = /<link\b([^>]*?)>/gi;
+            let lm;
+            while ((lm = linkRe.exec(headSlice)) !== null) {
+              const attrs = lm[1] || '';
+              const hrefM = attrs.match(/\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+              const href = hrefM ? (hrefM[1] || hrefM[2] || '') : '';
+              if (!href) continue;
+              const relM = attrs.match(/\brel\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+              const rel = (relM ? (relM[1] || relM[2] || '') : '').toLowerCase();
+              if (rel && !rel.includes('stylesheet') && !href.toLowerCase().endsWith('.css')) continue;
+              const cssTarget = resolveHref(spine[si].zipPath, href).zipPath;
+              if (!cssTarget || checkedCssPaths.has(cssTarget)) continue;
+              checkedCssPaths.add(cssTarget);
+              const cssSample = await zip.readText(cssTarget);
+              if (destroyed) return metadata.writingMode;
+              if (cssSample) {
+                const canonCss = (typeof zip.resolveCanonicalPath === 'function' ? zip.resolveCanonicalPath(cssTarget) : '') ||
+                  EpubZip.normalizePath(cssTarget);
+                rawCssPrefetchMap.set(canonCss, cssSample);
+              }
+              if (_hasRootVerticalWritingMode(cssSample)) {
+                writingMode = 'vertical-rl';
+                metadata.writingMode = 'vertical-rl';
+                break;
+              }
             }
           }
         }
+        if (!destroyed) writingModeDetected = true;
+        return metadata.writingMode;
+      }
+
+      async function ensureWritingMode(cachedWritingMode) {
+        if (cachedWritingMode === 'horizontal-tb' || cachedWritingMode === 'vertical-rl') {
+          writingMode = cachedWritingMode;
+          metadata.writingMode = cachedWritingMode;
+          writingModeDetected = true;
+          return metadata.writingMode;
+        }
+        return detectWritingMode();
+      }
+
+      if (cachedMeta && (cachedMeta.writingMode === 'vertical-rl' || cachedMeta.writingMode === 'horizontal-tb')) {
+        writingMode = cachedMeta.writingMode;
+        metadata.writingMode = writingMode;
+        writingModeDetected = true;
+      } else if (!(cachedMeta && cachedMeta.deferWritingModeDetect === true)) {
+        await detectWritingMode();
       }
 
       return {
-        metadata: {
-          title,
-          author,
-          language,
-          identifier,
-          layout: layoutMode,
-          spread: spreadMode,
-          writingMode,
-          direction
+        metadata,
+        get writingMode() { return metadata.writingMode; },
+        set writingMode(val) {
+          writingMode = val;
+          metadata.writingMode = val;
         },
+        detectWritingMode,
+        ensureWritingMode,
         opfPath,
         spine,
         toc,
@@ -1298,6 +1571,7 @@
             revoked++;
           }
           if (revokedUrls.size > 0) {
+            cssRevision++;
             for (const [cssPath, entry] of rewrittenCssCache.entries()) {
               if (entry?.assetUrls) {
                 for (const u of entry.assetUrls) {
@@ -1316,6 +1590,8 @@
         getRewrittenCssResult,
         prefetchChapterLight,
         rewrittenCssSanitized: true,
+        get cssRevision() { return cssRevision; },
+        getCssRevision() { return cssRevision; },
         progressFromAnchor,
         anchorFromProgress,
         hydrateCachedUnits,
@@ -1338,6 +1614,7 @@
           rewrittenCssCache.clear();
           pendingCssMap.clear();
           rawCssPrefetchMap.clear();
+          pendingRawCssMap.clear();
           sectionHtmlCache.clear();
           sectionTextCache.clear();
           sectionTextBytes = 0;

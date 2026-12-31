@@ -572,13 +572,13 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
   test.it('翻页热路径单次 capturePageStart 去重、isAtChapterStart()、rewrittenCssSanitized 去重与跨章复用', async () => {
     const sb = createDomSandbox({ width: 768, height: 600 });
     let stripCalls = 0;
-    const origProcess = global.EpubSanitizer.processAuthorCss;
+    const origCompile = global.EpubSanitizer.compileAuthorCss;
     let captureCalls = 0;
     const origCapture = global.EpubAnchor.capturePageStart;
     await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
-      global.EpubSanitizer.processAuthorCss = (css, opts) => {
+      global.EpubSanitizer.compileAuthorCss = (css, opts) => {
         stripCalls++;
-        return origProcess.call(global.EpubSanitizer, css, opts);
+        return origCompile.call(global.EpubSanitizer, css, opts);
       };
       global.EpubAnchor.capturePageStart = (...args) => {
         captureCalls++;
@@ -618,7 +618,7 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
         assert.equal(captureCalls, 1, '同章 prev() 应同步采集精确锚点');
         assert.equal(renderer.isAtChapterStart(), true);
 
-        // 验证滚动模式 @scope 内 body/html 规则通过 processAuthorCss 映射为 :scope
+        // 验证滚动模式 @scope 内 body/html 规则通过 compileAuthorCss 映射为 :scope
         await renderer.setLayout('scrolled');
         await renderer.display(0);
         const scrolledCss = sb.iframeDoc.adoptedStyleSheets[1].text;
@@ -627,7 +627,7 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
 
         renderer.destroy();
       } finally {
-        global.EpubSanitizer.processAuthorCss = origProcess;
+        global.EpubSanitizer.compileAuthorCss = origCompile;
         global.EpubAnchor.capturePageStart = origCapture;
       }
     });
@@ -782,6 +782,7 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
         const callsAfterFirst = qsCalls;
         assert.ok(callsAfterFirst >= 2, `首次构建 tocFragments 缓存应查询两个片段 DOM，实际 ${callsAfterFirst}`);
 
+        await Promise.resolve();
         mockOffset = 22;
         const loc2 = renderer.getCurrentLocation();
         assert.equal(loc2.href, 'OEBPS/c0.xhtml#sec2');
@@ -1178,12 +1179,12 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
           ].join('')
         }
       ]);
-      // 模拟真实 EpubBook.rewriteCssText 支持 compileBothRoots 返回编译对象
+      // 模拟真实 EpubBook.rewriteCssText 支持 compile 返回单根编译对象
       book.rewriteCssText = async (cssText, _base, _seen, _urls, opts) => {
-        if (opts && opts.compileBothRoots) {
-          return EpubSanitizer.compileAuthorCss(cssText, { emitBothRoots: true });
+        if (opts && opts.compile) {
+          return EpubSanitizer.compileAuthorCss(cssText, { rootSelector: ':scope' });
         }
-        return EpubSanitizer.compileAuthorCss(cssText, { emitBothRoots: false, hoist: false, mapRootSelectors: false, keepComments: true }).body;
+        return EpubSanitizer.compileAuthorCss(cssText, { hoist: false, mapRootSelectors: false, keepComments: true }).body;
       };
 
       const renderer = EpubRenderer.create(sb.container);
@@ -1195,6 +1196,479 @@ test.describe('EpubRenderer 沙箱结构契约与运行态行为', () => {
       assert.ok(authorCss.includes(':scope { color: crimson; }'), '行内 <style> 的 body 必须映射为 :scope 而非 .epub-chapter');
       assert.ok(authorCss.startsWith('@namespace epub '), '<style media> 中的 @namespace 必须提层至样式表顶层而非留在 @media 内部');
       assert.ok(authorCss.includes('@media (min-width: 100px) {\n:scope { letter-spacing: 0.02em; }\n}'), '<style media> 规则应经 wrapCompiledWithMedia 包装');
+      renderer.destroy();
+    });
+  });
+
+  test.it('T2: shared blobUrl stays protected while concurrent chapter build B is still active after A finishes', async () => {
+    const sb = createDomSandbox({ width: 900, height: 600 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      let resolveBExtra;
+      let notifyBStarted;
+      const bStarted = new Promise((r) => { notifyBStarted = r; });
+      const sharedUrl = 'blob:mock/OEBPS/shared.png';
+      const seenKeepSets = [];
+      const book = createFakeBook([
+        { href: 'ch0.xhtml', html: '<html><body><img src="shared.png"/><p>Chapter 0</p></body></html>' },
+        { href: 'ch1.xhtml', html: '<html><body><img src="shared.png"/><img src="slow-b.png"/><p>Chapter 1</p></body></html>' },
+        { href: 'ch2.xhtml', html: '<html><body><p>Chapter 2 no image</p></body></html>' }
+      ]);
+      book.getAssetInfo = async (zipPath) => {
+        if (zipPath.endsWith('shared.png')) return { url: sharedUrl, width: 100, height: 100 };
+        if (zipPath.endsWith('slow-b.png')) {
+          notifyBStarted();
+          await new Promise((r) => { resolveBExtra = r; });
+          return { url: 'blob:mock/OEBPS/slow-b.png', width: 100, height: 100 };
+        }
+        return { url: `blob:mock/${zipPath}`, width: 100, height: 100 };
+      };
+      book.releaseChapterAssets = (keepUrls) => {
+        seenKeepSets.push(new Set(keepUrls));
+        return 0;
+      };
+
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+
+      // A(ch0) 与 B(ch1) 共享 shared.png：启动 A 后立刻启动 B（挂起在 slow-b.png），
+      // A 结束后再切至不含图的 ch2 触发 _pruneChapterAssets；此时 B 仍在途，sharedUrl 必须仍受 activeBuilds 保护
+      const pA = renderer.display({ spineIndex: 0 });
+      const pB = renderer.display({ spineIndex: 1 });
+      try {
+        await bStarted;
+        await pA;
+
+        await renderer.display({ spineIndex: 2 });
+        assert.ok(seenKeepSets.length >= 1, 'ch2 完成应触发 releaseChapterAssets');
+        assert.equal(seenKeepSets.at(-1).has(sharedUrl), true, '在途构建 B 持有的 sharedUrl 在 A 结束后必须仍受保护不被驱逐');
+
+        // 放行 B 使其结束释放 activeBuilds，再次挂载 ch2 后 sharedUrl 不应再泄漏保留
+        resolveBExtra();
+        await pB;
+        await renderer.display({ spineIndex: 2 });
+        assert.equal(seenKeepSets.at(-1).has(sharedUrl), false, 'B 结束后 activeBuilds 必须清理，不泄漏保留 sharedUrl');
+      } finally {
+        resolveBExtra?.();
+        renderer.destroy();
+      }
+    });
+  });
+
+  test.it('T2: LRU eviction bumps cssRevision and invalidates renderer lastAuthorCssSignature for external CSS and inline <style>', async () => {
+    const sb = createDomSandbox({ width: 900, height: 600 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      let cssRev = 0;
+      let bgSeq = 0;
+      const book = createFakeBook([
+        { href: 'ch0.xhtml', html: '<html><head><link rel="stylesheet" href="shared.css"/></head><body><p>Ch0 ext</p></body></html>' },
+        { href: 'ch1.xhtml', html: '<html><head><link rel="stylesheet" href="shared.css"/></head><body><p>Ch1 ext</p></body></html>' },
+        { href: 'ch2.xhtml', html: '<html><head><style>body { background: url("bg.png"); }</style></head><body><p>Ch2 inline</p></body></html>' },
+        { href: 'ch3.xhtml', html: '<html><head><style>body { background: url("bg.png"); }</style></head><body><p>Ch3 inline</p></body></html>' }
+      ]);
+      Object.defineProperty(book, 'cssRevision', { get: () => cssRev });
+      book.getCssRevision = () => cssRev;
+      book.getRewrittenCssResult = async () => ({
+        compiled: true,
+        namespaces: [],
+        fontFaces: [],
+        keyframes: [],
+        body: `:scope { background: url("blob:ext-${cssRev}"); }`,
+        assetUrls: new Set([`blob:ext-${cssRev}`])
+      });
+      book.rewriteCssText = async () => {
+        const cur = ++bgSeq;
+        return {
+          namespaces: [],
+          fontFaces: [],
+          keyframes: [],
+          body: `:scope { background: url("blob:inl-${cur}"); }`
+        };
+      };
+
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+
+      let replaceCalls = 0;
+      const authorSheet = sb.iframeDoc.adoptedStyleSheets[1];
+      const origReplaceSync = authorSheet.replaceSync.bind(authorSheet);
+      authorSheet.replaceSync = (txt) => { replaceCalls++; return origReplaceSync(txt); };
+
+      // 1. 外链 CSS：同修订号跨章跳过 replaceSync；驱逐递增 cssRevision 后必须刷新 replaceSync
+      await renderer.display({ spineIndex: 0 });
+      assert.equal(replaceCalls, 1);
+      await renderer.display({ spineIndex: 1 });
+      assert.equal(replaceCalls, 1, '同 cssRevision 同路径外部 CSS 应命中签名缓存跳过 replaceSync');
+      cssRev = 1;
+      await renderer.display({ spineIndex: 0 });
+      assert.equal(replaceCalls, 2, 'cssRevision 递增后切回同外部 CSS 必须重新 replaceSync');
+      assert.ok(authorSheet.text.includes('blob:ext-1'));
+
+      // 2. 内联 <style>：驱逐递增 cssRevision 后切回同内联文本章节必须重新 replaceSync
+      await renderer.display({ spineIndex: 2 });
+      const callsAfterCh2 = replaceCalls;
+      cssRev = 2;
+      await renderer.display({ spineIndex: 3 });
+      assert.equal(replaceCalls, callsAfterCh2 + 1, 'cssRevision 递增后同文本内联 <style> 必须失效重刷');
+      renderer.destroy();
+    });
+  });
+
+  test.it('T3: srcdoc injects strict default-src none CSP meta at head start and inline style strips CSS escape remote URLs', async () => {
+    const sb = createDomSandbox({ width: 900, height: 600 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const expectedCsp = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src blob: data:; font-src blob: data:; media-src blob: data:; style-src \'unsafe-inline\' blob:;">';
+      const book = createFakeBook([
+        {
+          href: 'ch0.xhtml',
+          html: [
+            '<html><body>',
+            '<div id="esc-hex" style="background: url(\'\\68 ttps://evil.test/a.png\')">hex</div>',
+            '<div id="esc-lit" style="background: url(\'\\h\\t\\t\\p\\s://evil.test/b.png\')">lit</div>',
+            '<div id="esc-nl" style="background: url(\'ht\\\ntps://evil.test/c.png\')">nl</div>',
+            '<div id="esc-unq" style="background: url(\\68 ttps://evil.test/d.png)">unq</div>',
+            '<div id="esc-is" style="background-image: image-set(\'\\68 ttps://evil.test/e.png\' 1x)">is</div>',
+            '</body></html>'
+          ].join('')
+        }
+      ]);
+
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+      assert.ok(
+        sb.iframe.srcdoc.includes(`<head>${expectedCsp}`),
+        `iframe srcdoc <head> 首位必须注入严格 CSP meta，实际: ${sb.iframe.srcdoc}`
+      );
+
+      await renderer.display({ spineIndex: 0 });
+      for (const id of ['esc-hex', 'esc-lit', 'esc-nl', 'esc-unq', 'esc-is']) {
+        const st = sb.iframeDoc.querySelector(`#${id}`)?.getAttribute('style') || '';
+        assert.equal(st.includes('evil.test'), false, `行内样式 #${id} 不得放行转义远程 URL，实际: ${st}`);
+        assert.ok(st.includes('none'), `行内样式 #${id} 远程 URL 应被替换为 none，实际: ${st}`);
+      }
+      renderer.destroy();
+    });
+  });
+
+  test.it('T4: destroying renderer mid-_buildChapterSection and mid-loadBook resolves cleanly with zero TypeError or unhandledRejection', async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      // 1. 挂起在 getSectionRawHtml -> destroy -> 恢复
+      {
+        const sb = createDomSandbox({ width: 900, height: 600 });
+        await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+          let resumeHtml;
+          const book = createFakeBook([{ href: 'ch0.xhtml', html: '<html><body><p>Hi</p></body></html>' }]);
+          book.getSectionRawHtml = () => new Promise((r) => { resumeHtml = () => r('<html><body><p>Hi</p></body></html>'); });
+          const renderer = EpubRenderer.create(sb.container);
+          await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+          const p = renderer.display({ spineIndex: 0 });
+          await flushAsync();
+          renderer.destroy();
+          resumeHtml();
+          await p;
+        });
+      }
+
+      // 2. 挂起在 getRewrittenCssResult -> destroy -> 恢复
+      {
+        const sb = createDomSandbox({ width: 900, height: 600 });
+        await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+          let resumeCss;
+          const book = createFakeBook([
+            { href: 'ch0.xhtml', html: '<html><head><link rel="stylesheet" href="a.css"/></head><body><p>Hi</p></body></html>' }
+          ]);
+          book.getRewrittenCssResult = () => new Promise((r) => {
+            resumeCss = () => r({ compiled: true, namespaces: [], fontFaces: [], keyframes: [], body: 'p{color:red}', assetUrls: new Set() });
+          });
+          const renderer = EpubRenderer.create(sb.container);
+          await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+          const p = renderer.display({ spineIndex: 0 });
+          await flushAsync();
+          renderer.destroy();
+          resumeCss();
+          await p;
+        });
+      }
+
+      // 3. 挂起在 inline <style> rewriteCssText -> destroy -> 恢复
+      {
+        const sb = createDomSandbox({ width: 900, height: 600 });
+        await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+          let resumeInline;
+          const book = createFakeBook([
+            { href: 'ch0.xhtml', html: '<html><head><style>p { color: blue; }</style></head><body><p>Hi</p></body></html>' }
+          ]);
+          book.rewriteCssText = () => new Promise((r) => { resumeInline = () => r('p { color: blue; }'); });
+          const renderer = EpubRenderer.create(sb.container);
+          await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+          const p = renderer.display({ spineIndex: 0 });
+          await flushAsync();
+          renderer.destroy();
+          resumeInline();
+          await p;
+        });
+      }
+
+      // 4. 挂起在 urlTasks (getAssetInfo) -> destroy -> 恢复
+      {
+        const sb = createDomSandbox({ width: 900, height: 600 });
+        await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+          let resumeImg;
+          const book = createFakeBook([
+            { href: 'ch0.xhtml', html: '<html><body><img src="pic.png"/><p>Hi</p></body></html>' }
+          ]);
+          book.getAssetInfo = () => new Promise((r) => { resumeImg = () => r({ url: 'blob:mock/pic.png', width: 10, height: 10 }); });
+          const renderer = EpubRenderer.create(sb.container);
+          await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+          const p = renderer.display({ spineIndex: 0 });
+          await flushAsync();
+          renderer.destroy();
+          resumeImg();
+          await p;
+        });
+      }
+
+      // 5. loadBook 在 await mount() 刚完成后的微任务窗口遭遇 destroy -> 零 TypeError
+      {
+        const sb = createDomSandbox({ width: 900, height: 600 });
+        await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+          const book = createFakeBook([{ href: 'ch0.xhtml', html: '<html><body><p>Hi</p></body></html>' }]);
+          const renderer = EpubRenderer.create(sb.container);
+          await renderer.mount();
+          const pLoad = renderer.loadBook(book, { layout: 'paginated' });
+          renderer.destroy();
+          await pLoad;
+        });
+      }
+
+      await flushAsync();
+      assert.equal(unhandled.length, 0, `不得产生任何 unhandledRejection，实际: ${unhandled.map(String).join('; ')}`);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  test.it('T10: 历史高亮色 (#4caf50/#3b82f6/#e94560/TRANSPARENT) 经 Utils.normalizeHighlightColor 正确分桶', async () => {
+    const sb = createDomSandbox({ width: 800, height: 600 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const renderer = EpubRenderer.create(sb.container);
+      const book = createFakeBook([{ href: 'ch0.xhtml', html: '<body><p>alpha green blue red note yellow</p></body>' }]);
+      await renderer.loadBook(book, { layout: 'paginated' });
+      await renderer.display(0);
+
+      renderer.setHighlights([
+        { id: 'h-legacy-g', s: 0, o: 6, e: 11, text: 'green', color: '#4CAF50' },
+        { id: 'h-legacy-b', s: 0, o: 12, e: 16, text: 'blue', color: '#3b82f6' },
+        { id: 'h-legacy-r', s: 0, o: 17, e: 20, text: 'red', color: '#e94560' },
+        { id: 'h-legacy-n', s: 0, o: 21, e: 25, text: 'note', color: 'TRANSPARENT' },
+        { id: 'h-legacy-y', s: 0, o: 26, e: 32, text: 'yellow', color: '#123456' }
+      ]);
+
+      assert.equal(sb.win.CSS.highlights.get('hl-green')?.size, 1, '历史绿 #4CAF50 应落入 hl-green 而非 hl-yellow');
+      assert.equal(sb.win.CSS.highlights.get('hl-blue')?.size, 1, '历史蓝 #3b82f6 应落入 hl-blue');
+      assert.equal(sb.win.CSS.highlights.get('hl-red')?.size, 1, '历史红 #e94560 应落入 hl-red');
+      assert.equal(sb.win.CSS.highlights.get('hl-note')?.size, 1, 'TRANSPARENT 应落入 hl-note');
+      assert.equal(sb.win.CSS.highlights.get('hl-yellow')?.size, 1, '未知合法色应回退 hl-yellow');
+      renderer.destroy();
+    });
+  });
+
+  test.it('T13: paginated mode wraps authorSheet in @scope (.epub-chapter) with cssSignature fast path; scrolled mode wraps per spineIndex', async () => {
+    const sb = createDomSandbox({ width: 900, height: 600, scrollHeight: 1500 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const book = createFakeBook([
+        { href: 'ch0.xhtml', html: '<html><head><link rel="stylesheet" href="common.css"/></head><body><p>Ch0</p></body></html>' },
+        { href: 'ch1.xhtml', html: '<html><head><link rel="stylesheet" href="common.css"/></head><body><p>Ch1</p></body></html>' }
+      ], {
+        cssByPath: { 'OEBPS/common.css': '@font-face { font-family: "F"; src: url("blob:f"); }\nhtml body { color: #222; }\np { text-indent: 1em; }' }
+      });
+
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+      const authorSheet = sb.iframeDoc.adoptedStyleSheets[1];
+      let replaceCalls = 0;
+      const origReplace = authorSheet.replaceSync.bind(authorSheet);
+      authorSheet.replaceSync = (txt) => { replaceCalls++; return origReplace(txt); };
+
+      await renderer.display(0);
+      const pagCss = authorSheet.text;
+      assert.ok(pagCss.includes('@scope (.epub-chapter)'), `分页模式必须包入 @scope (.epub-chapter)，实际:\n${pagCss}`);
+      assert.equal(pagCss.includes('data-spine-index'), false, '分页模式 @scope 不得写死 spineIndex 破坏跨章快路径');
+      assert.ok(pagCss.includes(':scope { color: #222; }'), `分页模式应统一使用 :scope 根，实际:\n${pagCss}`);
+      assert.ok(pagCss.indexOf('@font-face') < pagCss.indexOf('@layer epub-author'), '@font-face 应提层到 @layer/@scope 之外');
+      assert.equal(replaceCalls, 1);
+
+      // 切到共享同外部 CSS 的 ch1 -> 零 replaceSync 快路径
+      await renderer.display({ spineIndex: 1 });
+      assert.equal(replaceCalls, 1, '同外部 CSS 跨章翻页应命中 cssSignature 跳过 replaceSync');
+
+      // 切换滚动模式 -> 使用按章隔离的 @scope (.epub-chapter[data-spine-index="1"])
+      await renderer.setLayout('scrolled');
+      const scrCss = authorSheet.text;
+      assert.ok(scrCss.includes('@scope (.epub-chapter[data-spine-index="1"])'), `滚动模式必须按章隔离，实际:\n${scrCss}`);
+      assert.ok(scrCss.includes(':scope { color: #222; }'));
+      renderer.destroy();
+    });
+  });
+
+  test.it('T15(P1-7): getCurrentLocation caches within same microtask, recomputes percentage O(1), invalidates on write/nextMicrotask, and getCurrentChapterInfo is O(1)', async () => {
+    const sb = createDomSandbox({ width: 800, height: 600 });
+    let captureCalls = 0;
+    const origCapture = global.EpubAnchor.capturePageStart;
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      global.EpubAnchor.capturePageStart = (...args) => {
+        captureCalls++;
+        return origCapture(...args);
+      };
+      try {
+        let dynamicProgress = 0.25;
+        const book = createFakeBook([
+          { href: 'ch0.xhtml', html: '<html><body><p>Chapter zero body text</p></body></html>' },
+          { href: 'ch1.xhtml', html: '<html><body><p>Chapter one body text</p></body></html>' }
+        ]);
+        book.progressFromAnchor = () => dynamicProgress;
+
+        const renderer = EpubRenderer.create(sb.container);
+        await renderer.loadBook(book, { layout: 'paginated', spread: 'none' });
+        await renderer.display(0);
+        await Promise.resolve(); // 清空 display() 期间的微任务缓存
+
+        // 1. O(1) getCurrentChapterInfo 不触发任何 capturePageStart
+        assert.equal(typeof renderer.getCurrentChapterInfo, 'function', 'renderer.getCurrentChapterInfo 必须导出');
+        captureCalls = 0;
+        const chInfo = renderer.getCurrentChapterInfo();
+        assert.deepEqual(chInfo, { spineIndex: 0, href: 'OEBPS/ch0.xhtml', zipPath: 'OEBPS/ch0.xhtml' });
+        assert.equal(captureCalls, 0, 'getCurrentChapterInfo 必须 O(1) 零几何测量');
+
+        // 2. 同微任务连续 3 次 getCurrentLocation 仅调用 1 次 capturePageStart，且 percentage 实时 O(1) 重算，返回独立拷贝
+        const l1 = renderer.getCurrentLocation();
+        assert.equal(l1.percentage, 25);
+        l1.anchor = 'MUTATED';
+        dynamicProgress = 0.42;
+        const l2 = renderer.getCurrentLocation();
+        const l3 = renderer.getCurrentLocation();
+        assert.equal(captureCalls, 1, '同微任务内多次 getCurrentLocation 应命中微任务缓存仅测 1 次');
+        assert.equal(l2.percentage, 42, '命中缓存时 percentage 必须 O(1) 实时重算');
+        assert.notEqual(l2.anchor, 'MUTATED', '缓存返回必须为浅拷贝防调用方篡改');
+        assert.equal(l3.percentage, 42);
+
+        // 3. 下一微任务自动自失效
+        await Promise.resolve();
+        renderer.getCurrentLocation();
+        assert.equal(captureCalls, 2, '微任务结束后缓存必须自动失效');
+
+        // 4. 写操作/重排立即清零缓存
+        renderer.resize();
+        const beforeAfterResize = captureCalls;
+        renderer.getCurrentLocation();
+        assert.equal(captureCalls, beforeAfterResize, 'resize() 内部 _emitRelocated 已填充当次缓存，紧接查询应命中');
+        renderer.setTypography({ fontSize: 22 });
+        assert.ok(captureCalls > beforeAfterResize, 'setTypography 重排必须清零缓存重新测量');
+
+        renderer.destroy();
+      } finally {
+        global.EpubAnchor.capturePageStart = origCapture;
+      }
+    });
+  });
+
+  test.it('T15(P1-8): downward scrolled eviction rebuilds authorSheet before anchorRect delta compensation (zero jump on collapsing margins)', async () => {
+    const sb = createDomSandbox({ width: 800, height: 600, scrollHeight: 1800 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const book = createFakeBook([
+        { href: 'ch0.xhtml', html: '<html><head><style>.c0 { margin-bottom: 80px; }</style></head><body><p>C0</p></body></html>' },
+        { href: 'ch1.xhtml', html: '<html><head><style>.c1 { color: blue; }</style></head><body><p>C1</p></body></html>' },
+        { href: 'ch2.xhtml', html: '<html><head><style>.c2 { color: green; }</style></head><body><p>C2</p></body></html>' },
+        { href: 'ch3.xhtml', html: '<html><head><style>.c3 { color: gold; }</style></head><body><p>C3</p></body></html>' }
+      ]);
+
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, { layout: 'scrolled' });
+      await renderer.display(0);
+
+      const stage = sb.iframeDoc.getElementById('epub-stage');
+      const authorSheet = sb.iframeDoc.adoptedStyleSheets[1];
+      // 滚出 ch1, ch2（此时窗口满 3 章：[0, 1, 2]）
+      stage.scrollTop = 1300;
+      stage.dispatchEvent('scroll');
+      await flushAsync();
+      stage.scrollTop = 1300;
+      stage.dispatchEvent('scroll');
+      await flushAsync();
+
+      const ch1El = stage.querySelectorAll('.epub-chapter').find((el) => el.dataset.spineIndex === '1');
+      assert.ok(ch1El, 'ch1 应在窗口内作为锚点章节');
+
+      // 模拟真实 Chrome：oldEl(ch0) 移出 + authorSheet 重建后，因 margin 折叠 ch1El.top 实际只移动 -190px（而非 offsetHeight+mb=248px）
+      let ch0Removed = false;
+      let rebuiltBeforeAfterMeasure = false;
+      const ch0El = stage.querySelectorAll('.epub-chapter').find((el) => el.dataset.spineIndex === '0');
+      const origRemove = ch0El.remove.bind(ch0El);
+      ch0El.remove = () => { ch0Removed = true; return origRemove(); };
+
+      ch1El.getBoundingClientRect = () => {
+        if (ch0Removed) {
+          rebuiltBeforeAfterMeasure = !authorSheet.text.includes('.c0');
+          return { left: 0, top: 310, width: 800, height: 200, right: 800, bottom: 510 };
+        }
+        return { left: 0, top: 500, width: 800, height: 200, right: 800, bottom: 700 };
+      };
+
+      stage.scrollTop = 1300;
+      stage.dispatchEvent('scroll');
+      await flushAsync();
+
+      assert.equal(rebuiltBeforeAfterMeasure, true, '必须先 _rebuildScrolledAuthorSheet 移除旧章 CSS 再量 anchorAfterRect');
+      assert.equal(stage.scrollTop, 1110, 'scrollTop 必须按 anchorAfter.top - anchorBefore.top (-190) 精确补偿为 1110，而非旧估算 1052');
+      renderer.destroy();
+    });
+  });
+
+  test.it('T15(P1-8): <body> inline style injects into @layer epub-author (not sectionEl.style); <html> aria-hidden/hidden is not copied while <body> keeps parity', async () => {
+    const sb = createDomSandbox({ width: 900, height: 600 });
+    await withPatchedGlobals({ document: sb.hostDoc, DOMParser: sb.MockDOMParser }, async () => {
+      const book = createFakeBook([
+        {
+          href: 'ch0.xhtml',
+          html: '<html aria-hidden="true" hidden="" class="h-cls"><head><style>body { color: gray; }</style></head><body style="background-color: #ffffff; color: #000000; text-align: center; background-image: url(\'https://evil.test/bg.png\')"><p>Visible text despite html aria-hidden</p></body></html>'
+        },
+        {
+          href: 'ch1.xhtml',
+          html: '<html><body aria-hidden="true"><p>Body hidden</p></body></html>'
+        }
+      ]);
+
+      const renderer = EpubRenderer.create(sb.container);
+      await renderer.loadBook(book, {
+        layout: 'paginated',
+        spread: 'none',
+        themeVars: { bg: '#1a1a1a', color: '#d4d0c8', accent: '#ff6b81', theme: 'dark' }
+      });
+      await renderer.display(0);
+
+      const sec0 = sb.iframeDoc.getElementById('epub-stage').querySelector('.epub-chapter');
+      const baseCss = sb.iframeDoc.adoptedStyleSheets[0].text;
+      const authorCss = sb.iframeDoc.adoptedStyleSheets[1].text;
+
+      // 1. <body> inline style 不得拷入 sectionEl.style（避免击穿暗黑模式/字号/分页）
+      assert.equal(sec0.getAttribute('style'), null, '严禁将 <body> 内联 style 拷到 sectionEl.style');
+      assert.ok(authorCss.includes('@layer epub-author'), '<body> 内联 style 必须进入 @layer epub-author');
+      assert.ok(authorCss.includes('text-align: center'), `<body> 合法排版 style 应编译进 authorSheet，实际:\n${authorCss}`);
+      assert.equal(authorCss.includes('evil.test'), false, '<body> 内联 style 中的远程 URL 必须被净化剥离');
+      assert.ok(baseCss.includes('position: static;'), 'chapterRootGuardCss 必须包含 position: static 防止 body position:fixed 破坏分页');
+
+      // 2. <html> 的 aria-hidden/hidden 不得复制到 sectionEl（确保正文可建索引）
+      assert.equal(sec0.getAttribute('aria-hidden'), null, '不得将 <html> aria-hidden 复制到 sectionEl');
+      assert.equal(sec0.hasAttribute('hidden'), false, '不得将 <html> hidden 复制到 sectionEl');
+      assert.ok(sec0.classList.contains('h-cls'), '<html> class 仍应正常保留');
+
+      // 3. <body> 自身的 aria-hidden 仍保留（与 epub-book.js:194 extractSectionPlainText 恒等）
+      await renderer.display({ spineIndex: 1 });
+      const sec1 = sb.iframeDoc.getElementById('epub-stage').querySelector('.epub-chapter');
+      assert.equal(sec1.getAttribute('aria-hidden'), 'true', '<body> 自身的 aria-hidden 应保留以与 extractSectionPlainText 恒等');
+
       renderer.destroy();
     });
   });

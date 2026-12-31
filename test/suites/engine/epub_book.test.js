@@ -471,7 +471,7 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
       const cssRes = await book.getRewrittenCssResult('OEBPS/styles/a.css');
       assert.ok(cssRes.css.includes('@supports (display: grid)'), `@import supports(...) 应包为 @supports 块，实际: ${cssRes.css}`);
       assert.equal(cssRes.compiled, true);
-      assert.ok(cssRes.paginatedBody.includes('.epub-chapter p') && cssRes.scopedBody.includes(':scope p'));
+      assert.ok(cssRes.body.includes(':scope p'));
 
       // Phase 3 (GATE-2): prefetchChapterLight 仅预热 HTML+CSS 文本，零 Blob URL 分配
       let createdBlobs = 0;
@@ -486,5 +486,334 @@ test.describe('EpubBook 解析与资源生命周期契约', () => {
       }
       book.destroy();
     });
+  });
+
+  test.it('T1: concurrent circular @import resolves without deadlock', async () => {
+    const zipBuf = buildBasicEpub({
+      id: 't1-circular-concurrent',
+      title: 'Concurrent Circular @import',
+      language: 'en',
+      chapters: [
+        { href: 'ch0.xhtml', title: 'Ch0', xhtml: '<html><body><p>Hello</p></body></html>' }
+      ],
+      extraFiles: [
+        { href: 'styles/a.css', data: '@import "b.css";\n.from-a { color: red; }' },
+        { href: 'styles/b.css', data: '@import "a.css";\n.from-b { color: blue; }' }
+      ]
+    });
+    await withPatchedGlobals({ DOMParser: MiniDOMParser }, async () => {
+      const origOpen = global.EpubZip.open;
+      global.EpubZip.open = async (src) => {
+        const z = await origOpen(src);
+        const origRT = z.readText.bind(z);
+        z.readText = async (p) => {
+          await new Promise((r) => setTimeout(r, 10));
+          return origRT(p);
+        };
+        return z;
+      };
+      let book;
+      try {
+        book = await EpubBook.open(new Uint8Array(zipBuf));
+      } finally {
+        global.EpubZip.open = origOpen;
+      }
+      try {
+        const timeoutErr = new Error('DEADLOCK_TIMEOUT');
+        let timer;
+        const [cssA, cssB] = await Promise.race([
+          Promise.all([
+            book.getRewrittenCss('OEBPS/styles/a.css'),
+            book.getRewrittenCss('OEBPS/styles/b.css')
+          ]),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(timeoutErr), 1000);
+          })
+        ]).finally(() => clearTimeout(timer));
+
+        assert.ok(cssA.includes('.from-a') && cssA.includes('.from-b'), 'a.css 应完整展开 b.css 且不死锁');
+        assert.ok(cssB.includes('.from-b') && cssB.includes('.from-a'), 'b.css 应完整展开 a.css 且不死锁');
+      } finally {
+        book.destroy();
+      }
+    });
+  });
+
+  test.it('T1: nested subdirectory @import preserves relative url basePath, diamond source order, CSS5 layer(), and string literals', async () => {
+    const createdByPath = [];
+    let urlSeq = 0;
+    const zipBuf = buildBasicEpub({
+      id: 't1-nested-layer-order',
+      title: 'Nested Subdir @import',
+      language: 'en',
+      chapters: [
+        { href: 'ch0.xhtml', title: 'Ch0', xhtml: '<html><body><p>Hello</p></body></html>' }
+      ],
+      extraFiles: [
+        {
+          href: 'styles/root.css',
+          data: [
+            '@import url("../themes/dark/theme.css") layer(base) screen;',
+            '@import "a.css";',
+            '@import "b.css";',
+            '@import "print.css" print;',
+            'p::before { content: "/* @import \'fake.css\' */"; }'
+          ].join('\n')
+        },
+        {
+          href: 'themes/dark/theme.css',
+          data: '@font-face { font-family: "SubFont"; src: url("fonts/sub.woff2"); }\nbody { background: url("../img/bg.png"); }'
+        },
+        { href: 'themes/dark/fonts/sub.woff2', data: new Uint8Array([0x77, 0x4F, 0x46, 0x32, 0, 0, 0, 0]) },
+        { href: 'themes/img/bg.png', data: TINY_PNG_BUF },
+        { href: 'styles/a.css', data: '@import "shared.css";\n.from-a { color: #111; }' },
+        { href: 'styles/b.css', data: '@import "shared.css";\n.from-b { color: #222; }' },
+        { href: 'styles/shared.css', data: '.from-shared { margin: 0; }' },
+        { href: 'styles/print.css', data: '@font-face { font-family: "PrintFont"; src: url("../themes/dark/fonts/sub.woff2"); }\n.only-print { display: none; }' }
+      ]
+    });
+
+    await withPatchedGlobals({
+      DOMParser: MiniDOMParser,
+      URL: {
+        createObjectURL: () => {
+          const u = `blob:t1-${++urlSeq}`;
+          createdByPath.push(u);
+          return u;
+        },
+        revokeObjectURL: () => {}
+      }
+    }, async () => {
+      const origOpen = global.EpubZip.open;
+      let printReadCount = 0;
+      global.EpubZip.open = async (src) => {
+        const z = await origOpen(src);
+        const origRT = z.readText.bind(z);
+        z.readText = async (p) => {
+          if (String(p).endsWith('a.css')) await new Promise((r) => setTimeout(r, 25));
+          if (String(p).endsWith('print.css')) printReadCount++;
+          return origRT(p);
+        };
+        return z;
+      };
+      let book;
+      try {
+        book = await EpubBook.open(new Uint8Array(zipBuf));
+      } finally {
+        global.EpubZip.open = origOpen;
+      }
+      try {
+        const res = await book.getRewrittenCssResult('OEBPS/styles/root.css');
+        // 1. 子目录相对 url() 均按子 CSS 自身 basePath 改写成功
+        assert.ok(res.fontFaces.some((f) => f.includes('SubFont') && f.includes('blob:t1-')), '子目录 @font-face url 必须解析为 blob:');
+        assert.ok(res.body.includes('background: url("blob:t1-'), '子目录相对 ../img/bg.png 必须解析为 blob:');
+        assert.equal(book.blobUrls.has('OEBPS/themes/dark/theme.css'), false, '@import url() 的 CSS 路径不得被当成资产创建 Blob URL');
+
+        // 2. CSS5 layer(base) screen 正确包装（不得误包为 @media layer(base) screen）
+        assert.equal(res.body.includes('@media layer('), false, '不得生成非法 @media layer(...)');
+        assert.ok(res.body.includes('@layer base') && res.body.includes('@media screen'), '应正确包装 @layer base 与 @media screen');
+
+        // 3. print @import 被跳过
+        assert.equal(printReadCount, 0, '非屏幕 print @import 不应加载解压');
+        assert.equal(res.css.includes('PrintFont'), false, 'print.css 的 @font-face 不应被提层');
+
+        // 4. 字符串字面量内 /* @import ... */ 完整保留
+        assert.ok(res.body.includes('"/* @import \'fake.css\' */"'), '字符串内 /* @import 必须保留不被正则剥离');
+
+        // 5. 菱形依赖严格按源序组装（即使 a.css 晚于 b.css 返回）
+        const idxShared1 = res.body.indexOf('.from-shared');
+        const idxA = res.body.indexOf('.from-a');
+        const idxB = res.body.indexOf('.from-b');
+        const idxShared2 = res.body.indexOf('.from-shared', idxA);
+        assert.ok(idxShared1 >= 0 && idxA > idxShared1 && idxShared2 > idxA && idxB > idxShared2, '菱形依赖必须严格按源序组装');
+      } finally {
+        book.destroy();
+      }
+    });
+  });
+
+  test.it('T2: EPUB2 font MIME types are pinned from LRU eviction and any eviction bumps cssRevision', async () => {
+    const revoked = [];
+    let urlSeq = 0;
+    const zipBuf = buildZip([
+      { name: 'META-INF/container.xml', data: buildContainerXml() },
+      {
+        name: 'OEBPS/content.opf',
+        data: `<?xml version="1.0"?><package version="2.0" xmlns="http://www.idpf.org/2007/opf">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>EPUB2 Fonts</dc:title><dc:language>en</dc:language></metadata>
+          <manifest>
+            <item id="c0" href="ch0.xhtml" media-type="application/xhtml+xml"/>
+            <item id="f1" href="assets/f_ttf.dat" media-type="application/x-font-ttf"/>
+            <item id="f2" href="assets/f_otf.dat" media-type="application/x-font-opentype"/>
+            <item id="f3" href="assets/f_woff.dat" media-type="application/font-woff"/>
+            <item id="f4" href="assets/f_ms.dat" media-type="application/vnd.ms-opentype"/>
+            <item id="img" href="assets/bg.png" media-type="image/png"/>
+          </manifest>
+          <spine><itemref idref="c0"/></spine>
+        </package>`
+      },
+      { name: 'OEBPS/ch0.xhtml', data: '<html><body><p>Fonts</p></body></html>' },
+      { name: 'OEBPS/assets/f_ttf.dat', data: new Uint8Array(1024) },
+      { name: 'OEBPS/assets/f_otf.dat', data: new Uint8Array(1024) },
+      { name: 'OEBPS/assets/f_woff.dat', data: new Uint8Array(1024) },
+      { name: 'OEBPS/assets/f_ms.dat', data: new Uint8Array(1024) },
+      { name: 'OEBPS/assets/bg.png', data: TINY_PNG_BUF }
+    ]);
+
+    await withPatchedGlobals({
+      DOMParser: MiniDOMParser,
+      URL: {
+        createObjectURL: () => `blob:t2-${++urlSeq}`,
+        revokeObjectURL: (u) => revoked.push(u)
+      }
+    }, async () => {
+      const book = await EpubBook.open(new Uint8Array(zipBuf));
+      try {
+        assert.equal(book.cssRevision, 0, '初始 cssRevision 应为 0');
+        const u1 = await book.getAssetBlobUrl('OEBPS/assets/f_ttf.dat');
+        const u2 = await book.getAssetBlobUrl('OEBPS/assets/f_otf.dat');
+        const u3 = await book.getAssetBlobUrl('OEBPS/assets/f_woff.dat');
+        const u4 = await book.getAssetBlobUrl('OEBPS/assets/f_ms.dat');
+        const uImg = await book.getAssetBlobUrl('OEBPS/assets/bg.png');
+
+        const released = book.releaseChapterAssets(new Set(), 0);
+        assert.equal(released, 1, '仅普通图片应被驱逐，4 种 EPUB2 字体 MIME 必须全部 pinned 免驱逐');
+        assert.deepEqual(revoked, [uImg], '被驱逐的应仅有 bg.png');
+        assert.equal(book.blobUrls.get('OEBPS/assets/f_ttf.dat'), u1);
+        assert.equal(book.blobUrls.get('OEBPS/assets/f_otf.dat'), u2);
+        assert.equal(book.blobUrls.get('OEBPS/assets/f_woff.dat'), u3);
+        assert.equal(book.blobUrls.get('OEBPS/assets/f_ms.dat'), u4);
+        assert.equal(book.cssRevision, 1, '任意 revokedUrls.size > 0 必须单调递增 cssRevision');
+      } finally {
+        book.destroy();
+      }
+    });
+  });
+
+  test.it('T12-book: deferWritingModeDetect skips early scan, ensureWritingMode respects cache or scans, default open stays compatible', async () => {
+    const vertBuf = new Uint8Array(buildVerticalEpub());
+    await withPatchedGlobals({ DOMParser: MiniDOMParser }, async () => {
+      // 1. deferWritingModeDetect: true -> 跳过 open() 内早期章节扫描；ensureWritingMode('vertical-rl') 零扫描命中缓存
+      const origOpen = global.EpubZip.open;
+      let xhtmlReads = 0;
+      global.EpubZip.open = async (src) => {
+        const z = await origOpen(src);
+        const origRT = z.readText.bind(z);
+        z.readText = async (p) => {
+          if (String(p).endsWith('.xhtml') && !String(p).includes('nav')) xhtmlReads++;
+          return origRT(p);
+        };
+        return z;
+      };
+      let bookCached;
+      let bookRealScan;
+      try {
+        bookCached = await EpubBook.open(vertBuf, { deferWritingModeDetect: true });
+        assert.equal(xhtmlReads, 0, 'deferWritingModeDetect: true 必须跳过 open() 内早期章节扫描');
+        assert.equal(bookCached.metadata.writingMode, 'horizontal-tb');
+        assert.equal(bookCached.writingMode, 'horizontal-tb');
+
+        assert.equal(typeof bookCached.ensureWritingMode, 'function', 'book.ensureWritingMode 必须存在');
+        const cachedMode = await bookCached.ensureWritingMode('vertical-rl');
+        assert.equal(cachedMode, 'vertical-rl');
+        assert.equal(bookCached.writingMode, 'vertical-rl');
+        assert.equal(bookCached.metadata.writingMode, 'vertical-rl');
+        assert.equal(xhtmlReads, 0, 'ensureWritingMode 命中有效缓存时必须零扫描');
+
+        // 2. ensureWritingMode(null) 触发真实扫描识别竖排
+        bookRealScan = await EpubBook.open(vertBuf, { deferWritingModeDetect: true });
+        assert.equal(xhtmlReads, 0);
+        const detectedMode = await bookRealScan.ensureWritingMode(null);
+        assert.equal(detectedMode, 'vertical-rl');
+        assert.equal(bookRealScan.writingMode, 'vertical-rl');
+        assert.equal(bookRealScan.metadata.writingMode, 'vertical-rl');
+        assert.ok(xhtmlReads >= 1, 'ensureWritingMode(null) 应执行真实章节扫描');
+      } finally {
+        global.EpubZip.open = origOpen;
+        bookCached?.destroy();
+        bookRealScan?.destroy();
+      }
+
+      // 3. 默认 EpubBook.open(buf) 向后兼容，自动探测竖排
+      const defaultBook = await EpubBook.open(vertBuf);
+      try {
+        assert.equal(defaultBook.metadata.writingMode, 'vertical-rl');
+        assert.equal(defaultBook.writingMode, 'vertical-rl');
+      } finally {
+        defaultBook.destroy();
+      }
+    });
+  });
+
+  test.it('T15(P1-6): probeImageDimensions parses JPEG EXIF TIFF IFD0 0x0112 (LE & BE), swaps w/h for Orientation 5-8 and keeps w/h for 1-4', () => {
+    const buildExifJpeg = ({ width, height, orientation, littleEndian = true, includeOrientationTag = true }) => {
+      const entries = includeOrientationTag ? 1 : 0;
+      const tiffLen = 8 + 2 + entries * 12 + 4;
+      const app1PayloadLen = 6 + tiffLen; // "Exif\0\0" + TIFF
+      const app1SegLen = app1PayloadLen + 2;
+      const buf = Buffer.alloc(2 + 2 + app1SegLen + 13 + 2);
+      let off = 0;
+      // SOI
+      buf[off++] = 0xFF; buf[off++] = 0xD8;
+      // APP1 marker + length
+      buf[off++] = 0xFF; buf[off++] = 0xE1;
+      buf.writeUInt16BE(app1SegLen, off); off += 2;
+      buf.write('Exif\0\0', off, 'ascii'); off += 6;
+      const tiffStart = off;
+      buf.write(littleEndian ? 'II' : 'MM', tiffStart, 'ascii');
+      const w16 = (v, o) => (littleEndian ? buf.writeUInt16LE(v, o) : buf.writeUInt16BE(v, o));
+      const w32 = (v, o) => (littleEndian ? buf.writeUInt32LE(v, o) : buf.writeUInt32BE(v, o));
+      w16(0x002A, tiffStart + 2);
+      w32(8, tiffStart + 4);
+      w16(entries, tiffStart + 8);
+      if (includeOrientationTag) {
+        const e = tiffStart + 10;
+        w16(0x0112, e);      // Orientation tag
+        w16(3, e + 2);       // SHORT
+        w32(1, e + 4);       // count = 1
+        w16(orientation, e + 8);
+      }
+      off = tiffStart + tiffLen;
+      // SOF0
+      buf[off++] = 0xFF; buf[off++] = 0xC0;
+      buf.writeUInt16BE(11, off); off += 2;
+      buf[off++] = 8; // precision
+      buf.writeUInt16BE(height, off); off += 2;
+      buf.writeUInt16BE(width, off); off += 2;
+      buf[off++] = 1; buf[off++] = 1; buf[off++] = 0x11; buf[off++] = 0;
+      // EOI
+      buf[off++] = 0xFF; buf[off++] = 0xD9;
+      return buf;
+    };
+
+    // Orientation=6 (LE): 1200x800 -> swapped 800x1200 (never null!)
+    assert.deepEqual(
+      EpubBook.probeImageDimensions(buildExifJpeg({ width: 1200, height: 800, orientation: 6, littleEndian: true }), 'image/jpeg'),
+      { width: 800, height: 1200 },
+      'EXIF LE Orientation=6 必须交换宽高'
+    );
+    // Orientation=8 (BE): 1000x600 -> swapped 600x1000
+    assert.deepEqual(
+      EpubBook.probeImageDimensions(buildExifJpeg({ width: 1000, height: 600, orientation: 8, littleEndian: false }), 'image/jpeg'),
+      { width: 600, height: 1000 },
+      'EXIF BE Orientation=8 必须交换宽高'
+    );
+    // Orientation=1 (LE & BE): keeps 1200x800 (must NOT return null!)
+    assert.deepEqual(
+      EpubBook.probeImageDimensions(buildExifJpeg({ width: 1200, height: 800, orientation: 1, littleEndian: true }), 'image/jpeg'),
+      { width: 1200, height: 800 },
+      'EXIF LE Orientation=1 必须保留原宽高且不返回 null'
+    );
+    assert.deepEqual(
+      EpubBook.probeImageDimensions(buildExifJpeg({ width: 1200, height: 800, orientation: 3, littleEndian: false }), 'image/jpeg'),
+      { width: 1200, height: 800 },
+      'EXIF BE Orientation=3 必须保留原宽高'
+    );
+    // EXIF without 0x0112 tag: keeps original w/h
+    assert.deepEqual(
+      EpubBook.probeImageDimensions(buildExifJpeg({ width: 640, height: 480, orientation: 1, includeOrientationTag: false }), 'image/jpeg'),
+      { width: 640, height: 480 },
+      '不含 0x0112 标签的 EXIF 必须保留原宽高'
+    );
   });
 });

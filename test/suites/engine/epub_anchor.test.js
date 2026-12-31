@@ -393,4 +393,195 @@ test.describe('EpubAnchor DOM 唯一坐标与 W3C 自愈契约', () => {
     const idx = EpubAnchor.buildTextIndex(root);
     assert.equal(EpubAnchor.capturePageStart(doc, container, idx, 'paginated'), 0, '0x0 隐藏节点应被跳过，不得误判为视口之前跳至章尾');
   });
+
+  test.it('T15(P1-7): _resolvePointToOffset uses O(log N) binary search, handles pos===0, detached node (pos&1), and MockDomNode fallback', () => {
+    const N = 256;
+    const sec = createTreeElement('section');
+    const nodes = [];
+    const starts = [];
+    const nodeToIdx = new Map();
+    const elements = [];
+    let total = 0;
+    for (let i = 0; i < N; i++) {
+      const p = createTreeElement('p');
+      const tn = createTreeText(`w${i}_`);
+      tn.data = `w${i}_`;
+      p.appendChild(tn);
+      sec.appendChild(p);
+      elements.push(p);
+      nodeToIdx.set(tn, i);
+      nodes.push(tn);
+      starts.push(total);
+      total += tn.data.length;
+    }
+    const index = { nodes, starts, nodeToIdx, totalLength: total, text: nodes.map((n) => n.data).join('') };
+
+    // 1. O(log N) compareDocumentPosition 二分：定位第 200 个段落，比较次数应远小于 N（<= 16 次）
+    const targetP = elements[200];
+    let cmpCalls = 0;
+    targetP.compareDocumentPosition = (other) => {
+      cmpCalls++;
+      const idx = nodeToIdx.get(other);
+      if (idx === undefined) return 1 | 4; // DISCONNECTED + FOLLOWING
+      if (idx === 200) return 20; // FOLLOWING | CONTAINED_BY
+      return 200 < idx ? 4 : 2;
+    };
+    const resMid = EpubAnchor.rangeToOffset(index, {
+      startContainer: sec,
+      startOffset: 200,
+      endContainer: sec,
+      endOffset: 200
+    });
+    assert.deepEqual(resMid, { o: starts[200], e: starts[200] });
+    assert.ok(cmpCalls <= 20, `O(log N) 二分应仅调用 <=20 次 compareDocumentPosition，实际 ${cmpCalls} 次`);
+
+    // 2. 精确匹配文本节点 (compareDocumentPosition === 0) 不得跳过该节点
+    const p0 = elements[0];
+    const t0 = nodes[0];
+    const exactIndex = { nodes, starts, totalLength: total, text: index.text }; // 故意不传 nodeToIdx 验证二分 pos===0 分支
+    t0.compareDocumentPosition = (other) => {
+      if (other === t0) return 0;
+      const idx = nodes.indexOf(other);
+      return idx > 0 ? 4 : 2;
+    };
+    assert.deepEqual(
+      EpubAnchor.rangeToOffset(exactIndex, { startContainer: p0, startOffset: 0, endContainer: p0, endOffset: 0 }),
+      { o: 0, e: 0 },
+      'compareDocumentPosition === 0 精确命中文本节点时不得偏移跳过'
+    );
+
+    // 3. 游离节点 (DISCONNECTED bit 1 并置 FOLLOWING bit 4) 必须返回 null
+    const detached = createTreeElement('span');
+    detached.compareDocumentPosition = () => (1 | 4); // W3C 规范允许 1|4 并置
+    assert.equal(
+      EpubAnchor.rangeToOffset(index, { startContainer: detached, startOffset: 0, endContainer: detached, endOffset: 0 }),
+      null,
+      '游离节点 (pos & 1) 必须返回 null 而非伪偏移'
+    );
+
+    // 4. MockDomNode 无 compareDocumentPosition 时线性回退仍精确工作
+    const plainP = elements[10];
+    assert.equal(typeof plainP.compareDocumentPosition, 'undefined');
+    assert.deepEqual(
+      EpubAnchor.rangeToOffset(index, { startContainer: sec, startOffset: 10, endContainer: sec, endOffset: 10 }),
+      { o: starts[10], e: starts[10] },
+      '无 compareDocumentPosition 的 MockDomNode 应走线性回退精确命中'
+    );
+  });
+
+  test.it('T19: _firstVisibleOffsetInTextNode 与 _lastVisibleOffsetInTextNode 覆盖 8 步空白探测与长空白段跨越全部分支', () => {
+    const container = { getBoundingClientRect: () => ({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 }) };
+    const zeroRect = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+    const beforeRect = { left: -40, top: 20, right: -20, bottom: 40, width: 20, height: 20 };
+    const visibleRect = (x = 100) => ({ left: x, top: 20, right: x + 10, bottom: 40, width: 10, height: 20 });
+    const afterRect = { left: 900, top: 20, right: 920, bottom: 40, width: 20, height: 20 };
+
+    const runSingleNode = (str, charRectFn) => {
+      const { root, doc, textNodes } = makeTextTree([str], {
+        getRect(range) {
+          if (range._node === textNodes[0] && range.startOffset === 0 && range.endOffset === str.length) {
+            return { left: 10, top: 10, right: 790, bottom: 590, width: 780, height: 580 };
+          }
+          const idx = range.startOffset;
+          if (/\s/.test(str[idx])) return zeroRect;
+          return charRectFn(idx);
+        }
+      });
+      const idx = EpubAnchor.buildTextIndex(root);
+      return {
+        start: EpubAnchor.capturePageStart(doc, container, idx, 'paginated'),
+        end: EpubAnchor.capturePageEnd(doc, container, idx, 'paginated')
+      };
+    };
+
+    // 1. 8 步就近探测：capturePageStart 右探命中（mid=5 空白 -> mid+1=6 'b'）与左探命中（mid=5 空白 -> mid-2=3 'd'）
+    assert.equal(
+      runSingleNode('aaa   bcdef', (i) => (i < 6 ? beforeRect : visibleRect(20 + i * 10))).start,
+      6,
+      'capturePageStart 8 步右探应精准定位到首个可见非空字符'
+    );
+    assert.equal(
+      runSingleNode('abcd     ef', (i) => (i < 2 ? beforeRect : visibleRect(20 + i * 10))).start,
+      2,
+      'capturePageStart 8 步左探应不丢失左侧可见文本'
+    );
+
+    // 2. 长连续空白段跨越（±8 全为空白）— capturePageStart 4 个子分支
+    const longGap = ' '.repeat(24);
+    const gapText = 'ABCD' + longGap + 'EFGH'; // len=32, mid=15, leftIdx=3, rightIdx=28
+    assert.equal(
+      runSingleNode(gapText, (i) => (i < 2 ? beforeRect : visibleRect(20 + i * 10))).start,
+      2,
+      '长空白段左侧已有可见字符 (leftPos===0) 时应向左收敛而非盲目右移'
+    );
+    assert.equal(
+      runSingleNode(gapText, (i) => (i === 0 ? visibleRect(20) : afterRect)).start,
+      0,
+      '长空白段左侧已在视口之后 (leftPos>0) 时应继续向左收缩'
+    );
+    assert.equal(
+      runSingleNode(gapText, (i) => (i < 29 ? beforeRect : visibleRect(20 + (i - 28) * 10))).start,
+      29,
+      '长空白段左侧仍在视口之前 (leftPos<0) 时应跨越空白跳至 rightIdx'
+    );
+    assert.equal(
+      runSingleNode(longGap + 'EFGH', (i) => visibleRect(20 + (i - 24) * 10)).start,
+      24,
+      '前缀全空白 (leftIdx < lo) 时应跨越空白跳至首个正文字符'
+    );
+
+    // 3. 8 步就近探测：capturePageEnd 左探命中与右探命中
+    assert.equal(
+      runSingleNode('abcd   efgh', (i) => (i <= 3 ? visibleRect(20 + i * 10) : afterRect)).end,
+      4,
+      'capturePageEnd 8 步左探应精准返回末可见字符后偏移'
+    );
+    assert.equal(
+      runSingleNode('ab     cdef', (i) => (i <= 8 ? visibleRect(20 + i * 10) : afterRect)).end,
+      9,
+      'capturePageEnd 8 步右探应向右找到可见字符并继续收敛'
+    );
+
+    // 4. 长连续空白段跨越（±8 全为空白）— capturePageEnd 4 个子分支
+    assert.equal(
+      runSingleNode(gapText, (i) => (i <= 29 ? visibleRect(20 + i * 10) : afterRect)).end,
+      30,
+      '长空白段右侧仍在视口内 (rightPos===0) 时应向右扩展末可见字符'
+    );
+    assert.equal(
+      runSingleNode(gapText, (i) => (i <= 29 ? beforeRect : (i === 30 ? visibleRect(20) : afterRect))).end,
+      31,
+      '长空白段右侧仍在视口之前 (rightPos<0) 时应向右越过空白找可见字符'
+    );
+    assert.equal(
+      runSingleNode(gapText, (i) => (i <= 1 ? visibleRect(20 + i * 10) : afterRect)).end,
+      2,
+      '长空白段右侧已超出视口 (rightPos>0) 时应向左收缩至 leftIdx'
+    );
+    assert.equal(
+      runSingleNode('ABCD' + longGap, (i) => visibleRect(20 + i * 10)).end,
+      4,
+      '后缀全空白 (rightIdx > hi) 时应收缩至左侧正文末尾'
+    );
+
+    // 5. 纯图页回退（lastBeforeIdx >= 0）与 capturePageEnd 跳过中间 0x0 隐藏文本节点
+    const { root: imgPageRoot, doc: imgPageDoc, textNodes: imgNodes } = makeTextTree(['prev-para', 'next-para'], {
+      getRect(range) {
+        return range._node === imgNodes[0] ? beforeRect : afterRect;
+      }
+    });
+    const imgIdx = EpubAnchor.buildTextIndex(imgPageRoot);
+    assert.equal(EpubAnchor.capturePageStart(imgPageDoc, container, imgIdx, 'paginated'), 9);
+    assert.equal(EpubAnchor.capturePageEnd(imgPageDoc, container, imgIdx, 'paginated'), 9);
+
+    const { root: hideRoot, doc: hideDoc, textNodes: hideNodes } = makeTextTree(['vis-head', 'hidden-mid', 'after-tail'], {
+      getRect(range) {
+        if (range._node === hideNodes[0]) return visibleRect(40);
+        if (range._node === hideNodes[1]) return zeroRect;
+        return afterRect;
+      }
+    });
+    const hideIdx = EpubAnchor.buildTextIndex(hideRoot);
+    assert.equal(EpubAnchor.capturePageEnd(hideDoc, container, hideIdx, 'paginated'), 8);
+  });
 });

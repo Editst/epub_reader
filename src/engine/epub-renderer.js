@@ -1,10 +1,10 @@
 /**
  * src/engine/epub-renderer.js
- * 单持久化沙箱 <iframe sandbox="allow-same-origin">（禁 allow-scripts）双布局渲染器：
- *   - iframe.contentWindow.CSSStyleSheet + @layer epub-author + @scope
- *   - 分级清洗（iframe 内剥离危险布局/脚本元素，放行 MathML；宿主严格清洗）
- *   - 分页（CSS Multi-Column + 奇页补白 + s±1 预热）↔ 滚动（1-3 章滑动窗口 + 增量高度补偿）
- *   - 6 桶 CSS.highlights + caretRangeFromPoint/comparePoint 命中 + 竖排/固定版式兼容
+ * 按书隔离的沙箱 <iframe sandbox="allow-same-origin">（禁 allow-scripts + srcdoc 严格 CSP）双布局渲染器：
+ *   - iframe.contentWindow.CSSStyleSheet + @layer reader-defaults, epub-author + @scope 单根隔离
+ *   - 分级清洗（iframe 内剥离危险布局/脚本与远程子资源，放行 MathML；宿主严格清洗）
+ *   - 分页（CSS Multi-Column + 奇页补白 + s±1 轻预热）↔ 滚动（1-3 章滑动窗口 + 增量高度补偿）
+ *   - 6 桶 CSS.highlights + EpubAnchor 纯二分定位与 Range 命中 + 竖排/固定版式兼容
  */
 (function () {
   'use strict';
@@ -42,6 +42,9 @@
   const IMAGE_LAYOUT_WAIT_MS = 400;
 
   function _normalizeColorKey(color) {
+    if (typeof Utils !== 'undefined' && typeof Utils.normalizeHighlightColor === 'function') {
+      return Utils.normalizeHighlightColor(color);
+    }
     const lower = String(color || '').trim().toLowerCase();
     return HIGHLIGHT_BUCKETS[lower] ? lower : '#ffeb3b';
   }
@@ -53,25 +56,44 @@
     return /^(?:(?:https?|ftp|wss?):|\/\/)/i.test(String(raw || '').trim());
   }
 
+  function _decodeCssRef(raw) {
+    if (typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.decodeCssEscapes === 'function') {
+      return EpubSanitizer.decodeCssEscapes(raw).trim();
+    }
+    return String(raw || '').trim();
+  }
+
   function _sanitizeInlineStyleUrls(el, chapterZipPath, book, pendingTasks, usedBlobUrls) {
     const rawStyle = el.getAttribute('style');
     if (!rawStyle) return;
-    if (/expression\s*\(|javascript:/i.test(rawStyle)) {
+    const decodedStyleProbe = _decodeCssRef(rawStyle);
+    if (/expression\s*\(|javascript:/i.test(decodedStyleProbe)) {
       el.removeAttribute('style');
       return;
     }
     if (!/url\s*\(|image-set\s*\(/i.test(rawStyle)) return;
 
+    let syncSanitized = rawStyle;
+    if (typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.stripRemoteCssResources === 'function') {
+      syncSanitized = EpubSanitizer.stripRemoteCssResources(rawStyle);
+    } else {
+      syncSanitized = rawStyle.replace(/url\(\s*(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:\\[\s\S]|[^'\\])*)'|([^)'"]+))\s*\)/gi, (full, u1, u2, u3) => {
+        const ref = _decodeCssRef(u1 || u2 || u3 || '');
+        if (!ref) return full;
+        if (_isRemoteUrl(ref)) return 'none';
+        return full;
+      });
+    }
+
     let hasLocalUrl = false;
-    let syncSanitized = rawStyle.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))\s*\)/gi, (full, u1, u2, u3) => {
-      const rawRef = (u1 || u2 || u3 || '').trim();
-      if (!rawRef) return full;
-      if (_isRemoteUrl(rawRef)) return 'none';
-      if (!/^(data:|blob:|#)/i.test(rawRef)) hasLocalUrl = true;
-      return full;
-    });
-    if (/image-set\s*\(/i.test(syncSanitized) && typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.stripRemoteCssResources === 'function') {
-      syncSanitized = EpubSanitizer.stripRemoteCssResources(syncSanitized);
+    const inlineUrlRe = /url\(\s*(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:\\[\s\S]|[^'\\])*)'|([^)'"]+))\s*\)/gi;
+    let scanMatch;
+    while ((scanMatch = inlineUrlRe.exec(syncSanitized)) !== null) {
+      const ref = _decodeCssRef(scanMatch[1] || scanMatch[2] || scanMatch[3] || '');
+      if (ref && !/^(data:|blob:|#)/i.test(ref) && !_isRemoteUrl(ref)) {
+        hasLocalUrl = true;
+        break;
+      }
     }
     if (syncSanitized !== rawStyle) {
       el.setAttribute('style', syncSanitized);
@@ -79,13 +101,13 @@
     if (!hasLocalUrl) return;
 
     pendingTasks.push((async () => {
-      const matches = [...syncSanitized.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))\s*\)/gi)];
+      const matches = [...syncSanitized.matchAll(/url\(\s*(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:\\[\s\S]|[^'\\])*)'|([^)'"]+))\s*\)/gi)];
       const parts = [];
       let cursor = 0;
       for (const m of matches) {
         parts.push(syncSanitized.slice(cursor, m.index));
         cursor = m.index + m[0].length;
-        const rawRef = (m[1] || m[2] || m[3] || '').trim();
+        const rawRef = _decodeCssRef(m[1] || m[2] || m[3] || '');
         if (!rawRef || /^(data:|blob:|#)/i.test(rawRef) || _isRemoteUrl(rawRef)) {
           parts.push(m[0]);
           continue;
@@ -244,7 +266,7 @@
     })());
   }
 
-  function _sanitizeAndRewriteChapter(rawHtml, chapterZipPath, book) {
+  function _sanitizeAndRewriteChapter(rawHtml, chapterZipPath, book, usedBlobUrls = new Set()) {
     const parser = new DOMParser();
     let srcDoc = parser.parseFromString(rawHtml || '', 'application/xhtml+xml');
     if (srcDoc.querySelector('parsererror')) {
@@ -263,7 +285,6 @@
     }
 
     const urlTasks = [];
-    const usedBlobUrls = new Set();
 
     const _NON_SCREEN_MEDIA_RE = /^(?:print|speech|braille|embossed|tty|projection|aural|handheld|amzn-mobi)$/i;
     const _normalizeMediaAttr = (rawMedia) => {
@@ -302,6 +323,16 @@
         inlineStyles.push({ text: st.textContent, media: mediaCond });
       }
       st.remove();
+    }
+
+    if (srcDoc.body) {
+      const rawBodyStyle = (srcDoc.body.getAttribute('style') || '').trim();
+      if (rawBodyStyle) {
+        srcDoc.body.removeAttribute('style');
+        if (!/expression\s*\(|javascript:/i.test(_decodeCssRef(rawBodyStyle))) {
+          inlineStyles.push({ text: `body { ${rawBodyStyle} }`, media: '' });
+        }
+      }
     }
 
     for (const el of srcDoc.querySelectorAll('[style]')) {
@@ -396,6 +427,7 @@
       let activeColumnGapPx = COLUMN_GAP_PX;
       let columnsPerView = 1;
       let chapterIndices = new Map(); // spineIndex -> { sectionEl, textIndex }
+      const activeBuilds = new Set(); // Set<Set<string>> 保护多章并发在途构建资产不被提前驱逐
       let highlightsBySpine = new Map(); // spineIndex -> HighlightItem[]
       let renderedHighlightRanges = []; // { hl, range }
       let searchHighlightSpec = null;
@@ -411,7 +443,12 @@
       let pendingMountPromise = null;
       let rejectPendingMount = null;
       let activeChapterTarget = null;
+      let cachedLoc = null;
       let cancelImageWait = null;
+
+      function _invalidateLocationCache() {
+        cachedLoc = null;
+      }
       let imageReflowTimer = null;
       let prefetchTimer = null;
       let prefetchIdleId = null;
@@ -492,7 +529,7 @@
           : `@layer reader-defaults { img, svg, video { max-inline-size: 100%; max-block-size: ${innerBlockMax}px; object-fit: contain; break-inside: avoid; } img[data-epub-intrinsic-dims] { inline-size: auto; block-size: auto; } img[width][height]:not([data-epub-intrinsic-dims]):not([width$="%"]):not([height$="%"]), svg[width][height][viewBox]:not([width$="%"]):not([height$="%"]) { block-size: auto; } img[data-epub-attr-w] { width: var(--epub-attr-w); } img[data-epub-attr-h] { height: var(--epub-attr-h); } }\n          img, svg, video { max-width: 100%; max-height: ${innerHeight}px; break-inside: avoid; }`;
         const chapterRootGuardCss = isFixed
           ? ''
-          : 'block-size: auto; max-block-size: none; overflow: visible;';
+          : 'position: static; block-size: auto; max-block-size: none; overflow: visible;';
         return `
           @layer reader-defaults, epub-author;
           html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
@@ -795,12 +832,12 @@
         const isVertical = _isVerticalMode();
         if (layout === 'scrolled') {
           return isVertical
-            ? { isVertical: true, isScrolled: true, scrollProp: 'scrollLeft', sizeProp: 'scrollWidth', clientProp: 'clientWidth', sign: -1, pad: STAGE_PADDING_X }
-            : { isVertical: false, isScrolled: true, scrollProp: 'scrollTop', sizeProp: 'scrollHeight', clientProp: 'clientHeight', sign: 1, pad: STAGE_PADDING_Y };
+            ? { isVertical: true, isScrolled: true, scrollProp: 'scrollLeft', sizeProp: 'scrollWidth', clientProp: 'clientWidth', pad: STAGE_PADDING_X }
+            : { isVertical: false, isScrolled: true, scrollProp: 'scrollTop', sizeProp: 'scrollHeight', clientProp: 'clientHeight', pad: STAGE_PADDING_Y };
         }
         return isVertical
-          ? { isVertical: true, isScrolled: false, scrollProp: 'scrollTop', sizeProp: 'scrollHeight', clientProp: 'clientHeight', sign: 1, step: Math.max(1, _verticalPageStep()) }
-          : { isVertical: false, isScrolled: false, scrollProp: 'scrollLeft', sizeProp: 'scrollWidth', clientProp: 'clientWidth', sign: 1, step: Math.max(1, columnStepPx) };
+          ? { isVertical: true, isScrolled: false, scrollProp: 'scrollTop', sizeProp: 'scrollHeight', clientProp: 'clientHeight', step: Math.max(1, _verticalPageStep()) }
+          : { isVertical: false, isScrolled: false, scrollProp: 'scrollLeft', sizeProp: 'scrollWidth', clientProp: 'clientWidth', step: Math.max(1, columnStepPx) };
       }
 
       function _measurePaginationPlan(deferTailWrite = false) {
@@ -833,6 +870,7 @@
       }
 
       function _recalcPagination() {
+        _invalidateLocationCache();
         _measurePaginationPlan(false);
       }
 
@@ -850,6 +888,7 @@
 
       function _scrollToRectInChapter(rect) {
         if (!rect || !stage) return;
+        _invalidateLocationCache();
         const stageRect = stage.getBoundingClientRect();
         const ax = _getAxis();
         if (ax.isScrolled) {
@@ -889,8 +928,28 @@
         if (rect) _scrollToRectInChapter(rect);
       }
 
+      function getCurrentChapterInfo() {
+        if (!book || chapterIndices.size === 0) return null;
+        const spineItem = book.spine[currentSpineIndex];
+        if (!spineItem) return null;
+        return {
+          spineIndex: currentSpineIndex,
+          href: spineItem.zipPath || spineItem.href || '',
+          zipPath: spineItem.zipPath || ''
+        };
+      }
+
       function getCurrentLocation() {
         if (!book || !stage || chapterIndices.size === 0) return null;
+        if (cachedLoc) {
+          const cachedEntry = chapterIndices.get(cachedLoc.spineIndex);
+          const cachedLen = cachedEntry ? cachedEntry.textIndex.totalLength : 0;
+          const liveProgress = book.progressFromAnchor(cachedLoc.spineIndex, cachedLoc.offset, cachedLen);
+          return {
+            ...cachedLoc,
+            percentage: Math.round(liveProgress * 1000) / 10
+          };
+        }
         let activeSpine = currentSpineIndex;
         let offset = 0;
 
@@ -992,14 +1051,21 @@
           }
         }
         const isScrolledLayout = layout === 'scrolled';
-        return {
+        const baseLoc = {
           anchor: EpubAnchor.encodePoint(activeSpine, offset),
           spineIndex: activeSpine,
           offset,
           href,
-          percentage: Math.round(progress * 1000) / 10,
           page: isScrolledLayout ? null : currentPage,
           total: isScrolledLayout ? null : totalPages
+        };
+        cachedLoc = baseLoc;
+        queueMicrotask(() => {
+          if (cachedLoc === baseLoc) cachedLoc = null;
+        });
+        return {
+          ...baseLoc,
+          percentage: Math.round(progress * 1000) / 10
         };
       }
 
@@ -1055,53 +1121,52 @@
         const namespaces = new Set();
         const fontFaces = new Set();
         const keyframes = new Set();
-        const paginatedBodies = [];
-        const scopedBodies = [];
+        const bodies = [];
         for (const p of parts) {
           if (!p) continue;
           for (const ns of (p.namespaces || [])) namespaces.add(ns);
           for (const ff of (p.fontFaces || [])) fontFaces.add(ff);
           for (const kf of (p.keyframes || [])) keyframes.add(kf);
-          if (p.paginatedBody) paginatedBodies.push(p.paginatedBody);
-          if (p.scopedBody) scopedBodies.push(p.scopedBody);
+          if (p.body) bodies.push(p.body);
         }
         return {
           namespaces: Array.from(namespaces),
           fontFaces: Array.from(fontFaces),
           keyframes: Array.from(keyframes),
-          paginatedBody: paginatedBodies.join('\n'),
-          scopedBody: scopedBodies.join('\n')
+          body: bodies.join('\n')
         };
       }
 
-      async function _buildChapterSection(s) {
-        const spineItem = book.spine[s];
-        const rawHtml = await book.getSectionRawHtml(s);
-        const { srcDoc, cssUrls, inlineStyles, urlTasks, usedBlobUrls } = _sanitizeAndRewriteChapter(rawHtml, spineItem.zipPath, book);
+      async function _buildChapterSection(s, buildBlobUrls = null) {
+        const activeBook = book;
+        const isAborted = () => destroyed || !doc || book !== activeBook;
+        if (isAborted() || !activeBook || !activeBook.spine[s]) return null;
+        const spineItem = activeBook.spine[s];
+        const rawHtml = await activeBook.getSectionRawHtml(s);
+        if (isAborted()) return null;
+        const targetBlobUrls = buildBlobUrls instanceof Set ? buildBlobUrls : new Set();
+        const { srcDoc, cssUrls, inlineStyles, urlTasks, usedBlobUrls } = _sanitizeAndRewriteChapter(rawHtml, spineItem.zipPath, activeBook, targetBlobUrls);
         const compiledParts = [];
         const sigParts = [];
+        const cssRev = typeof activeBook.getCssRevision === 'function'
+          ? activeBook.getCssRevision()
+          : (Number.isFinite(activeBook.cssRevision) ? activeBook.cssRevision : 0);
 
-        const pushRawCss = (rawTxt) => {
+        const compileRawCss = (rawTxt) => {
           if (!rawTxt) return;
-          const clean = book.rewrittenCssSanitized
-            ? rawTxt
-            : (typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.sanitizeAuthorCss === 'function'
-              ? EpubSanitizer.sanitizeAuthorCss(rawTxt)
-              : '');
-          if (!clean) return;
-          if (typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.processAuthorCss === 'function') {
-            compiledParts.push(EpubSanitizer.processAuthorCss(clean, { emitBothRoots: true }));
+          if (typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.compileAuthorCss === 'function') {
+            compiledParts.push(EpubSanitizer.compileAuthorCss(rawTxt, { rootSelector: ':scope' }));
           }
         };
 
         const wrapCompiledWithMedia = (part, mediaCond) => {
           if (!part || !mediaCond) return part;
+          const b = part.body || '';
           return {
             namespaces: part.namespaces || [],
             fontFaces: part.fontFaces || [],
             keyframes: part.keyframes || [],
-            paginatedBody: part.paginatedBody ? `@media ${mediaCond} {\n${part.paginatedBody}\n}` : '',
-            scopedBody: part.scopedBody ? `@media ${mediaCond} {\n${part.scopedBody}\n}` : ''
+            body: b ? `@media ${mediaCond} {\n${b}\n}` : ''
           };
         };
 
@@ -1109,19 +1174,21 @@
           const cssPath = typeof cssRef === 'string' ? cssRef : cssRef.zipPath;
           const mediaCond = typeof cssRef === 'string' ? '' : (cssRef.media || '');
           sigParts.push(mediaCond ? `${cssPath}@${mediaCond}` : cssPath);
-          if (typeof book.getRewrittenCssResult === 'function') {
-            const res = await book.getRewrittenCssResult(cssPath);
+          if (typeof activeBook.getRewrittenCssResult === 'function') {
+            const res = await activeBook.getRewrittenCssResult(cssPath);
+            if (isAborted()) return null;
             if (res?.assetUrls) {
               for (const u of res.assetUrls) usedBlobUrls.add(u);
             }
             if (res?.compiled) {
               compiledParts.push(wrapCompiledWithMedia(res, mediaCond));
             } else if (res?.css) {
-              pushRawCss(mediaCond ? `@media ${mediaCond} {\n${res.css}\n}` : res.css);
+              compileRawCss(mediaCond ? `@media ${mediaCond} {\n${res.css}\n}` : res.css);
             }
-          } else {
-            const txt = await book.getRewrittenCss(cssPath);
-            pushRawCss(mediaCond ? `@media ${mediaCond} {\n${txt}\n}` : txt);
+          } else if (typeof activeBook.getRewrittenCss === 'function') {
+            const txt = await activeBook.getRewrittenCss(cssPath);
+            if (isAborted()) return null;
+            compileRawCss(mediaCond ? `@media ${mediaCond} {\n${txt}\n}` : txt);
           }
         }
         for (const stEntry of inlineStyles) {
@@ -1129,16 +1196,18 @@
           const stMedia = typeof stEntry === 'string' ? '' : (stEntry?.media || '');
           if (!stText) continue;
           sigParts.push(stMedia ? `inline@${stMedia}:${stText}` : `inline:${stText}`);
-          const res = typeof book.rewriteCssText === 'function'
-            ? await book.rewriteCssText(stText, spineItem.zipPath, undefined, usedBlobUrls, { compileBothRoots: true })
+          const res = typeof activeBook.rewriteCssText === 'function'
+            ? await activeBook.rewriteCssText(stText, spineItem.zipPath, undefined, usedBlobUrls, { compile: true })
             : stText;
+          if (isAborted()) return null;
           if (res && typeof res === 'object') {
             compiledParts.push(wrapCompiledWithMedia(res, stMedia));
           } else if (typeof res === 'string' && res) {
-            pushRawCss(stMedia ? `@media ${stMedia} {\n${res}\n}` : res);
+            compileRawCss(stMedia ? `@media ${stMedia} {\n${res}\n}` : res);
           }
         }
         await Promise.all(urlTasks);
+        if (isAborted()) return null;
 
         const sectionEl = doc.createElement('section');
         sectionEl.className = 'epub-chapter';
@@ -1149,7 +1218,6 @@
           const htmlClass = htmlEl.getAttribute?.('class');
           const htmlLang = htmlEl.getAttribute?.('lang') || htmlEl.getAttribute?.('xml:lang');
           const htmlDir = htmlEl.getAttribute?.('dir');
-          const htmlAriaHidden = htmlEl.getAttribute?.('aria-hidden');
           if (htmlClass) {
             for (const cls of htmlClass.trim().split(/\s+/)) {
               if (cls && cls !== 'epub-chapter') sectionEl.classList.add(cls);
@@ -1157,8 +1225,6 @@
           }
           if (htmlLang) sectionEl.setAttribute('lang', htmlLang);
           if (htmlDir) sectionEl.setAttribute('dir', htmlDir);
-          if (htmlEl.hasAttribute?.('hidden')) sectionEl.setAttribute('hidden', '');
-          if (htmlAriaHidden) sectionEl.setAttribute('aria-hidden', htmlAriaHidden);
         }
 
         if (srcDoc.body) {
@@ -1192,7 +1258,7 @@
         }
 
         // 固定版式按视口等比居中缩放
-        if (book.metadata.layout === 'pre-paginated') {
+        if (activeBook.metadata.layout === 'pre-paginated') {
           const vp = _parseFixedViewportMeta(srcDoc);
           if (vp && vp.width > 0 && vp.height > 0) {
             sectionEl.dataset.vpWidth = String(vp.width);
@@ -1202,7 +1268,7 @@
         }
 
         const compiledCss = _mergeCompiledCssParts(compiledParts);
-        const cssSignature = sigParts.join('\0');
+        const cssSignature = sigParts.length > 0 ? `v${cssRev}\0${sigParts.join('\0')}` : '';
         return { sectionEl, compiledCss, cssSignature, usedBlobUrls };
       }
 
@@ -1363,18 +1429,19 @@
       }
 
       function _applyPaginatedAuthorSheet(compiledCss, cssSignature) {
-        if (cssSignature && cssSignature === lastAuthorCssSignature) return;
+        const paginatedSig = cssSignature ? `paginated:${cssSignature}` : '';
+        if (paginatedSig && paginatedSig === lastAuthorCssSignature) return;
         const sheetParts = [];
         if (compiledCss.namespaces.length) sheetParts.push(compiledCss.namespaces.join('\n'));
         if (compiledCss.fontFaces.length) sheetParts.push(compiledCss.fontFaces.join('\n'));
         if (compiledCss.keyframes.length) sheetParts.push(compiledCss.keyframes.join('\n'));
-        if (compiledCss.paginatedBody) sheetParts.push(`@layer epub-author {\n${compiledCss.paginatedBody}\n}`);
+        if (compiledCss.body) sheetParts.push(`@layer epub-author {\n@scope (.epub-chapter) {\n${compiledCss.body}\n}\n}`);
         const nextAuthorCss = sheetParts.join('\n');
         if (nextAuthorCss !== lastAuthorCssText) {
           authorSheet.replaceSync(nextAuthorCss);
           lastAuthorCssText = nextAuthorCss;
         }
-        lastAuthorCssSignature = cssSignature;
+        lastAuthorCssSignature = paginatedSig;
       }
 
       async function _mountChapterView(s, {
@@ -1394,6 +1461,7 @@
           cancelImageWait = null;
         }
         const seq = ++renderSeq;
+        _invalidateLocationCache();
         currentSpineIndex = s;
         chapterIndices.clear();
         if (mode === 'scrolled') scrolledCssMap.clear();
@@ -1407,88 +1475,97 @@
           (targetRatio !== null && Number.isFinite(targetRatio) && targetRatio > 0)
         );
 
-        const { sectionEl, compiledCss, cssSignature, usedBlobUrls } = await _buildChapterSection(s);
-        if (destroyed || seq !== renderSeq) return;
-
-        if (mode === 'scrolled') {
-          scrolledCssMap.set(s, compiledCss);
-          lastAuthorCssSignature = '';
-          _rebuildScrolledAuthorSheet(scrolledCssMap);
-        } else {
-          _applyPaginatedAuthorSheet(compiledCss, cssSignature);
-        }
-
-        if (stage?.classList) {
-          stage.classList.remove('has-odd-tail');
-          if (needsReposition) stage.classList.add('is-positioning');
-          else stage.classList.remove('is-positioning');
-        }
-
+        const buildBlobUrls = new Set();
+        activeBuilds.add(buildBlobUrls);
+        let built;
         try {
-          stage.replaceChildren(sectionEl);
-          stage.scrollLeft = 0;
-          stage.scrollTop = 0;
+          built = await _buildChapterSection(s, buildBlobUrls);
+          if (!built || destroyed || !doc || !stage || seq !== renderSeq) return;
+          const { sectionEl, compiledCss, cssSignature, usedBlobUrls } = built;
 
-          const textIndex = EpubAnchor.buildTextIndex(sectionEl);
-          chapterIndices.set(s, { sectionEl, textIndex, usedBlobUrls });
-          _refreshBaseAndUserSheets();
-
-          // 已知尺寸图片 0ms 直排；仅未知尺寸图片在需精确定位时短超时兜底
-          if (needsReposition) {
-            await _waitForChapterImages(sectionEl, seq);
-            if (destroyed || seq !== renderSeq) return;
+          if (mode === 'scrolled') {
+            scrolledCssMap.set(s, compiledCss);
+            lastAuthorCssSignature = '';
+            _rebuildScrolledAuthorSheet(scrolledCssMap);
+          } else {
+            _applyPaginatedAuthorSheet(compiledCss, cssSignature);
           }
 
-          if (mode === 'scrolled') lastProgrammaticScrollAt = Date.now();
-          activeChapterTarget = {
-            seq,
-            spineIndex: s,
-            targetOffset,
-            targetFragment,
-            searchSpec,
-            targetRatio,
-            toEnd: mode !== 'scrolled' && Boolean(toEnd),
-            userNavigated: false,
-            stableOffset: 0
-          };
+          if (stage?.classList) {
+            stage.classList.remove('has-odd-tail');
+            if (needsReposition) stage.classList.add('is-positioning');
+            else stage.classList.remove('is-positioning');
+          }
 
-          if (mode !== 'scrolled') {
-            // 同一次干净布局下连续只读测量（总栏数 + 目标偏移矩形），最后一次性写 has-odd-tail 与 scrollLeft 消除双重重排
-            const plan = _measurePaginationPlan(true);
-            let pendingPage = null;
-            if (toEnd) {
-              pendingPage = totalPages;
-            } else if (!searchSpec && !targetFragment) {
-              const effOff = (targetRatio !== null && Number.isFinite(targetRatio) && targetOffset === 0)
-                ? Math.floor(textIndex.totalLength * Math.max(0, Math.min(1, targetRatio)))
-                : targetOffset;
-              if (effOff > 0) {
-                const rect = _measureOffsetRect(s, effOff);
-                pendingPage = _computeTargetPageFromRect(rect);
-              }
+          try {
+            stage.replaceChildren(sectionEl);
+            stage.scrollLeft = 0;
+            stage.scrollTop = 0;
+
+            const textIndex = EpubAnchor.buildTextIndex(sectionEl);
+            chapterIndices.set(s, { sectionEl, textIndex, usedBlobUrls });
+            activeBuilds.delete(buildBlobUrls);
+            _refreshBaseAndUserSheets();
+
+            // 已知尺寸图片 0ms 直排；仅未知尺寸图片在需精确定位时短超时兜底
+            if (needsReposition) {
+              await _waitForChapterImages(sectionEl, seq);
+              if (destroyed || seq !== renderSeq) return;
             }
-            if (plan.needsOddTail) stage.classList?.add?.('has-odd-tail');
-            if (pendingPage !== null) {
-              currentPage = pendingPage;
-              _applyPageScroll(pendingPage);
-            } else if (searchSpec || targetFragment) {
+
+            if (mode === 'scrolled') lastProgrammaticScrollAt = Date.now();
+            activeChapterTarget = {
+              seq,
+              spineIndex: s,
+              targetOffset,
+              targetFragment,
+              searchSpec,
+              targetRatio,
+              toEnd: mode !== 'scrolled' && Boolean(toEnd),
+              userNavigated: false,
+              stableOffset: 0
+            };
+
+            if (mode !== 'scrolled') {
+              // 同一次干净布局下连续只读测量（总栏数 + 目标偏移矩形），最后一次性写 has-odd-tail 与 scrollLeft 消除双重重排
+              const plan = _measurePaginationPlan(true);
+              let pendingPage = null;
+              if (toEnd) {
+                pendingPage = totalPages;
+              } else if (!searchSpec && !targetFragment) {
+                const effOff = (targetRatio !== null && Number.isFinite(targetRatio) && targetOffset === 0)
+                  ? Math.floor(textIndex.totalLength * Math.max(0, Math.min(1, targetRatio)))
+                  : targetOffset;
+                if (effOff > 0) {
+                  const rect = _measureOffsetRect(s, effOff);
+                  pendingPage = _computeTargetPageFromRect(rect);
+                }
+              }
+              if (plan.needsOddTail) stage.classList?.add?.('has-odd-tail');
+              if (pendingPage !== null) {
+                currentPage = pendingPage;
+                _applyPageScroll(pendingPage);
+              } else if (searchSpec || targetFragment) {
+                _applyChapterTarget(s, sectionEl, textIndex, targetOffset, targetFragment, searchSpec, targetRatio);
+              }
+            } else {
               _applyChapterTarget(s, sectionEl, textIndex, targetOffset, targetFragment, searchSpec, targetRatio);
             }
-          } else {
-            _applyChapterTarget(s, sectionEl, textIndex, targetOffset, targetFragment, searchSpec, targetRatio);
-          }
 
-          const initialLoc = mode !== 'scrolled' ? getCurrentLocation() : null;
-          if (initialLoc) activeChapterTarget.stableOffset = initialLoc.offset || 0;
-          if (mode !== 'scrolled') _watchAsyncChapterImages(sectionEl, seq, textIndex);
-          _pruneChapterAssets();
-          _reapplyHighlights();
-          emit('chapter-rendered', { spineIndex: s, doc, sectionEl, window: win });
-          _emitRelocated(initialLoc, navMeta || { turnType: (mode !== 'scrolled' && toEnd) ? 'backward' : 'jump' });
-        } finally {
-          if (seq === renderSeq && stage?.classList) {
-            stage.classList.remove('is-positioning');
+            const initialLoc = mode !== 'scrolled' ? getCurrentLocation() : null;
+            if (initialLoc) activeChapterTarget.stableOffset = initialLoc.offset || 0;
+            if (mode !== 'scrolled') _watchAsyncChapterImages(sectionEl, seq, textIndex);
+            _pruneChapterAssets();
+            _reapplyHighlights();
+            emit('chapter-rendered', { spineIndex: s, doc, sectionEl, window: win });
+            _emitRelocated(initialLoc, navMeta || { turnType: (mode !== 'scrolled' && toEnd) ? 'backward' : 'jump' });
+          } finally {
+            if (seq === renderSeq && stage?.classList) {
+              stage.classList.remove('is-positioning');
+            }
           }
+        } finally {
+          activeBuilds.delete(buildBlobUrls);
         }
 
         if (mode === 'scrolled' && s + 1 < book.spine.length) {
@@ -1548,6 +1625,9 @@
             for (const u of info.usedBlobUrls) keepUrls.add(u);
           }
         }
+        for (const buildSet of activeBuilds) {
+          for (const u of buildSet) keepUrls.add(u);
+        }
         book.releaseChapterAssets(keepUrls);
       }
 
@@ -1571,7 +1651,7 @@
           for (const ns of (compiled.namespaces || [])) allNamespaces.add(ns);
           for (const ff of (compiled.fontFaces || [])) allFontFaces.add(ff);
           for (const kf of (compiled.keyframes || [])) allKeyframes.add(kf);
-          const body = compiled.scopedBody || compiled.body || '';
+          const body = compiled.body || '';
           if (body) {
             blocks.push(`@scope (.epub-chapter[data-spine-index="${s}"]) {\n${body}\n}`);
           }
@@ -1619,45 +1699,74 @@
 
         scrollAdjusting = true;
         let didExtend = false;
+        const buildBlobUrls = new Set();
+        activeBuilds.add(buildBlobUrls);
         try {
           if (direction === 'next') {
             const nextS = _findNextLinearSpine(loaded[loaded.length - 1], 1);
             if (nextS < 0) return false;
-            const { sectionEl, compiledCss, usedBlobUrls } = await _buildChapterSection(nextS);
-            if (destroyed || seq !== renderSeq) return false;
+            const built = await _buildChapterSection(nextS, buildBlobUrls);
+            if (!built || destroyed || !doc || !stage || seq !== renderSeq) return false;
+            const { sectionEl, compiledCss, usedBlobUrls } = built;
             scrolledCssMap.set(nextS, compiledCss);
             stage.appendChild(sectionEl);
             chapterIndices.set(nextS, { sectionEl, textIndex: EpubAnchor.buildTextIndex(sectionEl), usedBlobUrls });
+            activeBuilds.delete(buildBlobUrls);
             didExtend = true;
             emit('chapter-rendered', { spineIndex: nextS, doc, sectionEl, window: win });
             if (chapterIndices.size > MAX_SCROLLED_CHAPTERS) {
               const oldestS = loaded[0];
               const oldEl = chapterIndices.get(oldestS)?.sectionEl;
-              let removedH = 0;
+              const anchorS = loaded[1];
+              const anchorEl = anchorS !== undefined ? chapterIndices.get(anchorS)?.sectionEl : null;
+              const isVert = _isVerticalMode();
+              const scrollBefore = isVert ? stage.scrollLeft : stage.scrollTop;
+              const anchorBeforeRect = (anchorEl && typeof anchorEl.getBoundingClientRect === 'function')
+                ? anchorEl.getBoundingClientRect()
+                : null;
+              let fallbackRemoved = 0;
               if (oldEl) {
-                if (_isVerticalMode()) {
+                if (isVert) {
                   const ml = win?.getComputedStyle ? parseFloat(win.getComputedStyle(oldEl).marginLeft || '0') : 0;
-                  removedH = oldEl.offsetWidth + (Number.isFinite(ml) ? ml : 0);
+                  fallbackRemoved = oldEl.offsetWidth + (Number.isFinite(ml) ? ml : 0);
                 } else {
                   const mb = win?.getComputedStyle ? parseFloat(win.getComputedStyle(oldEl).marginBottom || '48') : 48;
-                  removedH = oldEl.offsetHeight + (Number.isFinite(mb) ? mb : 48);
+                  fallbackRemoved = oldEl.offsetHeight + (Number.isFinite(mb) ? mb : 48);
                 }
               }
               oldEl?.remove();
               chapterIndices.delete(oldestS);
               scrolledCssMap.delete(oldestS);
-              if (removedH > 0) {
-                if (_isVerticalMode()) stage.scrollLeft = Math.min(0, stage.scrollLeft + removedH);
-                else stage.scrollTop = Math.max(0, stage.scrollTop - removedH);
+              _rebuildScrolledAuthorSheet(scrolledCssMap);
+              const anchorAfterRect = (anchorEl && typeof anchorEl.getBoundingClientRect === 'function')
+                ? anchorEl.getBoundingClientRect()
+                : null;
+              const scrollAfter = isVert ? stage.scrollLeft : stage.scrollTop;
+              const browserAutoShifted = Math.abs(scrollAfter - scrollBefore) > 1;
+              let delta = 0;
+              if (anchorBeforeRect && anchorAfterRect) {
+                delta = isVert
+                  ? (anchorAfterRect.right - anchorBeforeRect.right)
+                  : (anchorAfterRect.top - anchorBeforeRect.top);
               }
+              if (Math.abs(delta) > 0.5) {
+                if (isVert) stage.scrollLeft = Math.min(0, stage.scrollLeft + delta);
+                else stage.scrollTop = Math.max(0, stage.scrollTop + delta);
+              } else if (!browserAutoShifted && fallbackRemoved > 0) {
+                if (isVert) stage.scrollLeft = Math.min(0, stage.scrollLeft + fallbackRemoved);
+                else stage.scrollTop = Math.max(0, stage.scrollTop - fallbackRemoved);
+              }
+            } else {
+              _rebuildScrolledAuthorSheet(scrolledCssMap);
             }
-            _rebuildScrolledAuthorSheet(scrolledCssMap);
+            _invalidateLocationCache();
             _pruneChapterAssets();
           } else {
             const prevS = _findNextLinearSpine(loaded[0], -1);
             if (prevS < 0) return false;
-            const { sectionEl, compiledCss, usedBlobUrls } = await _buildChapterSection(prevS);
-            if (destroyed || seq !== renderSeq) return false;
+            const built = await _buildChapterSection(prevS, buildBlobUrls);
+            if (!built || destroyed || !doc || !stage || seq !== renderSeq) return false;
+            const { sectionEl, compiledCss, usedBlobUrls } = built;
             scrolledCssMap.set(prevS, compiledCss);
             const anchorEl = chapterIndices.get(loaded[0])?.sectionEl || null;
             const anchorBeforeRect = (anchorEl && typeof anchorEl.getBoundingClientRect === 'function')
@@ -1668,6 +1777,7 @@
             const prevSpan = isVert ? stage.scrollWidth : stage.scrollHeight;
             stage.prepend(sectionEl);
             chapterIndices.set(prevS, { sectionEl, textIndex: EpubAnchor.buildTextIndex(sectionEl), usedBlobUrls });
+            activeBuilds.delete(buildBlobUrls);
             didExtend = true;
             if (chapterIndices.size > MAX_SCROLLED_CHAPTERS) {
               const tailS = loaded[loaded.length - 1];
@@ -1716,11 +1826,13 @@
                 else stage.scrollTop += imgDelta;
               }
             }
+            _invalidateLocationCache();
             _pruneChapterAssets();
           }
           _reapplyHighlights();
           return didExtend;
         } finally {
+          activeBuilds.delete(buildBlobUrls);
           scrollAdjusting = false;
           if (didExtend && !isFillingViewport && !destroyed && seq === renderSeq && layout === 'scrolled') {
             setTimeout(() => {
@@ -1927,6 +2039,7 @@
           });
         };
         stage.addEventListener('scroll', () => {
+          _invalidateLocationCache();
           if (layout !== 'scrolled' || scrollAdjusting) {
             lastScrollDist = null;
             return;
@@ -1965,6 +2078,7 @@
 
       function _clearBookView() {
         renderSeq++;
+        _invalidateLocationCache();
         clearTimeout(scrollTimer);
         clearTimeout(selectionTimer);
         clearTimeout(imageReflowTimer);
@@ -1990,6 +2104,7 @@
         lastUserSheetKey = null;
         try { authorSheet?.replaceSync?.(''); } catch (_err) { /* ignore */ }
         chapterIndices.clear();
+        activeBuilds.clear();
         scrolledCssMap.clear();
         renderedHighlightRanges = [];
       }
@@ -2008,7 +2123,7 @@
               rejectPendingMount = null;
               resolve();
             };
-            iframe.srcdoc = '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><div id="epub-stage"></div></body></html>';
+            iframe.srcdoc = '<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src blob: data:; font-src blob: data:; media-src blob: data:; style-src \'unsafe-inline\' blob:;"><meta charset="utf-8"></head><body><div id="epub-stage"></div></body></html>';
           });
           if (destroyed) {
             throw new DOMException('Renderer destroyed during mount', 'AbortError');
@@ -2030,7 +2145,9 @@
       }
 
       async function loadBook(nextBook, opts = {}) {
+        if (destroyed) return;
         await mount();
+        if (destroyed || !doc) return;
         _clearBookView();
         book = nextBook;
         layout = opts.layout || layout;
@@ -2042,8 +2159,9 @@
       }
 
       async function display(target) {
-        if (!book) return;
+        if (destroyed || !book) return false;
         await mount();
+        if (destroyed || !book || !doc) return false;
 
         let s = _findNextLinearSpine(-1, 1);
         if (s < 0) s = 0;
@@ -2087,6 +2205,7 @@
         if (layout === 'scrolled') {
           if (chapterIndices.has(s)) {
             const entry = chapterIndices.get(s);
+            _invalidateLocationCache();
             currentSpineIndex = s;
             lastProgrammaticScrollAt = Date.now();
             activeChapterTarget = {
@@ -2109,10 +2228,11 @@
         } else {
           await _renderSingleChapter(s, offset, fragment, searchSpec, ratio);
         }
-        return true;
+        return !destroyed;
       }
 
       function _applyPageScroll(pageNum) {
+        _invalidateLocationCache();
         const ax = _getAxis();
         stage[ax.scrollProp] = (pageNum - 1) * ax.step;
       }
@@ -2154,6 +2274,7 @@
         if (activeChapterTarget && activeChapterTarget.seq === renderSeq && loc) {
           activeChapterTarget.userNavigated = true;
           activeChapterTarget.stableOffset = loc.offset || 0;
+          _invalidateLocationCache();
         }
       }
 
@@ -2190,23 +2311,25 @@
         }
       }
 
-      function _reflowCurrentView({ preferredAnchor = null, skipWhenScrolled = false, beforeRecalc = null } = {}) {
+      function _reflowCurrentView({ preferredAnchor = null, skipWhenScrolled = false, beforeRecalc = null, restoreAnchor = true } = {}) {
         const isPositioning = Boolean(stage?.classList?.contains?.('is-positioning'));
         let loc = null;
-        if (!isPositioning && preferredAnchor && typeof preferredAnchor === 'string') {
+        if (restoreAnchor && !isPositioning && preferredAnchor && typeof preferredAnchor === 'string') {
           const parsed = EpubAnchor.parse(preferredAnchor);
           if (parsed && chapterIndices.has(parsed.s)) {
             loc = { spineIndex: parsed.s, offset: parsed.o };
           }
         }
-        if (!isPositioning && !loc) loc = getCurrentLocation();
+        if (restoreAnchor && !isPositioning && !loc) loc = getCurrentLocation();
+        _invalidateLocationCache();
         _refreshBaseAndUserSheets();
         if (!book || (skipWhenScrolled && layout === 'scrolled')) return;
         if (typeof beforeRecalc === 'function') beforeRecalc();
         if (layout !== 'scrolled') _recalcPagination();
-        if (!isPositioning && loc) {
+        if (restoreAnchor && !isPositioning && loc) {
           _scrollToOffsetInChapter(loc.spineIndex, loc.offset);
           _markManualStableOffset(loc);
+          _invalidateLocationCache();
           _emitRelocated(null, { turnType: 'reflow' });
         }
       }
@@ -2216,9 +2339,9 @@
         _reflowCurrentView({ skipWhenScrolled: true });
       }
 
-      function setTypography(patch) {
+      function setTypography(patch, opts = null) {
         typography = { ...typography, ...patch };
-        _reflowCurrentView();
+        _reflowCurrentView({ restoreAnchor: opts?.restoreAnchor !== false });
       }
 
       function setThemeVars(vars) {
@@ -2226,9 +2349,13 @@
         _refreshBaseAndUserSheets();
       }
 
-      function resize(preferredAnchor = null) {
+      function resize(preferredAnchorOrOpts = null) {
+        const isOptsObj = preferredAnchorOrOpts && typeof preferredAnchorOrOpts === 'object';
+        const preferredAnchor = isOptsObj ? (preferredAnchorOrOpts.preferredAnchor || null) : preferredAnchorOrOpts;
+        const restoreAnchor = isOptsObj ? preferredAnchorOrOpts.restoreAnchor !== false : true;
         _reflowCurrentView({
           preferredAnchor,
+          restoreAnchor,
           beforeRecalc: () => {
             if (book.metadata?.layout === 'pre-paginated' && stage) {
               for (const sec of stage.querySelectorAll('.epub-chapter[data-vp-width]')) {
@@ -2258,6 +2385,7 @@
         } else {
           stage[ax.scrollProp] += ax.isVertical ? -step : step;
         }
+        _invalidateLocationCache();
         _emitRelocated(null, { turnType });
         return true;
       }
@@ -2273,6 +2401,7 @@
         } else {
           return false;
         }
+        _invalidateLocationCache();
         _emitRelocated(null, { turnType: 'jump' });
         return true;
       }
@@ -2335,10 +2464,12 @@
         if (!entry || !entry.textIndex) return null;
         const isVert = _isVerticalMode();
         const isPaginated = layout !== 'scrolled';
-        const start = EpubAnchor.capturePageStart(doc, stage, entry.textIndex, layout, {
-          isVertical: isVert,
-          atChapterStart: isPaginated && currentPage <= 1
-        });
+        const start = (cachedLoc && cachedLoc.spineIndex === currentSpineIndex)
+          ? cachedLoc.offset
+          : EpubAnchor.capturePageStart(doc, stage, entry.textIndex, layout, {
+            isVertical: isVert,
+            atChapterStart: isPaginated && currentPage <= 1
+          });
         const atChapterEnd = isPaginated && currentPage >= totalPages;
         const end = atChapterEnd
           ? entry.textIndex.totalLength
@@ -2370,6 +2501,7 @@
         setSearchHighlight,
         clearNativeSelection,
         getCurrentLocation,
+        getCurrentChapterInfo,
         getCurrentPageRange,
         countUnitsInRange,
         isAtChapterStart: () => layout !== 'scrolled' && currentPage <= 1 && _findNextLinearSpine(currentSpineIndex, -1) >= 0,
