@@ -8,6 +8,7 @@ require('../../helpers/test_bootstrap');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
 const vm = require('node:vm');
 const { createMockDocument, flushAsync } = require('../../helpers/browser_env');
 const { createMockStorage, extractHtmlIds } = require('../../helpers/reader_mocks');
@@ -16,7 +17,9 @@ function loadPopupInSandbox({
   mockStorage = {},
   mockChrome = {},
   confirmImpl = () => true,
-  mockUrl = null
+  mockUrl = null,
+  withIntersectionObserver = false,
+  initialLocalStorage = {}
 } = {}) {
   const elementIds = extractHtmlIds('src/popup/popup.html');
   const { document, elements } = createMockDocument(elementIds, { strictGetElementById: true });
@@ -51,11 +54,40 @@ function loadPopupInSandbox({
   const alerts = [];
   let urlSeq = 0;
   const winListeners = new Map();
+  const observerInstances = [];
+  const lsStore = new Map(Object.entries(initialLocalStorage || {}));
+  const localStorageMock = {
+    getItem(k) { return lsStore.has(k) ? lsStore.get(k) : null; },
+    setItem(k, v) { lsStore.set(k, String(v)); },
+    removeItem(k) { lsStore.delete(k); }
+  };
+
+  class MockIntersectionObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.observed = [];
+      this.disconnected = false;
+      observerInstances.push(this);
+    }
+    observe(target) { this.observed.push(target); }
+    unobserve(target) {
+      const idx = this.observed.indexOf(target);
+      if (idx !== -1) this.observed.splice(idx, 1);
+    }
+    disconnect() {
+      this.disconnected = true;
+      this.observed = [];
+    }
+    triggerIntersect(target) {
+      this.cb([{ target, isIntersecting: true }], this);
+    }
+  }
 
   const windowMock = {
     document,
     chrome,
     EpubStorage: defaultStorage,
+    localStorage: localStorageMock,
     URL: mockUrl || {
       createObjectURL() {
         const u = `blob:popup-cover-${++urlSeq}`;
@@ -81,16 +113,20 @@ function loadPopupInSandbox({
 
   const utilsCode = fs.readFileSync('src/utils/utils.js', 'utf8');
   const popupCode = fs.readFileSync('src/popup/popup.js', 'utf8');
-  const context = vm.createContext({
+  const sandboxExtras = {
     ...windowMock,
     window: windowMock,
     global: windowMock,
     console
-  });
-  vm.runInContext(utilsCode, context, { filename: 'src/utils/utils.js' });
+  };
+  if (withIntersectionObserver) {
+    sandboxExtras.IntersectionObserver = MockIntersectionObserver;
+  }
+  const context = vm.createContext(sandboxExtras);
+  vm.runInContext(utilsCode, context, { filename: path.resolve('src/utils/utils.js') });
   windowMock.Utils = context.Utils || windowMock.Utils;
   context.Utils = windowMock.Utils;
-  vm.runInContext(popupCode, context, { filename: 'src/popup/popup.js' });
+  vm.runInContext(popupCode, context, { filename: path.resolve('src/popup/popup.js') });
 
   return {
     document,
@@ -103,6 +139,8 @@ function loadPopupInSandbox({
     createdUrls,
     revokedUrls,
     alerts,
+    observerInstances,
+    localStorageMock,
     windowMock,
     getWindowClosed: () => windowClosed,
     dispatchReady: async () => {
@@ -177,7 +215,8 @@ test.describe('Popup 弹出页安全契约与交互行为', () => {
       pos: i === 0 ? { percentage: 42.5 } : null
     }));
 
-    const { recentList, emptyState, createdTabs, createdUrls, revokedUrls, windowMock, dispatchReady } = loadPopupInSandbox({
+    const { recentList, emptyState, createdTabs, createdUrls, revokedUrls, observerInstances, windowMock, dispatchReady } = loadPopupInSandbox({
+      withIntersectionObserver: true,
       mockStorage: {
         async getShelfSnapshot() { return books; },
         async getCover(id) {
@@ -194,9 +233,17 @@ test.describe('Popup 弹出页安全契约与交互行为', () => {
     assert.equal(items.length, 20, 'Popup 最多展示 20 本最近阅读');
     assert.equal(coverCalls.length, 6, '仅按需拉取前 6 张可见封面');
     assert.equal(createdUrls.length, 6);
+    assert.equal(observerInstances.length, 1);
+    assert.equal(observerInstances[0].observed.length, 14, '其余 14 本书应交由 IntersectionObserver 懒加载');
     assert.ok(items[0].textContent.includes('42.5%'));
     assert.equal(items[1].classList.contains('is-evicted'), true);
     assert.ok(items[1].textContent.includes('需重导'));
+
+    // 滚动触发第 7 本封面懒加载
+    observerInstances[0].triggerIntersect(items[6]);
+    await flushAsync();
+    assert.equal(coverCalls.length, 7);
+    assert.equal(createdUrls.length, 7);
 
     // 图片 load 成功不提前释放（防离屏回收裂图），error 与 pagehide 时释放全部 Object URL
     items[0].querySelector('img.cover-img').dispatch('load');
@@ -204,7 +251,7 @@ test.describe('Popup 弹出页安全契约与交互行为', () => {
     items[0].querySelector('img.cover-img').dispatch('error');
     assert.equal(revokedUrls.length, 1);
     windowMock.dispatchWindowEvent('pagehide');
-    assert.equal(revokedUrls.length, 6);
+    assert.equal(revokedUrls.length, 7);
 
     // 点击正常卡片打开对应书籍；点击已淘汰卡片引导跳转 home.html 重导
     const clickCtx = loadPopupInSandbox({
@@ -352,5 +399,52 @@ test.describe('Popup 弹出页安全契约与交互行为', () => {
     assert.equal(ctx.createdTabs.length, 1);
     assert.ok(ctx.createdTabs[0].url.includes('reader/reader.html?bookId=kb-book-1'));
     assert.equal(ctx.getWindowClosed(), true);
+  });
+
+  test.it('T18: 双向零闪主题（popup.html 无静态 data-theme、无 matchMedia 死代码、localStorage 首行同步预涂并镜像写入）', async () => {
+    const html = fs.readFileSync('src/popup/popup.html', 'utf8');
+    assert.equal(/\bdata-theme=/.test(html), false, 'popup.html 不得静态写死 data-theme');
+    const js = fs.readFileSync('src/popup/popup.js', 'utf8');
+    assert.equal(/\bmatchMedia\b/.test(js), false, 'popup.js 应移除不可达 matchMedia 死代码');
+
+    let resolvePrefs;
+    const pendingPrefs = new Promise((r) => { resolvePrefs = r; });
+    const ctx = loadPopupInSandbox({
+      initialLocalStorage: { epub_ui_theme_cache: 'dark' },
+      mockStorage: {
+        async getPreferences() { return pendingPrefs; },
+        async getShelfSnapshot() { return []; }
+      }
+    });
+    assert.equal(ctx.document.documentElement.dataset.theme, 'dark', '脚本启动首行应同步预涂 localStorage 缓存主题');
+    await ctx.dispatchReady();
+    assert.equal(ctx.document.documentElement.dataset.theme, 'dark', '偏好未返回前保持预涂暗色');
+    resolvePrefs({ homeTheme: 'light' });
+    await flushAsync();
+    assert.equal(ctx.document.documentElement.dataset.theme, 'light');
+    assert.equal(ctx.localStorageMock.getItem('epub_ui_theme_cache'), 'light');
+  });
+
+  test.it('T18: 非 IntersectionObserver 环境降级加载剩余封面，不漏加载第 7~20 本封面', async () => {
+    const coverCalls = [];
+    const books = Array.from({ length: 10 }, (_, i) => ({
+      id: `no-io-${i}`,
+      title: `书 ${i}`,
+      hasFile: true,
+      lastOpened: 1000 - i
+    }));
+    const ctx = loadPopupInSandbox({
+      withIntersectionObserver: false,
+      mockStorage: {
+        async getShelfSnapshot() { return books; },
+        async getCover(id) {
+          coverCalls.push(id);
+          return new Blob(['img']);
+        }
+      }
+    });
+    await ctx.dispatchReady();
+    assert.equal(coverCalls.length, 10, '无 IntersectionObserver 时应降级加载全部剩余封面');
+    assert.equal(ctx.createdUrls.length, 10);
   });
 });

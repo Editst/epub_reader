@@ -175,4 +175,43 @@ test.describe('统一 themes.css 设计系统与 WCAG AA 对比度校验', () =>
     assert.match(themesCss, /\[data-theme="sepia"\]\s*\{[^}]*color-scheme:\s*light;/);
     assert.ok(readerCss.includes('.settings-select option'), 'reader.css 应定义 .settings-select option 颜色');
   });
+
+  test.it('T18: 双向零闪暗色媒体查询、全站 :focus-visible / :focus-within、窄屏折行与 CSS 瘦身门禁', () => {
+    const themesCss = fs.readFileSync('src/styles/themes.css', 'utf8');
+    const homeCss = fs.readFileSync('src/home/home.css', 'utf8');
+    const popupCss = fs.readFileSync('src/popup/popup.css', 'utf8');
+    const readerCss = fs.readFileSync('src/reader/reader.css', 'utf8');
+    const homeHtml = fs.readFileSync('src/home/home.html', 'utf8');
+    const popupHtml = fs.readFileSync('src/popup/popup.html', 'utf8');
+
+    // 1. 双向零闪：html 不静态写死 data-theme，themes.css 提供 prefers-color-scheme: dark 兜底
+    assert.equal(/<html[^>]*\bdata-theme=/.test(popupHtml), false, 'popup.html 不得硬编码 data-theme');
+    assert.equal(/<html[^>]*\bdata-theme=/.test(homeHtml), false, 'home.html 不得硬编码 data-theme');
+    assert.match(
+      themesCss,
+      /@media\s*\(\s*prefers-color-scheme:\s*dark\s*\)\s*\{[\s\S]*?:root:not\(\[data-theme\]\)[\s\S]*?color-scheme:\s*dark;/,
+      'themes.css 必须提供 prefers-color-scheme: dark 零闪兜底块'
+    );
+
+    // 2. 全站 :focus-visible 焦点环 + 滑块不得有 outline: none + overflow:hidden 内控件 outline-offset: -2px
+    assert.match(themesCss, /:focus-visible\s*\{[^}]*outline:\s*2px\s+solid\s+var\(--text-accent\)/, 'themes.css 必须提供全局 :focus-visible 焦点环');
+    assert.match(themesCss, /outline-offset:\s*-2px/, 'themes.css 应为 overflow:hidden 场景提供 outline-offset: -2px');
+    assert.equal(/\.settings-slider\s*\{[^}]*outline:\s*none/i.test(readerCss), false, 'reader.css .settings-slider 不得含 outline: none');
+    assert.equal(/\.progress-slider\s*\{[^}]*outline:\s*none/i.test(readerCss), false, 'reader.css .progress-slider 不得含 outline: none');
+    assert.equal(/\.settings-slider\s*,\s*\.progress-slider\s*\{[^}]*outline:\s*none/i.test(readerCss), false, '合并后的滑块规则不得含 outline: none');
+
+    // 3. 删除按钮键盘 :focus-within 可见 + 窄屏 .shelf-toolbar 折行
+    assert.match(homeCss, /\.book-card:focus-within\s+\.book-delete/, 'home.css 删除按钮必须支持 :focus-within 键盘可见');
+    assert.match(popupCss, /\.recent-item:focus-within\s+\.recent-item-remove/, 'popup.css 删除按钮必须支持 :focus-within 键盘可见');
+    assert.match(homeCss, /@media\s*\(\s*max-width:\s*760px\s*\)[\s\S]*?\.shelf-toolbar[\s\S]*?flex-wrap:\s*wrap/, 'home.css 窄屏必须折行 .shelf-toolbar');
+
+    // 4. --color-danger token、清理死类、收敛 transition: all
+    assert.match(themesCss, /--color-danger\s*:/, 'themes.css 应定义 --color-danger token');
+    assert.match(homeCss, /var\(--color-danger\)/, 'home.css 应使用 var(--color-danger)');
+    assert.equal(/body\.image-viewer-open/.test(readerCss), false, 'reader.css 应清理死类 body.image-viewer-open');
+    assert.equal(/\.bookmark-title\b/.test(readerCss), false, 'reader.css 不得存在死类 .bookmark-title');
+    assert.equal(/transition:\s*all\b/i.test(readerCss), false, 'reader.css 不得保留 transition: all');
+    assert.equal(/transition:\s*all\b/i.test(homeCss), false, 'home.css 不得保留 transition: all');
+    assert.equal(/transition:\s*all\b/i.test(popupCss), false, 'popup.css 不得保留 transition: all');
+  });
 });

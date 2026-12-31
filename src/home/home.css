@@ -146,41 +146,22 @@ html:not(.home-preload) body {
   box-shadow: 0 4px 12px color-mix(in srgb, var(--accent-btn-bg) 32%, transparent);
 }
 
-.text-btn {
-  background: transparent;
-  border: none;
-  color: var(--text-secondary);
-  font-weight: 500;
-  font-size: 14px;
-  cursor: pointer;
-  transition: var(--transition);
-}
-
-.text-btn:hover {
-  color: var(--text-primary);
-}
-
-.text-btn.danger:hover {
-  color: #ef4444;
-}
+.text-btn { font-size: 14px; }
+.text-btn.danger:hover { color: var(--color-danger); }
 
 /* Tabs */
-.tab-pane {
-  display: none;
-  animation: fadeIn 0.4s ease forwards;
-}
-
-.tab-pane.active {
-  display: block;
-}
+.tab-pane { display: none; animation: fadeIn 0.4s ease forwards; }
+.tab-pane.active { display: block; }
 
 /* Shelf specific */
 .shelf-toolbar {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 12px;
   margin-bottom: 24px;
 }
+.shelf-actions { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 
 .section-title {
   font-size: 24px;
@@ -401,31 +382,19 @@ html:not(.home-preload) body {
 }
 
 .books-grid.list-view .book-delete:hover {
-  background: rgba(239, 68, 68, 0.1);
-  color: #ef4444;
+  background: var(--color-danger-bg);
+  color: var(--color-danger);
 }
 
-.book-card:hover .book-delete {
-  opacity: 1;
-}
-
-.book-delete:hover {
-  background: #ef4444;
-  transform: scale(1.1);
-}
+.book-card:hover .book-delete,
+.book-card:focus-within .book-delete { opacity: 1; }
+.book-delete:hover { background: var(--color-danger); transform: scale(1.1); }
+.book-delete svg { width: 16px; height: 16px; }
 
 .book-time,
-.book-speed {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
+.book-speed { display: flex; align-items: center; gap: 4px; }
 .book-time svg,
-.book-speed svg {
-  width: 12px;
-  height: 12px;
-}
+.book-speed svg { width: 12px; height: 12px; }
 
 /* Annotations View */
 .annotations-list {
@@ -461,9 +430,9 @@ html:not(.home-preload) body {
   transition: color 0.2s;
 }
 
-.annotation-book:hover {
-  color: var(--text-accent);
-}
+.annotation-book:hover { color: var(--text-accent); }
+.annotation-book svg,
+.annotation-delete-btn svg { width: 14px; height: 14px; }
 
 .annotation-quote {
   font-size: 15px;
@@ -620,20 +589,13 @@ html:not(.home-preload) body {
 }
 
 .annotation-delete-btn:hover {
-  background: rgba(239, 68, 68, 0.1);
-  color: #ef4444;
+  background: var(--color-danger-bg);
+  color: var(--color-danger);
 }
-
 
 /* --- Evicted Card Status --- */
-.book-card.is-evicted {
-  opacity: 0.85;
-}
-
-.book-card.is-evicted .book-cover {
-  position: relative;
-}
-
+.book-card.is-evicted { opacity: 0.85; }
+.book-card.is-evicted .book-cover { position: relative; }
 .book-card.is-evicted .book-cover::after {
   content: '';
   position: absolute;
@@ -664,11 +626,12 @@ html:not(.home-preload) body {
   padding: 1px 4px;
 }
 
-@media (max-width: 760px) {
-  .app-container {
-    padding: 0 16px;
-  }
+@media (hover: none) {
+  .book-delete { opacity: 1; }
+}
 
+@media (max-width: 760px) {
+  .app-container { padding: 0 16px; }
   .home-header {
     height: auto;
     min-height: var(--header-height);
@@ -677,16 +640,9 @@ html:not(.home-preload) body {
     gap: 12px;
     margin-bottom: 24px;
   }
-
-  .header-left {
-    gap: 16px;
-    flex-wrap: wrap;
-  }
-
-  .header-right {
-    gap: 8px;
-    flex-wrap: wrap;
-  }
+  .header-left { gap: 16px; flex-wrap: wrap; }
+  .header-right { gap: 8px; flex-wrap: wrap; }
+  .shelf-toolbar { flex-wrap: wrap; gap: 12px; }
 }
 
 

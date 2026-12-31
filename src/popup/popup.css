@@ -152,27 +152,23 @@ body {
   min-width: 0;
 }
 
+.recent-item-title,
+.recent-item-date {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .recent-item-title {
   font-size: 13px;
   font-weight: 500;
   color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   margin-bottom: 2px;
 }
-
 .recent-item-date {
   font-size: 11px;
   color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
-
-.recent-item-opened-at {
-  margin-top: 2px;
-}
+.recent-item-opened-at { margin-top: 2px; }
 
 .recent-item-progress {
   font-size: 11px;
@@ -211,8 +207,13 @@ body {
   flex-shrink: 0;
 }
 
-.recent-item:hover .recent-item-remove {
+.recent-item:hover .recent-item-remove,
+.recent-item:focus-within .recent-item-remove {
   opacity: 1;
+}
+
+@media (hover: none) {
+  .recent-item-remove { opacity: 1; }
 }
 
 .recent-item-remove:hover {
@@ -220,29 +221,8 @@ body {
   color: var(--text-accent);
 }
 
-.empty-state {
-  text-align: center;
-  padding: 16px 0;
-  color: var(--text-secondary);
-  font-size: 12px;
-}
+.empty-state { text-align: center; padding: 16px 0; color: var(--text-secondary); font-size: 12px; }
+.empty-state-icon { font-size: 28px; margin-bottom: 8px; opacity: 0.5; }
+.action-btn:focus-visible { outline-offset: -2px; }
 
-.empty-state-icon {
-  font-size: 28px;
-  margin-bottom: 8px;
-  opacity: 0.5;
-}
-
-.recent-item:focus-visible,
-.action-btn:focus-visible,
-.recent-item-remove:focus-visible {
-  outline: 2px solid var(--text-accent);
-  outline-offset: 2px;
-}
-
-.app-toast-container {
-  bottom: 10px;
-  left: 12px;
-  right: 12px;
-  max-width: none;
-}
+.app-toast-container { bottom: 10px; left: 12px; right: 12px; max-width: none; }

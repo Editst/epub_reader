@@ -8,6 +8,7 @@ require('../../helpers/test_bootstrap');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
 const vm = require('node:vm');
 const { createMockDocument, createMockElement, createFakeClock, flushAsync, withMutedConsole } = require('../../helpers/browser_env');
 const { createMockStorage, extractHtmlIds } = require('../../helpers/reader_mocks');
@@ -16,7 +17,8 @@ function loadHomeInSandbox({
   mockStorage = {},
   mockPrefs = {},
   confirmImpl = () => true,
-  withIntersectionObserver = false
+  withIntersectionObserver = false,
+  initialLocalStorage = {}
 } = {}) {
   const clock = createFakeClock();
   const elementIds = extractHtmlIds('src/home/home.html');
@@ -111,9 +113,17 @@ function loadHomeInSandbox({
     }
   }
 
+  const lsStore = new Map(Object.entries(initialLocalStorage || {}));
+  const localStorageMock = {
+    getItem(k) { return lsStore.has(k) ? lsStore.get(k) : null; },
+    setItem(k, v) { lsStore.set(k, String(v)); },
+    removeItem(k) { lsStore.delete(k); }
+  };
+
   const windowMock = {
     document,
     EpubStorage: defaultStorage,
+    localStorage: localStorageMock,
     URL: {
       createObjectURL(blob) {
         const u = `blob:mock-${++urlSeq}`;
@@ -158,10 +168,10 @@ function loadHomeInSandbox({
   const utilsCode = fs.readFileSync('src/utils/utils.js', 'utf8');
   const homeCode = fs.readFileSync('src/home/home.js', 'utf8');
   const context = vm.createContext(sandboxExtras);
-  vm.runInContext(utilsCode, context, { filename: 'src/utils/utils.js' });
+  vm.runInContext(utilsCode, context, { filename: path.resolve('src/utils/utils.js') });
   windowMock.Utils = context.Utils || windowMock.Utils;
   context.Utils = windowMock.Utils;
-  vm.runInContext(homeCode, context, { filename: 'src/home/home.js' });
+  vm.runInContext(homeCode, context, { filename: path.resolve('src/home/home.js') });
 
   return {
     clock,
@@ -189,6 +199,7 @@ function loadHomeInSandbox({
     revokedUrls,
     alerts,
     observerInstances,
+    localStorageMock,
     windowMock,
     triggerSync: (msg) => {
       const payload = msg && msg.type ? msg : { type: 'shelf' };
@@ -814,5 +825,283 @@ test.describe('Home 书架与标注页契约及交互行为', () => {
     assert.equal(snapCalls, snapAfterInit, '单卡 shelf 更新不应重扫整表 getShelfSnapshot');
     assert.equal(revokedUrls.length, 0, '单卡更新不得误撤销既有卡片封面 URL');
     assert.ok(firstCardNode.textContent.includes('3分钟') && firstCardNode.textContent.includes('25.0%'));
+  });
+
+  test.it('T10: Home 标注徽章与左边框色复用 Utils.normalizeHighlightColor 与 Reader 保持一致', async () => {
+    const mockStorage = {
+      async getShelfSnapshot() {
+        return [{ id: 'b-col', title: '色板书', hasFile: true, lastOpened: 500 }];
+      },
+      async getAllHighlights() {
+        return {
+          'b-col': [
+            { id: 'hl-g', text: '绿', color: '#4CAF50', timestamp: 400 },
+            { id: 'hl-b', text: '蓝', color: '#3b82f6', timestamp: 300 },
+            { id: 'hl-r', text: '红', color: '#e94560', timestamp: 200 },
+            { id: 'hl-u', text: '未知色', color: '#123456', timestamp: 100 }
+          ]
+        };
+      }
+    };
+    const { annotationsContainer, tabAnnotations, dispatchReady } = loadHomeInSandbox({ mockStorage });
+    await dispatchReady();
+    tabAnnotations.click();
+    await flushAsync();
+
+    const items = annotationsContainer.querySelectorAll('.annotation-item');
+    assert.equal(items.length, 4);
+    assert.ok(items[0].querySelector('.annotation-type-badge').classList.contains('badge-green'));
+    assert.equal(items[0].querySelector('.annotation-quote').style.borderLeftColor, '#a5d6a7');
+    assert.ok(items[1].querySelector('.annotation-type-badge').classList.contains('badge-blue'));
+    assert.equal(items[1].querySelector('.annotation-quote').style.borderLeftColor, '#90caf9');
+    assert.ok(items[2].querySelector('.annotation-type-badge').classList.contains('badge-red'));
+    assert.equal(items[2].querySelector('.annotation-quote').style.borderLeftColor, '#ef9a9a');
+    assert.ok(items[3].querySelector('.annotation-type-badge').classList.contains('badge-yellow'));
+    assert.equal(items[3].querySelector('.annotation-quote').style.borderLeftColor, '#ffeb3b');
+  });
+
+  test.it('T18: 封面广播刷新先清旧 .cover-img 并释放旧 Blob URL，避免破图叠加泄漏', async () => {
+    let coverVer = 0;
+    const mockStorage = {
+      async getShelfSnapshot() {
+        return [{ id: 'b-cov', title: '封面书', hasFile: true, lastOpened: 500 }];
+      },
+      async getCover() {
+        return new Blob([`cover-v${++coverVer}`], { type: 'image/png' });
+      }
+    };
+    const { clock, booksContainer, createdUrls, revokedUrls, triggerSync, dispatchReady } = loadHomeInSandbox({ mockStorage });
+    await dispatchReady();
+
+    const card = booksContainer.querySelector('.book-card');
+    assert.equal(card.querySelectorAll('img.cover-img').length, 1);
+    const firstUrl = createdUrls[0].url;
+    assert.equal(revokedUrls.length, 0);
+
+    triggerSync({ type: 'cover', bookId: 'b-cov' });
+    await clock.advance(100);
+    await flushAsync();
+
+    const imgs = card.querySelectorAll('img.cover-img');
+    assert.equal(imgs.length, 1, '封面刷新后必须移除旧 .cover-img，不得叠加两张图片');
+    assert.equal(imgs[0].src, createdUrls[1].url, '仅保留最新封面 img');
+    assert.ok(revokedUrls.includes(firstUrl), '刷新封面时应释放旧封面 Blob URL');
+  });
+
+  test.it('T18: 单书删除失败不提前 revoke 封面；成功后原地删卡并同步清理书架/标注缓存', async () => {
+    let shouldFail = true;
+    let snapCalls = 0;
+    let hlCalls = 0;
+    let shelf = [
+      { id: 'b-1', title: 'Book 1', hasFile: true, lastOpened: 200 },
+      { id: 'b-2', title: 'Book 2', hasFile: true, lastOpened: 100 }
+    ];
+    let hls = {
+      'b-1': [{ id: 'h1', text: 'B1 quote', color: '#ffeb3b', timestamp: 200 }],
+      'b-2': [{ id: 'h2', text: 'B2 quote', color: '#a5d6a7', timestamp: 100 }]
+    };
+    const mockStorage = {
+      async getShelfSnapshot() { snapCalls++; return shelf.slice(); },
+      async getCover() { return new Blob(['img'], { type: 'image/png' }); },
+      async getAllHighlights() {
+        hlCalls++;
+        return JSON.parse(JSON.stringify(hls));
+      },
+      async removeBook(id) {
+        if (shouldFail) throw new Error('idb remove failed');
+        shelf = shelf.filter((b) => b.id !== id);
+        delete hls[id];
+      }
+    };
+    const {
+      document, booksContainer, bookCount, shelfEmpty, btnClearAll,
+      tabAnnotations, paneAnnotations, annotationsContainer, filterBtns,
+      createdUrls, revokedUrls, dispatchReady
+    } = loadHomeInSandbox({ mockStorage });
+    await dispatchReady();
+
+    const card1 = booksContainer.children[0];
+    const card2 = booksContainer.children[1];
+    const card1Url = createdUrls[0].url;
+    const card2Url = createdUrls[1].url;
+    const snapBeforeFail = snapCalls;
+
+    // 1. 删除失败不得提前 revoke 封面或破坏 DOM
+    await withMutedConsole(async () => {
+      card1.querySelector('.book-delete').click();
+      await flushAsync();
+    });
+    assert.equal(revokedUrls.length, 0, 'removeBook 失败时绝不可提前释放封面 URL');
+    assert.equal(booksContainer.children.length, 2, '删除失败后卡片必须保留');
+    assert.equal(snapCalls, snapBeforeFail, '删除失败不应触发整表重建');
+    assert.ok(document.getElementById('app-toast-container').textContent.includes('删除失败'));
+
+    // 2. 加载标注页并保持激活态，随后确认删除 b-1 -> 原地移除 b-1 卡与 b-1 标注，不重拉全表
+    tabAnnotations.click();
+    await flushAsync();
+    assert.equal(annotationsContainer.querySelectorAll('.annotation-item').length, 2);
+    const snapBeforeDel = snapCalls;
+    const hlBeforeDel = hlCalls;
+
+    shouldFail = false;
+    card1.querySelector('.book-delete').click();
+    await flushAsync();
+
+    assert.equal(booksContainer.children.length, 1);
+    assert.equal(booksContainer.children[0], card2, '剩余书卡应原地复用原 DOM 节点');
+    assert.equal(bookCount.textContent, '(1)');
+    assert.deepEqual(revokedUrls, [card1Url], '仅释放被删书籍的封面 URL');
+    assert.equal(revokedUrls.includes(card2Url), false, '未删书籍封面不得被撤销');
+    assert.equal(snapCalls, snapBeforeDel, '单书删除成功应原地更新而非重扫 getShelfSnapshot');
+    assert.equal(hlCalls, hlBeforeDel, '标注页已加载且激活时应原地剔除该书标注而非重查 IDB');
+    const remainAnnos = annotationsContainer.querySelectorAll('.annotation-item');
+    assert.equal(remainAnnos.length, 1);
+    assert.equal(remainAnnos[0].dataset.bookId, 'b-2');
+
+    // 切筛选验证 _cachedRawHighlights 中 b-1 已被清除不会死灰复燃
+    filterBtns.filterHighlight.click();
+    await flushAsync();
+    filterBtns.filterAll.click();
+    await flushAsync();
+    assert.equal(annotationsContainer.querySelectorAll('.annotation-item').length, 1);
+    assert.equal(annotationsContainer.querySelectorAll('.annotation-item')[0].dataset.bookId, 'b-2');
+
+    // 3. 标注页未激活时删除最后一本书 -> 更新空态并置 _annotationsLoaded = false
+    paneAnnotations.classList.remove('active');
+    card2.querySelector('.book-delete').click();
+    await flushAsync();
+    assert.equal(booksContainer.children.length, 0);
+    assert.equal(bookCount.textContent, '(0)');
+    assert.equal(shelfEmpty.classList.contains('show'), true);
+    assert.equal(btnClearAll.classList.contains('is-hidden'), true);
+  });
+
+  test.it('T18: 单标注删除原地同步缓存/分页余量与空态，切换筛选不复活', async () => {
+    let hlCalls = 0;
+    const list = Array.from({ length: 52 }, (_, i) => ({
+      id: `hl-${i}`,
+      text: `Quote ${i}`,
+      color: '#ffeb3b',
+      timestamp: 1000 + i
+    }));
+    const mockStorage = {
+      async getShelfSnapshot() {
+        return [{ id: 'b-ann', title: '标注书', hasFile: true, lastOpened: 100 }];
+      },
+      async getAllHighlights() {
+        hlCalls++;
+        return { 'b-ann': list.slice() };
+      },
+      async deleteHighlight(_bookId, id) {
+        const idx = list.findIndex((h) => h.id === id);
+        if (idx >= 0) list.splice(idx, 1);
+        return true;
+      }
+    };
+    const {
+      tabAnnotations, annotationsContainer, annotationsEmpty, filterBtns, dispatchReady
+    } = loadHomeInSandbox({ mockStorage });
+    await dispatchReady();
+
+    tabAnnotations.click();
+    await flushAsync();
+    assert.equal(annotationsContainer.querySelectorAll('.annotation-item').length, 50);
+    assert.equal(annotationsContainer.querySelector('#btn-load-more-annotations').textContent, '加载更多 (2 条)');
+    const callsAfterLoad = hlCalls;
+
+    // 原地删除首条标注，不重新查 IDB，更新渲染数与余量
+    annotationsContainer.querySelector('.annotation-delete-btn').click();
+    await flushAsync();
+    assert.equal(hlCalls, callsAfterLoad, '单删标注应原地移除而非重查 getAllHighlights');
+    assert.equal(annotationsContainer.querySelectorAll('.annotation-item').length, 49);
+    assert.equal(annotationsContainer.querySelector('#btn-load-more-annotations').textContent, '加载更多 (2 条)');
+
+    // 切换筛选再切回，确认被删条不从 _cachedRawHighlights 复活
+    filterBtns.filterHighlight.click();
+    await flushAsync();
+    assert.equal(annotationsContainer.querySelectorAll('.annotation-item').length, 50);
+    assert.equal(annotationsContainer.querySelector('#btn-load-more-annotations').textContent, '加载更多 (1 条)');
+
+    // 单条标注删光展示 annotationsEmpty 且无加载更多按钮
+    const singleCtx = loadHomeInSandbox({
+      mockStorage: {
+        async getShelfSnapshot() { return [{ id: 'b-one', title: '单条书', hasFile: true }]; },
+        async getAllHighlights() { return { 'b-one': [{ id: 'only-1', text: '唯一', color: '#ffeb3b', timestamp: 1 }] }; },
+        async deleteHighlight() { return true; }
+      }
+    });
+    await singleCtx.dispatchReady();
+    singleCtx.tabAnnotations.click();
+    await flushAsync();
+    singleCtx.annotationsContainer.querySelector('.annotation-delete-btn').click();
+    await flushAsync();
+    assert.equal(singleCtx.annotationsContainer.querySelectorAll('.annotation-item').length, 0);
+    assert.equal(singleCtx.annotationsEmpty.classList.contains('show'), true);
+    assert.equal(singleCtx.annotationsContainer.querySelector('#btn-load-more-annotations'), null);
+  });
+
+  test.it('T18: .annotation-book 键盘可达、visibilitychange 校对主题且 localStorage 缓存首行同步预涂', async () => {
+    let remoteTheme = 'light';
+    let resolvePrefs;
+    const pendingPrefs = new Promise((r) => { resolvePrefs = r; });
+
+    // 1. 脚本加载首行（DOMContentLoaded 之前）即按 localStorage 缓存预涂主题
+    const preCtx = loadHomeInSandbox({
+      initialLocalStorage: { epub_ui_theme_cache: 'dark' },
+      mockStorage: {
+        async getPreferences() { return pendingPrefs; },
+        async getShelfSnapshot() { return []; }
+      }
+    });
+    assert.equal(preCtx.document.documentElement.attrs['data-theme'], 'dark', '脚本启动首行应同步预涂缓存暗色主题');
+    await preCtx.dispatchReady();
+    assert.equal(preCtx.document.documentElement.attrs['data-theme'], 'dark', '偏好返回前保持缓存暗色不回闪亮色');
+    resolvePrefs({ homeTheme: 'light', homeView: 'grid' });
+    await flushAsync();
+    assert.equal(preCtx.document.documentElement.attrs['data-theme'], 'light');
+    assert.equal(preCtx.localStorageMock.getItem('epub_ui_theme_cache'), 'light');
+
+    // 2. .annotation-book tabindex/role + Enter/Space 键盘打开 + visibilitychange(visible) 校对偏好
+    const ctx = loadHomeInSandbox({
+      mockStorage: {
+        async getPreferences() { return { homeTheme: remoteTheme, homeView: 'grid' }; },
+        async getShelfSnapshot() { return [{ id: 'b-kb', title: '键盘书', hasFile: true, lastOpened: 100 }]; },
+        async getAllHighlights() {
+          return { 'b-kb': [{ id: 'hl-kb', text: '文本', color: '#ffeb3b', timestamp: 10 }] };
+        }
+      }
+    });
+    await ctx.dispatchReady();
+    ctx.tabAnnotations.click();
+    await flushAsync();
+
+    const bookEl = ctx.annotationsContainer.querySelector('.annotation-book');
+    assert.equal(bookEl.getAttribute('tabindex'), '0');
+    assert.equal(bookEl.getAttribute('role'), 'button');
+    let prevented = false;
+    ctx.annotationsContainer.dispatch('keydown', {
+      key: 'Enter',
+      target: bookEl,
+      preventDefault() { prevented = true; }
+    });
+    assert.equal(prevented, true);
+    assert.ok(ctx.windowMock.location.href.includes('reader.html?bookId=b-kb&target=hl-kb'));
+
+    ctx.windowMock.location.href = '';
+    let spacePrevented = false;
+    ctx.annotationsContainer.dispatch('keydown', {
+      key: ' ',
+      target: bookEl,
+      preventDefault() { spacePrevented = true; }
+    });
+    assert.equal(spacePrevented, true);
+    assert.ok(ctx.windowMock.location.href.includes('reader.html?bookId=b-kb&target=hl-kb'));
+
+    remoteTheme = 'dark';
+    ctx.document.visibilityState = 'visible';
+    ctx.document.dispatchEvent('visibilitychange');
+    await flushAsync();
+    assert.equal(ctx.document.documentElement.attrs['data-theme'], 'dark', 'visibilitychange(visible) 应校对偏好同步主题');
+    assert.equal(ctx.localStorageMock.getItem('epub_ui_theme_cache'), 'dark');
   });
 });

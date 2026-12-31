@@ -2,6 +2,40 @@
  * src/popup/popup.js
  * Popup 快速入口 — 1 事务最近书籍列表 + 按需前 6 张封面 + 事件委托
  */
+const _POPUP_UI_THEME_CACHE_KEY = 'epub_ui_theme_cache';
+
+function _applyPopupDocumentTheme(theme) {
+  const root = document.documentElement;
+  if (!root || (theme !== 'light' && theme !== 'dark')) return;
+  if (root.dataset) root.dataset.theme = theme;
+  if (typeof root.setAttribute === 'function') root.setAttribute('data-theme', theme);
+}
+
+function _readCachedPopupTheme() {
+  try {
+    const cached = typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function'
+      ? localStorage.getItem(_POPUP_UI_THEME_CACHE_KEY)
+      : null;
+    return (cached === 'light' || cached === 'dark') ? cached : null;
+  } catch (err) {
+    console.warn('[Popup] read ui theme cache failed:', err);
+    return null;
+  }
+}
+
+function _writeCachedPopupTheme(theme) {
+  if (theme !== 'light' && theme !== 'dark') return;
+  try {
+    if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
+      localStorage.setItem(_POPUP_UI_THEME_CACHE_KEY, theme);
+    }
+  } catch (err) {
+    console.warn('[Popup] write ui theme cache failed:', err);
+  }
+}
+
+const _initialCachedPopupTheme = _readCachedPopupTheme();
+if (_initialCachedPopupTheme) _applyPopupDocumentTheme(_initialCachedPopupTheme);
 
 document.addEventListener('DOMContentLoaded', () => {
   const MAX_POPUP_COVERS = 6;
@@ -70,6 +104,9 @@ document.addEventListener('DOMContentLoaded', () => {
       removingBookIds.add(bookId);
       removeBtn.disabled = true;
       Promise.resolve(EpubStorage.removeBook(bookId))
+        .then(() => {
+          releaseCoverObjectUrl(item);
+        })
         .catch((err) => {
           console.warn('[Popup] remove recent book failed:', err);
           Utils.showToast('删除失败，请重试', 'error');
@@ -77,7 +114,6 @@ document.addEventListener('DOMContentLoaded', () => {
         .finally(() => {
           removingBookIds.delete(bookId);
           removeBtn.disabled = false;
-          releaseCoverObjectUrl(item);
           loadRecentBooksSafely();
         });
       return;
@@ -89,7 +125,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
   function openRecentItem(item) {
-    if (!item?.dataset?.bookId) return;
+    if (!item?.dataset?.bookId || removingBookIds.has(item.dataset.bookId)) return;
     if (item.dataset.evicted === 'true') {
       const evictedTitle = item.dataset.bookTitle || '';
       const q = evictedTitle ? `?evictedBook=${encodeURIComponent(evictedTitle)}` : '';
@@ -114,16 +150,16 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   function applyPopupTheme(prefs) {
-    const hasExplicitPref = prefs && (prefs.homeTheme || prefs.theme);
-    const resolved = hasExplicitPref
-      ? Utils.resolveHomeTheme(prefs)
-      : (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
-    if (document.documentElement) {
-      if (document.documentElement.dataset) document.documentElement.dataset.theme = resolved;
-      else if (typeof document.documentElement.setAttribute === 'function') document.documentElement.setAttribute('data-theme', resolved);
-    }
+    if (!prefs || typeof prefs !== 'object') return;
+    const resolved = Utils.resolveHomeTheme(prefs);
+    _applyPopupDocumentTheme(resolved);
+    _writeCachedPopupTheme(resolved);
   }
-  Promise.resolve(EpubStorage.getPreferences()).then(applyPopupTheme).catch(() => {});
+  Promise.resolve(EpubStorage.getPreferences())
+    .then(applyPopupTheme)
+    .catch((err) => {
+      console.warn('[Popup] get preferences failed:', err);
+    });
 
   async function loadRecentBooks(renderSeq) {
     const books = (await EpubStorage.getShelfSnapshot()).slice(0, 20);
@@ -241,6 +277,10 @@ document.addEventListener('DOMContentLoaded', () => {
           entryMap.set(entry.item, entry);
           observer.observe(entry.item);
         }
+      } else {
+        restSlice.forEach((entry) => {
+          renderSingleCover(entry);
+        });
       }
     }
   }

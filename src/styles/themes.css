@@ -30,6 +30,8 @@
   --card-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -2px rgba(0, 0, 0, 0.05);
   --badge-danger-bg: #fee2e2;
   --badge-danger-text: #7f1d1d;
+  --color-danger: #dc2626;
+  --color-danger-bg: rgba(239, 68, 68, 0.1);
 
   --border-color: color-mix(in srgb, var(--text-primary) 8%, transparent);
   --btn-hover-bg: color-mix(in srgb, var(--text-primary) 5%, transparent);
@@ -66,6 +68,8 @@
   --card-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.3), 0 4px 6px -4px rgba(0, 0, 0, 0.3);
   --badge-danger-bg: #450a0a;
   --badge-danger-text: #fca5a5;
+  --color-danger: #f87171;
+  --color-danger-bg: rgba(248, 113, 113, 0.14);
 
   --border-color: color-mix(in srgb, var(--text-primary) 8%, transparent);
   --btn-hover-bg: color-mix(in srgb, var(--text-primary) 7%, transparent);
@@ -81,6 +85,41 @@
   --progress-bg: color-mix(in srgb, var(--text-primary) 8%, transparent);
   --toc-active-bg: color-mix(in srgb, var(--text-accent) 14%, transparent);
   --toc-hover-bg: color-mix(in srgb, var(--text-primary) 5%, transparent);
+}
+
+/* Zero-flash dark fallback when OS prefers dark and data-theme is not yet set */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+    --bg-primary: #121212;
+    --bg-secondary: #1e1e1e;
+    --bg-toolbar: rgba(30, 30, 30, 0.92);
+    --bg-sidebar: #1a1a1a;
+    --bg-overlay: rgba(0, 0, 0, 0.6);
+    --bg-tooltip: #2a2a2a;
+    --text-primary: #e8e6e3;
+    --text-secondary: #a39e93;
+    --text-muted: #9a948e;
+    --text-accent: #ff6b81;
+    --accent-btn-bg: #c82342;
+    --accent-gradient: linear-gradient(135deg, #e11d48, #be123c);
+    --card-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.3), 0 4px 6px -4px rgba(0, 0, 0, 0.3);
+    --badge-danger-bg: #450a0a;
+    --badge-danger-text: #fca5a5;
+    --color-danger: #f87171;
+    --color-danger-bg: rgba(248, 113, 113, 0.14);
+    --border-color: color-mix(in srgb, var(--text-primary) 8%, transparent);
+    --btn-hover-bg: color-mix(in srgb, var(--text-primary) 7%, transparent);
+    --scrollbar-thumb: color-mix(in srgb, var(--text-primary) 18%, transparent);
+    --scrollbar-track: transparent;
+    --shadow-lg: 0 8px 30px rgba(0, 0, 0, 0.5);
+    --shadow-popup: 0 12px 40px rgba(0, 0, 0, 0.6);
+    --reader-bg: #1a1a1a;
+    --reader-text: #d4d0c8;
+    --progress-bg: color-mix(in srgb, var(--text-primary) 8%, transparent);
+    --toc-active-bg: color-mix(in srgb, var(--text-accent) 14%, transparent);
+    --toc-hover-bg: color-mix(in srgb, var(--text-primary) 5%, transparent);
+  }
 }
 
 /* --- Sepia Theme --- */
@@ -191,6 +230,26 @@
 .is-hidden { display: none !important; }
 .svg-sprite { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }
 .sr-file-input { position: absolute; width: 0; height: 0; opacity: 0; pointer-events: none; }
+
+/* Unified keyboard focus ring (inset for overflow:hidden containers) */
+:is(button, a, input, select, textarea, [tabindex="0"]):focus-visible {
+  outline: 2px solid var(--text-accent);
+  outline-offset: 2px;
+}
+:is(.book-card, .book-delete, .recent-item, .recent-item-remove, .search-input, .custom-color-input, .annotation-popup-close, .note-popup textarea):focus-visible {
+  outline-offset: -2px;
+}
+
+.text-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  font-weight: 500;
+  font-size: 13px;
+  cursor: pointer;
+  transition: color 0.2s ease;
+}
+.text-btn:hover { color: var(--text-primary); }
 
 .drag-overlay {
   position: fixed;
