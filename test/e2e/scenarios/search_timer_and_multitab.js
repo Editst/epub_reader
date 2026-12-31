@@ -1,16 +1,28 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { delay, waitUntil, waitReaderSettled } = require('../cdp_harness');
+const {
+  delay,
+  waitUntil,
+  waitReaderSettled,
+  resetExtensionState,
+  importFixturesInPage
+} = require('../cdp_harness');
 
 /**
- * 场景组 3：搜索与面板互斥、重载恢复、阅读计时/速度生命周期、双标签协同与收尾清理
+ * 场景组 3：搜索与面板互斥、重载恢复、阅读计时/速度生命周期、双标签焦点单活计时、关页 WAL 回放与 IDB v7 升级
  */
 async function runSearchTimerAndMultiTabScenario(ctx) {
-  const { session, pClient, urls, ids, hasLocalNine } = ctx;
+  const { session, pClient, urls, fixturesByKey, hasLocalNine } = ctx;
+
+  // 100% 独立状态初始化，仅导入本场景所需的 2 本夹具
+  await resetExtensionState(pClient, urls);
+  const ids = await importFixturesInPage(pClient, urls, [
+    fixturesByKey.nine,
+    fixturesByKey.imageLayout
+  ]);
   const nineId = ids.nine;
 
-  // 确保入口独立定位到目标书，避免耦合前一场景停靠页面
   await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(nineId)}` });
   await waitReaderSettled(pClient);
 
@@ -19,7 +31,13 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
   const xmlHits = await pClient.eval(`(async () => {
     document.getElementById('search-input').value = 'xml';
     document.getElementById('btn-do-search').click();
-    await new Promise((r) => setTimeout(r, 350));
+    const dl = Date.now() + 4000;
+    while (Date.now() < dl) {
+      const btn = document.getElementById('btn-do-search');
+      const status = document.getElementById('search-status')?.textContent || '';
+      if (!btn.disabled && status && !status.startsWith('准备') && !status.startsWith('搜索中')) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
     return document.querySelectorAll('#search-results-list .search-result-item').length;
   })()`);
   assert.equal(xmlHits, 0);
@@ -76,25 +94,69 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
   assert.equal(modalGuard.settingsOpen, false);
   assert.equal(modalGuard.afterPage, modalGuard.beforePage);
 
-  // 跳回刚才创建 hl-green 高亮的章节与偏移，添加书签并验证刷新重开后高亮、笔记、书签全量恢复
+  // 独立创建绿色高亮 + 笔记 + 书签，验证刷新重开后全量恢复（零跨场景状态耦合）
   await pClient.eval(`(async () => {
-    const hls = await EpubStorage.getHighlights(${JSON.stringify(nineId)});
-    const targetAnchor = hls[0]?.id || 'p:1:0';
-    await EpubStorage.savePosition(${JSON.stringify(nineId)}, targetAnchor, 10, Date.now() + 5000);
+    await EpubStorage.savePosition(${JSON.stringify(nineId)}, 'p:1:0', 10, Date.now() + 4000);
   })()`);
   await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(nineId)}` });
   await waitReaderSettled(pClient);
   await pClient.eval(`(async () => {
-    await new Promise((r) => setTimeout(r, 250));
+    const iframe = document.querySelector('#epub-viewer iframe');
+    const doc = iframe.contentDocument;
+    const win = iframe.contentWindow;
+    const sec = doc.querySelector('.epub-chapter');
+    const tw = doc.createTreeWalker(sec, NodeFilter.SHOW_TEXT);
+    let targetNode = null;
+    while (tw.nextNode()) {
+      if (tw.currentNode.nodeValue.trim().length >= 8) {
+        targetNode = tw.currentNode;
+        break;
+      }
+    }
+    const start = targetNode.nodeValue.search(/\\S/);
+    const r = doc.createRange();
+    r.setStart(targetNode, start);
+    r.setEnd(targetNode, Math.min(targetNode.nodeValue.length, start + 6));
+    const sel = win.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(r);
+    const rect = r.getBoundingClientRect();
+    doc.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: rect.left + 4, clientY: rect.top + 4 }));
+    const dl1 = Date.now() + 3000;
+    while (Date.now() < dl1 && !document.getElementById('selection-toolbar').classList.contains('show')) {
+      await new Promise((res) => setTimeout(res, 15));
+    }
+    document.querySelector('#selection-toolbar .color-btn[data-color="#a5d6a7"]').click();
+    const dl2 = Date.now() + 3000;
+    while (Date.now() < dl2 && (await EpubStorage.getHighlights(${JSON.stringify(nineId)})).length === 0) {
+      await new Promise((res) => setTimeout(res, 15));
+    }
+    doc.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: rect.left + 4, clientY: rect.top + 4 }));
+    const dl3 = Date.now() + 3000;
+    while (Date.now() < dl3 && !document.getElementById('selection-toolbar').classList.contains('show')) {
+      await new Promise((res) => setTimeout(res, 15));
+    }
+    document.getElementById('btn-add-note').click();
+    document.getElementById('note-textarea').value = '真实鼠标划词笔记';
+    document.getElementById('btn-save-note').click();
+    const dl4 = Date.now() + 3000;
+    while (Date.now() < dl4) {
+      const hls = await EpubStorage.getHighlights(${JSON.stringify(nineId)});
+      if (hls[0]?.note === '真实鼠标划词笔记') break;
+      await new Promise((res) => setTimeout(res, 15));
+    }
     document.getElementById('btn-bookmark').click();
-    await new Promise((r) => setTimeout(r, 200));
+    const dl5 = Date.now() + 3000;
+    while (Date.now() < dl5 && !document.getElementById('btn-bookmark').classList.contains('active')) {
+      await new Promise((res) => setTimeout(res, 15));
+    }
     const bms = await EpubStorage.getBookmarks(${JSON.stringify(nineId)});
     await EpubStorage.savePosition(${JSON.stringify(nineId)}, bms[0]?.id || 'p:1:0', 10, Date.now() + 6000);
   })()`);
 
   await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(nineId)}` });
   await waitReaderSettled(pClient);
-  await waitUntil(() => pClient.eval(`document.getElementById('btn-bookmark').classList.contains('active')`), 10000, 40);
+  await waitUntil(() => pClient.eval(`document.getElementById('btn-bookmark').classList.contains('active')`), 10000, 25);
 
   const reloadCheck = await pClient.eval(`(async () => {
     const iframe = document.querySelector('#epub-viewer iframe');
@@ -120,7 +182,6 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
   })()`);
   await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(nineId)}` });
   await waitReaderSettled(pClient);
-  await delay(400);
 
   const frameRect = await pClient.eval(`(() => {
     const r = document.getElementById('epub-frame').getBoundingClientRect();
@@ -131,21 +192,25 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
   // 1) 真实点击书页聚焦，验证焦点位于 #epub-frame 且 document.hasFocus() 保持 true
   await pClient.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: frameRect.cx, y: frameRect.cy, button: 'left', clickCount: 1 });
   await pClient.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: frameRect.cx, y: frameRect.cy, button: 'left', clickCount: 1 });
-  await delay(200);
-  const focusCheck = await pClient.eval(`({ activeId: document.activeElement?.id || '', hasFocus: document.hasFocus() })`);
+  const focusCheck = await waitUntil(() => pClient.eval(`(() => {
+    const activeId = document.activeElement?.id || '';
+    const hasFocus = document.hasFocus();
+    return activeId === 'epub-frame' && hasFocus ? { activeId, hasFocus } : null;
+  })()`), 4000, 20);
   assert.equal(focusCheck.hasFocus, true, '点击 #epub-frame 后 document.hasFocus() 应保持 true');
   assert.equal(focusCheck.activeId, 'epub-frame', '焦点应位于 #epub-frame 内');
 
-  // 2) 真实停留阅读 ~9.5s 后顺序翻下一页，真实产出滑动窗口样本（禁止手工灌速）
+  // 2) 物理必需停留：真实停留阅读 ~9.5s 后顺序翻下一页，真实产出滑动窗口样本（禁止手工灌速）
   await delay(9500);
   await pClient.eval(`document.getElementById('btn-next')?.click()`);
-  await delay(400);
-  const turnDiag = await pClient.eval(`(async () => {
+  const turnDiag = await waitUntil(() => pClient.eval(`(async () => {
+    const statsText = document.getElementById('progress-time')?.textContent || '';
+    if (!/阅读速度: \\d+字\\/分钟/.test(statsText)) return null;
     const meta = await EpubStorage.getBookMeta(${JSON.stringify(nineId)});
     const iframe = document.querySelector('#epub-viewer iframe');
     const sec = iframe?.contentDocument?.querySelector('.epub-chapter');
     return {
-      statsText: document.getElementById('progress-time')?.textContent || '',
+      statsText,
       pct: document.getElementById('progress-slider')?.value,
       spine: sec?.dataset?.spineIndex,
       pageLoc: document.getElementById('progress-location')?.textContent || '',
@@ -153,7 +218,7 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
       hasFocus: document.hasFocus(),
       speed: meta?.speed
     };
-  })()`);
+  })()`), 5000, 25);
   const statsAfterTurn = turnDiag.statsText;
   const speedAfterTurnMatch = statsAfterTurn.match(/阅读速度: (\d+)字\/分钟/);
   assert.ok(speedAfterTurnMatch, `真实顺序翻页后应立即展示有效字速: ${JSON.stringify(turnDiag)}`);
@@ -170,21 +235,32 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
     return { count: items.length, clickedText: mid?.textContent?.trim() || '', beforePct };
   })()`);
   assert.ok(tocJumpRes.count >= 2, `目录应包含至少 2 项以验证真实跳转，实际: ${tocJumpRes.count}`);
-  await delay(500);
-  const pctAfterJump = await pClient.eval(`Number(document.getElementById('progress-slider')?.value || 0)`);
+  const pctAfterJump = await waitUntil(async () => {
+    const pct = await pClient.eval(`Number(document.getElementById('progress-slider')?.value || 0)`);
+    return pct > tocJumpRes.beforePct + 10 ? pct : 0;
+  }, 5000, 25);
   assert.ok(pctAfterJump > tocJumpRes.beforePct + 10, `目录点击应真实跳至书中段: before=${tocJumpRes.beforePct}%, after=${pctAfterJump}%`);
 
   // 3b) PHYS-4: 跳转历史栈真实闭环（Alt+← / Alt+→ 往返定位与按钮 disabled 状态联动）
   const phys4Check = await pClient.eval(`(async () => {
     const btnBack = document.getElementById('btn-nav-back');
     const btnFwd = document.getElementById('btn-nav-forward');
-    const stateAfterJump = { backDisabled: Boolean(btnBack?.disabled), fwdDisabled: Boolean(btnFwd?.disabled), pct: Number(document.getElementById('progress-slider')?.value || 0) };
+    const readPct = () => Number(document.getElementById('progress-slider')?.value || 0);
+    const waitCond = async (fn, ms = 3500) => {
+      const dl = Date.now() + ms;
+      while (Date.now() < dl) {
+        if (fn()) return true;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      return false;
+    };
+    const stateAfterJump = { backDisabled: Boolean(btnBack?.disabled), fwdDisabled: Boolean(btnFwd?.disabled), pct: readPct() };
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', altKey: true, bubbles: true, cancelable: true }));
-    await new Promise((r) => setTimeout(r, 350));
-    const stateAfterBack = { backDisabled: Boolean(btnBack?.disabled), fwdDisabled: Boolean(btnFwd?.disabled), pct: Number(document.getElementById('progress-slider')?.value || 0) };
+    await waitCond(() => !btnFwd?.disabled && Math.abs(readPct() - ${tocJumpRes.beforePct}) < 5);
+    const stateAfterBack = { backDisabled: Boolean(btnBack?.disabled), fwdDisabled: Boolean(btnFwd?.disabled), pct: readPct() };
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', altKey: true, bubbles: true, cancelable: true }));
-    await new Promise((r) => setTimeout(r, 350));
-    const stateAfterFwd = { backDisabled: Boolean(btnBack?.disabled), fwdDisabled: Boolean(btnFwd?.disabled), pct: Number(document.getElementById('progress-slider')?.value || 0) };
+    await waitCond(() => Boolean(btnFwd?.disabled) && Math.abs(readPct() - ${pctAfterJump}) < 5);
+    const stateAfterFwd = { backDisabled: Boolean(btnBack?.disabled), fwdDisabled: Boolean(btnFwd?.disabled), pct: readPct() };
     return { stateAfterJump, stateAfterBack, stateAfterFwd };
   })()`);
   assert.equal(phys4Check.stateAfterJump.backDisabled, false, `PHYS-4 目录跳转后后退按钮应启用: ${JSON.stringify(phys4Check)}`);
@@ -196,7 +272,8 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
 
   const timerCheck = await pClient.eval(`(async () => {
     window.dispatchEvent(new Event('pagehide'));
-    await new Promise((r) => setTimeout(r, 300));
+    // pagehide 写纯同步 WAL，调用 replayPendingFlushes 立即同步回放并验证落盘结果
+    await EpubStorage.replayPendingFlushes();
     const meta = await EpubStorage.getBookMeta(${JSON.stringify(nineId)});
     const statsText = document.getElementById('progress-time')?.textContent || '';
     await EpubStorage.savePreferences({ spread: 'auto', fontSize: 18, lineHeight: 1.8 });
@@ -223,18 +300,60 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
 
   // ── 11. bfcache pageshow(persisted) 恢复 + 真实双标签页协同 ────────────────
   await pClient.eval(`window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))`);
-  await delay(100);
   const tab2 = await session.openTab(`${urls.reader}?bookId=${encodeURIComponent(nineId)}`);
   let multiTabCheck = null;
   try {
     await waitReaderSettled(tab2.client);
-    await delay(400);
+    await tab2.client.send('Page.bringToFront');
+    await waitUntil(() => tab2.client.eval(`!document.hidden`), 4000, 20);
 
+    // T14: 移除 navigator.locks 后，验证真实 Chrome 可见性/焦点单活计时（前台聚焦 tab2 累计，后台/失焦 tab1 不重复累加）
     const lockSnapshot = await tab2.client.eval(`(async () => {
       const q = await navigator.locks.query();
       return (q.held || []).filter((l) => l.name === ${JSON.stringify('epub-timer-' + nineId)}).length;
     })()`);
-    assert.equal(lockSnapshot, 1, '双标签同开一本书时 Web Locks 仅允许 1 个 Leader 持锁');
+    assert.equal(lockSnapshot, 0, 'T14 移除 Web Locks 后不应再持有 epub-timer-* 锁');
+
+    const tab2FrameRect = await tab2.client.eval(`(() => {
+      const r = document.getElementById('epub-frame').getBoundingClientRect();
+      return { cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
+    })()`);
+    await tab2.client.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: tab2FrameRect.cx, y: tab2FrameRect.cy, button: 'left', clickCount: 1 });
+    await tab2.client.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: tab2FrameRect.cx, y: tab2FrameRect.cy, button: 'left', clickCount: 1 });
+    await waitUntil(async () => {
+      const [t2, t1Hidden] = await Promise.all([
+        tab2.client.eval(`document.hasFocus() && !document.hidden`),
+        pClient.eval(`document.hidden`)
+      ]);
+      return t2 && t1Hidden;
+    }, 4000, 20);
+
+    const tab1BgState = await pClient.eval(`({ hidden: document.hidden, hasFocus: document.hasFocus() })`);
+    const tab2FgState = await tab2.client.eval(`({ hidden: document.hidden, hasFocus: document.hasFocus() })`);
+    assert.equal(tab1BgState.hidden, true, `Tab 2 前台打开后 Tab 1 应进入隐藏态: ${JSON.stringify(tab1BgState)}`);
+    assert.equal(tab2FgState.hidden, false, `Tab 2 在前台时应保持可见: ${JSON.stringify(tab2FgState)}`);
+    assert.equal(tab2FgState.hasFocus, true, `Tab 2 在前台点击书页后应保持聚焦: ${JSON.stringify(tab2FgState)}`);
+
+    const timeBase = await tab2.client.eval(`(async () => (await EpubStorage.getBookMeta(${JSON.stringify(nineId)}))?.time || 0)()`);
+    // 物理必需停留：仅 Tab 2 前台聚焦阅读 ~3.2s，Tab 1 处于后台隐藏/失焦
+    await delay(3200);
+    // 切回 Tab 1 使 Tab 2 触发 visibilitychange(hidden) 刷盘，记录 Tab 2 单活增量
+    await pClient.send('Page.bringToFront');
+    const timeAfterTab2Flush = await waitUntil(async () => {
+      const t = await pClient.eval(`(async () => (await EpubStorage.getBookMeta(${JSON.stringify(nineId)}))?.time || 0)()`);
+      return t >= timeBase + 2 ? t : 0;
+    }, 4000, 25);
+    // 立即切回 Tab 2 使 Tab 1 触发 visibilitychange(hidden) 刷盘，验证 Tab 1 后台期间未重复累加
+    await tab2.client.send('Page.bringToFront');
+    await waitUntil(() => pClient.eval(`document.hidden`), 4000, 20);
+    const timeAfterTab1Flush = await tab2.client.eval(`(async () => (await EpubStorage.getBookMeta(${JSON.stringify(nineId)}))?.time || 0)()`);
+
+    const tab2Delta = timeAfterTab2Flush - timeBase;
+    const tab1BgDelta = timeAfterTab1Flush - timeAfterTab2Flush;
+    const totalDelta = timeAfterTab1Flush - timeBase;
+    assert.ok(tab2Delta >= 2 && tab2Delta <= 5, `前台聚焦 Tab 2 应正常累计 ~3s，实际 delta=${tab2Delta}s (base=${timeBase}, afterTab2=${timeAfterTab2Flush})`);
+    assert.ok(tab1BgDelta <= 1, `后台失焦 Tab 1 不得在隐藏期间重复累计时长，实际 bgDelta=${tab1BgDelta}s (afterTab2=${timeAfterTab2Flush}, afterTab1=${timeAfterTab1Flush})`);
+    assert.ok(totalDelta <= 5, `双标签并发阅读 ~3.2s 总增量不得双倍累加，实际 totalDelta=${totalDelta}s`);
 
     await pClient.eval(`(async () => {
       await EpubStorage.flushSessionBundle(${JSON.stringify(nineId)}, { readingSeconds: 180 });
@@ -256,6 +375,11 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
 
     multiTabCheck = {
       heldLocks: lockSnapshot,
+      tab1BgState,
+      tab2FgState,
+      tab2Delta,
+      tab1BgDelta,
+      totalDelta,
       tab2StatsAfterSync,
       tab1DeletedNotice: true
     };
@@ -303,29 +427,84 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
 
   // ── 11c. 真实关页 (Target.closeTarget) pendingFlush 落盘与重开回放 ──────────
   const pfBookId = ids.imageLayout;
+  // 先显式重置目标书至初始位置 p:0:0 并清理残留 WAL 键，确保不在末页
+  await pClient.eval(`(async () => {
+    for (const k of Object.keys(localStorage)) {
+      if (k.startsWith('epub_pf_')) localStorage.removeItem(k);
+    }
+    await EpubStorage.savePosition(${JSON.stringify(pfBookId)}, 'p:0:0', 0, Date.now());
+  })()`);
+  // 将 pClient 停靠在同源无脚本扩展静态资源页，避免关页切回可见时自动触发 EpubStorage 读回放提前消费 epub_pf_ 键
+  const idleExtUrl = new URL('/manifest.json', urls.home).href;
+  await pClient.send('Page.navigate', { url: idleExtUrl });
+  await waitUntil(
+    () => pClient.eval(`location.href === ${JSON.stringify(idleExtUrl)} && document.readyState === 'complete'`),
+    5000,
+    30
+  );
+
+  const readCurrentAnchorExpr = `(() => {
+    const iframe = document.querySelector('#epub-viewer iframe');
+    const doc = iframe?.contentDocument;
+    const stage = doc?.getElementById('epub-stage');
+    const sec = doc?.querySelector('.epub-chapter');
+    if (!doc || !stage || !sec || typeof EpubAnchor === 'undefined') return '';
+    const spineIndex = Number(sec.dataset.spineIndex ?? 0);
+    const idx = EpubAnchor.buildTextIndex(sec);
+    const atChapterStart = (stage.scrollLeft || 0) <= 1;
+    const offset = EpubAnchor.capturePageStart(doc, stage, idx, 'paginated', {
+      isVertical: false,
+      atChapterStart
+    });
+    return EpubAnchor.encodePoint(spineIndex, offset);
+  })()`;
+
   const closeTabSession = await session.openTab(`${urls.reader}?bookId=${encodeURIComponent(pfBookId)}`);
   let closeReplayCheck = null;
+  let anchorAfterTurn = '';
   try {
     await waitReaderSettled(closeTabSession.client);
-    await closeTabSession.client.eval(`(async () => {
-      document.getElementById('btn-next')?.click();
-      await new Promise((r) => setTimeout(r, 200));
-    })()`);
+    const initialAnchor = await closeTabSession.client.eval(readCurrentAnchorExpr);
+    assert.equal(initialAnchor, 'p:0:0', `11c 重置后初始锚点应为 p:0:0，实际: ${initialAnchor}`);
+
+    await closeTabSession.client.eval(`document.getElementById('btn-next')?.click()`);
+    anchorAfterTurn = await waitUntil(async () => {
+      const a = await closeTabSession.client.eval(readCurrentAnchorExpr);
+      return a && a !== 'p:0:0' ? a : '';
+    }, 5000, 20);
+    assert.notEqual(anchorAfterTurn, 'p:0:0', '11c 翻页后锚点必须离开初始位置 p:0:0');
+    // 远小于 500ms posTimer 防抖窗口时立即关页，强制走 pagehide 纯同步 WAL
+    await delay(50);
   } finally {
     await closeTabSession.closeTab();
   }
-  await delay(250);
-  const pendingKeysAfterClose = await pClient.eval(`Object.keys(localStorage).filter((k) => k.startsWith('epub_pf_'))`);
+  const pendingKeysAfterClose = await waitUntil(async () => {
+    const keys = await pClient.eval(`Object.keys(localStorage).filter((k) => k.startsWith('epub_pf_'))`);
+    return keys.length > 0 ? keys : null;
+  }, 4000, 20);
+  const hadPendingKey = pendingKeysAfterClose.length > 0;
+  assert.equal(hadPendingKey, true, `真实关页后 localStorage 应留存 epub_pf_ WAL 键，实际: ${JSON.stringify(pendingKeysAfterClose)}`);
+
   await pClient.send('Page.navigate', { url: urls.home });
   await waitUntil(
     () => pClient.eval(`typeof EpubStorage !== 'undefined' && document.readyState === 'complete' && !Object.keys(localStorage).some((k) => k.startsWith('epub_pf_'))`),
     8000,
     50
   );
+  const pendingKeysAfterReplay = await pClient.eval(`Object.keys(localStorage).filter((k) => k.startsWith('epub_pf_')).length`);
   const metaAfterReplay = await pClient.eval(`EpubStorage.getBookMeta(${JSON.stringify(pfBookId)})`);
+  assert.equal(pendingKeysAfterReplay, 0, '回放后 localStorage 中不应残留 epub_pf_ 键');
   assert.ok(metaAfterReplay && metaAfterReplay.pos && metaAfterReplay.pos.anchor, '真实关页后重开 Home 应完整回放位置至 IDB');
+  assert.equal(
+    metaAfterReplay.pos.anchor,
+    anchorAfterTurn,
+    `回放后 IDB 锚点应与关页前翻页锚点精确一致: expected=${anchorAfterTurn}, actual=${metaAfterReplay.pos.anchor}`
+  );
   closeReplayCheck = {
-    hadPendingKey: pendingKeysAfterClose.length > 0,
+    hadPendingKey,
+    pendingKeyCount: pendingKeysAfterClose.length,
+    pendingKeysAfterReplay,
+    anchorAfterTurn,
     replayedAnchor: metaAfterReplay.pos.anchor
   };
 
@@ -353,10 +532,15 @@ async function runSearchTimerAndMultiTabScenario(ctx) {
       await EpubStorage.flushSessionBundle(${JSON.stringify(pfBookId)}, { readingSeconds: 120 });
       new BroadcastChannel('epub-reader-sync').postMessage({ type: 'shelf', bookId: ${JSON.stringify(pfBookId)} });
     })()`);
-    await delay(300);
   } finally {
     await senderTab.closeTab();
   }
+  await pClient.send('Page.bringToFront');
+  await waitUntil(() => pClient.eval(`(() => {
+    const card = Array.from(document.querySelectorAll('#books-container .book-card')).find((el) => el.dataset.bookId === ${JSON.stringify(pfBookId)});
+    const txt = card?.querySelector('.book-time')?.textContent || '';
+    return /[2-9]\\s*分钟/.test(txt);
+  })()`), 4000, 20);
   const singleCardDomCheck = await pClient.eval(`(() => {
     window.__mo?.disconnect();
     const curFirst = document.querySelector('#books-container .book-card');

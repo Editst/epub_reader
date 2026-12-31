@@ -157,7 +157,52 @@ async function waitReaderSettled(pClient, timeoutMs = 25000) {
     const overlay = document.getElementById('loading-overlay');
     const rm = document.getElementById('reader-main');
     return !!sec && !!rm?.classList.contains('is-visible') && (!overlay || overlay.classList.contains('is-hidden'));
-  })()`), timeoutMs, 50);
+  })()`), timeoutMs, 25);
+}
+
+async function resetExtensionState(pClient, urls) {
+  const ready = await pClient.eval(`typeof EpubStorage !== 'undefined' && location.protocol === 'chrome-extension:'`).catch(() => false);
+  if (!ready) {
+    await pClient.send('Page.navigate', { url: urls.home });
+    await waitUntil(() => pClient.eval(`typeof EpubStorage !== 'undefined' && document.readyState === 'complete'`), 10000, 25);
+  }
+  await pClient.eval(`(async () => {
+    for (const k of Object.keys(localStorage)) {
+      if (k.startsWith('epub_pf_') || k === 'epub_ui_theme_cache') localStorage.removeItem(k);
+    }
+    await EpubStorage.removeAllBooks();
+    await EpubStorage.savePreferences({
+      theme: 'light',
+      homeTheme: 'dark',
+      layout: 'paginated',
+      spread: 'auto',
+      fontSize: 18,
+      lineHeight: 1.8,
+      readingWidth: 'medium'
+    });
+  })()`);
+}
+
+async function importFixturesInPage(pClient, urls, fixtureList) {
+  const ready = await pClient.eval(`typeof EpubStorage !== 'undefined' && location.protocol === 'chrome-extension:'`).catch(() => false);
+  if (!ready) {
+    await pClient.send('Page.navigate', { url: urls.home });
+    await waitUntil(() => pClient.eval(`typeof EpubStorage !== 'undefined' && document.readyState === 'complete'`), 10000, 25);
+  }
+  return pClient.eval(`(async () => {
+    const toFile = (b64, name) => {
+      const raw = atob(b64);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      return new File([bytes], name, { type: 'application/epub+zip' });
+    };
+    const ids = {};
+    for (const item of ${JSON.stringify(fixtureList)}) {
+      const res = await EpubStorage.importBookFile(toFile(item.base64, item.name), { skipLRU: true });
+      ids[item.key] = res.bookId;
+    }
+    return ids;
+  })()`);
 }
 
 async function launchExtensionSession(options = {}) {
@@ -198,7 +243,7 @@ async function launchExtensionSession(options = {}) {
         }
       } catch (err) { void err; }
       return false;
-    }, 15000, 50);
+    }, 15000, 25);
 
     bClient = await CDPClient.connect(browserWsUrl);
     const { id: extId } = await bClient.send('Extensions.loadUnpacked', { path: SRC_DIR });
@@ -260,9 +305,12 @@ async function launchExtensionSession(options = {}) {
         if (pClient) pClient.close();
         if (bClient) bClient.close();
         try { proc.kill(); } catch (err) { console.warn('[CDP] kill error:', err); }
-        await delay(300);
+        await delay(150);
         try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch (err) {
-          console.warn('[CDP] profile cleanup error:', err);
+          await delay(150);
+          try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch (err2) {
+            console.warn('[CDP] profile cleanup error:', err2);
+          }
         }
       }
     };
@@ -283,6 +331,8 @@ module.exports = {
   findChromeBinary,
   waitUntil,
   waitReaderSettled,
+  resetExtensionState,
+  importFixturesInPage,
   CDPClient,
   launchExtensionSession
 };

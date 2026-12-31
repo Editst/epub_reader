@@ -1,9 +1,11 @@
 /**
  * test/bench/run_bench.js
- * 统一可复现静态规模 + Node 微基准 + 真实 Chrome 159 CDP E2E 基准运行器。
+ * 统一可复现静态规模 + Node 微基准 + 真实 Chrome CDP E2E 基准运行器。
+ * 默认 100% 基于合成夹具运行（零外部版权书依赖）；传入 --real-books 可附加本地实书加压对比。
  * 用法：
- *   node test/bench/run_bench.js
- *   node test/bench/run_bench.js --chrome
+ *   node test/bench/run_bench.js --assert-budgets
+ *   node test/bench/run_bench.js --real-books --assert-budgets
+ *   node test/bench/run_bench.js --chrome [--real-books]
  */
 'use strict';
 
@@ -265,7 +267,7 @@ async function benchAsync(fn, runs = 10, warmup = 2) {
   return stats(times);
 }
 
-async function runNodeMicrobenchmarks() {
+async function runNodeMicrobenchmarks(useRealBooks = false) {
   global.NodeFilter = global.NodeFilter || { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 };
   loadWindowScript(path.join(REPO_ROOT, 'src/utils/utils.js'));
   loadWindowScript(path.join(REPO_ROOT, 'src/engine/epub-sanitizer.js'));
@@ -276,57 +278,59 @@ async function runNodeMicrobenchmarks() {
   const { EpubSanitizer, EpubZip, EpubAnchor } = global;
   const results = {};
 
-  for (const book of BOOKS) {
-    if (!fs.existsSync(book.path)) continue;
-    const { chapters, fullText } = await extractBookPlainTextFromZip(book.path, EpubZip);
+  if (useRealBooks) {
+    for (const book of BOOKS) {
+      if (!fs.existsSync(book.path)) continue;
+      const { chapters, fullText } = await extractBookPlainTextFromZip(book.path, EpubZip);
 
-    let units = 0;
-    for (let i = 0; i < 3; i++) {
-      units = Utils.countReadingUnits(fullText);
-    }
-
-    if (typeof global.gc === 'function') global.gc();
-    const heapBefore = process.memoryUsage().heapUsed;
-    const times = [];
-    for (let i = 0; i < 15; i++) {
-      const t0 = performance.now();
-      units = Utils.countReadingUnits(fullText);
-      times.push(performance.now() - t0);
-    }
-    const heapAfter = process.memoryUsage().heapUsed;
-
-    let searchHits = 0;
-    const searchTimes = [];
-    for (let i = 0; i < 15; i++) {
-      const t0 = performance.now();
-      const re = EpubAnchor.buildSearchRegex(book.hitQuery, 'giu');
-      let hits = 0;
-      for (const chText of chapters) {
-        re.lastIndex = 0;
-        let m;
-        while ((m = re.exec(chText)) !== null) {
-          hits++;
-          if (hits >= 1000) break;
-          if (m[0].length === 0) re.lastIndex++;
-        }
-        if (hits >= 1000) break;
+      let units = 0;
+      for (let i = 0; i < 3; i++) {
+        units = Utils.countReadingUnits(fullText);
       }
-      searchHits = hits;
-      searchTimes.push(performance.now() - t0);
-    }
 
-    results[book.key] = {
-      label: book.label,
-      textLength: fullText.length,
-      readingUnits: units,
-      countReadingUnitsMs: stats(times),
-      streamSearchHits: searchHits,
-      streamSearchMs: stats(searchTimes),
-      heapDeltaMB: +((heapAfter - heapBefore) / 1048576).toFixed(2)
-    };
+      if (typeof global.gc === 'function') global.gc();
+      const heapBefore = process.memoryUsage().heapUsed;
+      const times = [];
+      for (let i = 0; i < 15; i++) {
+        const t0 = performance.now();
+        units = Utils.countReadingUnits(fullText);
+        times.push(performance.now() - t0);
+      }
+      const heapAfter = process.memoryUsage().heapUsed;
+
+      let searchHits = 0;
+      const searchTimes = [];
+      for (let i = 0; i < 15; i++) {
+        const t0 = performance.now();
+        const re = EpubAnchor.buildSearchRegex(book.hitQuery, 'giu');
+        let hits = 0;
+        for (const chText of chapters) {
+          re.lastIndex = 0;
+          let m;
+          while ((m = re.exec(chText)) !== null) {
+            hits++;
+            if (hits >= 1000) break;
+            if (m[0].length === 0) re.lastIndex++;
+          }
+          if (hits >= 1000) break;
+        }
+        searchHits = hits;
+        searchTimes.push(performance.now() - t0);
+      }
+
+      results[book.key] = {
+        label: book.label,
+        textLength: fullText.length,
+        readingUnits: units,
+        countReadingUnitsMs: stats(times),
+        streamSearchHits: searchHits,
+        streamSearchMs: stats(searchTimes),
+        heapDeltaMB: +((heapAfter - heapBefore) / 1048576).toFixed(2)
+      };
+    }
   }
 
-  // 若本地缺少大型实书样本，使用固定合成 50 万字夹具确保微基准门禁在任何 CI 环境稳定生效
+  // 默认及无本地实书环境使用确定性 50 万字合成夹具，确保 --assert-budgets 100% 稳定可复现
   if (!results.modern_europe) {
     const unitChunk = '欧洲现代史文艺复兴宗教改革启蒙运动工业革命与民族国家形成，近代科学方法论与现代社会变迁 The quick brown fox jumps over 12345 lazy dogs. ';
     const synChapters = Array.from({ length: 40 }, () => unitChunk.repeat(125));
@@ -354,12 +358,13 @@ async function runNodeMicrobenchmarks() {
   }
 
   // 引擎核心链路（ZIP、单遍 CSS 净化、子树清洗、DOM 文本索引）微基准
-  const sampleBook = BOOKS.find((b) => fs.existsSync(b.path));
-  let zipBytes = null;
+  const sampleBook = useRealBooks ? BOOKS.find((b) => fs.existsSync(b.path)) : null;
+  let zipBytes = sampleBook
+    ? new Uint8Array(fs.readFileSync(sampleBook.path))
+    : new Uint8Array(buildBenchmarkEpub({ chapterCount: 12, paragraphsPerChapter: 20 }));
   let cssSample = '';
   let xhtmlSample = '';
-  if (sampleBook) {
-    zipBytes = new Uint8Array(fs.readFileSync(sampleBook.path));
+  {
     const zip = await EpubZip.open(zipBytes);
     const names = Array.from(zip.entries.keys());
     const cssNames = names.filter((n) => /\.css$/i.test(n)).slice(0, 5);
@@ -841,16 +846,18 @@ function assertBenchBudgets(report, strict = false) {
 async function main() {
   const withChrome = process.argv.includes('--chrome');
   const strictBudgets = process.argv.includes('--assert-budgets');
+  const useRealBooks = process.argv.includes('--real-books');
   const report = {
     timestamp: new Date().toISOString(),
     nodeVersion: process.version,
+    mode: useRealBooks ? 'real-books' : 'fixtures',
     staticMetrics: measureStaticMetrics(),
-    nodeMicrobenchmarks: await runNodeMicrobenchmarks()
+    nodeMicrobenchmarks: await runNodeMicrobenchmarks(useRealBooks)
   };
 
   if (withChrome) {
     report.chromeExtensionE2E = [];
-    const availableBooks = BOOKS.filter((b) => fs.existsSync(b.path));
+    const availableBooks = useRealBooks ? BOOKS.filter((b) => fs.existsSync(b.path)) : [];
     if (availableBooks.length > 0) {
       for (const book of availableBooks) {
         report.chromeExtensionE2E.push(await benchExtensionInChrome(book));

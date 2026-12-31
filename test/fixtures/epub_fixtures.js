@@ -450,7 +450,7 @@ function buildImageLayoutEpub() {
       { href: 'images/wide.png', data: hiDpiWidePng },
       {
         href: 'styles/main.css',
-        data: '.half-w { width: 50%; }\n.h-em { height: 1.5em; }\n@media amzn-kf8 { .kf8-ornament { width: 2em; } }\n'
+        data: 'body { letter-spacing: 0.5px; }\n.scope-probe { border-left: 4px solid rgb(20, 90, 160); padding-left: 12px; }\n.half-w { width: 50%; }\n.h-em { height: 1.5em; }\n@media amzn-kf8 { .kf8-ornament { width: 2em; } }\n'
       }
     ],
     chapters: [
@@ -465,6 +465,7 @@ function buildImageLayoutEpub() {
   <figure><img src="images/dot.png" alt="内嵌图" width="320" height="240"/></figure>
   <p id="ornament-center-p" style="text-align:center"><img id="ornament-px" src="images/ornament.png" alt="" width="32" height="32"/><img id="ornament-em" src="images/ornament.png" alt="" width="2em"/><img id="ornament-kf8" class="kf8-ornament" src="images/ornament.png" alt=""/><img id="ornament-natural-h" class="h-em" src="images/ornament.png" alt="" width="600" height="600"/><svg id="ornament-svg" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 100 100"><circle cx="50" cy="50" r="40"/></svg></p>
   <p><img id="probed-half" class="half-w" src="images/wide.png" alt=""/></p>
+  <p id="ch1-scope-probe" class="scope-probe">第一章作用域样式校验段落，用于验证分页与滚动双模式下作者样式精确生效且不串章。</p>
   ${ch1Body}
 </body>
 </html>`
@@ -474,9 +475,10 @@ function buildImageLayoutEpub() {
         title: '第二章 末页回翻',
         xhtml: `<?xml version="1.0" encoding="UTF-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml">
-<head><title>第二章</title></head>
+<head><title>第二章</title><style>.scope-probe { border-left: 2px dashed rgb(160, 40, 20); padding-left: 6px; }</style></head>
 <body>
   <h1>第二章 末页回翻</h1>
+  <p id="ch2-scope-probe" class="scope-probe">第二章作用域样式校验段落，用于验证独立章内样式与第一章互不污染。</p>
   ${ch2Body}
   <p id="ch2-end">第二章结尾段落标记。</p>
 </body>

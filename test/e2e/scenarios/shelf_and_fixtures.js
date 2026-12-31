@@ -1,17 +1,18 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { delay, waitUntil, waitReaderSettled } = require('../cdp_harness');
+const { waitUntil, waitReaderSettled, resetExtensionState } = require('../cdp_harness');
 
 /**
- * 场景组 1：书架导入/备份、Home/Popup 状态、XSS 沙箱隔离、PDCA2 回归与多形态夹具首屏/竖排翻页
+ * 场景组 1：书架导入/备份、Home/Popup 状态、XSS 沙箱隔离、PDCA2 回归与多形态夹具首屏
  */
 async function runShelfAndFixturesScenario(ctx) {
   const { session, pClient, urls, fixtures, fakeDocxB64 } = ctx;
 
   // ── 1. Home: 伪造 ZIP 拦截、合规批量导入、备份导出/恢复往返与淘汰书状态 ───
+  await resetExtensionState(pClient, urls);
   await pClient.send('Page.navigate', { url: urls.home });
-  await waitUntil(() => pClient.eval(`typeof EpubStorage !== 'undefined' && !!document.getElementById('btn-import-backup')`), 10000, 40);
+  await waitUntil(() => pClient.eval(`typeof EpubStorage !== 'undefined' && !!document.getElementById('btn-import-backup')`), 10000, 25);
 
   const importAndBackup = await pClient.eval(`(async () => {
     await EpubStorage.removeAllBooks();
@@ -116,7 +117,10 @@ async function runShelfAndFixturesScenario(ctx) {
     };
     try {
       document.getElementById('btn-export-all')?.click();
-      await new Promise((r) => setTimeout(r, 150));
+      const exportDl = Date.now() + 3000;
+      while (Date.now() < exportDl && !exportedFileName) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
     } finally {
       HTMLAnchorElement.prototype.click = origClick;
     }
@@ -148,7 +152,7 @@ async function runShelfAndFixturesScenario(ctx) {
   pClient.resetEvents();
   await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(importAndBackup.ids.xss)}` });
   await waitReaderSettled(pClient);
-  await delay(200);
+  await waitUntil(() => pClient.eval(`Boolean(document.querySelector('#epub-viewer iframe')?.contentDocument?.body?.textContent?.includes('安全正文内容'))`), 5000, 20);
   const remoteRequests = pClient.events
     .filter((e) => e.method === 'Network.requestWillBeSent')
     .map((e) => e.params?.request?.url || '')
@@ -216,7 +220,7 @@ async function runShelfAndFixturesScenario(ctx) {
   assert.ok(fnCheck.bodyText.includes('[公式]'));
 
   await pClient.send('Emulation.setDeviceMetricsOverride', { width: 420, height: 800, deviceScaleFactor: 1, mobile: false });
-  await delay(400);
+  await waitUntil(() => pClient.eval(`window.innerWidth === 420 && parseFloat(getComputedStyle(document.getElementById('annotation-popup')).maxWidth) <= 385`), 5000, 25);
   const narrowCheck = await pClient.eval(`(() => {
     const popup = document.getElementById('annotation-popup');
     const ps = getComputedStyle(popup);
@@ -233,7 +237,7 @@ async function runShelfAndFixturesScenario(ctx) {
 
   await pClient.eval(`Annotations.close()`);
   await pClient.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
-  await delay(300);
+  await waitUntil(() => pClient.eval(`window.innerWidth === 1280`), 5000, 25);
 
   const nbspSearch = await pClient.eval(`(async () => {
     document.getElementById('search-input').value = 'hello world';
@@ -241,7 +245,7 @@ async function runShelfAndFixturesScenario(ctx) {
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
       if (document.querySelector('#search-results-list .search-result-item')) break;
-      await new Promise((r) => setTimeout(r, 30));
+      await new Promise((r) => setTimeout(r, 20));
     }
     const item = document.querySelector('#search-results-list .search-result-item');
     item.click();
@@ -251,22 +255,36 @@ async function runShelfAndFixturesScenario(ctx) {
     while (Date.now() < hlDeadline) {
       hlBeforeClose = iframe.contentWindow.CSS.highlights.get('search-hit')?.size || 0;
       if (hlBeforeClose > 0) break;
-      await new Promise((r) => setTimeout(r, 30));
+      await new Promise((r) => setTimeout(r, 20));
     }
     const drawerClosedAfterClick = !document.getElementById('search-panel')?.classList?.contains('open');
+    // Wave 3A T17: closePanel() 保留搜索导航条与正文高亮，closeNavBar() 才清空高亮
     Search.closePanel();
-    await new Promise((r) => setTimeout(r, 30));
-    const hlAfterClose = iframe.contentWindow.CSS.highlights.get('search-hit')?.size || 0;
-    return { chapterText: item.querySelector('.search-result-chapter')?.textContent || '', drawerClosedAfterClick, hlBeforeClose, hlAfterClose };
+    const navBarVisibleAfterPanelClose = !document.getElementById('search-nav-bar')?.classList?.contains('is-hidden');
+    const hlAfterPanelClose = iframe.contentWindow.CSS.highlights.get('search-hit')?.size || 0;
+    Search.closeNavBar();
+    const hlAfterNavClose = iframe.contentWindow.CSS.highlights.get('search-hit')?.size || 0;
+    const navBarHiddenAfterNavClose = Boolean(document.getElementById('search-nav-bar')?.classList?.contains('is-hidden'));
+    return {
+      chapterText: item.querySelector('.search-result-chapter')?.textContent || '',
+      drawerClosedAfterClick,
+      hlBeforeClose,
+      navBarVisibleAfterPanelClose,
+      hlAfterPanelClose,
+      hlAfterNavClose,
+      navBarHiddenAfterNavClose
+    };
   })()`);
   assert.equal(nbspSearch.chapterText, '第一章 正文测试');
   assert.equal(nbspSearch.drawerClosedAfterClick, true);
   assert.ok(nbspSearch.hlBeforeClose >= 1);
-  assert.equal(nbspSearch.hlAfterClose, 0);
+  assert.equal(nbspSearch.navBarVisibleAfterPanelClose, true, 'T17: closePanel() 应保留 #search-nav-bar');
+  assert.ok(nbspSearch.hlAfterPanelClose >= 1, 'T17: closePanel() 应保留正文 search-hit 高亮');
+  assert.equal(nbspSearch.hlAfterNavClose, 0, 'T17: closeNavBar() 应清除正文 search-hit 高亮');
+  assert.equal(nbspSearch.navBarHiddenAfterNavClose, true, 'T17: closeNavBar() 应隐藏 #search-nav-bar');
 
-  // ── 5. 竖排、固定版式、MathML、边缘夹具首屏与真实竖排翻页 ─────────────────
-  let verticalCheck = null;
-  for (const key of ['vertical', 'pre', 'mathml', 'edge']) {
+  // ── 5. 固定版式、MathML、边缘夹具首屏校验（竖排深度交互由 advanced 场景全覆盖） ─
+  for (const key of ['pre', 'mathml', 'edge']) {
     await pClient.send('Page.navigate', { url: `${urls.reader}?bookId=${encodeURIComponent(importAndBackup.ids[key])}` });
     await waitReaderSettled(pClient);
     const fixRes = await pClient.eval(`(() => {
@@ -278,8 +296,7 @@ async function runShelfAndFixturesScenario(ctx) {
         imgCount: sec?.querySelectorAll('img, svg').length || 0,
         imgSrc: img?.getAttribute('src') || '',
         hasMath: doc?.querySelectorAll('math').length || 0,
-        vpScale: sec?.style?.transform || '',
-        pct: parseFloat(document.getElementById('progress-slider')?.value || '0')
+        vpScale: sec?.style?.transform || ''
       };
     })()`);
     if (key === 'pre') {
@@ -288,70 +305,10 @@ async function runShelfAndFixturesScenario(ctx) {
     } else {
       assert.ok(fixRes.textLen > 0, `${key} 夹具应正常渲染正文`);
     }
-    if (key === 'vertical') {
-      assert.ok(fixRes.pct < 50, `竖排首屏进度异常: ${fixRes.pct}%`);
-      verticalCheck = await pClient.eval(`(async () => {
-        const doc = document.querySelector('#epub-viewer iframe')?.contentDocument;
-        const stage = doc?.getElementById('epub-stage');
-        const wm = stage ? getComputedStyle(stage).writingMode : '';
-        const stagePad = stage ? getComputedStyle(stage).paddingLeft : '';
-        const checkVisibleCharsInBounds = () => {
-          if (!stage || !doc) return { ok: false, outCount: -1 };
-          const sr = stage.getBoundingClientRect();
-          const tw = doc.createTreeWalker(stage, NodeFilter.SHOW_TEXT);
-          let checked = 0;
-          let outCount = 0;
-          while (tw.nextNode()) {
-            const tn = tw.currentNode;
-            if (!tn.nodeValue || !tn.nodeValue.trim()) continue;
-            const rg = doc.createRange();
-            for (let idx = 0; idx < tn.nodeValue.length; idx += 3) {
-              if (/\\s/.test(tn.nodeValue[idx])) continue;
-              rg.setStart(tn, idx);
-              rg.setEnd(tn, idx + 1);
-              const cr = rg.getBoundingClientRect();
-              if (!cr || cr.width <= 0 || cr.height <= 0) continue;
-              if (cr.bottom > sr.top + 1 && cr.top < sr.bottom - 1) {
-                checked++;
-                if (cr.top < sr.top - 1 || cr.bottom > sr.bottom + 1 || cr.left < sr.left - 1 || cr.right > sr.right + 1) {
-                  outCount++;
-                }
-              }
-            }
-          }
-          return { ok: checked > 0 && outCount === 0, checked, outCount };
-        };
-        const beforeBounds = checkVisibleCharsInBounds();
-        const beforeScroll = stage ? stage.scrollTop : 0;
-        const beforePct = parseFloat(document.getElementById('progress-slider')?.value || '0');
-        // 竖排 vertical-rl 阅读流自右向左：左箭头 (#btn-prev) 前进下一页，右箭头 (#btn-next) 回退上一页
-        document.getElementById('btn-prev').click();
-        await new Promise((r) => setTimeout(r, 240));
-        const afterNextBounds = checkVisibleCharsInBounds();
-        const afterNextScroll = stage ? stage.scrollTop : 0;
-        const afterNextPct = parseFloat(document.getElementById('progress-slider')?.value || '0');
-        document.getElementById('btn-next').click();
-        await new Promise((r) => setTimeout(r, 240));
-        const afterPrevScroll = stage ? stage.scrollTop : 0;
-        return { wm, stagePad, beforeBounds, afterNextBounds, beforeScroll, afterNextScroll, afterPrevScroll, beforePct, afterNextPct };
-      })()`);
-      assert.equal(verticalCheck.wm, 'vertical-rl', '竖排夹具 stage 应应用 vertical-rl');
-      assert.equal(verticalCheck.stagePad, '0px', '分页 #epub-stage 应零内边距防 40px 跨页重影');
-      assert.equal(verticalCheck.beforeBounds.ok, true, `竖排首页字符不得越出裁剪框劈字: ${JSON.stringify(verticalCheck.beforeBounds)}`);
-      assert.equal(verticalCheck.afterNextBounds.ok, true, `竖排次页字符不得越出裁剪框劈字: ${JSON.stringify(verticalCheck.afterNextBounds)}`);
-      assert.ok(
-        verticalCheck.afterNextScroll > verticalCheck.beforeScroll || verticalCheck.afterNextPct > verticalCheck.beforePct,
-        `竖排分页翻页应沿 scrollTop 正向推进或进度前进: ${JSON.stringify(verticalCheck)}`
-      );
-      assert.ok(
-        Math.abs(verticalCheck.afterPrevScroll - verticalCheck.beforeScroll) <= 2,
-        `竖排回翻应恢复起始位置: ${JSON.stringify(verticalCheck)}`
-      );
-    }
     if (key === 'mathml') assert.ok(fixRes.hasMath >= 1);
   }
 
-  return { ids: importAndBackup.ids, homeCheck, popupCheck, verticalCheck };
+  return { ids: importAndBackup.ids, homeCheck, popupCheck };
 }
 
 module.exports = { runShelfAndFixturesScenario };

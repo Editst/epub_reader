@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const zlib = require('node:zlib');
 const { buildZip, buildContainerXml } = require('../../fixtures/epub_fixtures');
-const { delay, waitUntil, waitReaderSettled } = require('../cdp_harness');
+const { waitUntil, waitReaderSettled, resetExtensionState } = require('../cdp_harness');
 
 function _crc32(buf) {
   let c = 0xffffffff;
@@ -122,13 +122,14 @@ function buildWorkflowFixtureEpub() {
   };
 }
 
-async function runUiWorkflowsAndRecoveryScenario({ session, pClient, urls }) {
+async function runUiWorkflowsAndRecoveryScenario({ pClient, urls }) {
   const { epubBuf, rawCoverBytes } = buildWorkflowFixtureEpub();
   const epubB64 = epubBuf.toString('base64');
 
-  // 1. 导入并打开测试书，验证 OffscreenCanvas WebP 封面真实压缩落盘
+  // 1. 重置扩展态、导入并打开测试书，验证 OffscreenCanvas WebP 封面真实压缩落盘
+  await resetExtensionState(pClient, urls);
   await pClient.send('Page.navigate', { url: urls.home });
-  await waitUntil(() => pClient.eval(`typeof EpubStorage !== 'undefined' && document.readyState === 'complete'`), 8000, 40);
+  await waitUntil(() => pClient.eval(`typeof EpubStorage !== 'undefined' && document.readyState === 'complete'`), 8000, 25);
 
   const bookId = await pClient.eval(`(async () => {
     const raw = atob(${JSON.stringify(epubB64)});
@@ -180,20 +181,21 @@ async function runUiWorkflowsAndRecoveryScenario({ session, pClient, urls }) {
 
     clickLayout('paginated');
     await waitMode('paginated');
+    const waitRaf = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     const spreadSel = document.getElementById('spread-select');
     spreadSel.value = 'none';
     spreadSel.dispatchEvent(new Event('change', { bubbles: true }));
-    await new Promise((r) => setTimeout(r, 80));
+    await waitRaf();
 
     const widthSel = document.getElementById('reading-width-select');
     widthSel.value = 'narrow';
     widthSel.dispatchEvent(new Event('change', { bubbles: true }));
-    await new Promise((r) => setTimeout(r, 80));
+    await waitRaf();
     const narrowWidth = document.querySelector('#epub-viewer iframe').contentDocument.querySelector('.epub-chapter')?.getBoundingClientRect().width || 0;
 
     widthSel.value = 'wide';
     widthSel.dispatchEvent(new Event('change', { bubbles: true }));
-    await new Promise((r) => setTimeout(r, 80));
+    await waitRaf();
     const wideWidth = document.querySelector('#epub-viewer iframe').contentDocument.querySelector('.epub-chapter')?.getBoundingClientRect().width || 0;
 
     // 切换 custom 深色主题，验证宿主栏自动推导暗色变量
@@ -233,40 +235,61 @@ async function runUiWorkflowsAndRecoveryScenario({ session, pClient, urls }) {
       if (document.querySelectorAll('#search-results-list .search-result-item').length === 3) break;
       await new Promise((r) => setTimeout(r, 30));
     }
+    const waitText = async (el, expected) => {
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        if (el.textContent.trim() === expected) return expected;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return el.textContent.trim();
+    };
+    const waitSearchHit = async () => {
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        const size = document.querySelector('#epub-viewer iframe')?.contentWindow?.CSS?.highlights?.get('search-hit')?.size || 0;
+        if (size >= 1) return size;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return 0;
+    };
     const items = document.querySelectorAll('#search-results-list .search-result-item');
     items[0].click();
-    await new Promise((r) => setTimeout(r, 120));
     const navBar = document.getElementById('search-nav-bar');
     const navCountEl = document.getElementById('search-nav-count');
-    const count1 = navCountEl.textContent.trim();
+    const count1 = await waitText(navCountEl, '1 / 3');
+    await waitSearchHit();
     const visibleAfterClick = !navBar.classList.contains('is-hidden');
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'F3', bubbles: true, cancelable: true }));
-    await new Promise((r) => setTimeout(r, 120));
-    const count2 = navCountEl.textContent.trim();
+    const count2 = await waitText(navCountEl, '2 / 3');
+    await waitSearchHit();
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'F3', shiftKey: true, bubbles: true, cancelable: true }));
-    await new Promise((r) => setTimeout(r, 120));
-    const countBack = navCountEl.textContent.trim();
+    const countBack = await waitText(navCountEl, '1 / 3');
+    await waitSearchHit();
 
     document.getElementById('btn-search-nav-close').click();
     const hiddenAfterClose = navBar.classList.contains('is-hidden');
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
     // 书签：添加 → 打开侧栏校验 → 删除 → 校验按钮熄灭
     const btnBm = document.getElementById('btn-bookmark');
     btnBm.click();
     const dlBm = Date.now() + 3000;
     while (Date.now() < dlBm && !btnBm.classList.contains('active')) {
-      await new Promise((r) => setTimeout(r, 30));
+      await new Promise((r) => setTimeout(r, 20));
     }
     const bmActiveAfterAdd = btnBm.classList.contains('active');
     document.getElementById('btn-bookmarks').click();
-    await new Promise((r) => setTimeout(r, 80));
+    const dlList = Date.now() + 3000;
+    while (Date.now() < dlList && document.querySelectorAll('#bookmarks-list .bookmark-item').length === 0) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
     const bmPanelCountBefore = document.querySelectorAll('#bookmarks-list .bookmark-item').length;
     document.querySelector('#bookmarks-list .bookmark-item-remove')?.click();
     const dlDel = Date.now() + 3000;
     while (Date.now() < dlDel && document.querySelectorAll('#bookmarks-list .bookmark-item').length > 0) {
-      await new Promise((r) => setTimeout(r, 30));
+      await new Promise((r) => setTimeout(r, 20));
     }
     const bmPanelCountAfter = document.querySelectorAll('#bookmarks-list .bookmark-item').length;
     const bmActiveAfterDel = btnBm.classList.contains('active');
@@ -315,20 +338,29 @@ async function runUiWorkflowsAndRecoveryScenario({ session, pClient, urls }) {
     }
     if (${JSON.stringify(Boolean(colorHex))}) {
       document.querySelector('#selection-toolbar .color-btn[data-color="' + ${JSON.stringify(colorHex || '')} + '"]').click();
-      await new Promise((r) => setTimeout(r, 80));
+      const dlHl = Date.now() + 3000;
+      while (Date.now() < dlHl && (await EpubStorage.getHighlights(${JSON.stringify(bookId)})).length < 2) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
       // 再次点击刚创建的高亮打开浮窗加笔记
       const rect = range.getBoundingClientRect();
       doc.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: rect.left + 4, clientY: rect.top + 4 }));
       const dl2 = Date.now() + 3000;
       while (Date.now() < dl2 && !document.getElementById('selection-toolbar').classList.contains('show')) {
-        await new Promise((r) => setTimeout(r, 25));
+        await new Promise((r) => setTimeout(r, 15));
       }
     }
     document.getElementById('btn-add-note').click();
-    await new Promise((r) => setTimeout(r, 40));
     document.getElementById('note-textarea').value = ${JSON.stringify(noteText)};
     document.getElementById('btn-save-note').click();
-    await new Promise((r) => setTimeout(r, 120));
+    const dlSave = Date.now() + 3000;
+    while (Date.now() < dlSave) {
+      const list = await EpubStorage.getHighlights(${JSON.stringify(bookId)});
+      if (list.some((h) => h.note === ${JSON.stringify(noteText)})) {
+        return list.map((h) => ({ id: h.id, color: h.color, note: h.note }));
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
     return (await EpubStorage.getHighlights(${JSON.stringify(bookId)})).map((h) => ({ id: h.id, color: h.color, note: h.note }));
   })()`);
 
@@ -340,7 +372,7 @@ async function runUiWorkflowsAndRecoveryScenario({ session, pClient, urls }) {
   const afterColorNote = await createSelectionNote('p2', 4, 14, '#ffeb3b', '待确认删除笔记');
   assert.equal(afterColorNote.length, 2);
 
-  // 打开第二条含笔记高亮的工具栏，通过异步触发 + CDP dialog 事件分别测试“取消删除”与“确认删除”
+  // 打开第二条含笔记高亮：点击先弹出 #note-popup，再点 #btn-show-toolbar 展开 #selection-toolbar（覆盖 T17 交互闭环）
   const openHighlightToolbar = () => pClient.eval(`(async () => {
     const iframe = document.querySelector('#epub-viewer iframe');
     const doc = iframe.contentDocument;
@@ -350,11 +382,17 @@ async function runUiWorkflowsAndRecoveryScenario({ session, pClient, urls }) {
     range.setEnd(tn, 10);
     const rect = range.getBoundingClientRect();
     doc.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: rect.left + 4, clientY: rect.top + 4 }));
-    const dl = Date.now() + 3000;
-    while (Date.now() < dl && !document.getElementById('selection-toolbar').classList.contains('show')) {
-      await new Promise((r) => setTimeout(r, 25));
+    const dlNote = Date.now() + 3000;
+    while (Date.now() < dlNote && !document.getElementById('note-popup').classList.contains('show')) {
+      await new Promise((r) => setTimeout(r, 15));
     }
-    return !document.getElementById('btn-clear-hl').classList.contains('is-hidden');
+    document.getElementById('btn-show-toolbar').click();
+    const dlTb = Date.now() + 3000;
+    while (Date.now() < dlTb && !document.getElementById('selection-toolbar').classList.contains('show')) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    return document.getElementById('selection-toolbar').classList.contains('show') &&
+      !document.getElementById('btn-clear-hl').classList.contains('is-hidden');
   })()`);
 
   let nextDialogAccept = false;
@@ -367,16 +405,15 @@ async function runUiWorkflowsAndRecoveryScenario({ session, pClient, urls }) {
     assert.equal(await openHighlightToolbar(), true);
     nextDialogAccept = false;
     await pClient.eval(`(() => { setTimeout(() => document.getElementById('btn-clear-hl').click(), 0); return true; })()`);
-    await waitUntil(() => dialogMessages.length === 1, 5000, 20);
-    await delay(120);
+    await waitUntil(() => dialogMessages.length === 1, 5000, 15);
     const countAfterCancel = await pClient.eval(`(async () => (await EpubStorage.getHighlights(${JSON.stringify(bookId)})).length)()`);
     assert.equal(countAfterCancel, 2, '取消 confirm() 后含笔记高亮必须保留');
 
     assert.equal(await openHighlightToolbar(), true);
     nextDialogAccept = true;
     await pClient.eval(`(() => { setTimeout(() => document.getElementById('btn-clear-hl').click(), 0); return true; })()`);
-    await waitUntil(() => dialogMessages.length === 2, 5000, 20);
-    await waitUntil(() => pClient.eval(`(async () => (await EpubStorage.getHighlights(${JSON.stringify(bookId)})).length === 1)()`), 5000, 40);
+    await waitUntil(() => dialogMessages.length === 2, 5000, 15);
+    await waitUntil(() => pClient.eval(`(async () => (await EpubStorage.getHighlights(${JSON.stringify(bookId)})).length === 1)()`), 5000, 20);
   } finally {
     offDialog();
   }
