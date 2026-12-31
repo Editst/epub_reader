@@ -19,12 +19,15 @@
     _cachedBookId: '',
     _cachedBookmarks: null,
     _syncUnsub: null,
-    _writeQueue: Promise.resolve(),
+    _writeQueue: Utils.createSerialQueue(),
 
     _enqueueWrite(task) {
-      const next = this._writeQueue.then(task, task);
-      this._writeQueue = next.catch(() => {});
-      return next;
+      return this._writeQueue.enqueue(task);
+    },
+
+    _resolveBookEpoch() {
+      const live = typeof this._getBookEpoch === 'function' ? this._getBookEpoch() : '';
+      return live || this.bookEpoch || undefined;
     },
 
     init() {
@@ -46,7 +49,7 @@
         return this._enqueueWrite(async () => {
           if (bookId !== this.bookId) return;
           try {
-            const epoch = this.bookEpoch || this._getBookEpoch?.() || undefined;
+            const epoch = this._resolveBookEpoch();
             const ok = await EpubStorage.deleteBookmark(bookId, id, epoch);
             if (bookId !== this.bookId || !ok) return;
             const base = (this._cachedBookmarks !== null && this._cachedBookId === bookId)
@@ -74,12 +77,22 @@
         });
       });
 
-      Utils.delegate(this.listEl, 'click', '.bookmark-item-info', (_e, infoEl) => {
+      const activateBookmarkInfo = (infoEl) => {
         const item = infoEl.closest('.bookmark-item');
         const target = item?.dataset?.bmId;
         if (target && (this.renderer || this.navigate)) {
           this._navigateTo(target);
           this.closePanel();
+        }
+      };
+
+      Utils.delegate(this.listEl, 'click', '.bookmark-item-info', (_e, infoEl) => {
+        activateBookmarkInfo(infoEl);
+      });
+      Utils.delegate(this.listEl, 'keydown', '.bookmark-item-info', (e, infoEl) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          activateBookmarkInfo(infoEl);
         }
       });
     },
@@ -214,9 +227,11 @@
         const bOffset = Number.isInteger(b.o) ? b.o : (bParsed ? bParsed.o : null);
         if (targetSpine !== null && bSpine !== null && bSpine !== targetSpine) return false;
         if (targetSpine !== null && bSpine !== null && bOffset !== null) {
-          if (chapterName && b.chapter && b.chapter !== chapterName) return false;
           if (hasPageRange) return bOffset >= pageRange.start && bOffset <= pageRange.end;
-          if (targetOffset !== null) return Math.abs(bOffset - targetOffset) <= this._OFFSET_TOLERANCE_CHARS;
+          if (targetOffset !== null) {
+            if (chapterName && b.chapter && b.chapter !== chapterName) return false;
+            return Math.abs(bOffset - targetOffset) <= this._OFFSET_TOLERANCE_CHARS;
+          }
         }
         if (!Number.isFinite(percent)) return false;
         if (!chapterName && targetSpine === null) return false;
@@ -236,7 +251,7 @@
         const progressPercent = Number.isFinite(progress) ? Math.round(progress * 1000) / 10 : null;
         const safeProgress = progressPercent === null ? 0 : progressPercent;
         try {
-          const epoch = this.bookEpoch || this._getBookEpoch?.() || undefined;
+          const epoch = this._resolveBookEpoch();
           const base = (this._cachedBookmarks !== null && this._cachedBookId === bookId)
             ? this._cachedBookmarks.slice()
             : ((await EpubStorage.getBookmarks(bookId)) || []).slice();
@@ -331,6 +346,8 @@
 
         const info = document.createElement('div');
         info.className = 'bookmark-item-info';
+        info.setAttribute('role', 'button');
+        info.setAttribute('tabindex', '0');
 
         const chapter = document.createElement('div');
         chapter.className = 'bookmark-item-chapter';

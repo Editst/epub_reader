@@ -9,6 +9,132 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { extractHtmlIds, READER_UI_IDS } = require('../../helpers/reader_mocks');
 
+/**
+ * 词法级剥离 JS 单行 (//) 与多行 (/* *\/) 注释，保留字符串、模板字面量与正则字面量内部文本不被误删。
+ *
+ * @param {string} src
+ * @returns {string}
+ */
+function stripJsComments(src) {
+  const len = src.length;
+  let out = '';
+  let i = 0;
+  let lastNonWs = '';
+  let lastWord = '';
+  const REGEX_PRECEDING_KEYWORDS = new Set([
+    'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete', 'yield', 'await', 'new', 'else', 'do'
+  ]);
+
+  const canStartRegex = () => {
+    if (!lastNonWs) return true;
+    if (REGEX_PRECEDING_KEYWORDS.has(lastWord)) return true;
+    return !/[)\]\w$]/.test(lastNonWs);
+  };
+
+  while (i < len) {
+    const ch = src[i];
+    const next = src[i + 1];
+
+    // 字符串字面量 ' 或 "
+    if (ch === '\'' || ch === '"') {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < len) {
+        const c = src[i];
+        out += c;
+        i++;
+        if (c === '\\' && i < len) {
+          out += src[i];
+          i++;
+        } else if (c === quote) {
+          break;
+        }
+      }
+      lastNonWs = quote;
+      lastWord = '';
+      continue;
+    }
+
+    // 模板字面量 `...`（跳过非表达式段；简化处理：保留字面内容并支持反斜杠转义）
+    if (ch === '`') {
+      out += ch;
+      i++;
+      while (i < len) {
+        const c = src[i];
+        out += c;
+        i++;
+        if (c === '\\' && i < len) {
+          out += src[i];
+          i++;
+        } else if (c === '`') {
+          break;
+        }
+      }
+      lastNonWs = '`';
+      lastWord = '';
+      continue;
+    }
+
+    // 单行注释 //
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < len && src[i] !== '\n') i++;
+      continue;
+    }
+
+    // 多行注释 /* ... */
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < len && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n') out += '\n';
+        i++;
+      }
+      if (i < len) i += 2;
+      out += ' ';
+      continue;
+    }
+
+    // 正则字面量 /.../flags
+    if (ch === '/' && canStartRegex()) {
+      out += ch;
+      i++;
+      let inClass = false;
+      while (i < len) {
+        const c = src[i];
+        out += c;
+        i++;
+        if (c === '\\' && i < len) {
+          out += src[i];
+          i++;
+        } else if (c === '[') {
+          inClass = true;
+        } else if (c === ']') {
+          inClass = false;
+        } else if (c === '/' && !inClass) {
+          break;
+        } else if (c === '\n') {
+          break;
+        }
+      }
+      lastNonWs = '/';
+      lastWord = '';
+      continue;
+    }
+
+    out += ch;
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      lastWord = /[A-Za-z0-9_$]/.test(lastNonWs) ? (lastWord + ch) : ch;
+      lastNonWs = ch;
+    } else if (!/\s/.test(ch)) {
+      lastNonWs = ch;
+      lastWord = '';
+    }
+    i++;
+  }
+  return out;
+}
+
 test.describe('项目工程完整性检查', () => {
   test.it('S-5: reader/home/popup 三入口包含 color-scheme 声明', () => {
     const files = ['src/reader/reader.html', 'src/home/home.html', 'src/popup/popup.html'];
@@ -95,7 +221,7 @@ test.describe('项目工程完整性检查', () => {
     ];
     const prohibitedProps = ['style.display', 'style.visibility', 'style.cssText', 'style.cursor'];
     for (const f of strictFiles) {
-      const src = fs.readFileSync(f, 'utf8');
+      const src = stripJsComments(fs.readFileSync(f, 'utf8'));
       for (const prop of prohibitedProps) {
         assert.ok(!src.includes(prop), `${f} 仍有禁止的 ${prop} 直写`);
       }
@@ -103,7 +229,7 @@ test.describe('项目工程完整性检查', () => {
   });
 
   test.it('Reader 架构边界：persistence 零直接 DOM 操作、侧栏模块不直查兄弟面板、reader.html 遮罩与关键容器规范', () => {
-    const persistenceSrc = fs.readFileSync('src/reader/reader-persistence.js', 'utf8');
+    const persistenceSrc = stripJsComments(fs.readFileSync('src/reader/reader-persistence.js', 'utf8'));
     assert.ok(!persistenceSrc.includes('document.getElementById'), 'reader-persistence.js 严禁直接查询 DOM');
     assert.ok(!persistenceSrc.includes('.textContent'), 'reader-persistence.js 严禁直接写 textContent');
     assert.ok(!persistenceSrc.includes('.classList'), 'reader-persistence.js 严禁直接操作 classList');
@@ -114,7 +240,7 @@ test.describe('项目工程完整性检查', () => {
       ['src/reader/search.js', ['settings-panel', 'bookmarks-panel', 'toc-container']]
     ];
     for (const [file, forbiddenIds] of panelSiblingChecks) {
-      const code = fs.readFileSync(file, 'utf8');
+      const code = stripJsComments(fs.readFileSync(file, 'utf8'));
       for (const id of forbiddenIds) {
         assert.ok(!code.includes(id), `${file} 不应直接引用兄弟面板 #${id}`);
       }
@@ -139,20 +265,20 @@ test.describe('项目工程完整性检查', () => {
   });
 
   test.it('ZIP EOCD 解析唯一归属 epub-zip.js，storage.js 不得重复实现', () => {
-    const storageSrc = fs.readFileSync('src/utils/storage.js', 'utf8');
+    const storageSrc = stripJsComments(fs.readFileSync('src/utils/storage.js', 'utf8'));
     assert.ok(!storageSrc.includes('0x06054b50'), 'storage.js 不应包含手写 ZIP EOCD 解析');
   });
 
   test.it('功能模块不得反向引用 ReaderRuntime', () => {
     for (const file of ['src/reader/toc.js', 'src/reader/search.js', 'src/reader/bookmarks.js', 'src/reader/highlights.js', 'src/reader/annotations.js']) {
-      const src = fs.readFileSync(file, 'utf8');
+      const src = stripJsComments(fs.readFileSync(file, 'utf8'));
       assert.ok(!/\bReaderRuntime\./.test(src), `${file} 不应反向引用 ReaderRuntime`);
     }
   });
 
   test.it('Home 与 Popup 禁止动态 .innerHTML 拼接或 insertAdjacentHTML（防 DOM XSS），CSS 清洗唯一归属 epub-sanitizer.js', () => {
     for (const file of ['src/home/home.js', 'src/popup/popup.js']) {
-      const src = fs.readFileSync(file, 'utf8');
+      const src = stripJsComments(fs.readFileSync(file, 'utf8'));
       const dynamicTemplate = src.match(/\.innerHTML\s*\+?\=\s*`[^`]*\$\{[^`]*`/g) || [];
       assert.deepEqual(dynamicTemplate, [], `${file} 不得使用含动态插值的 .innerHTML 模板`);
       const concatInnerHtml = src.match(/\.innerHTML\s*\+=|\.innerHTML\s*=[^;\n]*\+/g) || [];
@@ -160,14 +286,14 @@ test.describe('项目工程完整性检查', () => {
       const adjHtml = src.match(/\.insertAdjacentHTML\s*\(/g) || [];
       assert.deepEqual(adjHtml, [], `${file} 不得调用 insertAdjacentHTML`);
     }
-    const rendererSrc = fs.readFileSync('src/engine/epub-renderer.js', 'utf8');
-    const utilsSrc = fs.readFileSync('src/utils/utils.js', 'utf8');
+    const rendererSrc = stripJsComments(fs.readFileSync('src/engine/epub-renderer.js', 'utf8'));
+    const utilsSrc = stripJsComments(fs.readFileSync('src/utils/utils.js', 'utf8'));
     assert.ok(!utilsSrc.includes('sanitizeAuthorCss'), 'utils.js 不应混入 EpubSanitizer 接口');
     assert.ok(!rendererSrc.includes('Utils.sanitizeAuthorCss') && !rendererSrc.includes('Utils.sanitizeSubtree'), 'epub-renderer.js 不得经 Utils 转发净化调用');
   });
 
   test.it('E2E 测速场景禁止手工调用 saveReadingSpeed 绕过真实翻页链路', () => {
-    const e2eSpeedSrc = fs.readFileSync('test/e2e/scenarios/search_timer_and_multitab.js', 'utf8');
+    const e2eSpeedSrc = stripJsComments(fs.readFileSync('test/e2e/scenarios/search_timer_and_multitab.js', 'utf8'));
     assert.ok(!e2eSpeedSrc.includes('saveReadingSpeed'), 'E2E 测速场景不得通过 saveReadingSpeed 人工灌数据');
   });
 
@@ -179,11 +305,32 @@ test.describe('项目工程完整性检查', () => {
     const forbiddenRendererCalls = /\brenderer\.(display|setLayout|setSpread|next|prev)\s*\(/g;
     const forbiddenStateWrites = /\bstate\.(isRestoringPosition|isLayoutStable|isBookLoaded)\s*=(?!=)/g;
     for (const file of files) {
-      const src = fs.readFileSync(file, 'utf8');
+      const src = stripJsComments(fs.readFileSync(file, 'utf8'));
       const rMatches = src.match(forbiddenRendererCalls) || [];
       assert.deepEqual(rMatches, [], `${file} 禁止绕过 ReaderRuntime 直调渲染写操作: ${rMatches.join(', ')}`);
       const sMatches = src.match(forbiddenStateWrites) || [];
       assert.deepEqual(sMatches, [], `${file} 禁止绕过 ReaderRuntime 直写核心状态标志: ${sMatches.join(', ')}`);
+    }
+  });
+
+  test.it('T11: stripJsComments 精准剥注释且三层内核 (reader-ui/persistence/runtime) 禁止直接引用功能模块全局符号', () => {
+    const sample = "const u = 'http://x/*y*/'; // Bookmarks.toggle()\n/* Highlights.init() */\nconst re = /foo\\/bar/; const ok = 1;";
+    const stripped = stripJsComments(sample);
+    assert.ok(stripped.includes("'http://x/*y*/'"), '字符串内注释符不得被误剥');
+    assert.ok(stripped.includes('/foo\\/bar/'), '正则字面量不得被误剥');
+    assert.ok(!stripped.includes('Bookmarks.toggle'), '单行注释应被剥离');
+    assert.ok(!stripped.includes('Highlights.init'), '多行注释应被剥离');
+
+    const coreFiles = [
+      'src/reader/reader-ui.js',
+      'src/reader/reader-persistence.js',
+      'src/reader/reader-runtime.js'
+    ];
+    const forbiddenGlobalRefs = /\b(Highlights|Bookmarks|TOC|Search|Annotations|ImageViewer)\s*(?:\.|\[|\()/g;
+    for (const file of coreFiles) {
+      const src = stripJsComments(fs.readFileSync(file, 'utf8'));
+      const matches = src.match(forbiddenGlobalRefs) || [];
+      assert.deepEqual(matches, [], `${file} 违反单向 DI 红线，禁止直接引用功能模块: ${matches.join(', ')}`);
     }
   });
 });

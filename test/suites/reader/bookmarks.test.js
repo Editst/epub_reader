@@ -325,4 +325,102 @@ test.describe('Bookmarks 书签模块', () => {
     assert.equal(panelController.bookmarkButtonStates.at(-1), true, '拆分章节应经 spine 匹配父级章名并点亮书签按钮');
     Bookmarks.unmount();
   });
+
+  test.it('T11: getBookEpoch() 动态变更时实时优先于初始静态 bookEpoch，增删书签均携带最新 epoch', async () => {
+    let liveEpoch = 'ep-1';
+    const putEpochs = [];
+    const delEpochs = [];
+    const { Bookmarks, EpubStorage, document } = createBookmarksHarness();
+    EpubStorage.putBookmark = async (_bookId, rec, epoch) => {
+      putEpochs.push({ id: rec.id, epoch });
+      EpubStorage._items.push(rec);
+      return rec;
+    };
+    EpubStorage.deleteBookmark = async (_bookId, id, epoch) => {
+      delEpochs.push({ id, epoch });
+      EpubStorage._items = EpubStorage._items.filter((b) => b.id !== id);
+      return true;
+    };
+
+    const renderer = createMockRenderer();
+    Bookmarks.init();
+    Bookmarks.mount({
+      bookId: 'bm-live-ep',
+      book: { toc: [] },
+      renderer,
+      bookEpoch: 'ep-1',
+      getBookEpoch: () => liveEpoch,
+      initialBookmarks: [{ id: 'p:0:10', s: 0, o: 10, chapter: '序', progress: 1, timestamp: 1 }]
+    });
+
+    // 模拟 replace 备份恢复刷新 state.bookEpoch，不调 setBookEpoch
+    liveEpoch = 'ep-2';
+
+    await Bookmarks.toggle('p:1:50', '第一章', 0.2, 1);
+    assert.equal(putEpochs.at(-1)?.epoch, 'ep-2', 'toggle 新增书签必须实时读取最新 getBookEpoch()');
+
+    const removeBtn = document.getElementById('bookmarks-list').querySelector('.bookmark-item-remove');
+    removeBtn.dispatch('click');
+    await flushAsync();
+    assert.equal(delEpochs.at(-1)?.epoch, 'ep-2', '列表删除书签必须实时读取最新 getBookEpoch()');
+    Bookmarks.unmount();
+  });
+
+  test.it('T17: 精确 pageRange 免 chapterName 否决、无 pageRange 保留 chapterName 并阻断有坐标穿透，列表支持 Enter/Space 键盘操作', async () => {
+    const navigated = [];
+    const { Bookmarks, document, EpubStorage, panelController } = createBookmarksHarness();
+    const renderer = createMockRenderer();
+    renderer.getCurrentPageRange = () => ({ spineIndex: 1, start: 80, end: 260 });
+    EpubStorage._items = [
+      { id: 'p:1:120', s: 1, o: 120, chapter: '第一节', progress: 30.0, timestamp: 1 }
+    ];
+    Bookmarks.init();
+    Bookmarks.mount({
+      bookId: 'bm-t17',
+      book: { toc: [] },
+      renderer,
+      navigate: (t) => navigated.push(t),
+      panelController
+    });
+    await flushAsync();
+
+    // 1. hasPageRange=true：书签在当前可见页 [80, 260] 内，即便 chapterName 变化也不得被否决
+    assert.equal(
+      Bookmarks._findBookmarkIndex(EpubStorage._items, 'p:1:200', '第二节', 30.0, 1, { start: 80, end: 260 }),
+      0,
+      '精确可见页内书签不应被 chapterName 否决'
+    );
+    assert.equal(await Bookmarks.isBookmarked('p:1:200', '第二节', 0.3, 1), true);
+
+    // 2. 无 pageRange：保留 chapterName 拦截，且有坐标超容差不得穿透到 ±0.5%
+    assert.equal(
+      Bookmarks._findBookmarkIndex(EpubStorage._items, 'p:1:140', '第二节', 30.0, 1, null),
+      -1,
+      '无 pageRange 时不同小节名应继续被 chapterName 拦截'
+    );
+    assert.equal(
+      Bookmarks._findBookmarkIndex(EpubStorage._items, 'p:1:250', '第一节', 30.0, 1, null),
+      -1,
+      '有坐标偏移超 ±60 字时不得穿透至 ±0.5% 误命中'
+    );
+
+    // 3. 列表项支持 role="button" / tabindex="0" 及 Enter / Space 键盘跳转并关闭面板
+    Bookmarks.togglePanel();
+    const infoEl = document.getElementById('bookmarks-list').querySelector('.bookmark-item-info');
+    assert.equal(infoEl.getAttribute('role'), 'button');
+    assert.equal(infoEl.getAttribute('tabindex'), '0');
+
+    let prevented = 0;
+    infoEl.dispatch('keydown', { key: 'Enter', preventDefault() { prevented++; } });
+    assert.equal(prevented, 1);
+    assert.deepEqual(navigated, ['p:1:120']);
+    assert.equal(panelController.isOpen(document.getElementById('bookmarks-panel')), false);
+
+    Bookmarks.togglePanel();
+    const infoEl2 = document.getElementById('bookmarks-list').querySelector('.bookmark-item-info');
+    infoEl2.dispatch('keydown', { key: ' ', preventDefault() { prevented++; } });
+    assert.equal(prevented, 2);
+    assert.deepEqual(navigated, ['p:1:120', 'p:1:120']);
+    Bookmarks.unmount();
+  });
 });

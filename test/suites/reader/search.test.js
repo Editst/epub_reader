@@ -240,12 +240,25 @@ test.describe('Search 全文搜索模块', () => {
     assert.equal(navigatedTargets[0].searchQuery, 'hello world');
     assert.equal(navigatedTargets[0].occurrenceIndex, 1);
 
+    searchSlotCalls.length = 0;
     Search.closePanel();
-    assert.equal(searchSlotCalls.at(-1), null, '手动 closePanel() 应清除正文 search-hit 高亮');
+    assert.equal(document.getElementById('search-nav-bar').classList.contains('is-hidden'), false, 'closePanel() 应解耦保留 #search-nav-bar');
+    assert.equal(searchSlotCalls.length, 0, 'closePanel() 不应清除正文 search-hit 高亮');
 
+    Search.closeNavBar();
+    assert.equal(document.getElementById('search-nav-bar').classList.contains('is-hidden'), true, 'closeNavBar() 应隐藏 #search-nav-bar');
+    assert.equal(searchSlotCalls.at(-1), null, 'closeNavBar() 应清除正文 search-hit 高亮');
+
+    // 重新选中命中后清空输入框：同步重置 _activeMatches/_activeMatchSearchId、收起浮条并清高亮
+    items[0].dispatch('click');
+    assert.equal(document.getElementById('search-nav-bar').classList.contains('is-hidden'), false);
+    searchSlotCalls.length = 0;
     document.getElementById('search-input').value = '';
     document.getElementById('search-input').dispatch('input');
+    assert.equal(document.getElementById('search-nav-bar').classList.contains('is-hidden'), true, '清空搜索输入应收起 #search-nav-bar');
     assert.equal(searchSlotCalls.at(-1), null, '清空搜索输入时应清除 search-hit');
+    assert.equal(Search.nextMatch(), false, '清空搜索输入后 F3 nextMatch 应返回 false 不再跳旧结果');
+    assert.equal(Search.prevMatch(), false, '清空搜索输入后 Shift+F3 prevMatch 应返回 false');
   });
 
   test.it('空白输入短路不扫描语料，语料异常降级显示“搜索出错”且恢复可用', async () => {

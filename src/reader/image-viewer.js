@@ -8,6 +8,25 @@
   const ZOOM_MAX_SCALE = 8;
   const WHEEL_ZOOM_STEP = 0.15;
   const BUTTON_ZOOM_STEP = 0.3;
+  const ALLOWED_IMAGE_SRC_RE = /^(?:blob:|data:image\/)/i;
+
+  function _normalizeAllowedImageSrc(src, baseURI) {
+    const raw = String(src || '').trim();
+    if (!raw) return '';
+    let resolved = raw;
+    if (!ALLOWED_IMAGE_SRC_RE.test(raw)) {
+      const effectiveBase = baseURI || (typeof document !== 'undefined' ? document.baseURI : '');
+      if (effectiveBase) {
+        try {
+          resolved = new URL(raw, effectiveBase).href;
+        } catch (err) {
+          console.warn('[ImageViewer] invalid image src:', raw, err);
+          return '';
+        }
+      }
+    }
+    return ALLOWED_IMAGE_SRC_RE.test(resolved) ? resolved : '';
+  }
 
   const ImageViewer = {
     overlay: null,
@@ -24,6 +43,7 @@
     _isKeyDownBound: false,
     _onMouseMove: null,
     _onMouseUp: null,
+    _suppressClickTimer: null,
 
     init() {
       this.overlay = document.getElementById('image-viewer');
@@ -89,6 +109,7 @@
       const startDrag = (e) => {
         if (e.button !== 0) return;
         if (this.isDragging && this._pendingPointerId !== null && e.pointerId !== undefined && e.pointerId !== this._pendingPointerId) return;
+        this._clearSuppressClickTimer();
         this.isDragging = true;
         dragStartX = e.clientX || 0;
         dragStartY = e.clientY || 0;
@@ -126,8 +147,7 @@
 
       this._keydownHandler = (e) => {
         if (!this.overlay || this.overlay.classList.contains('is-hidden')) return;
-        if (e.key === 'Escape') { e.preventDefault(); this.close(); }
-        else if (e.key === '+' || e.key === '=') { e.preventDefault(); this.zoom(BUTTON_ZOOM_STEP); }
+        if (e.key === '+' || e.key === '=') { e.preventDefault(); this.zoom(BUTTON_ZOOM_STEP); }
         else if (e.key === '-') { e.preventDefault(); this.zoom(-BUTTON_ZOOM_STEP); }
         else if (e.key === '0') { e.preventDefault(); this.resetTransform(); }
       };
@@ -138,6 +158,13 @@
       if (!this._keydownHandler || this._isKeyDownBound) return;
       document.addEventListener('keydown', this._keydownHandler);
       this._isKeyDownBound = true;
+    },
+
+    _clearSuppressClickTimer() {
+      if (this._suppressClickTimer !== null) {
+        clearTimeout(this._suppressClickTimer);
+        this._suppressClickTimer = null;
+      }
     },
 
     _stopDragging() {
@@ -153,7 +180,11 @@
         if (this.img) this.img.style.transition = 'transform 0.2s ease';
       }
       if (this._suppressNextClick) {
-        setTimeout(() => { this._suppressNextClick = false; }, 0);
+        this._clearSuppressClickTimer();
+        this._suppressClickTimer = setTimeout(() => {
+          this._suppressClickTimer = null;
+          this._suppressNextClick = false;
+        }, 0);
       }
       if (this._onMouseMove) {
         document.removeEventListener('pointermove', this._onMouseMove);
@@ -173,8 +204,10 @@
       }
     },
 
-    open(src) {
+    open(src, baseURI) {
       if (!this.img || !this.overlay || !src) return;
+      const safeSrc = _normalizeAllowedImageSrc(src, baseURI);
+      if (!safeSrc) return;
       this._abortImgLoad();
       this.resetTransform();
       if (this.img.style) {
@@ -198,19 +231,19 @@
           if (this._imgLoadAbort === loadCtrl) this._abortImgLoad();
         }, opt);
       }
-      this.img.src = src;
+      this.img.src = safeSrc;
       this.overlay.classList.remove('is-hidden');
       if (typeof this.overlay.showModal === 'function' && !this.overlay.open) {
         try { this.overlay.showModal(); } catch (err) {
           console.warn('[ImageViewer] dialog.showModal fallback:', err);
         }
       }
-      document.body?.classList.add('image-viewer-open');
     },
 
     close() {
       this._abortImgLoad();
       this._stopDragging();
+      this._clearSuppressClickTimer();
       this._suppressNextClick = false;
       if (this.overlay) {
         if (typeof this.overlay.close === 'function' && this.overlay.open) {
@@ -224,7 +257,6 @@
         if (typeof this.img.removeAttribute === 'function') this.img.removeAttribute('src');
         else this.img.src = '';
       }
-      document.body?.classList.remove('image-viewer-open');
     },
 
     zoom(delta, clientX, clientY) {
@@ -258,6 +290,7 @@
 
     resetTransform() {
       this._stopDragging();
+      this._clearSuppressClickTimer();
       this._suppressNextClick = false;
       this.scale = 1;
       this.translateX = 0;
@@ -276,7 +309,7 @@
       if (context?.renderer && typeof context.renderer.on === 'function') {
         const activeSignal = context.signal || (typeof AbortController === 'function' ? (this._mountAbort = new AbortController()).signal : null);
         context.renderer.on('image-click', (payload) => {
-          if (payload?.src) this.open(payload.src);
+          if (payload?.src) this.open(payload.src, payload.baseURI);
         }, activeSignal ? { signal: activeSignal } : undefined);
       }
     },

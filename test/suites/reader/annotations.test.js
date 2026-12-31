@@ -234,10 +234,18 @@ test.describe('Annotations 注释与脚注模块', () => {
       getAttributeNS: (ns, local) => (ns === 'http://www.idpf.org/2007/ops' && local === 'type' ? 'toc' : null)
     };
     const docToc = {
-      tagName: 'SECTION', querySelector: () => null,
+      tagName: 'SECTION', id: '', className: '', querySelector: () => null,
       querySelectorAll: (s) => (String(s).includes('nav') ? [navToc] : [])
     };
-    assert.equal(Annotations._buildDocContext(docToc, { doc: docToc, sectionEl: docToc, zipPath: 'nav.xhtml' }, { spine: [] }).isGlobalTocDoc, true);
+    const ctxEmbeddedNav = Annotations._buildDocContext(docToc, { doc: docToc, sectionEl: docToc, zipPath: 'ch1.xhtml' }, { spine: [] });
+    assert.equal(ctxEmbeddedNav.isTocContainerRoot, false, '章内嵌 <nav epub:type="toc"> 不应拉黑整章正文');
+    assert.equal(ctxEmbeddedNav.hasNavBlocks, true, '含 <nav> 的章节应标记 hasNavBlocks');
+
+    const epub2TocBody = {
+      tagName: 'BODY', id: 'toc', className: '', querySelector: () => null, querySelectorAll: () => []
+    };
+    const ctxEpub2Toc = Annotations._buildDocContext(epub2TocBody, { doc: epub2TocBody, sectionEl: epub2TocBody, zipPath: 'toc.xhtml' }, { spine: [] });
+    assert.equal(ctxEpub2Toc.isTocContainerRoot, true, 'EPUB2 <body id="toc"> 应由 isTocContainerRoot 拦截');
 
     const docFn = {
       tagName: 'SECTION', querySelector: () => null,
@@ -448,5 +456,192 @@ test.describe('Annotations 注释与脚注模块', () => {
     assert.equal(navigated.length, 1);
     assert.equal(navigated[0]?.spineIndex, 0);
     assert.equal(navigated[0]?.fragment, 'fn-missing');
+  });
+
+  test.it('T16: Stage 0 拦截 <nav> 短标题与 EPUB2 目录根，但章内嵌 <nav epub:type="toc"> 仍放行正文脚注', () => {
+    const { Annotations } = createAnnotationsHarness();
+    const navToc = {
+      tagName: 'NAV',
+      getAttribute: () => null,
+      getAttributeNS: (ns, local) => (ns === 'http://www.idpf.org/2007/ops' && local === 'type' ? 'toc' : null)
+    };
+    const chapterRoot = {
+      tagName: 'SECTION', id: '', className: 'epub-chapter',
+      querySelector: (s) => (String(s).includes('nav') ? navToc : null),
+      querySelectorAll: (s) => (String(s).includes('nav') ? [navToc] : [])
+    };
+    const ctx = Annotations._buildDocContext(chapterRoot, { doc: chapterRoot, sectionEl: chapterRoot, zipPath: 'ch1.xhtml' }, { spine: [] });
+    assert.equal(ctx.isTocContainerRoot, false);
+    assert.equal(ctx.hasNavBlocks, true);
+
+    // <nav> 内的短标题链接 (I / 1 / 带 <sup> / #filepos) 必须在 Stage 0 被拒绝
+    const navShortLink = {
+      textContent: 'I', className: '', id: '', parentElement: { tagName: 'LI', textContent: 'I' },
+      firstElementChild: null,
+      getAttribute: (n) => (n === 'href' ? 'ch1.xhtml#filepos100' : ''),
+      getAttributeNS: () => '',
+      closest: (sel) => (sel === 'nav' ? navToc : null),
+      querySelector: () => null
+    };
+    assert.equal(Annotations.isFootnoteLink(navShortLink, ctx), false, '<nav> 内短罗马数字与 #filepos 链接应在 Stage 0 被拦截');
+
+    const navSupLink = {
+      textContent: '[1]', className: '', id: '', parentElement: { tagName: 'SUP', textContent: '[1]' },
+      firstElementChild: null,
+      getAttribute: (n) => (n === 'href' ? 'ch1.xhtml#n1' : ''),
+      getAttributeNS: () => '',
+      closest: (sel) => (sel === 'nav' ? navToc : (sel === 'sup' ? { tagName: 'SUP' } : null)),
+      querySelector: () => null
+    };
+    assert.equal(Annotations.isFootnoteLink(navSupLink, ctx), false, '<nav> 内即便嵌套 <sup> 也应在 Stage 0 被拦截');
+
+    // 同章正文中的合法脚注必须放行
+    const bodyFootnoteLink = {
+      textContent: '[1]', className: '', id: '', parentElement: { tagName: 'SUP', textContent: '[1]' },
+      firstElementChild: null,
+      getAttribute: (n) => (n === 'href' ? 'notes.xhtml#fn1' : ''),
+      getAttributeNS: () => '',
+      closest: (sel) => (sel === 'sup' ? { tagName: 'SUP' } : null),
+      querySelector: () => null
+    };
+    assert.equal(Annotations.isFootnoteLink(bodyFootnoteLink, ctx), true, '含内嵌 <nav> 的章节正文合法脚注应放行');
+
+    // EPUB2 <body class="toc"> 根容器拦截
+    const epub2Toc = { tagName: 'BODY', id: '', className: 'toc', querySelector: () => null, querySelectorAll: () => [] };
+    const ctxToc = Annotations._buildDocContext(epub2Toc, { doc: epub2Toc, sectionEl: epub2Toc, zipPath: 'toc.xhtml' }, { spine: [] });
+    assert.equal(ctxToc.isTocContainerRoot, true);
+    assert.equal(Annotations.isFootnoteLink(bodyFootnoteLink, ctxToc), false, 'EPUB2 <body class="toc"> 应整体拦截');
+  });
+
+  test.it('T16: #filepos 放行 Kindle 短注释/上标/noteCls，拦截长句交叉引用与回跳', () => {
+    const { Annotations } = createAnnotationsHarness();
+    const book = {
+      spine: [
+        { index: 0, zipPath: 'part0001.html', href: 'part0001.html' },
+        { index: 1, zipPath: 'part0002.html', href: 'part0002.html' },
+        { index: 2, zipPath: 'part0012.html', href: 'part0012.html' }
+      ],
+      resolveHref: (_base, h) => {
+        const clean = h.split('#')[0];
+        const idx = book.spine.findIndex((s) => s.zipPath === clean);
+        return idx >= 0 ? { spineIndex: idx, zipPath: clean, fragment: h.split('#')[1] || '' } : null;
+      }
+    };
+    const ctx = { isTocContainerRoot: false, hasNavBlocks: false, currentSpineIndex: 1, currentSpineHref: 'part0002.html', book, doc: null };
+    const mkFileposLink = (opts) => ({
+      textContent: opts.text,
+      className: opts.cls || '',
+      id: '',
+      parentElement: opts.parent || { tagName: 'P', textContent: `前置正文说明 ${opts.text} 后置正文说明补充内容` },
+      firstElementChild: null,
+      ownerDocument: opts.supStyle ? { defaultView: { getComputedStyle: () => ({ verticalAlign: 'super' }) } } : null,
+      getAttribute: (n) => (n === 'href' ? opts.href : ''),
+      getAttributeNS: () => '',
+      closest: (sel) => (opts.hasSup && sel === 'sup' ? { tagName: 'SUP' } : (sel.includes('p, li') ? (opts.parent || { tagName: 'P', textContent: `前置正文说明 ${opts.text} 后置正文说明补充内容` }) : null)),
+      querySelector: () => null
+    });
+
+    assert.equal(Annotations.isFootnoteLink(mkFileposLink({ href: 'part0012.html#filepos987654', text: '注1' }), ctx), true, '放行 Kindle 注1');
+    assert.equal(Annotations.isFootnoteLink(mkFileposLink({ href: 'part0012.html#filepos987654', text: 'Note 12' }), ctx), true, '放行 Kindle Note 12');
+    assert.equal(Annotations.isFootnoteLink(mkFileposLink({ href: 'part0012.html#filepos987654', text: '详见注释说明文字超过十二个字', supStyle: true }), ctx), true, '放行 CSS 上标样式');
+    assert.equal(Annotations.isFootnoteLink(mkFileposLink({ href: 'part0012.html#filepos987654', text: '详见注释说明文字超过十二个字', cls: 'fn-ref' }), ctx), true, '放行 noteCls');
+    assert.equal(Annotations.isFootnoteLink(mkFileposLink({ href: 'part0012.html#filepos987654', text: '参见关于工业革命的详细背景说明' }), ctx), false, '拦截长句交叉引用');
+    assert.equal(Annotations.isFootnoteLink(mkFileposLink({ href: 'part0001.html#filepos123', text: '注1' }), ctx), false, '拦截向前回跳的 #filepos');
+  });
+
+  test.it('T16: Step 2.5 basename 多候选按目录邻近度消歧且不污染裸 _targetIdIndex', async () => {
+    const { Annotations } = createAnnotationsHarness({
+      DOMParser: class {
+        parseFromString(str) {
+          const matchId = str.match(/id="([^"]+)"/)?.[1];
+          const text = str.match(/<p>([^<]+)<\/p>/)?.[1] || '';
+          return {
+            getElementById: (id) => (id === matchId ? { tagName: 'DIV', textContent: text, innerHTML: `<p>${text}</p>` } : null),
+            querySelector: () => null
+          };
+        }
+      }
+    });
+
+    const book = {
+      spine: [
+        { index: 0, zipPath: 'vol1/ch1.xhtml', href: 'vol1/ch1.xhtml' },
+        { index: 1, zipPath: 'vol1/notes.xhtml', href: 'vol1/notes.xhtml' },
+        { index: 2, zipPath: 'vol2/ch1.xhtml', href: 'vol2/ch1.xhtml' },
+        { index: 3, zipPath: 'vol2/notes.xhtml', href: 'vol2/notes.xhtml' },
+        { index: 4, zipPath: 'vol3/notes.xhtml', href: 'vol3/notes.xhtml' }
+      ],
+      resolveHref: () => null,
+      async getSectionRawHtml(s) {
+        const idx = typeof s === 'number' ? s : s.index;
+        if (idx === 1) return '<div id="fn1"><p>第一卷注释内容</p></div>';
+        if (idx === 3) return '<div id="fn1"><p>第二卷注释内容</p></div>';
+        if (idx === 4) return '<div id="fn1"><p>第三卷干扰注释</p></div>';
+        return '<div><p>正文</p></div>';
+      }
+    };
+
+    Annotations.init();
+    Annotations.setBook(book);
+
+    const resVol2 = await Annotations._loadFromBook('broken/notes.xhtml', 'fn1', { cancelled: false }, Annotations._currentContext(), 'vol2/ch1.xhtml');
+    assert.equal(resVol2?.href, 'vol2/notes.xhtml', 'vol2 应按最长共享目录前缀优先命中 vol2/notes.xhtml');
+    assert.match(resVol2?.html || '', /第二卷注释内容/);
+    assert.equal(Annotations._targetIdIndex.has('fn1'), false, '重名 basename 文件禁止写入裸 key _targetIdIndex');
+
+    const resVol1 = await Annotations._loadFromBook('broken/notes.xhtml', 'fn1', { cancelled: false }, Annotations._currentContext(), 'vol1/ch1.xhtml');
+    assert.equal(resVol1?.href, 'vol1/notes.xhtml', 'vol1 应正确命中 vol1/notes.xhtml 不受 vol2 污染');
+    assert.match(resVol1?.html || '', /第一卷注释内容/);
+  });
+
+  test.it('T16: EpubSanitizer 缺失时 fail-closed 降级纯文本，Method 4 遵守 24 章与 180ms 熔断', async () => {
+    // 1. EpubSanitizer 缺失 fail-closed 纯文本降级
+    const { Annotations: noSanAnnotations, document: noSanDoc } = createAnnotationsHarness({
+      EpubSanitizer: undefined
+    });
+    noSanAnnotations.init();
+    noSanAnnotations._displayContent('<script>alert(1)</script><p><b>纯文本降级</b></p>', 'ch1.xhtml#n1');
+    const body = noSanDoc.getElementById('annotation-body');
+    const contentNodes = body.children.filter((el) => !el.classList.contains('annotation-jump-link'));
+    assert.equal(contentNodes.length, 1);
+    assert.equal(contentNodes[0].tagName, 'P');
+    assert.equal(contentNodes[0].children.length, 0, 'fail-closed 降级应仅输出纯文本无子标签');
+    assert.match(contentNodes[0].textContent, /纯文本降级/);
+
+    // 2. Method 4 24 章熔断
+    const { Annotations } = createAnnotationsHarness();
+    let scanCalls = 0;
+    const book30 = {
+      spine: Array.from({ length: 30 }, (_, i) => ({ index: i, zipPath: `s${i}.xhtml`, href: `s${i}.xhtml` })),
+      async getSectionRawHtml(idx) {
+        scanCalls++;
+        if (idx === 0) return '<div id="deep-fn"><p>远端注释</p></div>';
+        return '<div><p>无关内容</p></div>';
+      }
+    };
+    Annotations.init();
+    Annotations.setBook(book30);
+    const res24 = await Annotations._loadFromBook('missing.xhtml', 'deep-fn', { cancelled: false });
+    assert.equal(res24, null, '超过 24 章熔断应返回 null');
+    assert.equal(scanCalls, 24, 'Method 4 最多扫描 24 章');
+
+    // 3. Method 4 180ms 预算熔断
+    let nowVal = 1000;
+    let timeScanCalls = 0;
+    const { Annotations: timeAnnotations } = createAnnotationsHarness({
+      Date: { now: () => nowVal }
+    });
+    timeAnnotations.init();
+    timeAnnotations.setBook({
+      spine: Array.from({ length: 10 }, (_, i) => ({ index: i, zipPath: `t${i}.xhtml`, href: `t${i}.xhtml` })),
+      async getSectionRawHtml() {
+        timeScanCalls++;
+        nowVal += 200;
+        return '<div><p>慢章</p></div>';
+      }
+    });
+    const resTimeout = await timeAnnotations._loadFromBook('missing.xhtml', 'slow-fn', { cancelled: false });
+    assert.equal(resTimeout, null);
+    assert.equal(timeScanCalls, 1, '超过 180ms 预算后应在完成当前章即刻熔断');
   });
 });

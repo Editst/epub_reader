@@ -1,56 +1,28 @@
 /**
  * Annotations Module — EPUB Reader Chrome Extension
- * Detects footnote/endnote links and shows them in a popup (Kindle/Calibre style).
+ * Click-time footnote/endnote detection & popup display (Kindle/Calibre style).
  *
- * ── Architecture ──────────────────────────────────────────────────────────────
- *
- *  Per chapter render (renderer 'chapter-rendered' → _hookChapter):
- *    Phase 0  _buildDocContext()  Scan chapter container ONCE; cache into WeakSets.
- *    Phase 1  isBackLink()        Is this link a "return to text" anchor?
- *    Phase 2  isFootnoteLink()    Is this link a forward footnote reference?
- *    Stamp    data-footnote-href / CSS class (href preserved for fallback navigation)
- *    Trigger  renderer 'link-click' → showFootnote() on footnote click
- *    Guard    _contextSeq + cancelToken abort in-flight async lookups on book switch
- *
- *  isBackLink / isFootnoteLink symmetry for numeric markers
- *    Calibre-generated books have no epub:type markup, so pre-indexed footnote
- *    section WeakSets are always empty. Both functions therefore use the same
- *    structural heuristic independently:
- *      no-<sup> + is-block-start  →  backlink (NOT a forward reference)
- *    isBackLink also requires block-has-more-text (strong signal).
- *    isFootnoteLink rejects no-<sup>+block-start regardless of extra-text length
- *    (conservative: prefer false-negative over false-positive).
- *
- * ── Memory model ──────────────────────────────────────────────────────────────
- *
- *  WeakSet for DOM node caches — GC-friendly when iframe is destroyed.
- *  One shared document-level capture handler per section load (not per link).
- *  cancelToken aborts in-flight async lookups when section unloads.
+ * - Detection: tryHandleLinkClick() builds per-chapter context once (WeakMap),
+ *   runs isBackLink() + 4-stage isFootnoteLink() in O(depth) with zero full-chapter scans.
+ * - Resolution: direct resolveHref → Step 2.5 directory-proximity basename disambiguation
+ *   → namespaced _targetIdIndex → Method 4 reverse scan (24 sections / 180ms budget).
+ * - Rendering: <template> DOM backlink stripping + EpubSanitizer.sanitizeSubtree('footnote')
+ *   (fail-closed plain-text degradation when sanitizer unavailable) into native <dialog>.
  */
 
 (function () {
 'use strict';
 
-// ── Pre-compiled regexes (module-level, parsed once) ─────────────────────────
-// /g flag only used with String.replace(), which resets lastIndex — safe.
 const _RE = Object.freeze({
-  // ── Positive: footnote reference signals ─────────────────────────────────
   noteSemanticPos : /\bnoteref\b|\bdoc-noteref\b|\bannoref\b/i,
   noteContainer   : /\b(footnote|endnote|rearnote)\b/i,
   noteCls         : /\b(fn|ft|note|footnote|endnote|annotation|ann)([-_]?(ref|link|mark))?\d*\b/i,
   noteFragPos     : /^(fn|ft|note|endnote|footnote|annotation|en|n|ref)\d+/i,
-  // Classic footnote markers: [1], (iv), *, †, Unicode superscript digits.
-  // Numeric markers stay at 1-3 digits; 4-digit values are commonly years.
   noteTextMarker  : /^[\[(【]?(\d{1,3}|[ivxlcdmIVXLCDM]{1,6})[\])】]?$|^[*†‡§‖¶]{1,3}$|^[\u00B9\u00B2\u00B3\u2070-\u2079]+$/,
-  // Kindle-style filepos anchors
   filepos         : /#filepos\d+/i,
-
-  // ── Negative: navigation / structural signals ─────────────────────────────
   navCls          : /\b(toc|nav|contents?|chapter[-_]?link|catalog|index[-_]?entry)\b/i,
   chapterText     : /^(chapter|part|section|preface|appendix|附录|第.+[章节]|Part\s+[IVXLCDM]+)/i,
   structFragNeg   : /^(ch(ap(ter)?)?|sec(tion)?|part|fig(ure)?|tbl|table|img|image)\d*/i,
-
-  // ── Negative: back-link signals ───────────────────────────────────────────
   backlinkSemantic: /\bbacklink\b|\bdoc-backlink\b/i,
   backlinkCls     : /\b(backlink|footnote-backref|back[-_]?ref|noteref[-_]?back|fn[-_]?back|return[-_]?link)\b/i,
   backlinkFrag    : /#(backref|back_ref|fnref|noteref|src_|return)/i,
@@ -58,19 +30,24 @@ const _RE = Object.freeze({
   backlinkWord    : /^(\[back\]|返回|回到正文|跳回|back|return)$/i
 });
 
+const _EPUB_OPS_NS = 'http://www.idpf.org/2007/ops';
 const _BLOCK_TAGS = new Set([
   'p', 'div', 'li', 'aside', 'section', 'blockquote',
   'dd', 'dt', 'figure', 'figcaption', 'article'
 ]);
+const _EMPTY_ANCHOR_BOUNDARY_TAGS = new Set(['hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+const _SUPLIKE_VERTICAL_ALIGN_VALUES = new Set(['super']);
+const _FB2_NOTES_SEL = 'body[name="notes"], body[name="comments"], [data-body-name="notes"], [data-body-name="comments"]';
+const _FOOTNOTE_CONTAINER_SEL = `.footnotes, .endnotes, [role="doc-footnote"], [role="doc-endnotes"], ${_FB2_NOTES_SEL}`;
+const _TARGET_NOTE_CONTAINER_SEL = `.footnotes, .endnotes, ${_FB2_NOTES_SEL}, section[data-body-name="notes"], section[data-body-name="comments"]`;
+
 const _TOC_MIN_ITEMS = 3;
 const _TOC_LINK_TEXT_MIN_LENGTH = 10;
 const _TOC_LONG_LINK_RATIO = 0.6;
 const _ISOLATED_LINK_MIN_LENGTH = 6;
 const _ISOLATED_LINK_PARENT_RATIO = 0.8;
-const _SUPLIKE_VERTICAL_ALIGN_VALUES = new Set(['super']);
 const _MAX_FOOTNOTE_TEXT = 2000;
 const _FOOTNOTE_TRUNCATION_HINT = '… [内容过长，请点击原文]';
-const _EMPTY_ANCHOR_BOUNDARY_TAGS = new Set(['hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
 const _FOOTNOTE_SECTION_CACHE_LIMIT = 5;
 const _DOCUMENT_POSITION_DISCONNECTED = 1;
 const _DOCUMENT_POSITION_PRECEDING = 2;
@@ -79,19 +56,15 @@ const _docContextCache = new WeakMap();
 
 function _hasSup(link) {
   if (!link) return false;
-  const hasAncestor = typeof link.closest === 'function' && link.closest('sup') !== null;
-  const hasDescendant = typeof link.querySelector === 'function' && link.querySelector('sup') !== null;
-  return hasAncestor || hasDescendant;
+  return (typeof link.closest === 'function' && link.closest('sup') !== null) ||
+    (typeof link.querySelector === 'function' && link.querySelector('sup') !== null);
 }
 
 function _parseHref(href) {
   const raw = String(href || '');
   const hashIndex = raw.indexOf('#');
   if (hashIndex < 0) return { sectionHref: raw, fragmentId: '' };
-  return {
-    sectionHref: raw.slice(0, hashIndex),
-    fragmentId: raw.slice(hashIndex + 1)
-  };
+  return { sectionHref: raw.slice(0, hashIndex), fragmentId: raw.slice(hashIndex + 1) };
 }
 
 function _normalizeInlineText(value) {
@@ -102,21 +75,6 @@ function _isFourDigitNumberMarker(text) {
   return /^[\[(【]?\d{4}[\])】]?$/.test(_normalizeInlineText(text));
 }
 
-function _isSameDocumentTargetBeforeSource(link, targetEl) {
-  if (!link || !targetEl || typeof link.compareDocumentPosition !== 'function') return false;
-  if (link.ownerDocument && targetEl.ownerDocument && link.ownerDocument !== targetEl.ownerDocument) {
-    return false;
-  }
-  try {
-    const position = link.compareDocumentPosition(targetEl);
-    if (position & _DOCUMENT_POSITION_DISCONNECTED) return false;
-    return !!(position & _DOCUMENT_POSITION_PRECEDING);
-  } catch (err) {
-    console.warn('[Annotations] _isLinkPrecedingTarget failed:', err);
-    return false;
-  }
-}
-
 function _asSpineIndex(value) {
   const index = Number(value);
   return Number.isFinite(index) && index >= 0 ? index : -1;
@@ -125,8 +83,93 @@ function _asSpineIndex(value) {
 function _normalizeZipPath(href) {
   let raw = _parseHref(href).sectionHref.replace(/\\/g, '/').trim();
   if (!raw) return '';
-  try { raw = decodeURIComponent(raw); } catch (_err) { /* keep raw */ }
+  try {
+    raw = decodeURIComponent(raw);
+  } catch (err) {
+    console.warn('[Annotations] _normalizeZipPath decode failed:', raw, err);
+  }
   return raw.replace(/^\/+/, '').replace(/^(\.\/)+/, '');
+}
+
+function _getBasename(pathStr) {
+  const norm = _normalizeZipPath(pathStr).toLowerCase();
+  if (!norm) return '';
+  const idx = norm.lastIndexOf('/');
+  return idx >= 0 ? norm.slice(idx + 1) : norm;
+}
+
+function _getDirPath(pathStr) {
+  const norm = _normalizeZipPath(pathStr).toLowerCase();
+  const idx = norm.lastIndexOf('/');
+  return idx >= 0 ? norm.slice(0, idx) : '';
+}
+
+function _sharedDirPrefixLen(pathA, pathB) {
+  const dirA = _getDirPath(pathA);
+  const dirB = _getDirPath(pathB);
+  if (!dirA || !dirB) return 0;
+  const segA = dirA.split('/');
+  const segB = dirB.split('/');
+  const limit = Math.min(segA.length, segB.length);
+  let matched = 0;
+  for (let i = 0; i < limit; i++) {
+    if (segA[i] !== segB[i]) break;
+    matched++;
+  }
+  return matched;
+}
+
+function _hasDuplicateBasename(spine, targetPath) {
+  const targetBase = _getBasename(targetPath);
+  if (!targetBase || !Array.isArray(spine)) return false;
+  let count = 0;
+  for (let i = 0; i < spine.length; i++) {
+    const it = spine[i];
+    if (it && _getBasename(it.zipPath || it.href) === targetBase) {
+      count++;
+      if (count > 1) return true;
+    }
+  }
+  return false;
+}
+
+function _getIdCandidates(targetId) {
+  const candidates = [targetId];
+  if (typeof targetId === 'string' && targetId.includes('%')) {
+    try {
+      const decoded = decodeURIComponent(targetId);
+      if (decoded && decoded !== targetId) candidates.push(decoded);
+    } catch (err) {
+      console.warn('[Annotations] _getIdCandidates decode failed:', targetId, err);
+    }
+  }
+  return candidates;
+}
+
+function _getElementHtml(el) {
+  if (!el) return '';
+  if (el.innerHTML) return el.innerHTML;
+  if (typeof XMLSerializer !== 'undefined') {
+    try {
+      return new XMLSerializer().serializeToString(el);
+    } catch (err) {
+      console.warn('[Annotations] _getElementHtml XMLSerializer failed:', err);
+    }
+  }
+  return el.textContent || '';
+}
+
+function _isSameDocumentTargetBeforeSource(link, targetEl) {
+  if (!link || !targetEl || typeof link.compareDocumentPosition !== 'function') return false;
+  if (link.ownerDocument && targetEl.ownerDocument && link.ownerDocument !== targetEl.ownerDocument) return false;
+  try {
+    const pos = link.compareDocumentPosition(targetEl);
+    if (pos & _DOCUMENT_POSITION_DISCONNECTED) return false;
+    return !!(pos & _DOCUMENT_POSITION_PRECEDING);
+  } catch (err) {
+    console.warn('[Annotations] _isLinkPrecedingTarget failed:', err);
+    return false;
+  }
 }
 
 function _resolveTargetSpine(book, baseZip, href) {
@@ -135,11 +178,7 @@ function _resolveTargetSpine(book, baseZip, href) {
     try {
       const resolved = book.resolveHref(baseZip || book.opfPath || '', href);
       if (resolved && resolved.spineIndex >= 0 && book.spine?.[resolved.spineIndex]) {
-        return {
-          item: book.spine[resolved.spineIndex],
-          index: resolved.spineIndex,
-          fragment: resolved.fragment || ''
-        };
+        return { item: book.spine[resolved.spineIndex], index: resolved.spineIndex, fragment: resolved.fragment || '' };
       }
     } catch (err) {
       console.warn('[Annotations] book.resolveHref failed:', href, err);
@@ -147,10 +186,7 @@ function _resolveTargetSpine(book, baseZip, href) {
   }
   const targetNorm = _normalizeZipPath(href);
   if (!targetNorm || !Array.isArray(book.spine)) return null;
-  const idx = book.spine.findIndex((it) => {
-    if (!it) return false;
-    return _normalizeZipPath(it.zipPath || it.href) === targetNorm;
-  });
+  const idx = book.spine.findIndex((it) => it && _normalizeZipPath(it.zipPath || it.href) === targetNorm);
   return idx >= 0 ? { item: book.spine[idx], index: idx, fragment: _parseHref(href).fragmentId } : null;
 }
 
@@ -174,9 +210,7 @@ function _serializeNode(node) {
   if (node.nodeType === 3) return Utils.escapeHtml(node.nodeValue ?? node.textContent ?? '');
   if (typeof node.outerHTML === 'string') return node.outerHTML;
   try {
-    if (typeof XMLSerializer !== 'undefined') {
-      return new XMLSerializer().serializeToString(node);
-    }
+    if (typeof XMLSerializer !== 'undefined') return new XMLSerializer().serializeToString(node);
   } catch (err) {
     console.warn('[Annotations] _serializeNode XMLSerializer failed:', err);
   }
@@ -194,12 +228,7 @@ function _isEmptyAnchorBoundary(node) {
   const tag = node.tagName?.toLowerCase();
   if (_EMPTY_ANCHOR_BOUNDARY_TAGS.has(tag)) return true;
   if (tag !== 'a') return false;
-  return !!(
-    node.id ||
-    node.name ||
-    node.getAttribute?.('id') ||
-    node.getAttribute?.('name')
-  );
+  return !!(node.id || node.name || node.getAttribute?.('id') || node.getAttribute?.('name'));
 }
 
 function _collectAfterEmptyAnchor(anchor) {
@@ -207,7 +236,6 @@ function _collectAfterEmptyAnchor(anchor) {
   let html = '';
   let text = '';
   let node = anchor.nextSibling;
-
   while (node) {
     if (_isEmptyAnchorBoundary(node)) break;
     html += _serializeNode(node);
@@ -215,7 +243,6 @@ function _collectAfterEmptyAnchor(anchor) {
     if (_normalizeInlineText(text).length > _MAX_FOOTNOTE_TEXT) break;
     node = node.nextSibling;
   }
-
   return html ? _limitFootnoteHtml(html, text) : '';
 }
 
@@ -224,8 +251,7 @@ function _readVerticalAlign(el) {
   const inline = el.style?.verticalAlign;
   if (inline) return String(inline).toLowerCase();
   const view = el.ownerDocument?.defaultView;
-  const getter = view?.getComputedStyle ||
-    (typeof window !== 'undefined' ? window.getComputedStyle : null);
+  const getter = view?.getComputedStyle || (typeof window !== 'undefined' ? window.getComputedStyle : null);
   if (typeof getter !== 'function') return '';
   try {
     return String(getter.call(view || window, el)?.verticalAlign || '').toLowerCase();
@@ -239,38 +265,6 @@ function _hasSupLikeStyle(link) {
   return _SUPLIKE_VERTICAL_ALIGN_VALUES.has(_readVerticalAlign(link)) ||
     _SUPLIKE_VERTICAL_ALIGN_VALUES.has(_readVerticalAlign(link?.firstElementChild));
 }
-
-function _checkFootnoteTextSignals(link, ctx, signals) {
-  const { href, text, cls, fragment, isTargetBeforeSource } = signals;
-
-  if (_RE.navCls.test(cls)) return false;
-  if (text.length > 6 && _RE.chapterText.test(text)) return false;
-  if (_RE.structFragNeg.test(fragment)) return false;
-  if (_isIsolatedSourceLink(link, text)) return false;
-  if (_isFourDigitNumberMarker(text)) return false;
-
-  // Numeric/symbol marker needs the mirror guard used by isBackLink:
-  // no <sup> + block-start is almost certainly a return-to-text link.
-  // Reject it regardless of trailing block length; otherwise the short marker
-  // is a forward reference.
-  if (_RE.noteTextMarker.test(text)) {
-    if (!_hasSup(link)) {
-      const block = link.closest('p, li, div, dd, td') || link.parentElement;
-      if (block && block.textContent.trim().startsWith(text)) return false;
-      if (!/^[\[(【]|[*†‡§‖¶\u00B9\u00B2\u00B3\u2070-\u2079]/.test(text)) return false;
-    }
-    return true;
-  }
-
-  if (_RE.filepos.test(href)) return true;
-  if (!isTargetBeforeSource && (
-    _RE.noteCls.test(cls) || _RE.noteCls.test(link.id || '')
-  )) return true;
-  if (!isTargetBeforeSource && _RE.noteFragPos.test(fragment)) return true;
-  return null;
-}
-
-const _EPUB_OPS_NS = 'http://www.idpf.org/2007/ops';
 
 function _getEpubTypeTokens(el) {
   if (!el) return '';
@@ -291,36 +285,6 @@ function _isInEpubTypeContainer(el, tokenRe) {
   return false;
 }
 
-function _checkFootnoteStructuralSignals(link, ctx, signals) {
-  const { href, sameDocTarget } = signals;
-
-  // Literal <sup> is the strongest structural signal for a forward reference.
-  if (link.parentElement?.tagName === 'SUP' || _hasSup(link)) return true;
-
-  // Skip closest() entirely when the document context found no nav blocks.
-  if (ctx.hasNavBlocks && link.closest('nav')) return false;
-
-  // computed style 读取只在便宜 gate、非回跳与文本规则之后执行。
-  if (!signals.isTargetBeforeSource && _hasSupLikeStyle(link)) return true;
-
-  // Same-document target analysis reuses the single lookup performed by the
-  // caller; headings are navigation anchors, while note containers are strong.
-  if (href.startsWith('#') && sameDocTarget) {
-    if (/^H[1-6]$/.test(sameDocTarget.tagName)) return false;
-    const targetType = _getEpubTypeTokens(sameDocTarget);
-    if (_RE.noteContainer.test(targetType)) return true;
-    if (_RE.noteCls.test(sameDocTarget.className || '')) return true;
-    if (_isInEpubTypeContainer(sameDocTarget, /\b(?:footnotes|endnotes)\b/i) || sameDocTarget.closest?.(
-      '.footnotes, .endnotes, ' +
-      'body[name="notes"], body[name="comments"], ' +
-      '[data-body-name="notes"], [data-body-name="comments"], ' +
-      'section[data-body-name="notes"], section[data-body-name="comments"]'
-    )) return true;
-  }
-
-  return false;
-}
-
 function _isIsolatedSourceLink(link, text) {
   const linkText = _normalizeInlineText(text);
   if (linkText.length <= _ISOLATED_LINK_MIN_LENGTH) return false;
@@ -329,19 +293,61 @@ function _isIsolatedSourceLink(link, text) {
   return !!blockText && (linkText.length / blockText.length) >= _ISOLATED_LINK_PARENT_RATIO;
 }
 
+function _checkFootnoteTextSignals(link, _ctx, signals) {
+  const { href, text, cls, fragment, isTargetBeforeSource } = signals;
+
+  if (_RE.navCls.test(cls)) return false;
+  if (text.length > 6 && _RE.chapterText.test(text)) return false;
+  if (_RE.structFragNeg.test(fragment)) return false;
+  if (_isIsolatedSourceLink(link, text)) return false;
+  if (_isFourDigitNumberMarker(text)) return false;
+
+  if (_RE.noteTextMarker.test(text)) {
+    if (!_hasSup(link)) {
+      const block = link.closest('p, li, div, dd, td') || link.parentElement;
+      if (block && block.textContent.trim().startsWith(text)) return false;
+      if (!/^[\[(【]|[*†‡§‖¶\u00B9\u00B2\u00B3\u2070-\u2079]/.test(text)) return false;
+    }
+    return true;
+  }
+
+  if (
+    _RE.filepos.test(href) &&
+    !isTargetBeforeSource &&
+    (_hasSup(link) || _hasSupLikeStyle(link) || text.length <= 12 || _RE.noteCls.test(cls))
+  ) {
+    return true;
+  }
+  if (!isTargetBeforeSource && (_RE.noteCls.test(cls) || _RE.noteCls.test(link.id || ''))) return true;
+  if (!isTargetBeforeSource && _RE.noteFragPos.test(fragment)) return true;
+  return null;
+}
+
+function _checkFootnoteStructuralSignals(link, _ctx, signals) {
+  const { href, sameDocTarget, isTargetBeforeSource } = signals;
+
+  if (link.parentElement?.tagName === 'SUP' || _hasSup(link)) return true;
+  if (!isTargetBeforeSource && _hasSupLikeStyle(link)) return true;
+
+  if (href.startsWith('#') && sameDocTarget) {
+    if (/^H[1-6]$/.test(sameDocTarget.tagName)) return false;
+    if (_RE.noteContainer.test(_getEpubTypeTokens(sameDocTarget))) return true;
+    if (_RE.noteCls.test(sameDocTarget.className || '')) return true;
+    if (
+      _isInEpubTypeContainer(sameDocTarget, /\b(?:footnotes|endnotes)\b/i) ||
+      sameDocTarget.closest?.(_TARGET_NOTE_CONTAINER_SEL)
+    ) return true;
+  }
+  return false;
+}
+
 function _sanitizePopupHtml(html) {
   const raw = String(html || '');
   const template = document.createElement('template');
-  if (!template || !('innerHTML' in template) || !template.content) {
-    const p = document.createElement('p');
-    p.textContent = _stripHtmlToText(raw);
-    return p;
-  }
-
   const sanitizer = typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.sanitizeSubtree === 'function'
     ? EpubSanitizer
     : null;
-  if (!sanitizer) {
+  if (!template || !('innerHTML' in template) || !template.content || !sanitizer) {
     const p = document.createElement('p');
     p.textContent = _stripHtmlToText(raw);
     return p;
@@ -349,7 +355,6 @@ function _sanitizePopupHtml(html) {
 
   template.innerHTML = raw;
   const root = template.content;
-  // 直接基于解析后的 DOM 复用 isBackLink 语义与属性识别剥除跨文件/同文件回链
   if (typeof root.querySelectorAll === 'function') {
     const rootText = String(root.textContent || '').trim();
     for (const a of Array.from(root.querySelectorAll('a'))) {
@@ -357,12 +362,8 @@ function _sanitizePopupHtml(html) {
       const href = a.getAttribute?.('href') || '';
       const aText = String(a.textContent || '').trim();
       const isFragLeadingBacklink = Boolean(
-        a.parentNode === root &&
-        aText &&
-        _RE.noteTextMarker.test(aText) &&
-        !_hasSup(a) &&
-        rootText.startsWith(aText) &&
-        rootText.length > aText.length + 3
+        a.parentNode === root && aText && _RE.noteTextMarker.test(aText) &&
+        !_hasSup(a) && rootText.startsWith(aText) && rootText.length > aText.length + 3
       );
       if (/\bfootnote-backref\b/i.test(cls) || /#(fnref|noteref|backref)/i.test(href) || isFragLeadingBacklink || Annotations.isBackLink(a, {})) {
         a.remove?.();
@@ -381,9 +382,7 @@ function _parseSectionHtml(rawHtml) {
   try {
     const parser = new DOMParser();
     const xhtmlDoc = parser.parseFromString(source, 'application/xhtml+xml');
-    if (xhtmlDoc && !xhtmlDoc.querySelector?.('parsererror')) {
-      return xhtmlDoc;
-    }
+    if (xhtmlDoc && !xhtmlDoc.querySelector?.('parsererror')) return xhtmlDoc;
     const stripped = source.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
     const fallbackHtml = typeof EpubSanitizer !== 'undefined' && typeof EpubSanitizer.expandSelfClosingNonVoidTags === 'function'
       ? EpubSanitizer.expandSelfClosingNonVoidTags(stripped)
@@ -394,8 +393,6 @@ function _parseSectionHtml(rawHtml) {
     return null;
   }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
 
 const Annotations = {
   popup    : null,
@@ -409,8 +406,6 @@ const Annotations = {
   _sectionDocCache: new Map(),
   _targetIdIndex: new Map(),
 
-  // ── Initialisation ──────────────────────────────────────────────────────────
-
   init() {
     this.popup   = document.getElementById('annotation-popup');
     this.body    = document.getElementById('annotation-body');
@@ -422,15 +417,9 @@ const Annotations = {
     }
     this._boundDocument = document;
 
-    document.getElementById('annotation-close')
-      ?.addEventListener('click', () => this.close());
-    this.popup?.addEventListener('click', (e) => {
-      if (e.target === this.popup) this.close();
-    });
-    this.popup?.addEventListener('cancel', (e) => {
-      e.preventDefault();
-      this.close();
-    });
+    document.getElementById('annotation-close')?.addEventListener('click', () => this.close());
+    this.popup?.addEventListener('click', (e) => { if (e.target === this.popup) this.close(); });
+    this.popup?.addEventListener('cancel', (e) => { e.preventDefault(); this.close(); });
     this._onKeyDown = (e) => {
       if (e.key === 'Escape' && this.popup?.classList.contains('is-visible')) this.close();
     };
@@ -474,18 +463,12 @@ const Annotations = {
   },
 
   _currentContext() {
-    return {
-      seq: this._contextSeq,
-      book: this.book,
-      renderer: this.renderer
-    };
+    return { seq: this._contextSeq, book: this.book, renderer: this.renderer };
   },
 
   _isCurrentContext(context) {
-    return !!context &&
-      context.seq === this._contextSeq &&
-      context.book === this.book &&
-      context.renderer === this.renderer;
+    return !!context && context.seq === this._contextSeq &&
+      context.book === this.book && context.renderer === this.renderer;
   },
 
   _bindGlobalEvents() {
@@ -530,16 +513,6 @@ const Annotations = {
     return loaded;
   },
 
-  // ── Phase 0: Document context (one scan per section) ───────────────────────
-
-  /**
-   * Scan the chapter container once and cache costly results.
-   * Subsequent per-link checks use O(1) WeakSet lookups instead of DOM queries.
-   *
-   * @param  {Document|Element} doc
-   * @param  {object}           contents
-   * @returns {DocContext}
-   */
   _buildDocContext(doc, contents, book = this.book) {
     const root = doc?.body || doc;
     const queryRoot = typeof doc?.querySelectorAll === 'function' ? doc : root;
@@ -548,174 +521,82 @@ const Annotations = {
     const ctx = {
       doc,
       book,
-      isGlobalTocDoc       : false,
-      hasNavBlocks         : false,
-      currentSpineIndex    : curIdx,
-      currentSpineHref     : _normalizeZipPath(contents?.zipPath ?? contents?.href ?? spineItem?.zipPath ?? spineItem?.href ?? '')
+      isTocContainerRoot: _RE.navCls.test(root?.id || '') || _RE.navCls.test(root?.className || ''),
+      hasNavBlocks      : false,
+      currentSpineIndex : curIdx,
+      currentSpineHref  : _normalizeZipPath(contents?.zipPath ?? contents?.href ?? spineItem?.zipPath ?? spineItem?.href ?? '')
     };
-    if (!queryRoot || typeof queryRoot.querySelectorAll !== 'function') return ctx;
+    if (ctx.isTocContainerRoot || !queryRoot) return ctx;
 
-    const allNavs = queryRoot.querySelectorAll('nav');
-    const hasEpubNavToc = Array.from(allNavs || []).some((nav) => _hasEpubTypeToken(nav, /\b(?:toc|landmarks)\b/i));
-    ctx.isGlobalTocDoc =
-      hasEpubNavToc ||
-      !!queryRoot.querySelector?.('nav[epub\\:type~="toc"], nav[epub\\:type~="landmarks"]') ||
-      _RE.navCls.test(root?.id || '') ||
-      _RE.navCls.test(root?.className || '');
-
-    if (ctx.isGlobalTocDoc) return ctx;
-
+    const allNavs = typeof queryRoot.querySelectorAll === 'function' ? queryRoot.querySelectorAll('nav') : null;
     ctx.hasNavBlocks = (allNavs && allNavs.length > 0) || !!queryRoot.querySelector?.('nav');
     return ctx;
   },
 
-  /**
-   * Heuristic: does this list look like a Table of Contents?
-   * Thresholds follow the Calibre/KOReader-style "many long chapter links"
-   * navigation-list signal and are evaluated once per list, never per link.
-   * A list qualifies when >= 60% of its direct <li> children contain an <a>
-   * whose text is longer than 10 characters (chapter/section titles).
-   */
   _isTocList(listEl) {
-    if (!listEl) return false;
-    const children = listEl.children;
-    if (children && children.length !== undefined) {
-      if (children.length < _TOC_MIN_ITEMS) return false;
-      let liCount = 0;
-      let longLinked = 0;
-      for (let i = 0; i < children.length; i++) {
-        const child = children[i];
-        if (child && child.tagName === 'LI') {
-          liCount++;
-          const a = typeof child.querySelector === 'function' ? child.querySelector('a') : null;
-          if (a && a.textContent && a.textContent.trim().length > _TOC_LINK_TEXT_MIN_LENGTH) {
-            longLinked++;
-          }
-        }
+    const children = listEl?.children;
+    if (!children || children.length === undefined || children.length < _TOC_MIN_ITEMS) return false;
+    let liCount = 0;
+    let longLinked = 0;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      if (child && child.tagName === 'LI') {
+        liCount++;
+        const a = typeof child.querySelector === 'function' ? child.querySelector('a') : null;
+        if (a && a.textContent && a.textContent.trim().length > _TOC_LINK_TEXT_MIN_LENGTH) longLinked++;
       }
-      if (liCount < _TOC_MIN_ITEMS) return false;
-      return (longLinked / liCount) >= _TOC_LONG_LINK_RATIO;
     }
-    return false;
+    return liCount >= _TOC_MIN_ITEMS && (longLinked / liCount) >= _TOC_LONG_LINK_RATIO;
   },
 
-  // ── Phase 1: Back-link detection (cheapest signals first) ──────────────────
-
-  /**
-   * Returns true if this link is a "return to text" anchor inside a footnote.
-   *
-   * Stage 0  epub:type / role attrs — O(1), authoritative
-   * Stage 1  class / href fragment  — O(1)
-   * Stage 2  glyph / keyword text   — O(1)
-   * Stage 3  structural DOM         — one closest() call, only when needed
-   *
-   * @param  {HTMLElement} link
-   * @param  {DocContext}  ctx
-   * @returns {boolean}
-   */
-  isBackLink(link, ctx) {
-    // Stage 0: Semantic attributes — definitive when present
-    const epubType = (typeof link.getAttributeNS === 'function' ? link.getAttributeNS('http://www.idpf.org/2007/ops', 'type') : null) ||
-                     link.getAttribute('epub:type') || '';
-    if (_RE.backlinkSemantic.test(epubType)) return true;
-
-    const role = link.getAttribute('role') || '';
-    if (_RE.backlinkSemantic.test(role)) return true;
-
-    // Stage 1: Class name and href fragment pattern
+  isBackLink(link, _ctx) {
+    if (_RE.backlinkSemantic.test(_getEpubTypeTokens(link))) return true;
+    if (_RE.backlinkSemantic.test(link.getAttribute('role') || '')) return true;
     if (_RE.backlinkCls.test(link.className || '')) return true;
+    if (_RE.backlinkFrag.test(link.getAttribute('href') || '')) return true;
 
-    const href = link.getAttribute('href') || '';
-    if (_RE.backlinkFrag.test(href)) return true;
-
-    // Stage 2: Return glyph or keyword
     const text = link.textContent.trim();
     if (_RE.backlinkGlyph.test(text) || _RE.backlinkWord.test(text)) return true;
 
-    // Stage 3: Structural — numeric/symbol marker at the start of a footnote block.
-    //
-    // Targets Calibre-generated books, which have no epub:type markup.
-    // Typical pattern:
-    //   <p><a href="maintext.html#ref2">2</a>This is the footnote text...</p>
-    //
-    // All four conditions must hold:
-    //   (a) text matches noteTextMarker  (short number or symbol)
-    //   (b) link has no <sup> ancestor or descendant
-    //       -- forward references ALWAYS use superscript; back-links never do
-    //   (c) the nearest block's text starts with the link's text
-    //       -- link is the first visible content in the block
-    //   (d) the block contains more text beyond the link
-    //       -- the block is a footnote body, not a lone label
-    //
-    // Correctly excluded:
-    //   <a><sup>[2]</sup></a>   fails (b)
-    //   <a>2</a> mid-paragraph  fails (c)
-    //   <a>2</a> alone in block fails (d)
-    if (_RE.noteTextMarker.test(text)) {
-      if (!_hasSup(link)) {
-        const block = link.closest('p, li, div, dd, td') || link.parentElement;
-        if (block) {
-          const blockText = String(block.textContent || '').trim();
-          if (blockText.startsWith(text) && blockText.length > text.length + 3) return true;
-        }
+    if (_RE.noteTextMarker.test(text) && !_hasSup(link)) {
+      const block = link.closest('p, li, div, dd, td') || link.parentElement;
+      if (block) {
+        const blockText = String(block.textContent || '').trim();
+        if (blockText.startsWith(text) && blockText.length > text.length + 3) return true;
       }
     }
-
     return false;
   },
 
-  // ── Phase 2: Footnote link detection (four-stage pipeline) ─────────────────
-
-  /**
-   * Returns true if this link should open the annotation popup.
-   *
-   * Stage 0  Hard gates        — pure string ops, zero DOM
-   * Stage 1  EPUB3 semantics   — authoritative, O(1) attr reads
-   * Stage 2  Text/class/frag   — heuristic, O(1)
-   * Stage 3  Structural DOM    — targeted queries, only for ambiguous cases
-   *
-   * @param  {HTMLElement} link
-   * @param  {DocContext}  ctx
-   * @returns {boolean}
-   */
   isFootnoteLink(link, ctx) {
-    // Stage 0: Hard gates — eliminate obviously non-footnote links ────────────
+    // Stage 0: Hard gates — protocol, TOC root, <nav>, TOC list, footnote container
     if (!link || !ctx) return false;
     const href = link.getAttribute('href') || '';
-    if (!href) return false;
-    if (/^(https?:|mailto:|javascript:|data:|tel:)/i.test(href)) return false;
-    if (ctx.isGlobalTocDoc) return false;
-    // 点击态 O(depth) TOC 列表与脚注容器判定（替代全章 querySelectorAll('*') 预扫描）
+    if (!href || /^(https?:|mailto:|javascript:|data:|tel:)/i.test(href)) return false;
+    if (ctx.isTocContainerRoot || ctx.isGlobalTocDoc) return false;
+    if (ctx.hasNavBlocks && link.closest?.('nav')) return false;
+
     const parentList = typeof link.closest === 'function' ? link.closest('ol, ul') : null;
     if (parentList && this._isTocList(parentList)) return false;
     if (
       _isInEpubTypeContainer(link, /\b(?:footnotes|endnotes|footnote)\b/i) ||
-      link.closest?.('.footnotes, .endnotes, [role="doc-footnote"], [role="doc-endnotes"], body[name="notes"], body[name="comments"], [data-body-name="notes"], [data-body-name="comments"]')
-    ) {
-      return false;
-    }
+      link.closest?.(_FOOTNOTE_CONTAINER_SEL)
+    ) return false;
 
-    // Stage 1: EPUB3 semantics — trust epub:type and role when present ─────────
-    const epubType = link.getAttributeNS('http://www.idpf.org/2007/ops', 'type') ||
-                     link.getAttribute('epub:type') || '';
-    const role     = link.getAttribute('role') || '';
-    if (_RE.noteSemanticPos.test(epubType) || _RE.noteSemanticPos.test(role)) return true;
+    // Stage 1: EPUB3 semantics
+    if (_RE.noteSemanticPos.test(_getEpubTypeTokens(link)) || _RE.noteSemanticPos.test(link.getAttribute('role') || '')) {
+      return true;
+    }
 
     const text = link.textContent.trim();
     if (text.length > 40) return false;
+    if (href.indexOf('#') === -1 && !(_hasSup(link) && _RE.noteTextMarker.test(text))) return false;
 
-    const hasHash = href.indexOf('#') !== -1;
-    if (!hasHash && !(_hasSup(link) && _RE.noteTextMarker.test(text))) {
-      return false;
-    }
-
-    // Stage 2: Text / class / fragment heuristics ─────────────────────────────
-    const cls        = link.className || '';
+    // Stage 2: Text / class / fragment heuristics
+    const cls = link.className || '';
     const parsedHref = _parseHref(href);
-    const fragment   = parsedHref.fragmentId;
-    const sameDocTarget = href.startsWith('#') && ctx.doc
-      ? this._findTarget(ctx.doc, fragment)
-      : null;
+    const fragment = parsedHref.fragmentId;
+    const sameDocTarget = href.startsWith('#') && ctx.doc ? this._findTarget(ctx.doc, fragment) : null;
     const isTargetBeforeSource =
       _isSameDocumentTargetBeforeSource(link, sameDocTarget) ||
       _isCrossDocumentTargetBeforeSource(ctx, parsedHref.sectionHref);
@@ -723,60 +604,37 @@ const Annotations = {
     const textDecision = _checkFootnoteTextSignals(link, ctx, signals);
     if (textDecision !== null) return textDecision;
 
-    // Stage 3: Structural DOM — only for links that remain ambiguous ──────────
+    // Stage 3: Structural DOM
     return _checkFootnoteStructuralSignals(link, ctx, signals);
   },
 
-  // ── Content resolution ─────────────────────────────────────────────────────
-
-  /**
-   * Resolve a footnote href, load the content, and open the popup.
-   *
-   * @param {string}   href         -- raw href from data-footnote-href
-   * @param {object}   contents     -- section context for the current section
-   * @param {object}   cancelToken  -- { cancelled: boolean }
-   * @returns {Promise<boolean>}
-   */
   async showFootnote(href, contents, cancelToken, context = this._currentContext()) {
     if (!this._isCurrentContext(context)) return false;
     try {
-      let targetId    = '';
-      let sectionHref = '';
-      let displayHref = href;
       const parsedHref = _parseHref(href);
       const curZip = _normalizeZipPath(contents?.zipPath ?? contents?.href ?? '') ||
         _normalizeZipPath(context.renderer?.getCurrentLocation?.()?.href || '');
 
       if (!parsedHref.sectionHref && parsedHref.fragmentId) {
-        // Same-document fragment
-        targetId = parsedHref.fragmentId;
+        const targetId = parsedHref.fragmentId;
         const searchRoot = contents?.sectionEl || contents?.document || contents?.doc;
         const target = this._findTarget(searchRoot, targetId);
-        if (!this._isCurrentContext(context)) return false;
-        if (target) {
-          displayHref = curZip ? `${curZip}#${targetId}` : `#${targetId}`;
-          this._displayContent(this._extractContent(target), displayHref, context);
-          return true;
-        }
-        return false;
-      } else {
-        sectionHref = parsedHref.sectionHref;
-        targetId = parsedHref.fragmentId;
-      }
-
-      if (cancelToken?.cancelled) return false;
-
-      const result = await this._loadFromBook(sectionHref, targetId, cancelToken, context, curZip);
-      if (cancelToken?.cancelled) return false;
-      if (!this._isCurrentContext(context)) return false;
-
-      if (result?.html) {
-        displayHref = targetId ? `${result.href}#${targetId}` : result.href;
-        this._displayContent(result.html, displayHref, context);
+        if (!this._isCurrentContext(context) || !target) return false;
+        const displayHref = curZip ? `${curZip}#${targetId}` : `#${targetId}`;
+        this._displayContent(this._extractContent(target), displayHref, context);
         return true;
       }
 
-      // Last resort: popup with only the navigation link
+      if (cancelToken?.cancelled) return false;
+      const { sectionHref, fragmentId: targetId } = parsedHref;
+      const result = await this._loadFromBook(sectionHref, targetId, cancelToken, context, curZip);
+      if (cancelToken?.cancelled || !this._isCurrentContext(context)) return false;
+
+      if (result?.html) {
+        this._displayContent(result.html, targetId ? `${result.href}#${targetId}` : result.href, context);
+        return true;
+      }
+
       let resolvedHref = href;
       if (curZip && typeof context.book?.resolveHref === 'function') {
         try {
@@ -793,29 +651,15 @@ const Annotations = {
         { isFallbackHint: true }
       );
       return true;
-
     } catch (err) {
       if (!cancelToken?.cancelled) console.warn('Annotation: showFootnote failed', href, err);
       return false;
     }
   },
 
-  /**
-   * Find an element by id or name, accepting a Document or an XML string.
-   *
-   * @param  {Document|string} doc
-   * @param  {string}          targetId
-   * @returns {Element|null}
-   */
   _findTarget(doc, targetId) {
     if (!doc || !targetId) return null;
-    const candidates = [targetId];
-    if (typeof targetId === 'string' && targetId.includes('%')) {
-      try {
-        const decoded = decodeURIComponent(targetId);
-        if (decoded && decoded !== targetId) candidates.push(decoded);
-      } catch (_decodeErr) { /* ignore malformed percent encoding */ }
-    }
+    const candidates = _getIdCandidates(targetId);
     const escapeFn = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
       ? CSS.escape
       : (s) => String(s).replace(/["\\]/g, '\\$&');
@@ -829,10 +673,9 @@ const Annotations = {
         console.warn('[Annotations] _findTarget getElementById failed:', id, err);
       }
       try {
-        const escaped = escapeFn(id);
         if (typeof doc.querySelector === 'function') {
-          const found = doc.querySelector(`[id="${escaped}"]`) ||
-            doc.querySelector(`[name="${escaped}"]`);
+          const escaped = escapeFn(id);
+          const found = doc.querySelector(`[id="${escaped}"]`) || doc.querySelector(`[name="${escaped}"]`);
           if (found) return found;
         }
       } catch (err) {
@@ -842,18 +685,6 @@ const Annotations = {
     return null;
   },
 
-  /**
-   * Extract meaningful HTML from a target element.
-   *
-   * If the target is an inline element (<a>, <sup>, <sub>) or contains very
-   * little text, walk up to the nearest block ancestor so the popup shows the
-   * full footnote sentence rather than just the reference marker.
-   *
-   * The walk is strictly bounded: stops at <body>, <html>, or the document node.
-   *
-   * @param  {Element} el
-   * @returns {string}
-   */
   _extractContent(el) {
     if (!el) return '';
     const tag = el.tagName?.toLowerCase();
@@ -866,7 +697,7 @@ const Annotations = {
         const st = sib.tagName?.toLowerCase();
         if (st === 'dt') break;
         if (st === 'dd') {
-          const h = sib.innerHTML || (typeof XMLSerializer !== 'undefined' ? new XMLSerializer().serializeToString(sib) : (sib.textContent || ''));
+          const h = _getElementHtml(sib);
           if (h) parts.push(h);
           if (sib.textContent) textParts.push(sib.textContent);
         }
@@ -879,61 +710,39 @@ const Annotations = {
       const ddContent = extractDtDefinitions(el);
       if (ddContent) return ddContent;
     }
-
     if (tag === 'a') {
       const siblingContent = _collectAfterEmptyAnchor(el);
       if (siblingContent) return siblingContent;
     }
-
-    if (tag === 'a' || tag === 'sup' || tag === 'sub' ||
-        (el.textContent || '').trim().length < 5) {
-
+    if (tag === 'a' || tag === 'sup' || tag === 'sub' || (el.textContent || '').trim().length < 5) {
       let p = el.parentElement || el.parentNode;
       while (p) {
         const t = p.tagName?.toLowerCase();
-        if (!t || t === 'body' || t === 'html' || p.nodeType === 9) break;
-        if (_BLOCK_TAGS.has(t)) break;
+        if (!t || t === 'body' || t === 'html' || p.nodeType === 9 || _BLOCK_TAGS.has(t)) break;
         p = p.parentElement || p.parentNode;
       }
-
       if (p) {
         const t = p.tagName?.toLowerCase();
         if (t === 'dt') {
           const ddContent = extractDtDefinitions(p);
           if (ddContent) return ddContent;
         }
-        if (t && _BLOCK_TAGS.has(t))
-          return _limitFootnoteHtml(
-            p.innerHTML || (typeof XMLSerializer !== 'undefined' ? new XMLSerializer().serializeToString(p) : (p.textContent || '')),
-            p.textContent
-          );
+        if (t && _BLOCK_TAGS.has(t)) return _limitFootnoteHtml(_getElementHtml(p), p.textContent);
       }
     }
-
-    return _limitFootnoteHtml(
-      el.innerHTML || (typeof XMLSerializer !== 'undefined' ? new XMLSerializer().serializeToString(el) : (el.textContent || '')),
-      el.textContent
-    );
+    return _limitFootnoteHtml(_getElementHtml(el), el.textContent);
   },
 
-  /**
-   * Load footnote content from a spine section (possibly not the current one).
-   *
-   * Resolution order:
-   *   1. Direct spine.get(sectionHref)
-   *   2. Relative path resolved against current section's directory
-   *   3. Filename match (handles OPF path-prefix differences)
-   *   4. Brute-force scan of every spine item for targetId
-   *
-   * cancelToken is checked before every async step so the scan aborts
-   * immediately when the user navigates away.
-   *
-   * @param  {string} sectionHref
-   * @param  {string} targetId
-   * @param  {object} cancelToken
-   * @returns {Promise<{html:string, href:string}|null>}
-   */
-  async _extractFromMatch(activeBook, match, targetId, cancelToken, context) {
+  _recordTargetIndex(spine, baseZip, sectionHref, targetId, cacheKey) {
+    if (!targetId || !cacheKey) return;
+    if (_hasDuplicateBasename(spine, cacheKey)) {
+      this._targetIdIndex.set(`${_getDirPath(baseZip)}\0${sectionHref || ''}\0${targetId}`, cacheKey);
+    } else {
+      this._targetIdIndex.set(targetId, cacheKey);
+    }
+  },
+
+  async _extractFromMatch(activeBook, match, targetId, cancelToken, context, baseZip = '', sectionHref = '') {
     if (!match?.item) return null;
     const item = { ...match.item, index: match.index };
     const cacheKey = item.zipPath || item.href || '';
@@ -942,13 +751,11 @@ const Annotations = {
     if (targetId) {
       const el = this._findTarget(loaded, targetId);
       if (!el) return null;
-      this._targetIdIndex.set(targetId, cacheKey);
+      this._recordTargetIndex(activeBook.spine, baseZip, sectionHref, targetId, cacheKey);
       return { html: this._extractContent(el), href: item.zipPath || item.href || cacheKey };
     }
     const bodyEl = loaded.querySelector?.('body');
-    const html = bodyEl
-      ? _limitFootnoteHtml(bodyEl.innerHTML || new XMLSerializer().serializeToString(bodyEl), bodyEl.textContent)
-      : '';
+    const html = bodyEl ? _limitFootnoteHtml(_getElementHtml(bodyEl), bodyEl.textContent) : '';
     return html ? { html, href: item.zipPath || item.href || cacheKey } : null;
   },
 
@@ -958,39 +765,65 @@ const Annotations = {
     const baseZip = curZipPath || _normalizeZipPath(context.renderer?.getCurrentLocation?.()?.href || '');
     const spineArr = Array.isArray(activeBook.spine) ? activeBook.spine : [];
     try {
+      // Step 1/2: Direct resolveHref / normalized path match
       const match = sectionHref ? _resolveTargetSpine(activeBook, baseZip, sectionHref) : null;
-
       if (match?.item) {
-        const direct = await this._extractFromMatch(activeBook, match, targetId, cancelToken, context);
+        const direct = await this._extractFromMatch(activeBook, match, targetId, cancelToken, context, baseZip, sectionHref);
         if (direct) return direct;
       }
 
-      if (targetId && this._targetIdIndex.has(targetId)) {
-        const indexedMatch = _resolveTargetSpine(activeBook, baseZip, this._targetIdIndex.get(targetId));
-        if (indexedMatch?.item) {
-          const indexedRes = await this._extractFromMatch(activeBook, indexedMatch, targetId, cancelToken, context);
-          if (indexedRes) return indexedRes;
+      // Step 2.5: Basename fallback with directory-proximity disambiguation for duplicate filenames
+      const targetBase = sectionHref ? _getBasename(sectionHref) : '';
+      if (targetBase && spineArr.length > 0) {
+        const curIdx = baseZip
+          ? spineArr.findIndex((it) => it && _normalizeZipPath(it.zipPath || it.href) === baseZip)
+          : -1;
+        const candidates = [];
+        for (let i = 0; i < spineArr.length; i++) {
+          if (match && match.index === i) continue;
+          const it = spineArr[i];
+          if (!it || _getBasename(it.zipPath || it.href) !== targetBase) continue;
+          const candZip = it.zipPath || it.href || '';
+          const prefixScore = baseZip ? _sharedDirPrefixLen(baseZip, candZip) : 0;
+          const forward = curIdx >= 0 && i >= curIdx ? 1 : 0;
+          const dist = curIdx >= 0 ? Math.abs(i - curIdx) : i;
+          candidates.push({ item: it, index: _asSpineIndex(it.index) >= 0 ? it.index : i, prefixScore, forward, dist });
         }
-        this._targetIdIndex.delete(targetId);
+        if (candidates.length > 1) {
+          candidates.sort((a, b) => (b.prefixScore - a.prefixScore) || (b.forward - a.forward) || (a.dist - b.dist));
+        }
+        for (const cand of candidates) {
+          if (cancelToken?.cancelled || !this._isCurrentContext(context)) return null;
+          const res = await this._extractFromMatch(activeBook, cand, targetId, cancelToken, context, baseZip, sectionHref);
+          if (res) return res;
+        }
       }
 
-      // Method 4: reverse-order scan (endnotes typically sit at back of book) with attribute-level pre-filter
-      if (targetId && sectionHref && typeof activeBook.getSectionRawHtml === 'function') {
-        const idCandidates = [targetId];
-        if (typeof targetId === 'string' && targetId.includes('%')) {
-          try {
-            const dec = decodeURIComponent(targetId);
-            if (dec && dec !== targetId) idCandidates.push(dec);
-          } catch (_decErr) { /* ignore */ }
+      // Step 3: Cached targetId index lookup (namespaced first, then bare key)
+      if (targetId) {
+        const nsKey = `${_getDirPath(baseZip)}\0${sectionHref || ''}\0${targetId}`;
+        const hitKey = this._targetIdIndex.has(nsKey) ? nsKey : (this._targetIdIndex.has(targetId) ? targetId : null);
+        if (hitKey) {
+          const indexedMatch = _resolveTargetSpine(activeBook, baseZip, this._targetIdIndex.get(hitKey));
+          if (indexedMatch?.item) {
+            const indexedRes = await this._extractFromMatch(activeBook, indexedMatch, targetId, cancelToken, context, baseZip, sectionHref);
+            if (indexedRes) return indexedRes;
+          }
+          this._targetIdIndex.delete(hitKey);
         }
-        const escapedPattern = idCandidates.map((s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+      }
+
+      // Step 4: Reverse-order scan (24 sections / 180ms budget) with attribute-level pre-filter
+      if (targetId && sectionHref && typeof activeBook.getSectionRawHtml === 'function') {
+        const escapedPattern = _getIdCandidates(targetId)
+          .map((s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+          .join('|');
         const attrPreFilterRe = new RegExp(`(?:id|name)\\s*=\\s*(?:"(?:${escapedPattern})"|'(?:${escapedPattern})')`);
-        const count = spineArr.length;
         const MAX_SCAN_SECTIONS = 24;
         const SCAN_BUDGET_MS = 180;
         const scanStart = Date.now();
         let scanned = 0;
-        for (let i = count - 1; i >= 0 && scanned < MAX_SCAN_SECTIONS; i--) {
+        for (let i = spineArr.length - 1; i >= 0 && scanned < MAX_SCAN_SECTIONS; i--) {
           if (cancelToken?.cancelled || !this._isCurrentContext(context)) return null;
           if (scanned > 0 && (Date.now() - scanStart) >= SCAN_BUDGET_MS) break;
           const item = spineArr[i];
@@ -1007,7 +840,7 @@ const Annotations = {
             this._rememberSectionDocument(cacheKey, loaded);
             const el = this._findTarget(loaded, targetId);
             if (el) {
-              this._targetIdIndex.set(targetId, cacheKey);
+              this._recordTargetIndex(spineArr, baseZip, sectionHref, targetId, cacheKey);
               return { html: this._extractContent(el), href: item.zipPath || item.href || cacheKey };
             }
           } catch (err) {
@@ -1021,14 +854,6 @@ const Annotations = {
     return null;
   },
 
-  // ── Display ────────────────────────────────────────────────────────────────
-
-  /**
-   * Render footnote content into the popup and make it visible.
-   *
-   * @param {string} html  -- footnote body HTML
-   * @param {string} href  -- navigation target (anchor or path#fragment)
-   */
   _displayContent(html, href, context = this._currentContext(), options = {}) {
     if (!this._isCurrentContext(context) || !this.body || !this.titleEl || !this.popup) return;
     if (options?.isFallbackHint) {
@@ -1038,23 +863,16 @@ const Annotations = {
       if (typeof this.body.replaceChildren === 'function') this.body.replaceChildren(hintP);
       else { this.body.innerHTML = ''; this.body.appendChild?.(hintP); }
     } else {
-      // EPUB 注释内容来自书籍包内，进入宿主扩展页前必须逐属性清洗，并直接挂载清洗后节点避免二次序列化。
       const sanitizedNode = _sanitizePopupHtml(html);
-      if (typeof this.body.replaceChildren === 'function') {
-        this.body.replaceChildren(sanitizedNode);
-      } else {
-        this.body.innerHTML = '';
-        this.body.appendChild?.(sanitizedNode);
-      }
+      if (typeof this.body.replaceChildren === 'function') this.body.replaceChildren(sanitizedNode);
+      else { this.body.innerHTML = ''; this.body.appendChild?.(sanitizedNode); }
     }
 
     this.titleEl.textContent = '注释';
-
     const jumpWrap = document.createElement('div');
     jumpWrap.className = 'annotation-jump-link';
-    // Build jump link via DOM API — no innerHTML with string interpolation
     const anchor = document.createElement('a');
-    anchor.href        = '#';
+    anchor.href = '#';
     anchor.textContent = '跳转到注释位置 →';
     anchor.addEventListener('click', async (e) => {
       e.preventDefault();
@@ -1068,9 +886,7 @@ const Annotations = {
         console.warn('[Annotations] navigate direct href failed, retrying base:', href, navErr);
         try {
           const base = _parseHref(href).sectionHref;
-          if (base && base !== href) {
-            await nav(base);
-          }
+          if (base && base !== href) await nav(base);
         } catch (baseErr) { console.warn('[Annotations] navigate base href failed:', href, baseErr); }
       }
     });
@@ -1099,27 +915,19 @@ const Annotations = {
     if (this.body) this.body.innerHTML = '';
   },
 
-  // ── Chapter render hook ───────────────────────────────────────────────────
-
   _getOrBuildDocContext(root, spineIndex, book) {
     if (root && _docContextCache.has(root)) return _docContextCache.get(root);
     const spineItem = (spineIndex >= 0 && Array.isArray(book?.spine)) ? book.spine[spineIndex] : null;
-    const contents = {
+    const ctx = this._buildDocContext(root, {
       doc: root,
       sectionEl: root?.classList?.contains?.('epub-chapter') ? root : null,
       spineIndex,
       zipPath: spineItem?.zipPath || spineItem?.href || ''
-    };
-    const ctx = this._buildDocContext(root, contents, book);
+    }, book);
     if (root) _docContextCache.set(root, ctx);
     return ctx;
   },
 
-  /**
-   * Click-time footnote detection: preserves native <a href> accessibility
-   * and eliminates O(links) chapter-render DOM scans.
-   * Returns true if the link was claimed as a footnote reference.
-   */
   tryHandleLinkClick(payload, mountCtx = this._currentContext()) {
     const element = payload?.element;
     if (!element || !this._isCurrentContext(mountCtx)) return false;
@@ -1137,28 +945,16 @@ const Annotations = {
 
     if (!root) return false;
     const ctx = this._getOrBuildDocContext(root, spineIndex, activeBook);
-    if (ctx.isGlobalTocDoc) return false;
-    if (this.isBackLink(element, ctx)) return false;
-    if (!this.isFootnoteLink(element, ctx)) return false;
+    if (ctx.isTocContainerRoot || this.isBackLink(element, ctx) || !this.isFootnoteLink(element, ctx)) return false;
 
     if (payload && typeof payload === 'object') payload._handledByAnnotations = true;
-
     const seq = ++this._lookupSeq;
     const self = this;
-    const cancelToken = {
-      get cancelled() {
-        return seq !== self._lookupSeq;
-      }
-    };
+    const cancelToken = { get cancelled() { return seq !== self._lookupSeq; } };
+
     Promise.resolve(this.showFootnote(
       rawHref,
-      {
-        doc,
-        document: doc,
-        sectionEl: chapterEl || null,
-        spineIndex,
-        zipPath: spineItem?.zipPath || spineItem?.href || ''
-      },
+      { doc, document: doc, sectionEl: chapterEl || null, spineIndex, zipPath: spineItem?.zipPath || spineItem?.href || '' },
       cancelToken,
       mountCtx
     )).then((shown) => {
@@ -1182,8 +978,8 @@ const Annotations = {
       console.warn('[Annotations] showFootnote click failed:', rawHref, err);
     });
     return true;
-  },
-  };
+  }
+};
 
-  window.Annotations = Annotations;
+window.Annotations = Annotations;
 })();

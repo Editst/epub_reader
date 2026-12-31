@@ -464,7 +464,10 @@ test.describe('Highlights 高亮与笔记模块', () => {
 
   test.it('浮层边缘夹紧 (300px 笔记弹窗) 与 flip 类防顶栏重叠', async () => {
     const { Highlights, document, EpubStorage } = createHighlightsHarness({ innerWidth: 800, innerHeight: 600 });
-    EpubStorage._items = [{ id: 'r:0:0:5', s: 0, o: 0, e: 5, text: 'edge', color: '#ffeb3b', note: 'existing note' }];
+    EpubStorage._items = [
+      { id: 'r:0:0:5', s: 0, o: 0, e: 5, text: 'edge', color: '#ffeb3b', note: 'existing note' },
+      { id: 'r:0:10:20', s: 0, o: 10, e: 20, text: 'plain', color: '#ffeb3b', note: '' }
+    ];
     const renderer = createMockRenderer();
     Highlights.init();
     await Highlights.setBookDetails('book-1', renderer);
@@ -481,7 +484,15 @@ test.describe('Highlights 高亮与笔记模块', () => {
     assert.ok(parseFloat(notePopup.style.left) >= 162);
     assert.equal(notePopup.classList.contains('flip'), true);
 
-    renderer.emit('highlight-click', { highlight: { id: 'r:0:0:5', color: '#ffeb3b', note: '' }, rect: { top: 260, bottom: 286, left: 300, width: 80 } });
+    // 含笔记高亮点击直接打开 note-popup，跳过冗余 toolbar 定位
+    toolbar.style.top = '';
+    toolbar.classList.remove('flip');
+    renderer.emit('highlight-click', { highlight: { id: 'r:0:0:5', color: '#ffeb3b', note: 'existing note' }, rect: { top: 260, bottom: 286, left: 300, width: 80 } });
+    assert.equal(notePopup.classList.contains('show'), true);
+    assert.equal(toolbar.style.top, '', '含笔记高亮点击不得触发冗余 toolbar 排版');
+
+    // 无笔记高亮点击正常展开 toolbar 并按 preferBelow=true 设 flip 与 top=286
+    renderer.emit('highlight-click', { highlight: { id: 'r:0:10:20', color: '#ffeb3b', note: '' }, rect: { top: 260, bottom: 286, left: 300, width: 80 } });
     assert.equal(toolbar.classList.contains('flip'), true);
     assert.equal(parseFloat(toolbar.style.top), 286);
   });
@@ -520,7 +531,7 @@ test.describe('Highlights 高亮与笔记模块', () => {
     const origConfirm = global.confirm;
     let confirmChoice = false;
     let deleteCalls = 0;
-    const { Highlights, EpubStorage, document } = createHighlightsHarness();
+    const { Highlights, EpubStorage, document } = createHighlightsHarness({ innerHeight: 900 });
     EpubStorage.deleteHighlight = async () => { deleteCalls++; return true; };
     Highlights.init();
     const renderer = createMockRenderer();
@@ -533,14 +544,28 @@ test.describe('Highlights 高亮与笔记模块', () => {
       ]
     });
 
+    const toolbar = document.getElementById('selection-toolbar');
+    const notePopup = document.getElementById('note-popup');
+
     global.confirm = () => confirmChoice;
     try {
       renderer.emit('highlight-click', {
         highlight: { id: 'r:0:1:5', color: '#ffeb3b', note: '重要心得' },
         rect: { top: 820, bottom: 850, left: 400, width: 80, height: 24 }
       });
-      // bottom 850 > vh(900) - bottomBar(40) = 860 边界以内保持安全上移不压底栏
-      assert.ok(parseFloat(document.getElementById('selection-toolbar').style.top) <= 855);
+      assert.equal(notePopup.classList.contains('show'), true);
+      assert.ok(parseFloat(notePopup.style.top) <= 848, 'note-popup 底部定位应扣除 40px 底栏高度');
+      assert.equal(toolbar.style.top || '', '', '含笔记高亮点击应跳过冗余 toolbar 排版');
+
+      // 点击 #btn-show-toolbar 切回工具栏，复用 _positionToolbarForRect 避 40px 底栏
+      notePopup.getBoundingClientRect = () => ({ top: 875, bottom: 900, left: 400, width: 300 });
+      document.getElementById('btn-show-toolbar').dispatch('click');
+      assert.equal(toolbar.classList.contains('show'), true);
+      assert.ok(parseFloat(toolbar.style.top) <= 855, '_onShowToolbarClick 应复用 _positionToolbarForRect 扣除 40px 底栏');
+
+      // notePopup.getBoundingClientRect 返 null 且无 rect 时不抛错
+      notePopup.getBoundingClientRect = () => null;
+      assert.doesNotThrow(() => document.getElementById('btn-show-toolbar').dispatch('click'));
 
       await document.getElementById('btn-clear-hl').dispatch('click');
       await flushAsync();
@@ -553,5 +578,94 @@ test.describe('Highlights 高亮与笔记模块', () => {
     } finally {
       global.confirm = origConfirm;
     }
+  });
+
+  test.it('T10: 历史色 (#4caf50/#3b82f6/#e94560) 点击编辑弹窗点亮规范色按钮且不静默覆写 IDB', async () => {
+    let writeCalls = 0;
+    const { Highlights, EpubStorage, document } = createHighlightsHarness();
+    EpubStorage.putHighlight = async () => { writeCalls++; return true; };
+    EpubStorage.updateHighlights = async () => { writeCalls++; return []; };
+    const renderer = createMockRenderer();
+    Highlights.init();
+    await Highlights.mount({
+      bookId: 'book-legacy-color',
+      renderer,
+      bookEpoch: 'ep-1',
+      initialHighlights: [
+        { id: 'r:0:1:5', s: 0, o: 1, e: 5, text: '历史绿', color: '#4CAF50', note: '带笔记', timestamp: 1 },
+        { id: 'r:0:6:10', s: 0, o: 6, e: 10, text: '历史蓝', color: '#3b82f6', note: '', timestamp: 2 }
+      ]
+    });
+
+    const toolbar = document.getElementById('selection-toolbar');
+    const colorBtns = toolbar.querySelectorAll('.color-btn');
+    const getActiveColors = () => colorBtns.filter((b) => b.classList.contains('active')).map((b) => b.dataset.color);
+
+    // 1. 直接点击无笔记历史蓝高亮：#90caf9 按钮应点亮 active
+    renderer.emit('highlight-click', {
+      highlight: { id: 'r:0:6:10', color: '#3b82f6' },
+      rect: { top: 200, bottom: 224, left: 300, width: 60, height: 24 }
+    });
+    assert.deepEqual(getActiveColors(), ['#90caf9'], '历史蓝 #3b82f6 应点亮规范蓝 #90caf9 按钮');
+
+    // 2. 点击有笔记历史绿高亮，再点 #btn-show-toolbar：#a5d6a7 按钮应点亮 active
+    renderer.emit('highlight-click', {
+      highlight: { id: 'r:0:1:5', color: '#4CAF50', note: '带笔记' },
+      rect: { top: 260, bottom: 284, left: 300, width: 60, height: 24 }
+    });
+    assert.deepEqual(getActiveColors(), ['#a5d6a7'], '历史绿 #4CAF50 应点亮规范绿 #a5d6a7 按钮');
+    document.getElementById('btn-show-toolbar').dispatch('click');
+    assert.deepEqual(getActiveColors(), ['#a5d6a7'], '从笔记弹窗切回工具栏时历史绿仍应点亮规范绿按钮');
+
+    await flushAsync();
+    assert.equal(writeCalls, 0, '读/展示历史色高亮绝不得静默覆写 IDB');
+  });
+
+  test.it('T11: getBookEpoch() 动态变更时实时优先于初始静态 bookEpoch，写入与自愈均携带最新 epoch', async () => {
+    let liveEpoch = 'ep-1';
+    const putEpochs = [];
+    const repairedEpochs = [];
+    const { Highlights, EpubStorage, document } = createHighlightsHarness();
+    EpubStorage.putHighlight = async (_bookId, item, epoch) => {
+      putEpochs.push({ id: item.id, epoch });
+      return item;
+    };
+    EpubStorage.replaceHighlightId = async (_bookId, _oldId, item, epoch) => {
+      repairedEpochs.push({ id: item.id, epoch });
+      return true;
+    };
+
+    const renderer = createMockRenderer();
+    Highlights.init();
+    await Highlights.mount({
+      bookId: 'book-live-ep',
+      renderer,
+      bookEpoch: 'ep-1',
+      getBookEpoch: () => liveEpoch,
+      initialHighlights: [
+        { id: 'r:0:10:20', s: 0, o: 10, e: 20, text: 'hello', color: '#ffeb3b', note: '', timestamp: 1 }
+      ]
+    });
+
+    // 模拟 backup-restored(replace) 刷新 state.bookEpoch，不调 setBookEpoch
+    liveEpoch = 'ep-2';
+
+    // 1. 触发高亮改色写入 -> 应读取实时 ep-2
+    renderer.emit('highlight-click', {
+      highlight: { id: 'r:0:10:20', color: '#ffeb3b' },
+      rect: { top: 200, bottom: 224, left: 300, width: 60, height: 24 }
+    });
+    const greenBtn = document.getElementById('selection-toolbar').querySelectorAll('.color-btn')[1];
+    await greenBtn.dispatch('click');
+    await flushAsync();
+    assert.equal(putEpochs.at(-1)?.epoch, 'ep-2', 'getBookEpoch() 动态更新后 putHighlight 必须携带最新 ep-2');
+
+    // 2. 触发高亮自愈写回 -> 同样应读取实时 ep-2
+    renderer.emit('highlights-repaired', [
+      { oldId: 'r:0:10:20', newId: 'r:0:12:22', s: 0, o: 12, e: 22 }
+    ]);
+    await flushAsync();
+    assert.equal(repairedEpochs.at(-1)?.epoch, 'ep-2', 'getBookEpoch() 动态更新后 replaceHighlightId 必须携带最新 ep-2');
+    Highlights.unmount();
   });
 });

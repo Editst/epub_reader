@@ -22,7 +22,7 @@
   let _contextSeq = 0;
   let _mountAbort = null;
   const _itemWriteSeq = new Map();
-  let _writeQueue = Promise.resolve();
+  const _writeQueue = Utils.createSerialQueue();
 
   let toolbar = null;
   let btnAddNote = null;
@@ -109,10 +109,15 @@
     return { list: out, changed };
   }
 
+  function _resolveBookEpoch(bookId) {
+    const live = (_getBookEpoch && bookId === _bookId) ? _getBookEpoch() : '';
+    return live || _bookEpoch || undefined;
+  }
+
   function syncHighlightSafely(bookId, hlId, rollbackCtx = null) {
     const contextSeq = _contextSeq;
     const renderer = _renderer;
-    const epoch = _bookEpoch || (_getBookEpoch && bookId === _bookId ? _getBookEpoch() : '') || undefined;
+    const epoch = _resolveBookEpoch(bookId);
 
     const run = async () => {
       if (contextSeq !== _contextSeq || bookId !== _bookId) return undefined;
@@ -140,9 +145,7 @@
       return updated;
     };
 
-    const task = _writeQueue.then(run, run);
-    _writeQueue = task.catch(() => {});
-    return task;
+    return _writeQueue.enqueue(run);
   }
 
   function _bindGlobalEvents() {
@@ -183,9 +186,14 @@
 
   function _onShowToolbarClick(e) {
     e.stopPropagation();
+    if (!toolbar || !notePopup) return;
     const targetId = _activeHighlightId || _pendingSelection?.anchor;
     if (!targetId) return;
-    const rect = notePopup.getBoundingClientRect();
+    const rect = typeof notePopup.getBoundingClientRect === 'function'
+      ? notePopup.getBoundingClientRect()
+      : null;
+    const anchorRect = rect || _lastAnchorRect;
+    if (!anchorRect) return;
     const hl = highlights.find((h) => h.id === targetId);
     if (hl) {
       _activeHighlightId = targetId;
@@ -194,40 +202,39 @@
       _activeHighlightId = null;
     }
     closeNotePopup();
-    const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 900;
-    const left = Math.max(122, Math.min(vw - 122, rect.left + rect.width / 2));
-    const top = Math.max(107, Math.min(vh - 12, rect.top));
-    toolbar?.classList.remove('flip');
-    toolbar.style.top = `${top}px`;
-    toolbar.style.left = `${left}px`;
     if (hl) {
-      colorBtns.forEach((b) => b.classList.toggle('active', b.dataset.color === hl.color));
+      const normColor = Utils.normalizeHighlightColor(hl.color);
+      colorBtns.forEach((b) => b.classList.toggle('active', b.dataset.color.toLowerCase() === normColor));
       btnClearHl?.classList.remove('is-hidden');
     } else {
       colorBtns.forEach((b) => b.classList.remove('active'));
       btnClearHl?.classList.add('is-hidden');
     }
-    toolbar?.classList.add('show');
+    _positionToolbarForRect(anchorRect, false);
   }
 
   function _positionToolbarForRect(rect, preferBelow = false) {
+    if (!toolbar || !rect) return null;
     const TOOLBAR_WIDTH = 220;
     const TOOLBAR_HEIGHT = 45;
     const HEADER_HEIGHT = 52;
     const BOTTOM_BAR_HEIGHT = 40;
     const vw = window.innerWidth || 1280;
     const vh = (window.innerHeight || 900) - BOTTOM_BAR_HEIGHT;
+    const rectTop = Number.isFinite(rect.top) ? rect.top : 0;
+    const rectBottom = Number.isFinite(rect.bottom) ? rect.bottom : rectTop;
+    const rectLeft = Number.isFinite(rect.left) ? rect.left : 0;
+    const rectWidth = Number.isFinite(rect.width) ? rect.width : 0;
 
     let shouldFlip = Boolean(preferBelow);
-    let top = shouldFlip ? rect.bottom : rect.top;
+    let top = shouldFlip ? rectBottom : rectTop;
 
     if (!shouldFlip && (top - FLOATING_UI_GAP_PX - TOOLBAR_HEIGHT) < HEADER_HEIGHT) {
       shouldFlip = true;
-      top = rect.bottom;
+      top = rectBottom;
     } else if (shouldFlip && (top + FLOATING_UI_GAP_PX + TOOLBAR_ESTIMATED_HEIGHT_PX) > vh) {
       shouldFlip = false;
-      top = rect.top;
+      top = rectTop;
     }
 
     if (shouldFlip) {
@@ -238,7 +245,7 @@
 
     const left = Math.max(
       TOOLBAR_WIDTH / 2 + 12,
-      Math.min(vw - TOOLBAR_WIDTH / 2 - 12, rect.left + rect.width / 2)
+      Math.min(vw - TOOLBAR_WIDTH / 2 - 12, rectLeft + rectWidth / 2)
     );
     toolbar.classList.toggle('flip', shouldFlip);
     toolbar.style.top = `${top}px`;
@@ -272,17 +279,19 @@
     _activeHighlightId = id;
     _currentSelection = null;
     _lastAnchorRect = payload.rect;
-    colorBtns.forEach((b) => b.classList.toggle('active', b.dataset.color === hl.color));
+    const normColor = Utils.normalizeHighlightColor(hl.color);
+    colorBtns.forEach((b) => b.classList.toggle('active', b.dataset.color.toLowerCase() === normColor));
     btnClearHl?.classList.remove('is-hidden');
 
-    _positionToolbarForRect(payload.rect, true);
     if (hl.note) {
       showNotePopup(hl, {
         top: payload.rect.top,
         bottom: payload.rect.bottom,
         left: payload.rect.left + (payload.rect.width || 0) / 2
       });
+      return;
     }
+    _positionToolbarForRect(payload.rect, true);
   }
 
   function showNotePopup(hl, anchorRect) {
@@ -515,7 +524,7 @@
       highlights = memResult.list;
       _repaintRenderer();
 
-      const epoch = _bookEpoch || (_getBookEpoch && bookId === _bookId ? _getBookEpoch() : '') || undefined;
+      const epoch = _resolveBookEpoch(bookId);
       try {
         if (byOldId.size === 1 && memResult.list.length === prevLen) {
           const [[oldId, repair]] = byOldId.entries();
@@ -534,9 +543,7 @@
         console.warn('[Highlights] persist repaired highlight anchors failed:', e);
       }
     };
-    const next = _writeQueue.then(task, task);
-    _writeQueue = next.catch(() => {});
-    return next;
+    return _writeQueue.enqueue(task);
   }
 
   async function setBookDetails(bookId, renderer, bookEpoch = '', initialHighlights = null, signal = null) {
@@ -651,9 +658,7 @@
       }));
       _repaintRenderer();
     };
-    const next = _writeQueue.then(task, task);
-    _writeQueue = next.catch(() => {});
-    return next;
+    return _writeQueue.enqueue(task);
   }
 
   function unmount() {

@@ -49,7 +49,7 @@ test.describe('ImageViewer 图片预览模块', () => {
     };
 
     ImageViewer.init();
-    ImageViewer.open('pic.png');
+    ImageViewer.open('blob:pic.png');
     assert.equal(ImageViewer.scale, 1);
 
     ImageViewer.zoom(100);
@@ -75,7 +75,7 @@ test.describe('ImageViewer 图片预览模块', () => {
     try {
       const { ImageViewer, document } = createImageViewerHarness();
       ImageViewer.init();
-      ImageViewer.open('test.png');
+      ImageViewer.open('blob:test.png');
 
       const overlay = document.getElementById('image-viewer');
       const container = document.getElementById('image-viewer-container');
@@ -98,17 +98,20 @@ test.describe('ImageViewer 图片预览模块', () => {
       overlay.dispatch('click', { target: overlay });
       assert.equal(overlay.classList.contains('is-hidden'), true);
 
-      // 拖拽中途按 Escape 关闭应立即清理 document 监听并重置 isDragging
-      ImageViewer.open('test2.png');
+      // 拖拽中途经原生 <dialog> cancel 关闭应立即清理 document 监听并重置 isDragging（无重复 Escape keydown）
+      ImageViewer.open('blob:test2.png');
       container.dispatch('mousedown', { button: 0, clientX: 50, clientY: 50 });
       document.dispatchEvent('keydown', { key: 'Escape' });
+      assert.equal(overlay.classList.contains('is-hidden'), false, '不再注册重复 document Escape 监听，交由 <dialog> cancel 关闭');
+      overlay.dispatch('cancel', { preventDefault() {} });
+      assert.equal(overlay.classList.contains('is-hidden'), true);
       assert.equal(ImageViewer.isDragging, false);
       const txBefore = ImageViewer.translateX;
       document.dispatchEvent('mousemove', { clientX: 200, clientY: 200 });
       assert.equal(ImageViewer.translateX, txBefore);
 
       // unmount 重置状态并解绑 keydown
-      ImageViewer.open('test3.png');
+      ImageViewer.open('blob:test3.png');
       ImageViewer.isDragging = true;
       ImageViewer.unmount();
       assert.equal(ImageViewer.isDragging, false);
@@ -127,7 +130,7 @@ test.describe('ImageViewer 图片预览模块', () => {
       container.releasePointerCapture = (id) => released.push(id);
 
       ImageViewer.init();
-      ImageViewer.open('ptr.png');
+      ImageViewer.open('blob:ptr.png');
       // 仅按下未拖动时不捕获指针，避免单击重定向 target 触发误关窗
       container.dispatch('pointerdown', { button: 0, pointerId: 42, clientX: 10, clientY: 10 });
       assert.deepEqual(captured, []);
@@ -166,7 +169,7 @@ test.describe('ImageViewer 图片预览模块', () => {
     const { ImageViewer, document } = createImageViewerHarness({ PointerEvent: function () {} });
     const container = document.getElementById('image-viewer-container');
     ImageViewer.init();
-    ImageViewer.open('multi-touch.png');
+    ImageViewer.open('blob:multi-touch.png');
 
     container.dispatch('pointerdown', { button: 0, pointerId: 10, clientX: 50, clientY: 50 });
     document.dispatchEvent('pointermove', { pointerId: 10, clientX: 70, clientY: 70 });
@@ -178,5 +181,51 @@ test.describe('ImageViewer 图片预览模块', () => {
     assert.equal(ImageViewer.isDragging, true);
     document.dispatchEvent('pointerup', { pointerId: 10 });
     assert.equal(ImageViewer.isDragging, false);
+  });
+
+  test.it('T18: open() 校验 blob:/data:image/ 白名单与 baseURI 兜底，托管 _suppressClickTimer 且移除死类 body.image-viewer-open', async () => {
+    const { ImageViewer, document } = createImageViewerHarness({
+      PointerEvent: undefined,
+      withDialogMethods: false
+    });
+    const overlay = document.getElementById('image-viewer');
+    overlay.open = false;
+    overlay.showModal = () => { overlay.open = true; };
+    overlay.close = () => { overlay.open = false; };
+    overlay.classList.add('is-hidden');
+
+    ImageViewer.init();
+    const container = document.getElementById('image-viewer-container');
+    const img = document.getElementById('image-viewer-img');
+
+    // 1. 协议白名单：拒绝 http/https/javascript/data:text/html/无合法协议相对路径
+    for (const badSrc of ['https://evil.example/a.png', 'http://evil.example/a.png', 'javascript:alert(1)', 'data:text/html,<script>1</script>', 'relative.png']) {
+      ImageViewer.open(badSrc, 'https://evil.example/book/ch1.xhtml');
+      assert.equal(overlay.classList.contains('is-hidden'), true, `应拒绝非白名单 URL: ${badSrc}`);
+      assert.equal(img.src || '', '', `被拒 URL 不得写入 img.src: ${badSrc}`);
+    }
+
+    // 2. 放行 data:image/ 与 blob:，且不再向 document.body 写入死类 image-viewer-open
+    ImageViewer.open('data:image/png;base64,AA==');
+    assert.equal(overlay.classList.contains('is-hidden'), false);
+    assert.equal(img.src, 'data:image/png;base64,AA==');
+    assert.equal(document.body.classList.contains('image-viewer-open'), false, '不应写入死类 body.image-viewer-open');
+
+    // 3. 拖拽释放后 _suppressClickTimer 受托管，close()/unmount() 立即 clearTimeout 清理
+    container.dispatch('mousedown', { button: 0, clientX: 10, clientY: 10 });
+    document.dispatchEvent('mousemove', { clientX: 30, clientY: 30 });
+    document.dispatchEvent('mouseup', {});
+    assert.notEqual(ImageViewer._suppressClickTimer, null, '拖拽结束应调度受托管的 _suppressClickTimer');
+    ImageViewer.close();
+    assert.equal(ImageViewer._suppressClickTimer, null, 'close() 必须清理未触发的 _suppressClickTimer');
+
+    // 4. unmount 同样清理 _suppressClickTimer
+    ImageViewer.open('blob:https://ext.local/img-4');
+    container.dispatch('mousedown', { button: 0, clientX: 10, clientY: 10 });
+    document.dispatchEvent('mousemove', { clientX: 30, clientY: 30 });
+    document.dispatchEvent('mouseup', {});
+    assert.notEqual(ImageViewer._suppressClickTimer, null);
+    ImageViewer.unmount();
+    assert.equal(ImageViewer._suppressClickTimer, null, 'unmount() 必须清理未触发的 _suppressClickTimer');
   });
 });

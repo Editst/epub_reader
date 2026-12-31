@@ -164,7 +164,11 @@
         }
       });
       searchInput.addEventListener('input', () => {
-        if (!searchInput.value.trim()) clearSearchHighlight();
+        if (!searchInput.value.trim()) {
+          _activeMatches = [];
+          _activeMatchSearchId = 0;
+          closeNavBar();
+        }
       });
     }
     // 'f' 快捷键已统一收口至 ReaderUi.handleKeyNav
@@ -225,13 +229,12 @@
       isSearching = false;
       currentSearchId++;
     }
-    _hideNavBar();
     if (searchBtn) searchBtn.disabled = false;
-    clearSearchHighlight();
   }
 
   function reset() {
     closePanel();
+    closeNavBar();
     currentSearchId++;
     _activeMatches = [];
     _activeMatchSearchId = 0;
@@ -272,7 +275,7 @@
         };
       const searchRe = buildSearchRe(query, 'giu');
       if (!searchRe) return;
-      let results = [];
+      let totalMatches = 0;
       let lastYield = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
       // 4 路并发流水线预解压章节纯文本，同时严格按章序流式扫描与渲染结果
@@ -294,7 +297,7 @@
 
       for (let c = 0; c < totalChapters; c++) {
         if (searchId !== currentSearchId || !isSearching || activeBook !== book) break;
-        if (results.length >= _SEARCH_MAX_RESULTS) break;
+        if (totalMatches >= _SEARCH_MAX_RESULTS) break;
         fillPipeline();
 
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -313,7 +316,7 @@
         if (!fetched.ok) throw fetched.error;
         const chText = String(fetched.text || '');
         if (searchId !== currentSearchId || !isSearching || activeBook !== book) break;
-        if (results.length < _SEARCH_MAX_RESULTS) fillPipeline();
+        if (totalMatches < _SEARCH_MAX_RESULTS) fillPipeline();
 
         const hits = [];
         let chapterLabel = null;
@@ -344,21 +347,21 @@
             trailingEllipsis: ex.trailingEllipsis
           });
           if (match[0].length === 0) searchRe.lastIndex++;
-          if (results.length + hits.length >= _SEARCH_MAX_RESULTS) break;
+          if (totalMatches + hits.length >= _SEARCH_MAX_RESULTS) break;
         }
         if (hits.length > 0) {
-          results.push(...hits);
+          totalMatches += hits.length;
           renderPartialResults(hits, query, searchId, activeBook);
         }
       }
 
       if (searchId === currentSearchId && statusEl) {
-        if (results.length === 0) {
+        if (totalMatches === 0) {
           statusEl.textContent = '暂无结果';
-        } else if (results.length >= _SEARCH_MAX_RESULTS) {
+        } else if (totalMatches >= _SEARCH_MAX_RESULTS) {
           statusEl.textContent = `找到极多结果，仅显示前 ${_SEARCH_MAX_RESULTS} 条以保护性能`;
         } else {
-          statusEl.textContent = `搜索完成，共找到 ${results.length} 个结果`;
+          statusEl.textContent = `搜索完成，共找到 ${totalMatches} 个结果`;
         }
       }
     } catch (err) {
