@@ -293,7 +293,6 @@ function createMockStorage(overrides = {}) {
     clearPendingFlushSync() {},
     hasPendingFlushes() { return false; },
     async replayPendingFlushes() {},
-    notifyTimerReleased() {},
     async exportBackupJson() { return '{}'; },
     async importBackupJson() { return {}; },
     subscribeSync(fn, opts = null) {
@@ -395,11 +394,10 @@ function createReaderUiHarness(overrides = {}) {
 }
 
 function createSearchHarness(overrides = {}) {
-  const { document, elements, ensureElement } = createMockDocument([
-    'search-panel', 'search-input', 'btn-do-search',
-    'search-results-list', 'search-status', 'btn-search', 'btn-search-close', 'sidebar-overlay',
-    'search-nav-bar', 'search-nav-count', 'btn-search-nav-prev', 'btn-search-nav-next', 'btn-search-nav-close'
-  ]);
+  const { document, elements, ensureElement } = createMockDocument(
+    extractHtmlIds('src/reader/reader.html'),
+    { strictGetElementById: true }
+  );
   ensureElement('search-nav-bar').classList.add('is-hidden');
   const panelController = overrides.panelController || createPanelControllerMock();
   const win = overrides.window || createWindowMock(overrides.clock || null);
@@ -419,9 +417,10 @@ function createSearchHarness(overrides = {}) {
 }
 
 function createBookmarksHarness(overrides = {}) {
-  const { document, elements, ensureElement } = createMockDocument([
-    'bookmarks-panel', 'bookmarks-list', 'btn-bookmarks', 'btn-bookmarks-close'
-  ]);
+  const { document, elements, ensureElement } = createMockDocument(
+    extractHtmlIds('src/reader/reader.html'),
+    { strictGetElementById: true }
+  );
   const panelController = overrides.panelController || createPanelControllerMock();
   const win = overrides.window || createWindowMock(overrides.clock || null);
   const alerts = [];
@@ -470,9 +469,10 @@ function createBookmarksHarness(overrides = {}) {
 }
 
 function createTocHarness(overrides = {}) {
-  const { document, elements, ensureElement } = createMockDocument([
-    'toc-container', 'sidebar', 'sidebar-overlay', 'btn-toc', 'btn-toc-close'
-  ]);
+  const { document, elements, ensureElement } = createMockDocument(
+    extractHtmlIds('src/reader/reader.html'),
+    { strictGetElementById: true }
+  );
   const panelController = overrides.panelController || createPanelControllerMock();
   const win = overrides.window || createWindowMock(overrides.clock || null);
   const TOC = loadIsolatedWindowExport('src/reader/toc.js', 'TOC', {
@@ -484,10 +484,10 @@ function createTocHarness(overrides = {}) {
 }
 
 function createImageViewerHarness(overrides = {}) {
-  const { document, elements, ensureElement } = createMockDocument([
-    'image-viewer', 'image-viewer-img', 'image-viewer-container',
-    'image-viewer-close', 'img-zoom-in', 'img-zoom-out', 'img-zoom-reset'
-  ]);
+  const { document, elements, ensureElement } = createMockDocument(
+    extractHtmlIds('src/reader/reader.html'),
+    { strictGetElementById: true }
+  );
   const win = overrides.window || createWindowMock(overrides.clock || null);
   const viewer = ensureElement('image-viewer');
   if (overrides.withDialogMethods !== false) {
@@ -513,11 +513,10 @@ function createImageViewerHarness(overrides = {}) {
 }
 
 function createHighlightsHarness(overrides = {}) {
-  const { document, elements, ensureElement } = createMockDocument([
-    'selection-toolbar', 'btn-add-note', 'btn-clear-hl',
-    'note-popup', 'note-textarea', 'btn-cancel-note', 'btn-save-note',
-    'btn-show-toolbar'
-  ]);
+  const { document, elements, ensureElement } = createMockDocument(
+    extractHtmlIds('src/reader/reader.html'),
+    { strictGetElementById: true }
+  );
   const toolbar = ensureElement('selection-toolbar');
   toolbar.getBoundingClientRect = () => ({ width: 220, height: 40 });
   const notePopup = ensureElement('note-popup');

@@ -32,7 +32,11 @@
     const _hooks = featureHooks || {};
     let _runtime = null;
     let _isRuntimeBound = false;
-    let _openLocalFileQueue = Promise.resolve();
+    const _openLocalFileQueue = Utils.createSerialQueue({
+      onError: (e) => {
+        console.warn('[ReaderUi] previous local import failed:', e);
+      }
+    });
     let _resizeTimer = null;
     let _typographyDebounceTimer = null;
     let _syncUnsubscribe = null;
@@ -417,25 +421,45 @@
       });
     }
 
-    let _resizeGateResolve = null;
-    function _resolveResizeGate() {
-      const resolve = _resizeGateResolve;
-      _resizeGateResolve = null;
-      state.resizePromise = null;
-      if (typeof resolve === 'function') resolve();
-    }
-
     function cancelReflow() {
       state.isResizing = false;
+      _preResizeAnchor = null;
       if (_resizeTimer !== null) {
         _clearTimer(_resizeTimer);
         _resizeTimer = null;
       }
-      _resolveResizeGate();
       if (_typographyDebounceTimer !== null) {
         _clearTimer(_typographyDebounceTimer);
         _typographyDebounceTimer = null;
       }
+    }
+
+    function flushReflowBeforeNav() {
+      let flushed = false;
+      if (_typographyDebounceTimer !== null) {
+        _clearTimer(_typographyDebounceTimer);
+        _typographyDebounceTimer = null;
+        _applyTypographyToRenderer();
+        flushed = true;
+      }
+      const hadPendingResize = _resizeTimer !== null || state.isResizing;
+      if (_resizeTimer !== null) {
+        _clearTimer(_resizeTimer);
+        _resizeTimer = null;
+      }
+      _preResizeAnchor = null;
+      if (hadPendingResize) {
+        state.isResizing = false;
+        try {
+          if (state.renderer && state.isBookLoaded && typeof state.renderer.resize === 'function') {
+            state.renderer.resize({ restoreAnchor: false });
+          }
+        } catch (e) {
+          console.warn('[Ui] flushReflowBeforeNav resize failed:', e);
+        }
+        flushed = true;
+      }
+      return flushed;
     }
 
     // ── Panels ────────────────────────────────────────────────────────────────
@@ -505,6 +529,18 @@
       return Boolean(document.querySelector?.('dialog[open]'));
     }
 
+    function _hasFloatingPanelOpen() {
+      return Boolean(
+        document.getElementById('selection-toolbar')?.classList.contains('show') ||
+        document.getElementById('note-popup')?.classList.contains('show')
+      );
+    }
+
+    function _hasSearchNavBarOpen() {
+      const navBar = document.getElementById('search-nav-bar');
+      return Boolean(navBar && !navBar.classList.contains('is-hidden'));
+    }
+
     // _runtime 在 bindRuntime 后注入
     function _handleKeyNav(e, runtime) {
       if (_hasOpenDialog()) return;
@@ -515,7 +551,7 @@
         return;
       }
       if (e.altKey) {
-        if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !e.repeat && runtime) {
+        if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !e.repeat && !hasAnyPanelOpen() && runtime) {
           const altKey = String(e.key || '').toLowerCase();
           if (altKey === 'arrowleft') {
             e.preventDefault();
@@ -534,9 +570,17 @@
       const isRtlTurn = _isRtlBook();
       switch (keyLower) {
         case 'escape':
-          e.preventDefault(); closeAllPanels(); break;
+          e.preventDefault();
+          if (hasAnyPanelOpen() || _hasFloatingPanelOpen()) {
+            closeAllPanels();
+          } else if (_hasSearchNavBarOpen()) {
+            _hooks.closeSearch?.({ navOnly: true });
+          } else {
+            closeAllPanels();
+          }
+          break;
         case 'arrowleft': case 'pageup':
-          if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+          if (e.shiftKey || e.ctrlKey || e.metaKey || hasAnyPanelOpen()) return;
           e.preventDefault(); e.stopImmediatePropagation();
           if (e.repeat) {
             const now = Date.now();
@@ -548,8 +592,8 @@
             else runtime.prev();
           }
           break;
-        case 'arrowright': case 'pagedown': case ' ':
-          if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+        case 'arrowright': case 'pagedown':
+          if (e.shiftKey || e.ctrlKey || e.metaKey || hasAnyPanelOpen()) return;
           e.preventDefault(); e.stopImmediatePropagation();
           if (e.repeat) {
             const now = Date.now();
@@ -561,15 +605,28 @@
             else runtime.next();
           }
           break;
+        case ' ':
+          if (e.ctrlKey || e.metaKey || hasAnyPanelOpen()) return;
+          e.preventDefault(); e.stopImmediatePropagation();
+          if (e.repeat) {
+            const now = Date.now();
+            if (now - _lastRepeatNavAt < 120) return;
+            _lastRepeatNavAt = now;
+          }
+          if (runtime) {
+            if (e.shiftKey) runtime.prev();
+            else runtime.next();
+          }
+          break;
         case 'arrowdown': case 'arrowup':
-          if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+          if (e.shiftKey || e.ctrlKey || e.metaKey || hasAnyPanelOpen()) return;
           if (state.prefs.layout === 'scrolled' && runtime && typeof runtime.scrollByStep === 'function') {
             e.preventDefault(); e.stopImmediatePropagation();
             runtime.scrollByStep(keyLower === 'arrowdown' ? 96 : -96);
           }
           break;
         case 'home': case 'end':
-          if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+          if (e.shiftKey || e.ctrlKey || e.metaKey || hasAnyPanelOpen()) return;
           if (state.prefs.layout === 'scrolled' && runtime && typeof runtime.scrollToEdge === 'function') {
             e.preventDefault(); e.stopImmediatePropagation();
             runtime.scrollToEdge(keyLower === 'home' ? 'start' : 'end');
@@ -766,6 +823,10 @@
         clearScrubbing();
         dom.progressSlider.blur?.();
       });
+      _listen(dom.progressSlider, 'pointercancel', () => {
+        clearScrubbing();
+        dom.progressSlider.blur?.();
+      });
       _listen(dom.progressSlider, 'keyup', clearScrubbing);
       _listen(dom.progressSlider, 'blur', clearScrubbing);
       _listen(dom.progressSlider, 'change', (e) => {
@@ -925,7 +986,7 @@
       _listen(document, 'click', (e) => {
         if (!hasAnyPanelOpen()) return;
         const isInsidePanel = e.target?.closest?.(
-          '#settings-panel, #bookmarks-panel, #sidebar, #search-panel, .toolbar-btn, .annotation-popup, #note-popup, #selection-toolbar'
+          '#settings-panel, #bookmarks-panel, #sidebar, #search-panel, #search-nav-bar, .toolbar-btn, .annotation-popup, #note-popup, #selection-toolbar'
         );
         if (!isInsidePanel) closeAllPanels();
       });
@@ -949,11 +1010,6 @@
           _preResizeAnchor = state.currentStableAnchor || null;
         }
         state.isResizing = true;
-        if (!state.resizePromise) {
-          state.resizePromise = new Promise((resolve) => {
-            _resizeGateResolve = resolve;
-          });
-        }
         if (_resizeTimer !== null) _clearTimer(_resizeTimer);
         const resizeTimer = _setTimer(() => {
           if (_resizeTimer === resizeTimer) _resizeTimer = null;
@@ -966,8 +1022,6 @@
             }
           } catch (e) {
             console.warn('[Ui] bindResize failed:', e);
-          } finally {
-            _resolveResizeGate();
           }
         }, RESIZE_DEBOUNCE_MS);
         _resizeTimer = resizeTimer;
@@ -1040,11 +1094,7 @@
     }
 
     function openLocalFiles(files, runtime) {
-      const task = _openLocalFileQueue.then(() => _openLocalFiles(files, runtime));
-      _openLocalFileQueue = task.catch((e) => {
-        console.warn('[ReaderUi] previous local import failed:', e);
-      });
-      return task;
+      return _openLocalFileQueue.enqueue(() => _openLocalFiles(files, runtime));
     }
 
     /**
@@ -1117,6 +1167,7 @@
       mount,
       unmount,
       cancelReflow,
+      flushReflowBeforeNav,
       bindRuntime,
       openLocalFiles,
       setReaderVisible,
@@ -1138,9 +1189,6 @@
       ensureFocus,
       handleKeyNav: (e) => _handleKeyNav(e, _runtime),
       handleWheelNav: (e) => _handleWheelNav(e),
-      reconcileOnPageShow: () => {
-        _runtime?.reconcileOnVisible?.();
-      },
       hasAnyPanelOpen,
       closeAllPanels,
       openExclusivePanel,

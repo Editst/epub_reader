@@ -4,13 +4,14 @@ require('../../helpers/test_bootstrap');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
 const vm = require('node:vm');
 
 const { createMockDocument, createFakeClock, flushAsync, withMutedConsole } = require('../../helpers/browser_env');
-const { createWindowMock, createMockRenderer, READER_UI_IDS } = require('../../helpers/reader_mocks');
+const { createWindowMock, createMockRenderer, extractHtmlIds } = require('../../helpers/reader_mocks');
 
 function runReaderEntry(options = {}) {
-  const { document } = createMockDocument(READER_UI_IDS);
+  const { document } = createMockDocument(extractHtmlIds('src/reader/reader.html'), { strictGetElementById: true });
   const win = createWindowMock();
   win.document = document;
   win.location = { search: options.search || '', href: 'reader.html' };
@@ -63,6 +64,7 @@ function runReaderEntry(options = {}) {
     Highlights: makeMod('Highlights', options.Highlights),
     EpubStorage: {
       async getPreferences() {
+        logs.push('storage:getPreferences');
         if (options.pendingPrefs) return options.pendingPrefs;
         if (options.failPrefs) throw new Error('prefs load error');
         return options.prefs || { theme: 'sepia', fontSize: 20 };
@@ -110,7 +112,7 @@ function runReaderEntry(options = {}) {
   sandbox.globalThis = win;
 
   vm.createContext(sandbox);
-  vm.runInContext(fs.readFileSync('src/reader/reader.js', 'utf8'), sandbox, { filename: 'src/reader/reader.js' });
+  vm.runInContext(fs.readFileSync('src/reader/reader.js', 'utf8'), sandbox, { filename: path.resolve('src/reader/reader.js') });
 
   return {
     document,
@@ -130,7 +132,7 @@ function runReaderEntry(options = {}) {
 }
 
 test.describe('Reader 入口装配与生命周期集成', () => {
-  test.it('bootstrap 按序初始化模块、加载偏好、装配三层并消费 URL ?bookId=&target=', async () => {
+  test.it('bootstrap 按序初始化模块、装配三层并消费 URL ?bookId=&target=（单事务冷启动跳过独立 getPreferences）', async () => {
     const env = runReaderEntry({
       search: '?bookId=book-42&target=p%3A2%3A100'
     });
@@ -155,19 +157,18 @@ test.describe('Reader 入口装配与生命周期集成', () => {
     ]);
     assert.ok(env.logs.includes('persistence:mount'));
     assert.ok(env.logs.includes('runtime:mount'));
-    assert.ok(env.logs.includes('ui:syncPrefs'), '偏好返回后应同步到已绑定的控件');
-    assert.equal(env.stateMock.prefs.theme, 'sepia');
+    assert.equal(env.logs.includes('storage:getPreferences'), false, '携带 ?bookId= 时由 loadFileByBookId 单事务加载偏好');
     assert.equal(env.loadedBooks.length, 1);
     assert.equal(env.loadedBooks[0].bookId, 'book-42');
     assert.equal(env.loadedBooks[0].opts.targetCfi, 'p:2:100');
     assert.equal(env.errors.length, 0);
   });
 
-  test.it('偏好读取挂起时先完成交互绑定，返回后再消费 URL ?bookId=', async () => {
+  test.it('欢迎页偏好读取挂起时先完成交互绑定，返回后再同步偏好控件', async () => {
     let resolvePrefs;
     const pendingPrefs = new Promise((resolve) => { resolvePrefs = resolve; });
     const env = runReaderEntry({
-      search: '?bookId=book-pending',
+      search: '',
       pendingPrefs
     });
     env.document.dispatchEvent('DOMContentLoaded');
@@ -177,15 +178,14 @@ test.describe('Reader 入口装配与生命周期集成', () => {
     assert.ok(env.logs.includes('ui:mount'));
     assert.ok(env.logs.includes('persistence:mount'));
     assert.ok(env.logs.includes('runtime:mount'));
-    assert.equal(env.loadedBooks.length, 0, '偏好挂起不阻塞装配，但 URL 启动仍需等待偏好');
+    assert.equal(env.logs.includes('ui:syncPrefs'), false, '偏好未返回前不提前同步');
 
     resolvePrefs({ theme: 'dark' });
     await flushAsync();
 
     assert.ok(env.logs.includes('ui:syncPrefs'));
     assert.equal(env.stateMock.prefs.theme, 'dark');
-    assert.equal(env.loadedBooks.length, 1);
-    assert.equal(env.loadedBooks[0].bookId, 'book-pending');
+    assert.equal(env.loadedBooks.length, 0);
     assert.equal(env.errors.length, 0);
   });
 
@@ -289,7 +289,7 @@ test.describe('Reader 入口装配与生命周期集成', () => {
   });
 
   test.it('真实三层联调：ReaderUi + ReaderPersistence + ReaderRuntime 协同重排保速与开书失败零覆写', async () => {
-    const { document } = createMockDocument(READER_UI_IDS);
+    const { document } = createMockDocument(extractHtmlIds('src/reader/reader.html'), { strictGetElementById: true });
     const clock = createFakeClock();
     const win = createWindowMock(clock);
     win.document = document;
@@ -307,7 +307,7 @@ test.describe('Reader 入口装配与生命周期集成', () => {
             epoch: 'ep-real',
             pos: { anchor: 'p:0:100', percentage: 10 },
             time: 120,
-            speed: { sampledSeconds: 60, sampledProgress: 0.05, contentUnitCount: 20000, contentUnitVersion: 1, chapterUnits: [10000, 10000] }
+            speed: { contentUnitCount: 20000, contentUnitVersion: 1, chapterUnits: [10000, 10000], samples: [{ units: 300, seconds: 30 }] }
           }
           : { epoch: 'ep-fail', pos: { anchor: 'p:1:500', percentage: 60 }, time: 300 },
         highlights: [],
@@ -380,7 +380,7 @@ test.describe('Reader 入口装配与生命周期集成', () => {
     sandbox.globalThis = win;
     vm.createContext(sandbox);
     for (const file of ['src/reader/reader-runtime.js', 'src/reader/reader-ui.js', 'src/reader/reader-persistence.js']) {
-      vm.runInContext(fs.readFileSync(file, 'utf8'), sandbox, { filename: file });
+      vm.runInContext(fs.readFileSync(file, 'utf8'), sandbox, { filename: path.resolve(file) });
     }
     sandbox.ReaderRuntime = win.ReaderRuntime;
     sandbox.ReaderUi = win.ReaderUi;
@@ -404,14 +404,14 @@ test.describe('Reader 入口装配与生命周期集成', () => {
     // 1. 正常开书 -> 拖动字号滑块触发同步 reflow -> 验证重排不污染测速样本
     await runtime.openBook(new Uint8Array([1, 2]), 'book-real', 'real.epub');
     assert.equal(state.isBookLoaded, true);
-    const speedBefore = state.cachedSpeed.sampledProgress;
+    const samplesBefore = (state.cachedSpeed.samples || []).length;
     const fsSlider = document.getElementById('font-size-slider');
     fsSlider.value = '24';
     fsSlider.dispatch('input', { target: fsSlider });
     fsSlider.dispatch('change', { target: fsSlider });
     await flushAsync();
     assert.equal(renderer.typographyCalls.length, 1);
-    assert.equal(state.cachedSpeed.sampledProgress, speedBefore, '字号重排（turnType=reflow）不得污染阅读测速基线');
+    assert.equal((state.cachedSpeed.samples || []).length, samplesBefore, '字号重排（turnType=reflow）不得污染阅读测速基线');
 
     // 2. 切书时若 display() 抛错，不得置 isBookLoaded=true 或向新书刷入空进度 p:0:0
     renderer.display = async () => { throw new Error('corrupt chapter dom'); };
@@ -425,5 +425,25 @@ test.describe('Reader 入口装配与生命周期集成', () => {
     runtime.unmount();
     persistence.unmount();
     ui.unmount();
+  });
+
+  test.it('T12: bootstrap with ?bookId= skips redundant getPreferences and delegates directly to loadFileByBookId, while welcome screen still loads prefs', async () => {
+    const withBook = runReaderEntry({
+      search: '?bookId=book-cold-1&target=p%3A1%3A20'
+    });
+    withBook.document.dispatchEvent('DOMContentLoaded');
+    await flushAsync();
+
+    assert.equal(withBook.logs.includes('storage:getPreferences'), false, '携带 ?bookId= 冷启动不得重复调用独立 getPreferences');
+    assert.equal(withBook.loadedBooks.length, 1);
+    assert.equal(withBook.loadedBooks[0].bookId, 'book-cold-1');
+    assert.equal(withBook.loadedBooks[0].opts.targetCfi, 'p:1:20');
+
+    const welcome = runReaderEntry({ search: '' });
+    welcome.document.dispatchEvent('DOMContentLoaded');
+    await flushAsync();
+    assert.equal(welcome.logs.includes('storage:getPreferences'), true, '无 ?bookId= 欢迎页仍应加载偏好');
+    assert.equal(welcome.logs.includes('ui:syncPrefs'), true);
+    assert.equal(welcome.stateMock.prefs.theme, 'sepia');
   });
 });

@@ -1,15 +1,13 @@
 /**
- * reader-persistence.js — 位置/时间/速度写入策略
+ * reader-persistence.js — 位置/时间/速度持久化策略
  *
  * 职责：
- *   - schedulePositionSave：500ms 尾沿防抖写入位置
- *   - flushPositionSave：取消防抖定时器并立即写入
- *   - flushReadingTime：原子提交尚未落盘的阅读秒数
- *   - flushSpeedSession：结束 session，累加 cachedSpeed 写入 storage
- *   - onRelocated：relocated 事件主处理器（更新进度 / 章节 / 速度追踪）
- *   - startReadingTimer：1s 计时器，每 30s 增量写入时长，每 60s 刷新 ETA
- *   - updateReadingStats：更新底部时长 + 历史平均字速 + ETA 展示
- *   - visibilitychange / beforeunload 监听：离开时原子 flush 全部，可见时重置 session 起点
+ *   - schedulePositionSave：500ms 尾沿防抖写入位置（携带 observedAt 与 bookEpoch）
+ *   - flushSessionBundle：单事务原子提交位置、活跃时长与测速样本（含 pagehide 同步 WAL 兜底）
+ *   - onRelocated：relocated 事件主处理器（更新进度 / 章节 / 局部 Δunits/Δt 速度追踪）
+ *   - startReadingTimer：事件驱动 _activeSince 差值结算 + 10s 低频检查（30s 定期刷盘、180s 空闲截断）
+ *   - updateReadingStats：更新底部时长 + 滑窗阅读速度 + ETA 展示
+ *   - visibilitychange / focus / blur / pagehide 监听：隐藏/关页原子刷盘，可见时校对远端位置
  *
  * 本层不持有 DOM 引用，所有视图操作通过 ui.* 调用。
  */
@@ -32,6 +30,8 @@
     const _hooks = featureHooks || {};
     let _runtime = null;
     let _bookmarkStateSeq = 0;
+    let _posTimer = null;
+    let _readingTimer = null;
     let _pendingPositionSave = null;
     let _lastTocBookId = '';
     let _lastTocHref = '';
@@ -41,6 +41,7 @@
     let _lastStatsRefreshAt = 0;
     let _lastPersistedAnchor = '';
     let _lastPersistedPercent = null;
+    let _posDirty = false;
     let _flushTokenSeq = 0;
     const _inFlightFlushes = new Set();
 
@@ -61,6 +62,7 @@
       _activeCarryMs = 0;
       _lastPersistedAnchor = '';
       _lastPersistedPercent = null;
+      _posDirty = false;
     }
 
     // ── Position ─────────────────────────────────────────────────────────────
@@ -70,9 +72,10 @@
       try {
         writePromise = Promise.resolve(EpubStorage.savePosition(bookId, anchor, percent, observedAt, expectedEpoch || undefined))
           .then((res) => {
-            if (bookId === state.currentBookId) {
+            if (!_unmounted && bookId === state.currentBookId) {
               _lastPersistedAnchor = anchor || '';
               _lastPersistedPercent = percent;
+              if (state.currentStableAnchor === (anchor || '')) _posDirty = false;
             }
             return res;
           })
@@ -112,34 +115,20 @@
     }
 
     function schedulePositionSave(bookId, anchor, percent, observedAt, expectedEpoch = state.bookEpoch || undefined) {
-      clearTimeout(state.posTimer);
+      clearTimeout(_posTimer);
       _pendingPositionSave = { bookId, anchor, percent, observedAt, expectedEpoch };
-      state.posTimer = setTimeout(() => {
-        state.posTimer = null;
+      _posTimer = setTimeout(() => {
+        _posTimer = null;
         const pending = _pendingPositionSave;
         _pendingPositionSave = null;
-        if (!pending) return;
+        if (!pending || !pending.anchor) return;
         if (state.currentBookId && pending.bookId !== state.currentBookId) return;
         if ((pending.expectedEpoch || undefined) !== (state.bookEpoch || undefined)) return;
-        let anchorToSave = pending.anchor;
-        let percentToSave = pending.percent;
-        let observedToSave = pending.observedAt;
-        if (!anchorToSave) {
-          if (state.isRestoringPosition || state.isResizing) {
-            schedulePositionSave(pending.bookId, pending.anchor, pending.percent, pending.observedAt);
-            return;
-          }
-          _refreshStablePositionFromRenderer();
-          anchorToSave = state.currentStableAnchor;
-          percentToSave = state.lastPercent;
-          observedToSave = state.currentStableObservedAt || observedToSave;
-        }
-        if (!anchorToSave) return;
         _savePositionSafely(
           pending.bookId,
-          anchorToSave,
-          percentToSave,
-          observedToSave,
+          pending.anchor,
+          pending.percent,
+          pending.observedAt,
           pending.expectedEpoch
         );
       }, POSITION_SAVE_DEBOUNCE_MS);
@@ -153,16 +142,19 @@
       const percent = Number.isFinite(loc.percentage) ? Math.round(loc.percentage * 10) / 10 : state.lastPercent;
       const changed = _isPositionChanged(loc.anchor, state.currentStableAnchor);
       state.currentStableAnchor = loc.anchor;
-      if (changed || !Number.isFinite(state.currentStableObservedAt) || state.currentStableObservedAt <= 0) {
+      if (changed) {
+        state.currentStableObservedAt = Date.now();
+        _posDirty = true;
+      } else if (!Number.isFinite(state.currentStableObservedAt) || state.currentStableObservedAt < 0) {
         state.currentStableObservedAt = Date.now();
       }
       if (percent !== null && percent !== undefined) state.lastPercent = percent;
     }
 
     function _extractFlushPositionPayload(onlyIfChanged = false) {
-      const hasPendingPositionSave = !!state.posTimer;
-      clearTimeout(state.posTimer);
-      state.posTimer = null;
+      const hasPendingPositionSave = !!_posTimer;
+      clearTimeout(_posTimer);
+      _posTimer = null;
       _pendingPositionSave = null;
       if (!hasPendingPositionSave || !state.currentStableAnchor) {
         _refreshStablePositionFromRenderer();
@@ -171,11 +163,13 @@
       if (
         onlyIfChanged &&
         !hasPendingPositionSave &&
+        !_posDirty &&
         !_isPositionChanged(state.currentStableAnchor, _lastPersistedAnchor) &&
         !_isPercentChanged(state.lastPercent, _lastPersistedPercent)
       ) {
         return null;
       }
+      _posDirty = false;
       return {
         anchor: state.currentStableAnchor,
         percentage: state.lastPercent,
@@ -210,13 +204,11 @@
     function _recordWindowSample(units, seconds) {
       const roundedUnits = Math.round(units);
       const roundedSeconds = Math.round(seconds * 10) / 10;
-      const sample = { units: roundedUnits, seconds: roundedSeconds };
+      const sample = { units: roundedUnits, seconds: roundedSeconds, ts: Date.now() };
       _pendingSpeedSamples.push(sample);
       const existing = Array.isArray(state.cachedSpeed?.samples) ? state.cachedSpeed.samples : [];
       const merged = Utils.sanitizeSpeedSamples(existing.concat(sample));
       state.cachedSpeed = {
-        sampledSeconds: 0,
-        sampledProgress: 0,
         ...(state.cachedSpeed || {}),
         samples: merged
       };
@@ -430,25 +422,41 @@
       }
 
       if (!state.isRestoringPosition) {
-        const anchorChanged = _isPositionChanged(anchor, state.currentStableAnchor);
-        const percentChanged = _isPercentChanged(percent, state.lastPercent);
-
-        if (anchorChanged || percentChanged) {
+        if (location.turnType === 'reflow') {
           state.currentStableAnchor = anchor;
-          state.currentStableObservedAt = now;
           if (percent !== null) state.lastPercent = percent;
-          schedulePositionSave(
-            state.currentBookId,
-            state.currentStableAnchor,
-            state.lastPercent,
-            state.currentStableObservedAt,
-            state.bookEpoch || undefined
-          );
-        } else if (percent !== null) {
-          state.lastPercent = percent;
+          if (!_posTimer) {
+            _lastPersistedAnchor = anchor;
+            if (percent !== null) _lastPersistedPercent = percent;
+          }
+          _posDirty = false;
+        } else {
+          const anchorChanged = _isPositionChanged(anchor, state.currentStableAnchor);
+          const percentChanged = _isPercentChanged(percent, state.lastPercent);
+
+          if (anchorChanged || percentChanged) {
+            state.currentStableAnchor = anchor;
+            state.currentStableObservedAt = now;
+            _posDirty = true;
+            if (percent !== null) state.lastPercent = percent;
+            schedulePositionSave(
+              state.currentBookId,
+              state.currentStableAnchor,
+              state.lastPercent,
+              state.currentStableObservedAt,
+              state.bookEpoch || undefined
+            );
+          } else if (percent !== null) {
+            state.lastPercent = percent;
+          }
         }
-      } else if (percent !== null) {
-        state.lastPercent = percent;
+      } else {
+        if (percent !== null) state.lastPercent = percent;
+        if (location.turnType === 'init' && anchor === state.currentStableAnchor) {
+          _lastPersistedAnchor = anchor;
+          if (percent !== null) _lastPersistedPercent = percent;
+          _posDirty = false;
+        }
       }
 
       _updateBookmarkButtonState(location);
@@ -457,7 +465,7 @@
     async function _updateBookmarkButtonState(locOverride = null) {
       if (!state.renderer || !state.isBookLoaded) return;
       const loc = locOverride || state.renderer.getCurrentLocation?.();
-      if (!loc || (!loc.anchor && !loc.anchorDeferred)) return;
+      if (!loc || !loc.anchor) return;
       const bookmarkSeq = ++_bookmarkStateSeq;
       const bookId = state.currentBookId;
       const expectedEpoch = state.bookEpoch || undefined;
@@ -506,7 +514,7 @@
         });
 
         if (eta.minutes === null || eta.isEstimating) {
-          remainingStr = '估算中';
+          remainingStr = speedEstimate.source === 'unavailable' ? '--' : '估算中';
         } else {
           remainingStr = Utils.formatDuration(Math.max(0, eta.minutes), true);
         }
@@ -517,15 +525,12 @@
       );
     }
 
-    // ── Reading Timer (M6 single-leader lock + background idle pause) ─────────
+    // ── Reading Timer (focus + visibility gated, background idle pause) ──────
 
-    let _timerLockRelease = null;
-    let _timerLockDonePromise = null;
-    let _timerLockBookId = null;
-    let _timerLockSeq = 0;
     let _timerSyncUnsub = null;
     let _blurCheckTimer = null;
     let _isMounted = false;
+    let _unmounted = false;
     let _lastActivityAt = Date.now();
 
     function _hasDocumentFocus() {
@@ -546,7 +551,8 @@
         return 0;
       }
       const idleCapAt = _lastActivityAt + USER_IDLE_PAUSE_MS;
-      const effectiveEnd = Math.min(now, idleCapAt);
+      const hitIdleCap = now > idleCapAt;
+      const effectiveEnd = hitIdleCap ? idleCapAt : now;
       let addedSeconds = 0;
       if (effectiveEnd > _activeSince) {
         _activeCarryMs += (effectiveEnd - _activeSince);
@@ -555,56 +561,55 @@
           _activeCarryMs -= addedSeconds * 1000;
           state.activeReadingSeconds = (Number.isFinite(state.activeReadingSeconds) ? state.activeReadingSeconds : 0) + addedSeconds;
           state.pendingReadingSeconds = _getPendingReadingSeconds() + addedSeconds;
-          if (state.sessionStart) {
+          if (state.sessionStart && !hitIdleCap) {
             state.sessionStart.activeSeconds = (Number(state.sessionStart.activeSeconds) || 0) + addedSeconds;
           }
         }
+      }
+      if (hitIdleCap) {
+        state.sessionStart = null;
       }
       _activeSince = (document.hidden || !_hasDocumentFocus()) ? null : now;
       return addedSeconds;
     }
 
-    function _releaseTimerLock(notifyPeers = true) {
-      _timerLockSeq++;
-      const prevBookId = _timerLockBookId;
-      _timerLockBookId = null;
-      if (_timerLockRelease) {
-        const rel = _timerLockRelease;
-        _timerLockRelease = null;
-        const done = _timerLockDonePromise;
-        try { rel(); } catch (_) { /* ignore */ }
-        if (notifyPeers && prevBookId) {
-          const broadcast = () => EpubStorage.notifyTimerReleased(prevBookId);
-          if (done) done.then(broadcast);
-          else broadcast();
-        }
-      }
-    }
-
-    function _stopReadingTimer(notifyPeers = true) {
+    function _stopReadingTimer() {
       _cancelBlurCheck();
       _settleElapsedActiveTime();
       _activeSince = null;
-      if (state.readingTimer) {
-        clearInterval(state.readingTimer);
-        state.readingTimer = null;
+      if (_readingTimer) {
+        clearInterval(_readingTimer);
+        _readingTimer = null;
       }
-      _releaseTimerLock(notifyPeers);
+    }
+
+    function clearTimers() {
+      if (_posTimer) {
+        clearTimeout(_posTimer);
+        _posTimer = null;
+      }
+      _pendingPositionSave = null;
+      _cancelBlurCheck();
+      _activeSince = null;
+      if (_readingTimer) {
+        clearInterval(_readingTimer);
+        _readingTimer = null;
+      }
     }
 
     function _startTimerInterval() {
-      if (state.readingTimer) clearInterval(state.readingTimer);
+      if (_readingTimer) clearInterval(_readingTimer);
       _activeSince = Date.now();
       _lastStatsRefreshAt = _activeSince;
       // 10s 低频检查（替代 1Hz 常驻轮询，CPU 唤醒降 10x）；失焦/隐藏仅结算至最后一次真实交互时刻，既不把未知后台挂机算入时长，也不丢失失焦前活跃秒
-      state.readingTimer = setInterval(() => {
+      _readingTimer = setInterval(() => {
         if (document.hidden || !_hasDocumentFocus() || !state.currentBookId || !state.isBookLoaded) {
           if (_activeSince !== null && state.currentBookId && state.isBookLoaded) {
             const safeEnd = Math.max(_activeSince, _lastActivityAt);
             _settleElapsedActiveTime(safeEnd);
           }
           _activeSince = null;
-          _stopReadingTimer(true);
+          _stopReadingTimer();
           return;
         }
         const now = Date.now();
@@ -629,64 +634,18 @@
     function startReadingTimer() {
       _cancelBlurCheck();
       if (document.hidden || !_hasDocumentFocus()) {
-        _stopReadingTimer(false);
+        _stopReadingTimer();
         return;
       }
       _lastActivityAt = Date.now();
-
-      const bookId = state.currentBookId;
-      const hasLocksApi = Boolean(
-        bookId &&
-        typeof navigator !== 'undefined' &&
-        navigator.locks &&
-        typeof navigator.locks.request === 'function'
-      );
-
-      // 幂等复用：已持有当前书的计时锁时直接确保 interval 存活，避免释放再抢锁的微任务竞态
-      if (hasLocksApi && _timerLockBookId === bookId && _timerLockRelease) {
-        if (!state.readingTimer) _startTimerInterval();
-        return;
-      }
-      if (!hasLocksApi && state.readingTimer) {
-        return;
-      }
-
-      const switchingBook = Boolean(_timerLockBookId && _timerLockBookId !== bookId);
-      _stopReadingTimer(switchingBook);
-
-      if (hasLocksApi) {
-        const prevRelease = _timerLockDonePromise;
-        const seq = ++_timerLockSeq;
-        const acquire = () => {
-          if (seq !== _timerLockSeq || document.hidden || state.currentBookId !== bookId) return;
-          const req = navigator.locks.request(`epub-timer-${bookId}`, { ifAvailable: true }, (lock) => {
-            if (!lock || seq !== _timerLockSeq || document.hidden || state.currentBookId !== bookId) {
-              return;
-            }
-            _timerLockBookId = bookId;
-            _startTimerInterval();
-            return new Promise((resolve) => {
-              _timerLockRelease = resolve;
-            });
-          }).catch(() => {
-            if (seq === _timerLockSeq && !document.hidden && state.currentBookId === bookId) {
-              _startTimerInterval();
-            }
-          });
-          _timerLockDonePromise = req;
-        };
-        if (prevRelease) {
-          prevRelease.then(acquire);
-        } else {
-          acquire();
-        }
+      if (_readingTimer) {
         return;
       }
       _startTimerInterval();
     }
 
     function _ensureReadingTimer() {
-      if (_isMounted && !document.hidden && state.currentBookId && state.isBookLoaded && !state.readingTimer) {
+      if (_isMounted && !document.hidden && _hasDocumentFocus() && state.currentBookId && state.isBookLoaded && !_readingTimer) {
         startReadingTimer();
       }
     }
@@ -712,17 +671,24 @@
       const posAnchorAttempted = pos?.anchor || '';
       const posPercentAttempted = pos?.percentage;
 
-      const syncFlushToken = options?.syncFallback
+      const syncFlushToken = (options?.syncFallback || options?.syncFirst)
         ? EpubStorage.savePendingFlushSync(bookId, { pos, readingSeconds, speedSample }, expectedEpoch)
         : null;
 
+      // pagehide 优先纯同步 WAL：写入成功即跳过重复异步 IDB，消除关页双写竞态；
+      // 若 localStorage 满额/受限返回 null，则继续向下走异步 IDB 降级兜底。
+      if (options?.syncFirst && syncFlushToken) {
+        return state.lastPositionSave || Promise.resolve();
+      }
+
       const hasDeltaPayload = readingSeconds > 0 || Boolean(speedSample);
-      const idempotentToken = syncFlushToken || (hasDeltaPayload ? _nextFlushToken() : null);
+      const trackInFlight = !syncFlushToken && (hasDeltaPayload || Boolean(pos));
+      const idempotentToken = syncFlushToken || (trackInFlight ? _nextFlushToken() : null);
       const bundlePayload = idempotentToken
         ? { pos, readingSeconds, speedSample, flushToken: idempotentToken }
         : { pos, readingSeconds, speedSample };
 
-      const inFlightEntry = (!syncFlushToken && hasDeltaPayload)
+      const inFlightEntry = trackInFlight
         ? { bookId, expectedEpoch, pos, readingSeconds, speedSample, flushToken: idempotentToken, rescuedToken: null }
         : null;
       if (inFlightEntry) _inFlightFlushes.add(inFlightEntry);
@@ -744,6 +710,7 @@
           if (syncFlushToken) {
             EpubStorage.clearPendingFlushSync(bookId, syncFlushToken);
           }
+          if (_unmounted) return meta;
           if (bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined) && meta) {
             if (posAnchorAttempted) {
               _lastPersistedAnchor = posAnchorAttempted;
@@ -764,6 +731,8 @@
         })
         .catch((e) => {
           if (inFlightEntry) _inFlightFlushes.delete(inFlightEntry);
+          console.warn('[Persistence] flush session bundle failed:', e);
+          if (_unmounted) return;
           const hasWalBackup = Boolean(syncFlushToken || inFlightEntry?.rescuedToken);
           // 若已成功写入 localStorage syncFallback（含 pagehide 抢救），不再把同一批时长/样本回滚进内存，避免后续刷盘 + 重放造成双倍累计
           if (!hasWalBackup && bookId === state.currentBookId && expectedEpoch === (state.bookEpoch || undefined)) {
@@ -786,11 +755,10 @@
                 };
               }
             }
-            if (pos && pos.anchor && !state.posTimer && state.currentStableAnchor === pos.anchor) {
+            if (pos && pos.anchor && !_posTimer && state.currentStableAnchor === pos.anchor) {
               schedulePositionSave(bookId, pos.anchor, pos.percentage, pos.observedAt);
             }
           }
-          console.warn('[Persistence] flush session bundle failed:', e);
         });
 
       state.lastPositionSave = write;
@@ -817,6 +785,7 @@
         state.currentStableAnchor = remoteAnchor;
         state.currentStableObservedAt = remoteObs;
         _lastPersistedAnchor = remoteAnchor;
+        _posDirty = false;
         if (Number.isFinite(meta.pos.percentage)) {
           state.lastPercent = meta.pos.percentage;
           _lastPersistedPercent = meta.pos.percentage;
@@ -825,6 +794,29 @@
         return remoteAnchor;
       }
       return null;
+    }
+
+    function forceSyncPosition(meta) {
+      if (!meta || !state.currentBookId || !state.isBookLoaded) return null;
+      clearTimeout(_posTimer);
+      _posTimer = null;
+      _pendingPositionSave = null;
+      const remoteAnchor = meta.pos?.anchor || '';
+      const remoteObs = Number(meta.pos?.observedAt ?? meta.pos?.timestamp ?? 0);
+      const safeObs = Number.isFinite(remoteObs) && remoteObs >= 0 ? remoteObs : 0;
+      const anchorChanged = Boolean(remoteAnchor && remoteAnchor !== state.currentStableAnchor);
+      if (remoteAnchor) {
+        state.currentStableAnchor = remoteAnchor;
+        state.currentStableObservedAt = safeObs;
+        _lastPersistedAnchor = remoteAnchor;
+        _posDirty = false;
+      }
+      if (Number.isFinite(meta.pos?.percentage)) {
+        state.lastPercent = meta.pos.percentage;
+        _lastPersistedPercent = meta.pos.percentage;
+        state.lastProgress = Math.min(1, Math.max(0, meta.pos.percentage / 100));
+      }
+      return anchorChanged ? remoteAnchor : null;
     }
 
     function resumeOnVisible() {
@@ -913,17 +905,18 @@
         }
         const hasPendingWork = _getPendingReadingSeconds() > 0 ||
           _pendingSpeedSamples.length > 0 ||
-          Boolean(state.posTimer) ||
+          Boolean(_posTimer) ||
           !rescuedAnchor ||
           rescuedAnchor !== state.currentStableAnchor;
         if (hasPendingWork) {
-          flushSessionBundle(undefined, { syncFallback: true });
+          flushSessionBundle(undefined, { syncFirst: true });
         }
       }
     }
 
     function mount() {
       _isMounted = true;
+      _unmounted = false;
       document.addEventListener('visibilitychange', _onVisibilityChange);
       document.addEventListener('focusin', _onUserActivity);
       document.addEventListener('pointerdown', _onUserActivity);
@@ -962,21 +955,28 @@
           return;
         }
         if (!msg.bookId || msg.bookId !== state.currentBookId) return;
-        if (msg.type === 'timer-released') {
-          if (!document.hidden && _hasDocumentFocus() && !state.readingTimer && state.isBookLoaded) {
-            startReadingTimer();
-          }
-        } else if (msg.type === 'shelf') {
+        if (msg.type === 'shelf') {
           _refreshStatsFromStorage('shelf sync');
         }
       });
     }
 
     function unmount() {
-      _isMounted = false;
       _bookmarkStateSeq++;
-      _resetTocCache();
+      // 1. 先停表结算未落盘活跃秒数，再触发原子刷盘，确保待写秒数与测速样本不丢失
       _stopReadingTimer(true);
+      let pendingFlush = null;
+      if (state.currentBookId && state.isBookLoaded) {
+        pendingFlush = flushSessionBundle();
+      } else {
+        const pos = _extractFlushPositionPayload();
+        if (state.currentBookId && pos) {
+          pendingFlush = _savePositionSafely(state.currentBookId, pos.anchor, pos.percentage, pos.observedAt, state.bookEpoch || undefined);
+        }
+      }
+      // 2. 置卸载标志（阻断在途异步回调复活定时器或污染 UI/内存）、解绑监听并重置缓存
+      _isMounted = false;
+      _unmounted = true;
       if (_timerSyncUnsub) {
         _timerSyncUnsub();
         _timerSyncUnsub = null;
@@ -990,14 +990,8 @@
         window.removeEventListener('blur', _onWindowBlur);
         window.removeEventListener('focus', _onWindowFocus);
       }
-      if (state.currentBookId && state.isBookLoaded) {
-        flushSessionBundle();
-      } else {
-        const pos = _extractFlushPositionPayload();
-        if (state.currentBookId && pos) {
-          _savePositionSafely(state.currentBookId, pos.anchor, pos.percentage, pos.observedAt, state.bookEpoch || undefined);
-        }
-      }
+      _resetTocCache();
+      return pendingFlush;
     }
 
     return {
@@ -1008,11 +1002,15 @@
       schedulePositionSave,
       flushSessionBundle,
       acceptRemotePosition,
+      forceSyncPosition,
       resumeOnVisible,
       updateReadingStats,
       startReadingTimer,
       stopReadingTimer: _stopReadingTimer,
       ensureReadingTimer: _ensureReadingTimer,
+      clearTimers,
+      hasReadingTimer: () => Boolean(_readingTimer),
+      hasPendingPositionTimer: () => Boolean(_posTimer),
       recordUserActivity: _onUserActivity,
       clearAnchorCache: _resetTocCache
     };

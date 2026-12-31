@@ -249,7 +249,9 @@ test.describe('ReaderPersistence', () => {
     state.sessionStart.activeSeconds = 30;
     persistence.onRelocated({ anchor: 'p:0:350', spineIndex: 0, offset: 350, href: 'ch1.xhtml', percentage: 12, turnType: 'sequential' });
     assert.equal(state.cachedSpeed.samples.length, 1);
-    assert.deepEqual(state.cachedSpeed.samples[0], { units: 250, seconds: 30 });
+    assert.equal(state.cachedSpeed.samples[0].units, 250);
+    assert.equal(state.cachedSpeed.samples[0].seconds, 30);
+    assert.ok(Number.isFinite(state.cachedSpeed.samples[0].ts));
 
     // 目录跳转（即便进度差仅 3% <= 5% 或跨章大跳）只重置起点，不产生额外样本
     state.sessionStart.activeSeconds = 20;
@@ -262,7 +264,10 @@ test.describe('ReaderPersistence', () => {
     await persistence.flushSessionBundle(state.currentBookId, { nextStartProgress: 0.5 });
     assert.equal(bundles.length, 1);
     assert.equal(bundles[0].epoch, 'epoch-1');
-    assert.deepEqual(bundles[0].bundle.speedSample.samples, [{ units: 250, seconds: 30 }]);
+    assert.equal(bundles[0].bundle.speedSample.samples.length, 1);
+    assert.equal(bundles[0].bundle.speedSample.samples[0].units, 250);
+    assert.equal(bundles[0].bundle.speedSample.samples[0].seconds, 30);
+    assert.ok(Number.isFinite(bundles[0].bundle.speedSample.samples[0].ts));
   });
 
   test.it('挂机 300s 但 activeSeconds 仍为 0 时不产出速度样本；有活跃秒数时正常产出', async () => {
@@ -293,8 +298,13 @@ test.describe('ReaderPersistence', () => {
     persistence.onRelocated({ anchor: 'p:0:700', spineIndex: 0, offset: 700, href: 'ch1.xhtml', percentage: 14, turnType: 'sequential', deltaUnits: 300 });
     await persistence.flushSessionBundle();
 
-    assert.deepEqual(state.cachedSpeed?.samples, [{ units: 300, seconds: 45 }], '正对照应沉淀 300 字 / 45s 速度样本');
-    assert.deepEqual(bundles.at(-1)?.speedSample, { samples: [{ units: 300, seconds: 45 }] });
+    assert.equal(state.cachedSpeed?.samples?.length, 1, '正对照应沉淀 300 字 / 45s 速度样本');
+    assert.equal(state.cachedSpeed.samples[0].units, 300);
+    assert.equal(state.cachedSpeed.samples[0].seconds, 45);
+    assert.ok(Number.isFinite(state.cachedSpeed.samples[0].ts));
+    assert.equal(bundles.at(-1)?.speedSample?.samples?.length, 1);
+    assert.equal(bundles.at(-1).speedSample.samples[0].units, 300);
+    assert.equal(bundles.at(-1).speedSample.samples[0].seconds, 45);
   });
 
   test.it('onRelocated 忽略切书后延迟返回的书签查询结果', async () => {
@@ -323,10 +333,9 @@ test.describe('ReaderPersistence', () => {
 
     state.activeReadingSeconds = 600;
     state.cachedSpeed = {
-      sampledSeconds: 300,
-      sampledProgress: 0.2,
       contentUnitCount: 15000,
-      contentUnitVersion: 1
+      contentUnitVersion: 1,
+      samples: [{ units: 300, seconds: 30 }]
     };
     state.contentUnitStatus = 'ready';
     state._mockLocation = { anchor: 'p:1:500', spineIndex: 1, offset: 500, href: 'ch2.xhtml', percentage: 50 };
@@ -345,8 +354,6 @@ test.describe('ReaderPersistence', () => {
 
     state.activeReadingSeconds = 600;
     state.cachedSpeed = {
-      sampledSeconds: 300,
-      sampledProgress: 0.2,
       contentUnitCount: 50000,
       contentUnitVersion: 1
     };
@@ -484,8 +491,6 @@ test.describe('ReaderPersistence', () => {
     const { state, uiCalls, persistence } = createHarness();
     state.cachedTime = 60;
     state.cachedSpeed = {
-      sampledSeconds: 60,
-      sampledProgress: 0.2,
       contentUnitCount: 0,
       contentUnitVersion: 1
     };
@@ -521,14 +526,13 @@ test.describe('ReaderPersistence', () => {
     state.cachedTime = 300;
     state.lastProgress = 0.5;
     state.cachedSpeed = {
-      sampledSeconds: 300,
-      sampledProgress: 0.5,
       contentUnitCount: 3000,
-      contentUnitVersion: 1
+      contentUnitVersion: 1,
+      samples: [{ units: 300, seconds: 60 }]
     };
     persistence.updateReadingStats();
     assert.equal(uiCalls.statsTexts.length, 1);
-    assert.match(uiCalls.statsTexts[0], /预计剩余:/);
+    assert.match(uiCalls.statsTexts[0], /预计剩余: 5分钟/);
   });
 
   test.it('Cycle 1 回归：visibilitychange(hidden) 仅走 IDB 不写 WAL，1s 内 pagehide 不被节流吞掉且停表必结算失焦前 8.5s 时长', async () => {
@@ -724,7 +728,10 @@ test.describe('ReaderPersistence', () => {
       tickFn();
       await Promise.resolve();
       assert.equal(flushedBundles.length, 2);
-      assert.deepEqual(flushedBundles[1].bundle.speedSample, { samples: [{ units: 300, seconds: 59 }] });
+      assert.equal(flushedBundles[1].bundle.speedSample.samples.length, 1);
+      assert.equal(flushedBundles[1].bundle.speedSample.samples[0].units, 300);
+      assert.equal(flushedBundles[1].bundle.speedSample.samples[0].seconds, 59);
+      assert.ok(Number.isFinite(flushedBundles[1].bundle.speedSample.samples[0].ts));
       assert.equal(state.sessionStart.carriedUnits, 0);
 
       // 下一轮产生样本并模拟写失败：应将待落盘样本与活跃秒回滚保留
@@ -738,13 +745,17 @@ test.describe('ReaderPersistence', () => {
         assert.ok(logs.warn.some((m) => /flush session bundle failed/.test(m)));
       });
       assert.equal(flushedBundles.length, 3);
-      assert.deepEqual(flushedBundles[2].bundle.speedSample, { samples: [{ units: 300, seconds: 30 }] });
+      assert.equal(flushedBundles[2].bundle.speedSample.samples.length, 1);
+      assert.equal(flushedBundles[2].bundle.speedSample.samples[0].units, 300);
+      assert.equal(flushedBundles[2].bundle.speedSample.samples[0].seconds, 30);
       assert.equal(state.pendingReadingSeconds, 30, '失败后应回滚待落盘阅读秒数');
 
       // 再次刷盘应携带回滚的样本重放
       await persistence.flushSessionBundle();
       assert.equal(flushedBundles.length, 4);
-      assert.deepEqual(flushedBundles[3].bundle.speedSample, { samples: [{ units: 300, seconds: 30 }] });
+      assert.equal(flushedBundles[3].bundle.speedSample.samples.length, 1);
+      assert.equal(flushedBundles[3].bundle.speedSample.samples[0].units, 300);
+      assert.equal(flushedBundles[3].bundle.speedSample.samples[0].seconds, 30);
     } finally {
       persistence.unmount();
       Date.now = origNow;
@@ -753,7 +764,7 @@ test.describe('ReaderPersistence', () => {
     }
   });
 
-  test.it('navigator.locks 单 Leader 锁防双标签重复计时，区分 iframe 失焦与真切出，且重入不丢失锁', async () => {
+  test.it('真实焦点+可见性单活计时：区分 iframe 失焦与真切出，失焦标签不计时且重入幂等', async () => {
     const { document } = require('../../helpers/browser_env.js').createMockDocument([]);
     document.hidden = false;
     let docFocused = true;
@@ -772,35 +783,15 @@ test.describe('ReaderPersistence', () => {
     };
     const origDoc = global.document;
     const origWin = global.window;
-    const origNav = global.navigator;
     const origSetInterval = global.setInterval;
     const origClearInterval = global.clearInterval;
     let tickFn = null;
+    let setIntervalCount = 0;
     let cleared = 0;
     global.document = document;
     global.window = mockWin;
-    global.setInterval = (fn) => { tickFn = fn; return 42; };
+    global.setInterval = (fn) => { setIntervalCount++; tickFn = fn; return 42; };
     global.clearInterval = () => { tickFn = null; cleared++; };
-    let lockGranted = false;
-    let releaseLock = null;
-    Object.defineProperty(global, 'navigator', {
-      configurable: true,
-      value: {
-        locks: {
-          request(_name, opts, cb) {
-            if (opts && opts.ifAvailable && lockGranted) return Promise.resolve(cb(null));
-            lockGranted = true;
-            return new Promise((resolve) => {
-              releaseLock = resolve;
-              Promise.resolve(cb({ name: _name })).then(() => {
-                lockGranted = false;
-                resolve();
-              });
-            });
-          }
-        }
-      }
-    });
     const origNow = Date.now;
     let fakeNow = 2_000_000;
     Date.now = () => fakeNow;
@@ -808,49 +799,48 @@ test.describe('ReaderPersistence', () => {
       const { state, persistence } = createHarness();
       persistence.mount();
       persistence.startReadingTimer();
-      await new Promise((r) => setImmediate(r));
-      assert.ok(tickFn, 'Leader 标签应启动计时器');
+      assert.ok(tickFn, '前台聚焦标签应同步启动计时器');
       fakeNow += 1000;
       tickFn();
       assert.equal(state.activeReadingSeconds, 1);
 
-      // 1. 同一 bookId 重复调用 startReadingTimer 应幂等复用锁，不因微任务释放竞态丢失计时器
+      // 1. 同一 bookId 重复调用 startReadingTimer 幂等不重建定时器
+      const beforeRepeat = setIntervalCount;
       persistence.startReadingTimer();
-      await new Promise((r) => setImmediate(r));
-      assert.ok(tickFn, '重复 startReadingTimer 不得丢失 Web Lock');
+      assert.equal(setIntervalCount, beforeRepeat, '重复 startReadingTimer 应幂等复用现有计时器');
+      assert.ok(tickFn);
 
       // 2. 点击子 iframe 时父窗口触发 blur 但 document.hasFocus() 仍为 true -> 不得停表
       mockWin.dispatchEvent('blur');
       await new Promise((r) => setTimeout(r, 1));
       assert.ok(tickFn, '焦点切入子 iframe 时不得停止阅读计时');
 
-      // 3. 真切出浏览器（document.hasFocus() === false）-> 立即暂停并释放锁；切回后恢复计时
+      // 3. 真切出浏览器（document.hasFocus() === false）-> 立即暂停；切回后恢复计时
       docFocused = false;
       mockWin.dispatchEvent('blur');
-      await new Promise((r) => setImmediate(r));
       assert.equal(tickFn, null, '真失焦后应停止计时器避免后台空转');
       assert.ok(cleared >= 1);
 
-      docFocused = true;
-      mockWin.dispatchEvent('focus');
-      await new Promise((r) => setImmediate(r));
-      assert.ok(tickFn, 'focus 后应重新恢复计时');
-
-      // 另一标签在锁被占用时不应启动计时
+      // 4. 失焦标签尝试启动或 ensureReadingTimer 不得启动计时
       const h2 = createHarness();
       let tick2 = null;
       global.setInterval = (fn) => { tick2 = fn; return 99; };
+      h2.persistence.mount();
       h2.persistence.startReadingTimer();
-      await new Promise((r) => setImmediate(r));
-      assert.equal(tick2, null, '非 Leader 标签不得启动重复计时');
+      h2.persistence.ensureReadingTimer();
+      assert.equal(tick2, null, '失焦标签不得启动重复计时');
+      h2.persistence.unmount();
+
+      global.setInterval = (fn) => { setIntervalCount++; tickFn = fn; return 43; };
+      docFocused = true;
+      mockWin.dispatchEvent('focus');
+      assert.ok(tickFn, 'focus 后应重新恢复计时');
 
       persistence.unmount();
-      if (releaseLock) releaseLock();
     } finally {
       Date.now = origNow;
       global.document = origDoc;
       global.window = origWin;
-      Object.defineProperty(global, 'navigator', { configurable: true, value: origNav });
       global.setInterval = origSetInterval;
       global.clearInterval = origClearInterval;
     }
@@ -870,15 +860,13 @@ test.describe('ReaderPersistence', () => {
     try {
       state.activeReadingSeconds = 0;
       state.lastProgress = 0.0;
-      state.cachedSpeed = { sampledSeconds: 0, sampledProgress: 0, contentUnitCount: 6000, contentUnitVersion: 1, samples: [] };
+      state.cachedSpeed = { contentUnitCount: 6000, contentUnitVersion: 1, samples: [] };
       state.contentUnitStatus = 'ready';
       state.renderer.countUnitsInRange = (_s, a, b) => Math.max(0, b - a);
       state.sessionStart = { spineIndex: 0, offset: 0, progress: 0.0, timestamp: fakeNow, activeSeconds: 0, carriedUnits: 0 };
       EpubStorage.flushSessionBundle = async (_id, bundle) => ({
         time: bundle.readingSeconds,
         speed: {
-          sampledSeconds: 0,
-          sampledProgress: 0,
           contentUnitCount: 6000,
           contentUnitVersion: 1,
           samples: bundle.speedSample?.samples || []
@@ -906,7 +894,7 @@ test.describe('ReaderPersistence', () => {
 
     // 滚动模式下每 1~2s (<3s) 的分步滚轮累计达到 3s 时正确入窗结算，不丢弃后续片段
     state.prefs.layout = 'scrolled';
-    state.cachedSpeed = { sampledSeconds: 0, sampledProgress: 0, contentUnitCount: 6000, contentUnitVersion: 1, samples: [] };
+    state.cachedSpeed = { contentUnitCount: 6000, contentUnitVersion: 1, samples: [] };
     persistence.onRelocated({ anchor: 'p:0:0', spineIndex: 0, offset: 0, href: 'ch1.xhtml', percentage: 0, turnType: 'init' });
     state.sessionStart.activeSeconds = 1.5;
     persistence.onRelocated({ anchor: 'p:0:45', spineIndex: 0, offset: 45, href: 'ch1.xhtml', percentage: 1, turnType: 'sequential' });
@@ -915,7 +903,9 @@ test.describe('ReaderPersistence', () => {
     state.sessionStart.activeSeconds = 9.0;
     persistence.onRelocated({ anchor: 'p:0:90', spineIndex: 0, offset: 90, href: 'ch1.xhtml', percentage: 2, turnType: 'sequential' });
     assert.equal(state.cachedSpeed.samples.length, 1, '累计达 3s 且速率合理时完整合并入窗');
-    assert.deepEqual(state.cachedSpeed.samples[0], { units: 90, seconds: 9 });
+    assert.equal(state.cachedSpeed.samples[0].units, 90);
+    assert.equal(state.cachedSpeed.samples[0].seconds, 9);
+    assert.ok(Number.isFinite(state.cachedSpeed.samples[0].ts));
     } finally {
       persistence.unmount();
       Date.now = origNow;
@@ -938,10 +928,10 @@ test.describe('ReaderPersistence', () => {
     const { state, persistence } = createHarness();
     try {
       persistence.mount();
-      assert.equal(state.readingTimer, null);
+      assert.equal(persistence.hasReadingTimer(), false);
       persistence.onRelocated({ anchor: 'p:0:10', spineIndex: 0, offset: 10, href: 'ch1.xhtml', percentage: 10 });
       await new Promise((r) => setImmediate(r));
-      assert.ok(state.readingTimer, 'onRelocated 应自动拉起已停止的计时器');
+      assert.equal(persistence.hasReadingTimer(), true, 'onRelocated 应自动拉起已停止的计时器');
     } finally {
       persistence.unmount();
       global.document = origDoc;
@@ -963,15 +953,15 @@ test.describe('ReaderPersistence', () => {
       state.activeReadingSeconds = 10;
       state.lastProgress = 0.2;
       state.contentUnitStatus = 'ready';
-      state.cachedSpeed = { sampledSeconds: 0, sampledProgress: 0, contentUnitCount: 6000, contentUnitVersion: 1 };
+      state.cachedSpeed = { contentUnitCount: 6000, contentUnitVersion: 1 };
       EpubStorage.subscribeSync = (cb) => { syncCb = cb; return () => { syncCb = null; }; };
       EpubStorage.getBookMeta = async () => ({
         time: 185,
-        speed: { sampledSeconds: 180, sampledProgress: 0.3, contentUnitCount: 6000, contentUnitVersion: 1 }
+        speed: { contentUnitCount: 6000, contentUnitVersion: 1, samples: [{ units: 300, seconds: 30 }] }
       });
 
       persistence.mount();
-      assert.equal(state.readingTimer, null, '非 Leader 标签无活跃计时器');
+      assert.equal(persistence.hasReadingTimer(), false, '非 Leader 标签无活跃计时器');
       assert.equal(typeof syncCb, 'function');
 
       syncCb({ type: 'shelf', bookId: state.currentBookId });
@@ -989,7 +979,7 @@ test.describe('ReaderPersistence', () => {
     }
   });
 
-  test.it('P1-3: 空闲 3 分钟暂停累加、回翻重读重置会话起点、失焦可见窗不被 timer-released 唤醒', async () => {
+  test.it('P1-3: 空闲 3 分钟暂停累加、回翻重读重置会话起点、失焦可见窗不被 ensureReadingTimer 唤醒', async () => {
     const origNow = Date.now;
     let fakeNow = 1_000_000;
     Date.now = () => fakeNow;
@@ -1038,9 +1028,8 @@ test.describe('ReaderPersistence', () => {
       persistence.stopReadingTimer(false);
       assert.equal(tickFn, null);
       focused = false;
-      syncCb({ type: 'timer-released', bookId: 'book-1' });
-      await new Promise((r) => setImmediate(r));
-      assert.equal(tickFn, null, '失焦可见窗口不得被 timer-released 唤醒');
+      persistence.ensureReadingTimer();
+      assert.equal(tickFn, null, '失焦可见窗口不得被 ensureReadingTimer 唤醒');
     } finally {
       persistence.unmount();
       Date.now = origNow;
@@ -1070,7 +1059,9 @@ test.describe('ReaderPersistence', () => {
       prevTurnTailUnits: 200
     });
     assert.equal(state.cachedSpeed.samples.length, 1);
-    assert.deepEqual(state.cachedSpeed.samples[0], { units: 200, seconds: 25 });
+    assert.equal(state.cachedSpeed.samples[0].units, 200);
+    assert.equal(state.cachedSpeed.samples[0].seconds, 25);
+    assert.ok(Number.isFinite(state.cachedSpeed.samples[0].ts));
     assert.equal(Utils.computeWindowSpeed(state.cachedSpeed.samples), 480);
   });
 
@@ -1171,6 +1162,420 @@ test.describe('ReaderPersistence', () => {
       global.setInterval = origSetInterval;
       global.clearInterval = origClearInterval;
       EpubStorage.getBookMeta = origGetMeta;
+    }
+  });
+
+  test.it('T5: unmount settles active reading seconds and pending speed samples before clearing state', async () => {
+    const origNow = Date.now;
+    let fakeNow = 6_000_000;
+    Date.now = () => fakeNow;
+    global.setInterval = () => 91;
+    global.clearInterval = () => {};
+    try {
+      const { document, state, persistence } = createHarness();
+      global.document = document;
+      const flushed = [];
+      EpubStorage.flushSessionBundle = async (bookId, bundle) => {
+        flushed.push({ bookId, bundle });
+        return { time: state.activeReadingSeconds };
+      };
+      persistence.mount();
+      persistence.startReadingTimer();
+      await new Promise((r) => setImmediate(r));
+
+      state.currentStableAnchor = 'p:0:0';
+      state.sessionStart = {
+        spineIndex: 0,
+        offset: 0,
+        progress: 0.1,
+        timestamp: fakeNow,
+        activeSeconds: 0,
+        carriedUnits: 0
+      };
+      fakeNow += 5500;
+      persistence.onRelocated({
+        anchor: 'p:0:300',
+        spineIndex: 0,
+        offset: 300,
+        href: 'ch1.xhtml',
+        percentage: 12,
+        deltaUnits: 120,
+        turnType: 'forward'
+      });
+      fakeNow += 5200;
+
+      persistence.unmount();
+      assert.equal(flushed.length, 1, 'unmount 应触发 1 次 flushSessionBundle');
+      assert.ok(flushed[0].bundle.readingSeconds >= 10, `unmount 应结算活跃阅读秒数 (>=10)，实际 ${flushed[0].bundle.readingSeconds}`);
+      assert.equal(flushed[0].bundle.speedSample?.samples?.length, 1, 'unmount 应在清空前刷出待写测速样本');
+    } finally {
+      Date.now = origNow;
+    }
+  });
+
+  test.it('T5: failed flush during unmount does not resurrect schedulePositionSave timer', async () => {
+    await withMutedConsole(async () => {
+      const { document, state, persistence } = createHarness();
+      global.document = document;
+      state.currentStableAnchor = 'p:1:100';
+      state.lastPercent = 25;
+      state.pendingReadingSeconds = 12;
+      let timerScheduled = false;
+      global.setTimeout = (fn, ms) => {
+        timerScheduled = true;
+        return origSetTimeout(fn, ms);
+      };
+      EpubStorage.flushSessionBundle = async () => {
+        throw new Error('simulated idb failure on unmount');
+      };
+
+      persistence.mount();
+      const pendingFlush = persistence.unmount();
+      if (pendingFlush && typeof pendingFlush.then === 'function') {
+        await pendingFlush;
+      }
+      await new Promise((r) => setImmediate(r));
+      assert.equal(persistence.hasPendingPositionTimer(), false, 'unmount 失败回调不得复活 posTimer');
+      assert.equal(timerScheduled, false, 'unmount 后不得再调度 schedulePositionSave 定时器');
+      assert.equal(state.pendingReadingSeconds, 0, 'unmount 后失败回调不得回滚秒数污染已卸载态');
+    }, ['warn']);
+  });
+
+  test.it('T8: onRelocated with turnType=reflow updates in-memory anchor without refreshing observedAt, scheduling posTimer, or flushing pos on 30s tick', async () => {
+    const origNow = Date.now;
+    let fakeNow = 7_000_000;
+    Date.now = () => fakeNow;
+    let tickFn = null;
+    global.setInterval = (fn) => { tickFn = fn; return 92; };
+    global.clearInterval = () => { tickFn = null; };
+    try {
+      const { document, state, persistence } = createHarness();
+      global.document = document;
+      state.currentStableAnchor = 'p:1:500';
+      state.currentStableObservedAt = 1000;
+      state.lastPercent = 20;
+      state._mockLocation = { anchor: 'p:1:480', percentage: 19.8, spineIndex: 1, offset: 480, href: 'ch2.xhtml' };
+
+      const flushed = [];
+      EpubStorage.flushSessionBundle = async (bookId, bundle) => {
+        flushed.push({ bookId, bundle });
+        return { time: state.activeReadingSeconds };
+      };
+
+      persistence.mount();
+      persistence.startReadingTimer();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(typeof tickFn, 'function');
+
+      // 触发 reflow（如调整字号/窗口大小导致页首锚点微移 p:1:500 -> p:1:480）
+      persistence.onRelocated({
+        anchor: 'p:1:480',
+        spineIndex: 1,
+        offset: 480,
+        href: 'ch2.xhtml',
+        percentage: 19.8,
+        turnType: 'reflow'
+      });
+
+      assert.equal(state.currentStableAnchor, 'p:1:480', 'reflow 应同步更新内存稳定锚点');
+      assert.equal(state.currentStableObservedAt, 1000, 'reflow 严禁刷新 currentStableObservedAt');
+      assert.equal(persistence.hasPendingPositionTimer(), false, 'reflow 不得调用 schedulePositionSave 调度写盘');
+
+      // 30s 定时刷盘仅提交阅读时长，不得泄漏写入 reflow 后的位置
+      fakeNow += 31_000;
+      tickFn();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(flushed.length, 1, '30s 定时刷盘应提交活跃阅读时长');
+      assert.equal(flushed[0].bundle.readingSeconds, 31);
+      assert.equal(flushed[0].bundle.pos, null, 'reflow 后 30s 定时刷盘不得携带 pos 覆写远端进度');
+      assert.equal(state.currentStableObservedAt, 1000, '30s 刷盘后 observedAt 仍保持 1000');
+
+      persistence.unmount();
+    } finally {
+      Date.now = origNow;
+    }
+  });
+
+  test.it('T7: pagehide writes sync WAL and skips duplicate async IDB write when localStorage succeeds, while preserving in-flight pos/time/samples from prior visibilitychange(hidden)', async () => {
+    const { createLocalStorageMock, withPatchedGlobals } = require('../../helpers/browser_env.js');
+    const ls = createLocalStorageMock();
+    const winHandlers = {};
+    const mockWin = {
+      addEventListener(ev, fn) { winHandlers[ev] = fn; },
+      removeEventListener(ev) { delete winHandlers[ev]; }
+    };
+
+    await withPatchedGlobals({ localStorage: ls, window: mockWin }, async () => {
+      const { document, state, persistence } = createHarness();
+      global.document = document;
+      state.currentStableAnchor = 'p:3:450';
+      state.currentStableObservedAt = 9000;
+      state.lastPercent = 45;
+      state.pendingReadingSeconds = 0;
+
+      const idbCalls = [];
+      let resolveInFlight;
+      EpubStorage.flushSessionBundle = (bookId, bundle, epoch) => {
+        idbCalls.push({ bookId, bundle, epoch });
+        return new Promise((resolve) => { resolveInFlight = () => resolve({ time: 0 }); });
+      };
+
+      persistence.mount();
+
+      // 场景 1：仅纯 pos 的 visibilitychange(hidden) 仍在途，紧跟 pagehide 必须抢救纯 pos 进 WAL 且不再重发 IDB
+      document.hidden = true;
+      document.dispatchEvent('visibilitychange');
+      assert.equal(idbCalls.length, 1, 'visibilitychange(hidden) 应发起 1 次异步 IDB 刷盘');
+      assert.equal(idbCalls[0].bundle.pos?.anchor, 'p:3:450');
+      assert.ok(idbCalls[0].bundle.flushToken, '纯 pos 在途刷盘也应携带幂等 flushToken');
+      assert.equal(ls.length, 0, 'visibilitychange(hidden) 不写 WAL');
+
+      winHandlers.pagehide();
+      assert.equal(idbCalls.length, 1, 'localStorage WAL 成功时 pagehide 不得重复发起异步 IDB 写入');
+      const walKeys1 = [];
+      for (let i = 0; i < ls.length; i++) {
+        const k = ls.key(i);
+        if (k.startsWith('epub_pf_')) walKeys1.push(k);
+      }
+      assert.equal(walKeys1.length, 1, 'pagehide 应将纯 pos 在途刷盘抢救进 localStorage WAL');
+      const rescued = JSON.parse(ls.getItem(walKeys1[0]));
+      assert.equal(rescued.item.pos?.anchor, 'p:3:450');
+      assert.equal(rescued.token, idbCalls[0].bundle.flushToken, '抢救 WAL 必须复用在途纯 pos 的 flushToken');
+
+      resolveInFlight();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(ls.length, 0, '在途 IDB 完成后应清理对应的抢救 WAL 键');
+
+      // 场景 2：直接 pagehide 有新位置+时长时，仅写同步 WAL，跳过重复异步 IDB
+      state.currentStableAnchor = 'p:4:100';
+      state.currentStableObservedAt = 12000;
+      state.lastPercent = 55;
+      state.pendingReadingSeconds = 17;
+      winHandlers.pagehide();
+      assert.equal(idbCalls.length, 1, '直接 pagehide 写同步 WAL 成功后不得再发起异步 IDB 写入');
+      const walKeys2 = [];
+      for (let i = 0; i < ls.length; i++) {
+        const k = ls.key(i);
+        if (k.startsWith('epub_pf_')) walKeys2.push(k);
+      }
+      assert.equal(walKeys2.length, 1, '直接 pagehide 应生成 1 条同步 WAL');
+      const directWal = JSON.parse(ls.getItem(walKeys2[0]));
+      assert.equal(directWal.item.pos?.anchor, 'p:4:100');
+      assert.equal(directWal.item.readingSeconds, 17);
+
+      persistence.unmount();
+    });
+  });
+
+  test.it('T7: pagehide falls back to async flushSessionBundle when localStorage.setItem throws QuotaExceededError', async () => {
+    const { withPatchedGlobals } = require('../../helpers/browser_env.js');
+    const brokenLs = {
+      length: 0,
+      key() { return null; },
+      getItem() { return null; },
+      setItem() {
+        const err = new Error('QuotaExceededError');
+        err.name = 'QuotaExceededError';
+        throw err;
+      },
+      removeItem() {}
+    };
+    const winHandlers = {};
+    const mockWin = {
+      addEventListener(ev, fn) { winHandlers[ev] = fn; },
+      removeEventListener(ev) { delete winHandlers[ev]; }
+    };
+
+    await withPatchedGlobals({ localStorage: brokenLs, window: mockWin }, async () => {
+      const { document, state, persistence } = createHarness();
+      global.document = document;
+      state.currentStableAnchor = 'p:5:80';
+      state.lastPercent = 60;
+      state.pendingReadingSeconds = 9;
+
+      const idbCalls = [];
+      EpubStorage.flushSessionBundle = async (bookId, bundle, epoch) => {
+        idbCalls.push({ bookId, bundle, epoch });
+        return { time: 9 };
+      };
+
+      persistence.mount();
+      winHandlers.pagehide();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(idbCalls.length, 1, 'localStorage 抛 QuotaExceededError 时 pagehide 必须降级发起异步 IDB 刷盘');
+      assert.equal(idbCalls[0].bundle.pos?.anchor, 'p:5:80');
+      assert.equal(idbCalls[0].bundle.readingSeconds, 9);
+      persistence.unmount();
+    });
+  });
+
+  test.it('T11: posTimer/readingTimer 收回 persistence 私有闭包并暴露 clearTimers() 清理在途定时器', async () => {
+    const clearedTimeouts = [];
+    const clearedIntervals = [];
+    global.setTimeout = () => 701;
+    global.clearTimeout = (id) => { if (id) clearedTimeouts.push(id); };
+    global.setInterval = () => 801;
+    global.clearInterval = (id) => { if (id) clearedIntervals.push(id); };
+
+    const { document, state, persistence } = createHarness();
+    global.document = document;
+    assert.equal('posTimer' in state, false, 'state 不应暴露 posTimer');
+    assert.equal('readingTimer' in state, false, 'state 不应暴露 readingTimer');
+    assert.equal(typeof persistence.clearTimers, 'function', 'persistence 必须暴露 clearTimers()');
+
+    persistence.mount();
+    persistence.schedulePositionSave(state.currentBookId, 'p:0:50', 10, Date.now());
+    persistence.startReadingTimer();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(persistence.hasPendingPositionTimer(), true);
+    assert.equal(persistence.hasReadingTimer(), true);
+
+    persistence.clearTimers();
+    assert.equal(persistence.hasPendingPositionTimer(), false);
+    assert.equal(persistence.hasReadingTimer(), false);
+    assert.ok(clearedTimeouts.includes(701), 'clearTimers 应清理挂起的 posTimer');
+    assert.ok(clearedIntervals.includes(801), 'clearTimers 应清理活跃的 readingTimer');
+    persistence.unmount();
+  });
+
+  test.it('T14: reading timer relies on !hidden && hasFocus without navigator.locks/timer-released, keeps blur-defer guard, and _ensureReadingTimer refuses unfocused start', async () => {
+    const { document } = require('../../helpers/browser_env.js').createMockDocument([]);
+    document.hidden = false;
+    let docFocused = true;
+    document.hasFocus = () => docFocused;
+    const winListeners = new Map();
+    const mockWin = {
+      addEventListener(type, fn) {
+        if (!winListeners.has(type)) winListeners.set(type, []);
+        winListeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        if (!winListeners.has(type)) return;
+        winListeners.set(type, winListeners.get(type).filter((f) => f !== fn));
+      },
+      dispatchEvent(type) { (winListeners.get(type) || []).forEach((fn) => fn()); }
+    };
+    const origDoc = global.document;
+    const origWin = global.window;
+    const origNav = global.navigator;
+    const origSetInterval = global.setInterval;
+    const origClearInterval = global.clearInterval;
+    let tickFn = null;
+    let setIntervalCalls = 0;
+    let lockRequestCalls = 0;
+    global.document = document;
+    global.window = mockWin;
+    global.setInterval = (fn) => { setIntervalCalls++; tickFn = fn; return setIntervalCalls; };
+    global.clearInterval = () => { tickFn = null; };
+    Object.defineProperty(global, 'navigator', {
+      configurable: true,
+      value: {
+        locks: {
+          request() {
+            lockRequestCalls++;
+            throw new Error('navigator.locks must not be called');
+          }
+        }
+      }
+    });
+    const origNow = Date.now;
+    let fakeNow = 9_000_000;
+    Date.now = () => fakeNow;
+
+    try {
+      assert.equal(EpubStorage.notifyTimerReleased, undefined, 'EpubStorage.notifyTimerReleased 应已删除');
+      const { state, persistence } = createHarness();
+      persistence.mount();
+
+      // 1. 可见且聚焦：同步启动计时，不触碰 navigator.locks
+      persistence.startReadingTimer();
+      assert.equal(lockRequestCalls, 0, '不得再调用 navigator.locks.request');
+      assert.ok(tickFn, '应同步启动阅读计时器');
+      fakeNow += 2000;
+      tickFn();
+      assert.equal(state.activeReadingSeconds, 2);
+
+      // 2. 点击子 iframe：window blur 但 document.hasFocus() 仍为 true -> 延迟复检保持运行
+      mockWin.dispatchEvent('blur');
+      await new Promise((r) => setTimeout(r, 1));
+      assert.ok(tickFn, '焦点落入沙箱 iframe 时不得停表');
+
+      // 3. 真失焦：停止计时；失焦状态下 _ensureReadingTimer / 用户事件不得重启计时
+      docFocused = false;
+      mockWin.dispatchEvent('blur');
+      assert.equal(tickFn, null, '真失焦应立即停表');
+      const callsBefore = setIntervalCalls;
+      persistence.ensureReadingTimer();
+      persistence.recordUserActivity();
+      assert.equal(tickFn, null, '失焦时 _ensureReadingTimer 必须拒绝启动');
+      assert.equal(setIntervalCalls, callsBefore);
+
+      // 4. 切回聚焦：恢复计时
+      docFocused = true;
+      mockWin.dispatchEvent('focus');
+      assert.ok(tickFn, '重新获得焦点应立即恢复计时');
+
+      persistence.unmount();
+    } finally {
+      Date.now = origNow;
+      global.document = origDoc;
+      global.window = origWin;
+      Object.defineProperty(global, 'navigator', { configurable: true, value: origNav });
+      global.setInterval = origSetInterval;
+      global.clearInterval = origClearInterval;
+    }
+  });
+
+  test.it('T17: 120s 慢读保留有效测速样本，仅 180s 真实空闲暂停截断时重置 sessionStart 不污染测速', async () => {
+    const origNow = Date.now;
+    const origDoc = global.document;
+    const origSetInterval = global.setInterval;
+    const origClearInterval = global.clearInterval;
+    let fakeNow = 10_000_000;
+    let tickFn = null;
+    Date.now = () => fakeNow;
+    global.setInterval = (fn) => { tickFn = fn; return 99; };
+    global.clearInterval = () => { tickFn = null; };
+    const { document, state, persistence } = createHarness();
+    document.hidden = false;
+    document.hasFocus = () => true;
+    global.document = document;
+    state.renderer.countUnitsInRange = (_s, a, b) => Math.max(0, b - a);
+    state.cachedSpeed = { contentUnitCount: 6000, contentUnitVersion: 1, samples: [] };
+
+    try {
+      persistence.mount();
+      persistence.startReadingTimer();
+      persistence.onRelocated({ anchor: 'p:0:0', spineIndex: 0, offset: 0, href: 'ch1.xhtml', percentage: 0, turnType: 'init' });
+
+      // 1. 120s 深度精读（无任何中间交互）后翻页 600 字 (300 UPM)：必须保留样本，不得被 90s 上限误杀
+      fakeNow += 120_000;
+      persistence.onRelocated({ anchor: 'p:0:600', spineIndex: 0, offset: 600, href: 'ch1.xhtml', percentage: 10, turnType: 'sequential' });
+      assert.equal(state.cachedSpeed.samples.length, 1, '120s 慢读必须保留有效速度样本');
+      assert.equal(state.cachedSpeed.samples[0].units, 600);
+      assert.equal(state.cachedSpeed.samples[0].seconds, 120);
+
+      // 2. 离开挂机 210s (> USER_IDLE_PAUSE_MS=180s) 触发真实空闲截断：重置 sessionStart = null，返回翻页不得产生 AFK 样本
+      fakeNow += 210_000;
+      tickFn();
+      assert.equal(state.sessionStart, null, '触发 180s 真实空闲暂停截断时必须重置 sessionStart = null');
+
+      // 返回后翻页 600 字：因为 sessionStart 已被重置，不得用 180s 挂机时长污染速度样本
+      persistence.onRelocated({ anchor: 'p:0:1200', spineIndex: 0, offset: 1200, href: 'ch1.xhtml', percentage: 20, turnType: 'sequential' });
+      assert.equal(state.cachedSpeed.samples.length, 1, '180s 空闲截断后翻页不得产出 AFK 污染样本');
+      assert.ok(state.sessionStart, '翻页后应建立全新测速会话起点');
+
+      // 3. 若未等 10s tick，挂机 200s 后直接翻页同样触发 180s 截断而不污染测速
+      fakeNow += 200_000;
+      persistence.onRelocated({ anchor: 'p:0:1800', spineIndex: 0, offset: 1800, href: 'ch1.xhtml', percentage: 30, turnType: 'sequential' });
+      assert.equal(state.cachedSpeed.samples.length, 1, '未经过 tick 但超过 180s 空闲直接翻页同样不得污染速度样本');
+
+      persistence.unmount();
+    } finally {
+      Date.now = origNow;
+      global.document = origDoc;
+      global.setInterval = origSetInterval;
+      global.clearInterval = origClearInterval;
     }
   });
 });

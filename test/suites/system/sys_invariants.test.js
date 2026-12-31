@@ -169,7 +169,12 @@ test.describe('全局不变量与混沌模糊套件', () => {
       getActiveThemeColors() { return { bg: '#ffffff', color: '#2d2d2d' }; },
       getViewerContainer() { return { id: 'epub-viewer' }; },
       ensureFocus() {}, handleKeyNav() {}, hasAnyPanelOpen() { return false; }, closeAllPanels() {},
-      cancelReflow() { state.isResizing = false; state.resizePromise = null; }
+      cancelReflow() { state.isResizing = false; },
+      flushReflowBeforeNav() {
+        if (!state.isResizing) return false;
+        state.isResizing = false;
+        return true;
+      }
     };
 
     const persistence = ReaderPersistence.createReaderPersistence({ state, ui: uiStub, featureHooks: {} });
@@ -203,7 +208,7 @@ test.describe('全局不变量与混沌模糊套件', () => {
 
       const settleOracle = () => {
         if (activeSince !== null && state.currentBookId === bookAId && state.isBookLoaded) {
-          const cap = Math.min(clock.now(), lastActivityTs + 120_000);
+          const cap = Math.min(clock.now(), lastActivityTs + 180_000);
           if (cap > activeSince) oracleMs += (cap - activeSince);
           activeSince = clock.now();
         }
@@ -249,10 +254,8 @@ test.describe('全局不变量与混沌模糊套件', () => {
             await runtime.setLayout(lay, { skipSave: true });
           } else if (r < 0.83) {
             trace.push(`${step}:resize`);
-            let doneResize;
             state.isResizing = true;
-            state.resizePromise = new Promise((res) => { doneResize = res; });
-            clock.setTimeout(() => { state.isResizing = false; state.resizePromise = null; doneResize(); }, 50);
+            clock.setTimeout(() => { state.isResizing = false; }, 50);
             runtime.navigateTo(`p:${curSpine}:${Math.min(900, curOff + 90)}`);
             await clock.advance(60);
           } else if (r < 0.90) {
@@ -301,7 +304,7 @@ test.describe('全局不变量与混沌模糊套件', () => {
       // INV-1: 无死锁 / 无卡锁
       assert.equal(state.navLock, false, `INV-1 navLock stuck (seed=${SEED}) trace=${trace.slice(-15).join(' -> ')}`);
       assert.equal(state.isResizing, false, `INV-1 isResizing stuck (seed=${SEED})`);
-      assert.equal(state.resizePromise, null, `INV-1 resizePromise leaked (seed=${SEED})`);
+      assert.equal('resizePromise' in state, false, `INV-1 resizePromise should not exist (seed=${SEED})`);
       assert.equal(state.isRestoringPosition, false, `INV-1 isRestoringPosition stuck (seed=${SEED})`);
 
       // INV-2: 时间守恒 Oracle（允许 <= 1s 舍入边界）

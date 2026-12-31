@@ -108,12 +108,17 @@ test.describe('ReaderRuntime', () => {
   test.beforeEach(() => {
     EpubStorage.getPreferences = async () => ({});
     EpubStorage.getBookMeta = async () => null;
-    EpubStorage.getBookOpenBundle = async (bookId) => ({
-      prefs: await EpubStorage.getPreferences(),
-      meta: await EpubStorage.getBookMeta(bookId),
-      bookmarks: await EpubStorage.getBookmarks(bookId),
-      highlights: await EpubStorage.getHighlights(bookId)
-    });
+    EpubStorage.getBookOpenBundle = async (bookId, opts = {}) => {
+      const prefs = await EpubStorage.getPreferences();
+      if (typeof opts?.onPreferences === 'function') opts.onPreferences(prefs);
+      return {
+        prefs,
+        meta: await EpubStorage.getBookMeta(bookId),
+        bookmarks: await EpubStorage.getBookmarks(bookId),
+        highlights: await EpubStorage.getHighlights(bookId),
+        ...(opts?.includeFile ? { file: await EpubStorage.getFile(bookId) } : {})
+      };
+    };
     EpubStorage.recordBookOpened = async (_id, ident) => ({ epoch: 'ep-init', ...ident });
     EpubStorage.getCover = async () => null;
     EpubStorage.saveCover = async () => {};
@@ -840,7 +845,7 @@ test.describe('ReaderRuntime', () => {
     assert.ok(renderer.displays.includes('c1.xhtml'));
   });
 
-  test.it('v3.8 Wave 1 回归：isResizing 期间 navigateTo 等待 resizePromise 完成后再执行，不抢跑', async () => {
+  test.it('isResizing 期间 navigateTo 同步调用 ui.flushReflowBeforeNav() 完成后再执行 display，不抢跑', async () => {
     const order = [];
     const renderer = createFakeRenderer({
       onDisplay(t) { order.push(`display:${t}`); }
@@ -856,24 +861,24 @@ test.describe('ReaderRuntime', () => {
       }
     };
     global.EpubRenderer = { create() { return renderer; } };
-    const { state, runtime } = createHarness();
+    const { state, runtime } = createHarness({
+      ui: {
+        flushReflowBeforeNav() {
+          if (!state.isResizing) return false;
+          order.push('resize:flushed');
+          state.isResizing = false;
+          return true;
+        }
+      }
+    });
     await runtime.openBook(new Uint8Array([1]), 'b-resize', 'r.epub');
     order.length = 0;
 
-    let releaseResize;
     state.isResizing = true;
-    state.resizePromise = new Promise((resolve) => { releaseResize = resolve; });
-
     const navP = runtime.navigateTo('c1.xhtml');
-    await flushAsync();
-    assert.deepEqual(order, [], 'resize 完成前 navigateTo 不得抢跑调用 display');
-
-    order.push('resize:done');
-    state.isResizing = false;
-    state.resizePromise = null;
-    releaseResize();
     assert.equal(await navP, true);
-    assert.deepEqual(order, ['resize:done', 'display:c1.xhtml']);
+    assert.equal(state.isResizing, false);
+    assert.deepEqual(order, ['resize:flushed', 'display:c1.xhtml']);
   });
 
   test.it('跳转历史栈：navigateTo / displayPercentage 入栈、goBack/goForward 往返、2s 突发合并、切书清栈与 syncRemotePosition 串行不入栈', async () => {
@@ -1057,5 +1062,457 @@ test.describe('ReaderRuntime', () => {
       EpubStorage.getBookMeta = origGetMeta;
       EpubStorage.getPreferences = origGetPrefs;
     }
+  });
+
+  test.it('T8: openBook preserves savedPos.observedAt instead of overwriting with Date.now()', async () => {
+    const origOpen = EpubBook.open;
+    const origCreate = EpubRenderer.create;
+    const origGetBundle = EpubStorage.getBookOpenBundle;
+    const origRecordOpened = EpubStorage.recordBookOpened;
+    const origGetCover = EpubStorage.getCover;
+    try {
+      const fakeBook = {
+        metadata: { title: 'Obs Book', author: 'A', writingMode: 'horizontal-tb' },
+        spine: [{ index: 0, zipPath: 'ch1.xhtml' }],
+        toc: [],
+        destroy() {}
+      };
+      const fakeRenderer = createFakeRenderer();
+      fakeRenderer.getCurrentLocation = () => ({
+        anchor: 'p:0:120',
+        spineIndex: 0,
+        offset: 120,
+        href: 'ch1.xhtml',
+        percentage: 15,
+        page: 2,
+        total: 10
+      });
+      EpubBook.open = async () => fakeBook;
+      EpubRenderer.create = () => fakeRenderer;
+      EpubStorage.recordBookOpened = async () => ({ id: 'b-obs', epoch: 'ep-obs' });
+      EpubStorage.getCover = async () => ({ size: 1 });
+
+      // 场景 1：savedPos 带历史 observedAt = 1000
+      EpubStorage.getBookOpenBundle = async () => ({
+        meta: { id: 'b-obs', epoch: 'ep-obs', pos: { anchor: 'p:0:120', percentage: 15, observedAt: 1000 } },
+        prefs: {},
+        highlights: [],
+        bookmarks: []
+      });
+      const { state, runtime } = createHarness();
+      await runtime.openBook(new ArrayBuffer(8), 'b-obs', 'obs.epub');
+      assert.equal(state.currentStableAnchor, 'p:0:120');
+      assert.equal(state.currentStableObservedAt, 1000, 'openBook 恢复 savedPos 必须保留原始 observedAt=1000');
+
+      // 场景 2：savedPos 缺 observedAt 与 timestamp，应回退 0 而非 Date.now()
+      EpubStorage.getBookOpenBundle = async () => ({
+        meta: { id: 'b-obs-zero', epoch: 'ep-zero', pos: { anchor: 'p:0:120', percentage: 15 } },
+        prefs: {},
+        highlights: [],
+        bookmarks: []
+      });
+      await runtime.openBook(new ArrayBuffer(8), 'b-obs-zero', 'zero.epub');
+      assert.equal(state.currentStableObservedAt, 0, 'savedPos 缺少 observedAt 时应回退 0 而非强覆 Date.now()');
+      runtime.unmount();
+    } finally {
+      EpubBook.open = origOpen;
+      EpubRenderer.create = origCreate;
+      EpubStorage.getBookOpenBundle = origGetBundle;
+      EpubStorage.recordBookOpened = origRecordOpened;
+      EpubStorage.getCover = origGetCover;
+    }
+  });
+
+  test.it('T7: concurrent visibilitychange(visible) and pageshow(persisted) execute reconcileOnVisible only once', async () => {
+    const origGetMeta = EpubStorage.getBookMeta;
+    const origGetPrefs = EpubStorage.getPreferences;
+    let metaCalls = 0;
+    let resolveMeta;
+    try {
+      EpubStorage.getBookMeta = () => {
+        metaCalls++;
+        return new Promise((resolve) => { resolveMeta = resolve; });
+      };
+      EpubStorage.getPreferences = async () => ({ theme: 'light' });
+
+      const { state, runtime } = createHarness();
+      await runtime.mount();
+      state.currentBookId = 'b-bfcache';
+      state.bookEpoch = 'ep-bf';
+      state.phase = 'ready';
+
+      const p1 = runtime.reconcileOnVisible();
+      const p2 = runtime.reconcileOnVisible();
+      assert.equal(metaCalls, 1, '并发 visibilitychange(visible) + pageshow(persisted) 必须单飞仅调用 1 次 getBookMeta');
+      resolveMeta({ id: 'b-bfcache', epoch: 'ep-bf' });
+      await Promise.all([p1, p2]);
+
+      // 结束后再次触发应允许发起新一轮对账
+      const p3 = runtime.reconcileOnVisible();
+      assert.equal(metaCalls, 2, '单飞结束后下一次 reconcileOnVisible 应正常发起新对账');
+      resolveMeta({ id: 'b-bfcache', epoch: 'ep-bf' });
+      await p3;
+      runtime.unmount();
+    } finally {
+      EpubStorage.getBookMeta = origGetMeta;
+      EpubStorage.getPreferences = origGetPrefs;
+    }
+  });
+
+  test.it('T6: replace backup-restored keeps currently open book alive when still in shelf, refreshes bookEpoch and syncs backup position; unloads only when book removed', async () => {
+    const origGetMeta = EpubStorage.getBookMeta;
+    const origGetPrefs = EpubStorage.getPreferences;
+    const displayed = [];
+    const renderer = createFakeRenderer({
+      onDisplay(t) { displayed.push(t); }
+    });
+    const forceSynced = [];
+    const { state, ui, runtime } = createHarness({
+      persistence: {
+        forceSyncPosition(meta) {
+          forceSynced.push(meta?.pos?.anchor || null);
+          return meta?.pos?.anchor || null;
+        }
+      }
+    });
+    await runtime.mount();
+    state.book = { spine: [{ index: 0, zipPath: 'c0.xhtml' }] };
+    state.renderer = renderer;
+    state.currentBookId = 'b-replace';
+    state.bookEpoch = 'ep-old';
+    state.currentStableAnchor = 'p:2:500';
+    state.currentStableObservedAt = 9000;
+    state.phase = 'ready';
+
+    try {
+      assert.equal(typeof runtime.reconcileAfterBackupReplace, 'function', 'ReaderRuntime 应导出 reconcileAfterBackupReplace');
+      EpubStorage.getPreferences = async () => ({ theme: 'light' });
+
+      // 1. 书仍存在（即使 epoch 变了且备份位置更旧）：保活、刷新 bookEpoch 并强制同步备份位置
+      EpubStorage.getBookMeta = async () => ({
+        id: 'b-replace',
+        epoch: 'ep-new',
+        time: 42,
+        pos: { anchor: 'p:1:100', percentage: 18, observedAt: 3000 }
+      });
+      const kept = await runtime.reconcileAfterBackupReplace();
+      assert.equal(kept, true, '备份中仍存在该书时应保活不卸载');
+      assert.equal(state.isBookLoaded, true);
+      assert.equal(state.bookEpoch, 'ep-new', 'replace 恢复后必须刷新 state.bookEpoch');
+      assert.equal(state.activeReadingSeconds, 42);
+      assert.deepEqual(forceSynced, ['p:1:100']);
+      assert.deepEqual(displayed, ['p:1:100'], '即使备份 observedAt 更旧也应强制对齐备份位置');
+
+      // 2. 书不存在于新备份中：卸载当前书并提示
+      EpubStorage.getBookMeta = async () => null;
+      const keptAfterDelete = await runtime.reconcileAfterBackupReplace();
+      assert.equal(keptAfterDelete, false);
+      assert.equal(state.phase, 'idle');
+      assert.equal(state.isBookLoaded, false);
+      assert.ok(ui.error, '备份移除当前书时应展示加载错误提示');
+      runtime.unmount();
+    } finally {
+      EpubStorage.getBookMeta = origGetMeta;
+      EpubStorage.getPreferences = origGetPrefs;
+    }
+  });
+
+  test.it('T4: cancelPendingLoad aborts hung loadBook()/display() in openBook and unblocks next openBook(B)', async () => {
+    const origOpen = EpubBook.open;
+    const origCreate = EpubRenderer.create;
+    const origGetBundle = EpubStorage.getBookOpenBundle;
+    const origRecordOpened = EpubStorage.recordBookOpened;
+    const origGetCover = EpubStorage.getCover;
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const makeBook = (title) => ({
+        metadata: { title, author: 'A', writingMode: 'horizontal-tb' },
+        spine: [{ index: 0, zipPath: 'ch1.xhtml' }],
+        toc: [],
+        destroyed: false,
+        destroy() { this.destroyed = true; }
+      });
+
+      let rejectHungDisplay = null;
+      let enteredDisplayA = null;
+      const enteredDisplayAPromise = new Promise((r) => { enteredDisplayA = r; });
+      const rendererA = createFakeRenderer();
+      rendererA.destroyCalls = 0;
+      const origDestroyA = rendererA.destroy.bind(rendererA);
+      rendererA.destroy = () => { rendererA.destroyCalls++; origDestroyA(); };
+      rendererA.display = () => {
+        enteredDisplayA();
+        return new Promise((_resolve, reject) => { rejectHungDisplay = reject; });
+      };
+
+      const rendererB = createFakeRenderer();
+      let createCount = 0;
+      EpubRenderer.create = () => (++createCount === 1 ? rendererA : rendererB);
+      EpubBook.open = async () => makeBook(createCount <= 1 ? 'Book A' : 'Book B');
+      EpubStorage.getBookOpenBundle = async (bookId) => ({
+        meta: { id: bookId, epoch: `ep-${bookId}`, pos: { anchor: 'p:0:10', percentage: 5, observedAt: 100 } },
+        prefs: {},
+        highlights: [],
+        bookmarks: []
+      });
+      EpubStorage.recordBookOpened = async (bookId) => ({ id: bookId, epoch: `ep-${bookId}` });
+      EpubStorage.getCover = async () => ({ size: 1 });
+
+      const { state, runtime } = createHarness();
+      await runtime.mount();
+
+      await withMutedConsole(async () => {
+        const openAPromise = runtime.openBook(new ArrayBuffer(8), 'book-A', 'a.epub');
+        await enteredDisplayAPromise;
+
+        runtime.cancelPendingLoad();
+        const startedB = Date.now();
+        const openBPromise = runtime.openBook(new ArrayBuffer(8), 'book-B', 'b.epub');
+
+        // 模拟被抛弃的 display() 稍后产生残余错误：不得触发 unhandledRejection
+        if (rejectHungDisplay) rejectHungDisplay(new Error('late cancelled render error'));
+
+        const timeoutRace = Promise.race([
+          openBPromise.then(() => 'completed'),
+          new Promise((resolve) => setTimeout(() => resolve('timeout'), 300))
+        ]);
+        const raceResult = await timeoutRace;
+        assert.equal(raceResult, 'completed', 'cancelPendingLoad 必须立即打断挂起的 display() 并放行后续 openBook(B)');
+        assert.ok(Date.now() - startedB < 300, 'openBook(B) 应在取消 A 后迅速完成');
+
+        await assert.rejects(openAPromise, { name: 'AbortError' });
+        assert.ok(rendererA.destroyCalls >= 1, '取消挂起的渲染时应立即销毁旧渲染器');
+        assert.equal(state.currentBookId, 'book-B');
+        assert.equal(state.phase, 'ready');
+
+        // 同样验证挂起 loadBook() 也可被取消打断
+        let enteredLoadC = null;
+        const enteredLoadCPromise = new Promise((r) => { enteredLoadC = r; });
+        const rendererC = createFakeRenderer();
+        rendererC.destroyCalls = 0;
+        const origDestroyC = rendererC.destroy.bind(rendererC);
+        rendererC.destroy = () => { rendererC.destroyCalls++; origDestroyC(); };
+        rendererC.loadBook = () => {
+          enteredLoadC();
+          return new Promise(() => {});
+        };
+        EpubRenderer.create = () => rendererC;
+
+        const openCPromise = runtime.openBook(new ArrayBuffer(8), 'book-C', 'c.epub');
+        await enteredLoadCPromise;
+        runtime.cancelPendingLoad();
+        const cancelResult = await Promise.race([
+          openCPromise.then(() => 'ok', (err) => err?.name || 'err'),
+          new Promise((resolve) => setTimeout(() => resolve('timeout'), 300))
+        ]);
+        assert.equal(cancelResult, 'AbortError', '挂起的 loadBook() 必须可被 cancelPendingLoad 立即打断');
+        assert.ok(rendererC.destroyCalls >= 1, '取消挂起的 loadBook() 应立即销毁渲染器');
+        assert.equal(state.phase, 'idle');
+      }, ['warn']);
+
+      await flushAsync(4);
+      assert.equal(unhandled.length, 0, '取消挂起渲染期间不得产生任何 unhandledRejection');
+      runtime.unmount();
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      EpubBook.open = origOpen;
+      EpubRenderer.create = origCreate;
+      EpubStorage.getBookOpenBundle = origGetBundle;
+      EpubStorage.recordBookOpened = origRecordOpened;
+      EpubStorage.getCover = origGetCover;
+    }
+  });
+
+  test.it('T11: createReaderState().prefs 与 Utils.normalizePreferences({}) 单一真源一致且不再暴露私有 posTimer/readingTimer', () => {
+    const s = ReaderRuntime.createReaderState();
+    assert.deepEqual(s.prefs, Utils.normalizePreferences({}), 'createReaderState().prefs 应直接复用 Utils.normalizePreferences({})');
+    assert.equal('posTimer' in s, false, 'posTimer 应由 ReaderPersistence 私有托管而非挂在共享 state');
+    assert.equal('readingTimer' in s, false, 'readingTimer 应由 ReaderPersistence 私有托管而非挂在共享 state');
+  });
+
+  test.it('T12: cold start loadFileByBookId uses single getBookOpenBundle({ includeFile: true, onPreferences }), calls ensureWritingMode before recordBookOpened, and hydrates units once', async () => {
+    const order = [];
+    let bundleCalls = 0;
+    let getFileCalls = 0;
+    let getMetaCalls = 0;
+    let getPrefsCalls = 0;
+    let isDeletedCalls = 0;
+    let openOptsSeen = null;
+    let ensureModeArg = undefined;
+    let hydrateCalls = 0;
+    let resolveBundle = null;
+    let bundleOptsSeen = null;
+
+    EpubStorage.getFile = async () => { getFileCalls++; return null; };
+    EpubStorage.getBookMeta = async () => { getMetaCalls++; return null; };
+    EpubStorage.getPreferences = async () => { getPrefsCalls++; return {}; };
+    EpubStorage.isBookDeleted = async () => { isDeletedCalls++; return false; };
+    EpubStorage.getBookOpenBundle = (bookId, opts) => {
+      bundleCalls++;
+      bundleOptsSeen = opts;
+      return new Promise((resolve) => {
+        resolveBundle = () => resolve({
+          meta: {
+            id: bookId,
+            epoch: 'ep-cold',
+            writingMode: 'vertical-rl',
+            hasFile: true,
+            pos: { anchor: 'p:0:10', percentage: 5, observedAt: 500 },
+            speed: { contentUnitCount: 200, contentUnitVersion: 1, chapterUnits: [100, 100] }
+          },
+          prefs: { theme: 'dark', fontSize: 22 },
+          highlights: [{ id: 'r:0:1:2', text: 'hi' }],
+          bookmarks: [{ id: 'p:0:1', anchor: 'p:0:1' }],
+          file: { bookId, filename: 'cold.epub', blob: new Blob(['epub']), data: new Blob(['epub']) }
+        });
+      });
+    };
+    EpubStorage.recordBookOpened = async (_id, ident) => {
+      order.push(`recordBookOpened:${ident?.writingMode || ''}`);
+      return { epoch: 'ep-cold', ...ident };
+    };
+
+    const fakeBook = {
+      metadata: { title: 'Cold Book', author: 'A', writingMode: 'horizontal-tb' },
+      spine: [{ index: 0, zipPath: 'c0.xhtml' }, { index: 1, zipPath: 'c1.xhtml' }],
+      toc: [],
+      async ensureWritingMode(cached) {
+        ensureModeArg = cached;
+        this.metadata.writingMode = cached || 'horizontal-tb';
+        order.push(`ensureWritingMode:${cached}`);
+        return this.metadata.writingMode;
+      },
+      hydrateCachedUnits(units) {
+        hydrateCalls++;
+        order.push(`hydrateCachedUnits:${units.length}`);
+        return true;
+      },
+      async getCoverBlob() { return null; },
+      destroy() {}
+    };
+    const fakeRenderer = createFakeRenderer();
+    const origLoadBook = fakeRenderer.loadBook.bind(fakeRenderer);
+    fakeRenderer.loadBook = async (...args) => {
+      order.push('renderer.loadBook');
+      return origLoadBook(...args);
+    };
+    global.EpubBook = {
+      async open(_data, opts) {
+        openOptsSeen = opts;
+        order.push('EpubBook.open');
+        return fakeBook;
+      }
+    };
+    global.EpubRenderer = { create: () => fakeRenderer };
+
+    const { state, ui, runtime } = createHarness({
+      ui: {
+        syncPrefsToControls() { order.push(`syncPrefs:${state.prefs.theme}`); }
+      }
+    });
+
+    const loadP = runtime.loadFileByBookId('book-cold');
+    await flushAsync();
+    assert.equal(bundleCalls, 1);
+    assert.equal(bundleOptsSeen?.includeFile, true, 'loadFileByBookId 必须以 includeFile: true 调用单事务 getBookOpenBundle');
+    assert.equal(typeof bundleOptsSeen?.onPreferences, 'function', 'loadFileByBookId 必须传入 onPreferences 立即应用主题');
+
+    // 在 files Blob 尚未返回前先触发 onPreferences
+    bundleOptsSeen.onPreferences({ theme: 'dark', fontSize: 22 });
+    assert.equal(state.prefs.theme, 'dark');
+    assert.ok(order.includes('syncPrefs:dark'), '主题必须在 file Blob 返回前即同步应用');
+
+    resolveBundle();
+    await loadP;
+
+    assert.equal(bundleCalls, 1, '冷启动全程仅调用 1 次 getBookOpenBundle');
+    assert.equal(getFileCalls, 0, '冷启动不得额外调用 getFile');
+    assert.equal(getMetaCalls, 0, '冷启动不得额外调用 getBookMeta');
+    assert.equal(getPrefsCalls, 0, '冷启动不得额外调用 getPreferences');
+    assert.equal(isDeletedCalls, 0, '冷启动不得额外调用 isBookDeleted');
+    assert.equal(openOptsSeen?.deferWritingModeDetect, true, 'openBook 必须传入 deferWritingModeDetect: true');
+    assert.equal(ensureModeArg, 'vertical-rl');
+    assert.equal(hydrateCalls, 1, 'hydrateCachedUnits 全程只能执行 1 次');
+    assert.ok(
+      order.indexOf('ensureWritingMode:vertical-rl') < order.indexOf('recordBookOpened:vertical-rl'),
+      'ensureWritingMode 必须在 recordBookOpened 之前完成'
+    );
+    assert.ok(
+      order.indexOf('ensureWritingMode:vertical-rl') < order.indexOf('renderer.loadBook'),
+      'ensureWritingMode 必须在 _initializeBook / renderer.loadBook 之前完成'
+    );
+    runtime.unmount();
+  });
+
+  test.it('T12: loadFileByBookId fails fast without 3x200ms retry loop when file record is missing', async () => {
+    let bundleCalls = 0;
+    let getFileCalls = 0;
+    EpubStorage.getFile = async () => { getFileCalls++; return null; };
+    EpubStorage.getBookOpenBundle = async () => {
+      bundleCalls++;
+      return { meta: { id: 'missing-f', hasFile: true }, prefs: {}, highlights: [], bookmarks: [], file: null };
+    };
+    const { ui, runtime } = createHarness();
+    const t0 = Date.now();
+    await runtime.loadFileByBookId('missing-f');
+    const elapsed = Date.now() - t0;
+    assert.equal(bundleCalls, 1);
+    assert.equal(getFileCalls, 0);
+    assert.ok(elapsed < 150, `缺失文件应立即失败而不执行 3x200ms 空转重试 (elapsed=${elapsed}ms)`);
+    assert.match(ui.error, /缓存不存在|重新导入/);
+  });
+
+  test.it('T14: navigation during pending resize/typography invokes ui.flushReflowBeforeNav synchronously before renderer.next() and navigateTo() without state.resizePromise', async () => {
+    const freshState = ReaderRuntime.createReaderState();
+    assert.equal('resizePromise' in freshState, false, 'createReaderState 不再包含 resizePromise');
+
+    const order = [];
+    const renderer = createFakeRenderer({
+      onNext() { order.push('renderer.next'); },
+      onDisplay(t) { order.push(`renderer.display:${t}`); }
+    });
+    global.EpubBook = {
+      async open() {
+        return {
+          metadata: { title: 'FlushNavBook' },
+          spine: [{ index: 0, zipPath: 'c0.xhtml' }, { index: 1, zipPath: 'c1.xhtml' }],
+          async getCoverBlob() { return null; },
+          destroy() {}
+        };
+      }
+    };
+    global.EpubRenderer = { create: () => renderer };
+
+    const { state, runtime } = createHarness({
+      ui: {
+        flushReflowBeforeNav() {
+          if (!state.isResizing) return false;
+          order.push('ui.flushReflowBeforeNav');
+          state.isResizing = false;
+          return true;
+        }
+      }
+    });
+    await runtime.openBook(new Uint8Array([1]), 'b-flush-nav', 'f.epub');
+    order.length = 0;
+
+    // 1. resize 防抖期间点击下一页（coalesce: false）：先同步 flush 再翻页，不拒翻
+    state.isResizing = true;
+    const nextRes = await runtime.next();
+    assert.equal(nextRes, true, 'pending resize 期间翻页应同步 flush 后立即执行');
+    assert.deepEqual(order, ['ui.flushReflowBeforeNav', 'renderer.next']);
+    assert.equal(state.isResizing, false);
+
+    // 2. resize 防抖期间显式跳转（coalesce: true）：先同步 flush 再 display
+    order.length = 0;
+    state.isResizing = true;
+    const navRes = await runtime.navigateTo('c1.xhtml');
+    assert.equal(navRes, true);
+    assert.deepEqual(order, ['ui.flushReflowBeforeNav', 'renderer.display:c1.xhtml']);
+    assert.equal(state.isResizing, false);
+    runtime.unmount();
   });
 });

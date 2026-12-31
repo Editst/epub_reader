@@ -67,7 +67,7 @@
       toggleToc: () => typeof TOC !== 'undefined' && TOC.toggle?.(),
       closeToc: () => typeof TOC !== 'undefined' && TOC.close?.(),
       toggleSearch: () => typeof Search !== 'undefined' && Search.togglePanel?.(),
-      closeSearch: () => typeof Search !== 'undefined' && Search.closePanel?.(),
+      closeSearch: (opts) => typeof Search !== 'undefined' && (opts?.navOnly ? Search.closeNavBar?.() : Search.closePanel?.()),
       nextSearchMatch: () => typeof Search !== 'undefined' && Search.nextMatch?.(),
       prevSearchMatch: () => typeof Search !== 'undefined' && Search.prevMatch?.(),
       closeBookmarks: () => typeof Bookmarks !== 'undefined' && Bookmarks.closePanel?.(),
@@ -90,53 +90,53 @@
     });
 
     // ── 先同步绑定全部交互（按钮 / 拖放 / 文件选择），再异步加载偏好 ──────────
-    ui.bindRuntime(runtime, persistence);
+    ui.bindRuntime(runtime);
     persistence.bindRuntime?.(runtime);
     ui.mount();
     persistence.mount();
     await runtime.mount();
 
-    try {
-      const prefs = await EpubStorage.getPreferences();
-      if (prefs && typeof prefs === 'object') {
-        state.prefs = { ...state.prefs, ...prefs };
-        // 用户在偏好返回前已触发打开流程时，不覆盖其预加载状态。
-        if (!state.currentBookId) ui.syncPrefsToControls();
+    let unsubDel = null;
+    let unsubSync = null;
+    const attachSubs = () => {
+      if (!unsubDel) {
+        unsubDel = EpubStorage.subscribeBookDeletion((id) => {
+          if (runtime.discardDeletedBook(id)) ui.showLoadError('这本书已从书架删除。若要继续阅读，请重新导入 EPUB 文件。');
+        });
       }
-    } catch (e) {
-      console.warn('[Reader] load preferences failed:', e);
-    }
-
-    let unsubscribeDeletion = null;
-    const attachDeletionSub = () => {
-      if (unsubscribeDeletion) return;
-      unsubscribeDeletion = EpubStorage.subscribeBookDeletion((deletedBookId) => {
-        if (!runtime.discardDeletedBook(deletedBookId)) return;
-        ui.showLoadError('这本书已从书架删除。若要继续阅读，请重新导入 EPUB 文件。');
-      });
+      if (!unsubSync && typeof EpubStorage.subscribeSync === 'function') {
+        unsubSync = EpubStorage.subscribeSync((msg) => {
+          if (msg?.type === 'backup-restored' && msg.mode === 'replace') runtime.reconcileAfterBackupReplace?.();
+        });
+      }
     };
-    attachDeletionSub();
+    attachSubs();
 
     window.addEventListener('pagehide', () => {
-      if (typeof unsubscribeDeletion === 'function') {
-        unsubscribeDeletion();
-        unsubscribeDeletion = null;
-      }
+      unsubDel?.(); unsubDel = null;
+      unsubSync?.(); unsubSync = null;
     });
     window.addEventListener('pageshow', (e) => {
-      if (e?.persisted) {
-        attachDeletionSub();
-        runtime.reconcileOnVisible?.();
-      }
+      if (e?.persisted) { attachSubs(); runtime.reconcileOnVisible?.(); }
     });
 
-    // ── URL 参数启动：bookId → 直接从缓存打开 ────────────────────────────────
+    // ── URL 参数启动：?bookId= 单事务冷启动，否则仅欢迎页加载偏好 ──────────
     const params      = new URLSearchParams(window.location.search);
     const bookIdParam = params.get('bookId');
     const targetCfi   = params.get('target');
 
     if (bookIdParam && !state.currentBookId && !runtime.hasPendingOpen()) {
       await runtime.loadFileByBookId(bookIdParam, { targetCfi });
+    } else {
+      try {
+        const prefs = await EpubStorage.getPreferences();
+        if (prefs && typeof prefs === 'object') {
+          state.prefs = { ...state.prefs, ...prefs };
+          if (!state.currentBookId) ui.syncPrefsToControls();
+        }
+      } catch (e) {
+        console.warn('[Reader] load preferences failed:', e);
+      }
     }
   }
 

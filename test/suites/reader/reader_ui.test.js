@@ -476,10 +476,9 @@ test.describe('ReaderUi 界面与交互模块', () => {
     ui.unmount();
   });
 
-  test.it('响应 subscribeSync 跨标签页偏好变更并委托 reconcileOnPageShow 给 ReaderRuntime', async () => {
+  test.it('响应 subscribeSync 跨标签页偏好变更并正确应用外部偏好', async () => {
     let capturedLayout = null;
     let spreadSet = null;
-    let reconcileCalls = 0;
     const remotePrefs = { layout: 'paginated', spread: 'auto', fontSize: 18, lineHeight: 1.8, fontFamily: '', theme: 'light', paragraphIndent: true };
     const syncListeners = [];
 
@@ -501,9 +500,8 @@ test.describe('ReaderUi 界面与交互模块', () => {
     const ui = ReaderUi.createReaderUi({ state });
     ui.bindRuntime({
       async setLayout(l) { capturedLayout = l; },
-      async setSpread(val) { spreadSet = val; },
-      reconcileOnVisible() { reconcileCalls++; }
-    }, { onRelocated() {} });
+      async setSpread(val) { spreadSet = val; }
+    });
 
     syncListeners[0]({ type: 'prefs', prefs: { ...state.prefs, homeTheme: 'dark' } });
     assert.equal(capturedLayout, null);
@@ -516,8 +514,6 @@ test.describe('ReaderUi 界面与交互模块', () => {
 
     ui.applyExternalPreferences({ ...state.prefs, theme: 'dark' });
     assert.equal(document.documentElement.attrs['data-theme'], 'dark');
-    ui.reconcileOnPageShow();
-    assert.equal(reconcileCalls, 1, 'reconcileOnPageShow 应委托至单一 ReaderRuntime.reconcileOnVisible');
     ui.unmount();
   });
 
@@ -701,13 +697,12 @@ test.describe('ReaderUi 界面与交互模块', () => {
     ui.unmount();
   });
 
-  test.it('导航历史按钮与 Alt+ArrowLeft/Right 快捷键及 unmount 释放 resizePromise 屏障', async () => {
+  test.it('导航历史按钮与 Alt+ArrowLeft/Right 快捷键及 unmount 清理挂起 resize 状态', () => {
     const { ReaderUi, document, window } = createReaderUiHarness();
     const state = {
       prefs: { theme: 'light', fontSize: 18, lineHeight: 1.8, fontFamily: '', layout: 'paginated', spread: 'auto' },
       isBookLoaded: true,
       isResizing: false,
-      resizePromise: null,
       renderer: createMockRenderer(),
       book: { toc: [] }
     };
@@ -732,15 +727,12 @@ test.describe('ReaderUi 界面与交互模块', () => {
     ui.handleKeyNav({ key: 'ArrowRight', altKey: true, repeat: false, preventDefault() {}, stopImmediatePropagation() {} });
     assert.deepEqual(calls, ['back', 'forward', 'back', 'forward']);
 
-    // resize 期间触发 unmount 必须释放 state.resizePromise 防止调用方永久挂起
+    // resize 期间触发 unmount 必须清理 state.isResizing 且不挂载 resizePromise
     window.dispatchEvent('resize');
     assert.equal(state.isResizing, true);
-    const gate = state.resizePromise;
-    assert.ok(gate && typeof gate.then === 'function');
+    assert.equal('resizePromise' in state, false);
     ui.unmount();
     assert.equal(state.isResizing, false);
-    assert.equal(state.resizePromise, null);
-    await gate;
   });
 
   test.it('v3.10.0 回归：长按节流帧必调 preventDefault、Ctrl+Wheel 放行、触控板惯性不连翻、滚动 ArrowDown 与 closeAllPanels 不误杀搜索导航', () => {
@@ -749,7 +741,6 @@ test.describe('ReaderUi 界面与交互模块', () => {
       prefs: { theme: 'light', fontSize: 18, lineHeight: 1.8, fontFamily: '', layout: 'paginated', spread: 'auto' },
       isBookLoaded: true,
       isResizing: false,
-      resizePromise: null,
       renderer: createMockRenderer(),
       book: { toc: [], metadata: {} }
     };
@@ -801,6 +792,188 @@ test.describe('ReaderUi 界面与交互模块', () => {
     document.getElementById('search-panel').classList.add('open');
     ui.closeAllPanels();
     assert.equal(closeSearchCalls, 1);
+
+    ui.unmount();
+  });
+
+  test.it('T14: flushReflowBeforeNav flushes pending resize({ restoreAnchor: false }) and typography synchronously without state.resizePromise', () => {
+    const clock = createFakeClock();
+    const { ReaderUi, document, window } = createReaderUiHarness({ clock });
+    const calls = [];
+    const renderer = createMockRenderer();
+    renderer.resize = (arg) => calls.push({ type: 'resize', arg });
+    renderer.setTypography = (patch) => calls.push({ type: 'typography', fontSize: patch.fontSize });
+
+    const state = {
+      prefs: { theme: 'light', fontSize: 18, lineHeight: 1.8, fontFamily: '', layout: 'paginated', spread: 'auto' },
+      isBookLoaded: true,
+      isResizing: false,
+      currentStableAnchor: 'p:0:500',
+      renderer,
+      book: { toc: [] }
+    };
+    const ui = ReaderUi.createReaderUi({ state });
+    ui.bindRuntime({}, {});
+    ui.mount();
+
+    assert.equal(typeof ui.flushReflowBeforeNav, 'function', 'ReaderUi 必须导出 flushReflowBeforeNav()');
+
+    // 触发窗口 resize 与字号防抖
+    window.dispatchEvent('resize');
+    assert.equal(state.isResizing, true);
+    assert.equal('resizePromise' in state, false, '不得再向 state 挂载跨层 resizePromise');
+
+    const fsSlider = document.getElementById('font-size-slider');
+    fsSlider.value = '24';
+    fsSlider.dispatchEvent('input', { target: fsSlider });
+
+    assert.equal(calls.length, 0, '防抖期内尚未刷入渲染器');
+
+    const didFlush = ui.flushReflowBeforeNav();
+    assert.equal(didFlush, true);
+    assert.equal(state.isResizing, false);
+    assert.equal(calls.length, 2, 'flushReflowBeforeNav 必须同步应用挂起的字号与 resize');
+    assert.equal(calls[0].type, 'typography');
+    assert.equal(calls[0].fontSize, 24);
+    assert.equal(calls[1].type, 'resize');
+    assert.equal(calls[1].arg?.restoreAnchor, false, 'flushReflowBeforeNav 调用 resize 必须传 { restoreAnchor: false } 且不回滚旧 _preResizeAnchor');
+
+    // 再次调用应为 no-op，且定时器到期不得重复触发
+    assert.equal(ui.flushReflowBeforeNav(), false);
+    clock.advance(500);
+    assert.equal(calls.length, 2, '已 flush 的防抖定时器不得二次触发');
+
+    ui.unmount();
+  });
+
+  test.it('T17: 全局点击白名单保护 #search-nav-bar 且 Escape 严格分层（dialog → 抽屉/浮窗 → #search-nav-bar）', () => {
+    const { ReaderUi, document } = createReaderUiHarness();
+    const closeCalls = [];
+    const searchPanel = document.getElementById('search-panel');
+    const searchNavBar = document.getElementById('search-nav-bar');
+    const navNextBtn = document.createElement('button');
+    navNextBtn.id = 'btn-search-nav-next';
+    searchNavBar.appendChild(navNextBtn);
+
+    const selToolbar = document.getElementById('selection-toolbar');
+
+    const state = {
+      prefs: { theme: 'light', fontSize: 18, lineHeight: 1.8, fontFamily: '', layout: 'paginated', spread: 'auto' },
+      isBookLoaded: true,
+      renderer: createMockRenderer(),
+      book: { toc: [] }
+    };
+    const ui = ReaderUi.createReaderUi({
+      state,
+      featureHooks: {
+        closeSearch: (opts) => {
+          closeCalls.push(opts?.navOnly ? 'nav' : 'drawer');
+          if (opts?.navOnly) searchNavBar.classList.add('is-hidden');
+          else searchPanel.classList.remove('open');
+        },
+        closeFloatingPanels: () => {
+          closeCalls.push('floating');
+          selToolbar.classList.remove('show');
+        }
+      }
+    });
+    ui.bindRuntime({}, {});
+    ui.mount();
+
+    // 1. 搜索抽屉打开时点击 #search-nav-bar 内按钮不得触发 closeAllPanels()
+    searchPanel.classList.add('open');
+    document.dispatchEvent('click', { target: navNextBtn });
+    assert.equal(searchPanel.classList.contains('open'), true, '点击 #search-nav-bar 不得误关面板');
+    assert.deepEqual(closeCalls, []);
+
+    // 2. 分层 Escape：先关抽屉（不动浮条），再按 Escape 才关 #search-nav-bar
+    const mkEsc = () => ({ key: 'Escape', preventDefault() {}, stopImmediatePropagation() {} });
+    ui.handleKeyNav(mkEsc());
+    assert.equal(searchPanel.classList.contains('open'), false);
+    assert.equal(searchNavBar.classList.contains('is-hidden'), false, '首次 Escape 仅关抽屉，保留 #search-nav-bar');
+    assert.equal(closeCalls.includes('nav'), false);
+
+    // 3. 浮窗（#selection-toolbar.show）打开时 Escape 先关浮窗不动 #search-nav-bar
+    closeCalls.length = 0;
+    selToolbar.classList.add('show');
+    ui.handleKeyNav(mkEsc());
+    assert.equal(selToolbar.classList.contains('show'), false);
+    assert.equal(searchNavBar.classList.contains('is-hidden'), false, '有浮窗时 Escape 先关浮窗不动 #search-nav-bar');
+    assert.deepEqual(closeCalls, ['floating']);
+
+    // 4. 无抽屉且无浮窗时，Escape 关闭 #search-nav-bar
+    closeCalls.length = 0;
+    ui.handleKeyNav(mkEsc());
+    assert.equal(searchNavBar.classList.contains('is-hidden'), true);
+    assert.deepEqual(closeCalls, ['nav']);
+
+    ui.unmount();
+  });
+
+  test.it('T18: 侧栏抽屉打开屏蔽方向键/Space 翻页穿透，支持 Shift+Space 上翻，progressSlider 补 pointercancel', () => {
+    const { ReaderUi, document } = createReaderUiHarness();
+    const navCalls = [];
+    const state = {
+      prefs: { theme: 'light', fontSize: 18, lineHeight: 1.8, fontFamily: '', layout: 'paginated', spread: 'auto' },
+      isBookLoaded: true,
+      isScrubbing: false,
+      renderer: createMockRenderer(),
+      book: { toc: [], metadata: {} }
+    };
+    const ui = ReaderUi.createReaderUi({ state });
+    ui.bindRuntime({
+      next() { navCalls.push('next'); },
+      prev() { navCalls.push('prev'); },
+      scrollByStep(d) { navCalls.push(`scroll:${d}`); },
+      scrollToEdge(edge) { navCalls.push(`edge:${edge}`); },
+      goBack() { navCalls.push('back'); },
+      goForward() { navCalls.push('forward'); },
+      displayPercentage() {}
+    });
+
+    const mkEvt = (key, extra = {}) => ({
+      key,
+      preventDefault() {},
+      stopImmediatePropagation() {},
+      ...extra
+    });
+
+    // 1. Shift+Space 上翻、Space 下翻
+    ui.handleKeyNav(mkEvt(' ', { shiftKey: true }));
+    ui.handleKeyNav(mkEvt(' '));
+    assert.deepEqual(navCalls, ['prev', 'next'], 'Shift+Space 应上翻，Space 应下翻');
+
+    // 2. 侧栏抽屉打开期间屏蔽方向键/Space/PageUp/PageDown/Home/End/Alt+Arrow 翻页穿透
+    navCalls.length = 0;
+    document.getElementById('settings-panel').classList.add('open');
+    ui.handleKeyNav(mkEvt('ArrowRight'));
+    ui.handleKeyNav(mkEvt('ArrowLeft'));
+    ui.handleKeyNav(mkEvt(' '));
+    ui.handleKeyNav(mkEvt(' ', { shiftKey: true }));
+    ui.handleKeyNav(mkEvt('PageDown'));
+    ui.handleKeyNav(mkEvt('PageUp'));
+    ui.handleKeyNav(mkEvt('ArrowLeft', { altKey: true }));
+    state.prefs.layout = 'scrolled';
+    ui.handleKeyNav(mkEvt('ArrowDown'));
+    ui.handleKeyNav(mkEvt('Home'));
+    assert.deepEqual(navCalls, [], '侧栏打开时不得穿透触发正文翻页或滚动');
+
+    // 关闭抽屉后恢复正常
+    document.getElementById('settings-panel').classList.remove('open');
+    state.prefs.layout = 'paginated';
+    ui.handleKeyNav(mkEvt('ArrowRight'));
+    assert.deepEqual(navCalls, ['next']);
+
+    // 3. progressSlider pointercancel 复位 isScrubbing 并释放焦点
+    const slider = document.getElementById('progress-slider');
+    let blurred = 0;
+    slider.blur = () => { blurred++; };
+    slider.value = '42';
+    slider.dispatch('input', { target: slider });
+    assert.equal(state.isScrubbing, true);
+    slider.dispatch('pointercancel');
+    assert.equal(state.isScrubbing, false, 'pointercancel 必须复位 isScrubbing');
+    assert.equal(blurred, 1, 'pointercancel 应释放滑块焦点');
 
     ui.unmount();
   });
